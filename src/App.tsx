@@ -27,11 +27,9 @@ const isGiftNiftySessionOpen = (ist: Date): boolean => {
 
   if (day === 0) return false; // Sunday closed
   if (day === 6) {
-    // Saturday morning wrap-up
-    return totalMinutes <= 165; // up to 2:45 AM
+    return totalMinutes <= 165; // Saturday wrap-up up to 2:45 AM
   }
   if (day === 1) {
-    // Monday session opens at 6:30 AM
     if (totalMinutes >= 390 && totalMinutes <= 940) return true; // Session 1: 6:30 AM - 3:40 PM
     if (totalMinutes >= 1005) return true; // Session 2: 4:35 PM onwards
     return false;
@@ -144,7 +142,7 @@ const IntradayBooster = () => (
   </div>
 );
 
-// Market Tab (Khali rakha hai)
+// Market Tab
 const Market = () => (
   <div className="p-4 text-white"></div>
 );
@@ -263,20 +261,20 @@ const MobileNav = () => {
   );
 };
 
-// 8. Top Header (With Subtle Pulse on Heading)
+// 8. Top Header (With Prominent Font Size and Heartbeat Pulse)
 const Header = () => (
-  <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
-    <div className="flex items-center gap-2 overflow-hidden">
-      <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
-        <Activity size={16} strokeWidth={2.5} />
+  <header className="flex items-center justify-between px-3 md:px-4 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
+    <div className="flex items-center gap-2.5">
+      <div className="bg-[#1e293b] p-1.5 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
+        <Activity size={17} strokeWidth={2.5} />
       </div>
-      <h1 className="text-base font-bold tracking-wide uppercase select-none">
+      <h1 className="text-lg md:text-xl font-extrabold tracking-wide uppercase select-none flex items-center leading-none">
         <span className="text-white animate-pulse-stock">Stock</span>
-        <span className="text-emerald-400 animate-pulse-pulse ml-0.5">Pulse</span>
+        <span className="text-emerald-400 animate-pulse-pulse ml-1">Pulse</span>
       </h1>
     </div>
 
-    {/* Enhanced Pulse Status Badge */}
+    {/* Live Status Badge */}
     <div className="flex items-center shrink-0">
       <MarketFeedStatus />
     </div>
@@ -290,32 +288,38 @@ export default function App() {
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
         {/* Custom CSS for Animations */}
         <style>{`
-          /* Subtle Heartbeat Pulse for StockPulse Heading */
-          @keyframes gentle-stock-pulse {
+          /* Noticeable Heartbeat Pulse on StockPulse */
+          @keyframes stock-heartbeat {
             0%, 100% {
+              transform: scale(1);
               opacity: 1;
-              filter: drop-shadow(0 0 0px rgba(255, 255, 255, 0));
+              text-shadow: 0 0 0px rgba(255, 255, 255, 0);
             }
             50% {
-              opacity: 0.85;
-              filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.45));
+              transform: scale(1.04);
+              opacity: 0.88;
+              text-shadow: 0 0 10px rgba(255, 255, 255, 0.7);
             }
           }
-          @keyframes gentle-green-pulse {
+          @keyframes pulse-heartbeat {
             0%, 100% {
+              transform: scale(1);
               opacity: 1;
-              filter: drop-shadow(0 0 0px rgba(16, 185, 129, 0));
+              text-shadow: 0 0 0px rgba(16, 185, 129, 0);
             }
             50% {
-              opacity: 0.88;
-              filter: drop-shadow(0 0 7px rgba(16, 185, 129, 0.55));
+              transform: scale(1.06);
+              opacity: 0.92;
+              text-shadow: 0 0 12px rgba(16, 185, 129, 0.85);
             }
           }
           .animate-pulse-stock {
-            animation: gentle-stock-pulse 2.8s ease-in-out infinite;
+            display: inline-block;
+            animation: stock-heartbeat 2.2s ease-in-out infinite;
           }
           .animate-pulse-pulse {
-            animation: gentle-green-pulse 2.8s ease-in-out infinite;
+            display: inline-block;
+            animation: pulse-heartbeat 2.2s ease-in-out infinite;
           }
 
           /* Sonar Pulse for Live/Closed Dots */

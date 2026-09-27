@@ -119,7 +119,7 @@ const DesktopNav = () => {
   );
 };
 
-// 5. Mobile Bottom Nav (Ek hi line me text, no wrapping issue)
+// 5. Mobile Bottom Nav
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
     `flex-col flex-1 py-2 text-[10px] transition-colors font-medium flex items-center justify-center gap-1.5 whitespace-nowrap ${
@@ -148,16 +148,15 @@ const MobileNav = () => {
   );
 };
 
-// 6. Top Header ("Stock" Blue me + Green border line)
+// 6. Top Header ("Stock" White + "Pulse" Green + Green border line)
 const Header = () => (
   <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
       <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
         <Activity size={16} strokeWidth={2.5} />
       </div>
-      {/* "Stock" in Blue, "Pulse" in Green */}
       <h1 className="text-base font-bold tracking-wide uppercase truncate">
-        <span className="text-blue-400">Stock</span>
+        <span className="text-white">Stock</span>
         <span className="text-[var(--color-primary)]">Pulse</span>
       </h1>
     </div>

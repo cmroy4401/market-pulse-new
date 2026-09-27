@@ -2,16 +2,16 @@ import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
 import { Activity, Zap, BarChart2, Crosshair, User } from 'lucide-react';
 
-// 1. Ticker Data (NIFTY 50 -> SENSEX -> BANK NIFTY -> MIDCAP NIFTY -> FINNIFTY)
+// 1. Ticker Data: Sirf Index Names, koi fake/dummy data nahi (Blank Placeholders)
 const INDICES_DATA = [
-  { name: 'NIFTY 50', price: '25,810.50', change: '+120.30', percent: '+0.47%', isUp: true },
-  { name: 'SENSEX', price: '84,290.15', change: '+380.20', percent: '+0.45%', isUp: true },
-  { name: 'BANK NIFTY', price: '53,950.80', change: '-115.40', percent: '-0.21%', isUp: false },
-  { name: 'MIDCAP NIFTY', price: '14,027.70', change: '-12.60', percent: '-0.09%', isUp: false },
-  { name: 'FINNIFTY', price: '24,780.25', change: '+45.80', percent: '+0.19%', isUp: true },
+  { name: 'NIFTY 50', price: '--', change: '--' },
+  { name: 'SENSEX', price: '--', change: '--' },
+  { name: 'BANK NIFTY', price: '--', change: '--' },
+  { name: 'MIDCAP NIFTY', price: '--', change: '--' },
+  { name: 'FINNIFTY', price: '--', change: '--' },
 ];
 
-// Function: Calculate Exact IST DateTime
+// Function: Calculate Exact IST DateTime (with Seconds)
 const getISTDateTime = () => {
   const now = new Date();
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -27,14 +27,15 @@ const getISTDateTime = () => {
 
   let hours = istDate.getHours();
   const minutes = istDate.getMinutes().toString().padStart(2, '0');
+  const seconds = istDate.getSeconds().toString().padStart(2, '0');
   const ampm = hours >= 12 ? 'PM' : 'AM';
   hours = hours % 12;
   hours = hours ? hours : 12;
 
-  return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes} ${ampm} IST`;
+  return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes}:${seconds} ${ampm} IST`;
 };
 
-// 2. Global Date & Time Strip (StockPulse ke theek neeche)
+// 2. Global Date & Time Strip (with Seconds)
 const DateTimeBar = () => {
   const [formatted, setFormatted] = useState(getISTDateTime);
 
@@ -52,7 +53,7 @@ const DateTimeBar = () => {
   );
 };
 
-// 3. Continuous Scrolling Indices Ticker
+// 3. Continuous Scrolling Indices Ticker (Blank Data)
 const IndicesTicker = () => {
   const displayList = [...INDICES_DATA, ...INDICES_DATA];
 
@@ -77,10 +78,8 @@ const IndicesTicker = () => {
           <div key={index} className="flex items-center text-xs font-medium px-3 whitespace-nowrap">
             <span className="text-gray-500 mr-3">|</span>
             <span className="text-gray-200 font-semibold uppercase mr-1.5 tracking-wider">{item.name}</span>
-            <span className="text-white mr-1.5">{item.price}</span>
-            <span className={item.isUp ? 'text-green-500 font-medium' : 'text-red-500 font-medium'}>
-              {item.change} ({item.percent})
-            </span>
+            <span className="text-gray-400 mr-1.5">{item.price}</span>
+            <span className="text-gray-500">{item.change}</span>
           </div>
         ))}
       </div>
@@ -95,7 +94,7 @@ const IntradayBooster = () => (
   </div>
 );
 
-// Market tab: title removed
+// Market Tab (Khali rakha hai)
 const Market = () => (
   <div className="p-4 text-white"></div>
 );
@@ -112,7 +111,7 @@ const Profile = () => (
   </div>
 );
 
-// 5. Header LIVE Timer
+// 5. Header LIVE Timer (with Seconds)
 const LiveTimer = () => {
   const [time, setTime] = useState(new Date());
 
@@ -123,12 +122,12 @@ const LiveTimer = () => {
 
   return (
     <span className="text-xs font-semibold text-gray-400 uppercase tracking-wide ml-1">
-      {time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true })}
+      {time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}
     </span>
   );
 };
 
-// 6. Desktop Navigation (Date & Time ke theek neeche, green border ke sath)
+// 6. Desktop Navigation
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
@@ -159,7 +158,7 @@ const DesktopNav = () => {
   );
 };
 
-// 7. Mobile Bottom Nav (Green top border ke sath)
+// 7. Mobile Bottom Nav
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
     `flex-col flex-1 py-2 text-[10px] transition-colors font-medium flex items-center justify-center gap-1.5 whitespace-nowrap ${
@@ -188,7 +187,7 @@ const MobileNav = () => {
   );
 };
 
-// 8. Top Header (Stock in White, Pulse in Green, Green border below)
+// 8. Top Header
 const Header = () => (
   <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
@@ -219,19 +218,11 @@ export default function App() {
   return (
     <Router>
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
-        {/* 1. Header (StockPulse + Live) */}
         <Header />
-
-        {/* 2. Date and Time Strip */}
         <DateTimeBar />
-
-        {/* 3. Desktop Tabs (Sirf Desktop view me aayega, mobile par automatically hidden hai) */}
         <DesktopNav />
-
-        {/* 4. Index Ticker (Desktop me tabs ke neeche, Mobile me Date-Time ke neeche) */}
         <IndicesTicker />
 
-        {/* 5. Main Content Area */}
         <main className="flex-1 overflow-y-auto">
           <Routes>
             <Route path="/" element={<Navigate to="/intraday" replace />} />
@@ -242,7 +233,6 @@ export default function App() {
           </Routes>
         </main>
 
-        {/* 6. Mobile View: Bottom Navigation */}
         <MobileNav />
       </div>
     </Router>

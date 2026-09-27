@@ -1,33 +1,27 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import tsconfigPaths from "vite-tsconfig-paths";
 
 export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
-    tsconfigPaths(),
   ],
+  resolve: {
+    tsconfigPaths: true, // Naye Vite me paths automatically yahan se resolve hote hain
+  },
   server: {
-    host: "0.0.0.0", // Railway / Docker ke liye
+    host: "0.0.0.0",
     port: process.env.PORT ? parseInt(process.env.PORT) : 5173,
     strictPort: true,
   },
   preview: {
-    host: "0.0.0.0", // Railway production preview ke liye
+    host: "0.0.0.0",
     port: process.env.PORT ? parseInt(process.env.PORT) : 8000,
-    allowedHosts: true, // Custom domains allow karne ke liye
+    allowedHosts: true,
   },
   build: {
     outDir: "dist",
     sourcemap: false,
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom', 'zustand', 'react-router-dom'],
-        },
-      },
-    },
   },
 });

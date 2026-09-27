@@ -25,13 +25,11 @@ const isGiftNiftySessionOpen = (ist: Date): boolean => {
   const day = ist.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
   const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
 
-  if (day === 0) return false; // Sunday closed
-  if (day === 6) {
-    return totalMinutes <= 165; // Saturday wrap-up up to 2:45 AM
-  }
+  if (day === 0) return false;
+  if (day === 6) return totalMinutes <= 165; // Saturday up to 2:45 AM
   if (day === 1) {
-    if (totalMinutes >= 390 && totalMinutes <= 940) return true; // Session 1: 6:30 AM - 3:40 PM
-    if (totalMinutes >= 1005) return true; // Session 2: 4:35 PM onwards
+    if (totalMinutes >= 390 && totalMinutes <= 940) return true; // 6:30 AM - 3:40 PM
+    if (totalMinutes >= 1005) return true; // 4:35 PM onwards
     return false;
   }
   // Tuesday to Friday:
@@ -51,8 +49,8 @@ const isDomesticSessionOpen = (ist: Date): boolean => {
 // Function: Calculate Exact IST DateTime String with Seconds
 const getISTDateTime = () => {
   const istDate = getISTDateObject();
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec'];
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
   const dayName = days[istDate.getDay()];
   const date = istDate.getDate();
@@ -69,7 +67,7 @@ const getISTDateTime = () => {
   return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes}:${seconds} ${ampm} IST`;
 };
 
-// 2. Global Date & Time Strip (with Seconds)
+// 2. Global Date & Time Strip (Compact 24px height like trading terminals)
 const DateTimeBar = () => {
   const [formatted, setFormatted] = useState(getISTDateTime);
 
@@ -81,13 +79,13 @@ const DateTimeBar = () => {
   }, []);
 
   return (
-    <div className="px-4 py-1.5 bg-[#0a0f1d] border-b border-emerald-500 text-xs md:text-sm font-medium text-[var(--color-primary)] tracking-wide shrink-0">
+    <div className="px-4 py-1 bg-[#090e1a] border-b border-emerald-500/80 text-[11px] md:text-xs font-mono font-medium text-[var(--color-primary)] tracking-wide shrink-0">
       {formatted}
     </div>
   );
 };
 
-// 3. Continuous Scrolling Indices Ticker Strip (With Market Hour Pulse Dots)
+// 3. Indices Ticker Strip (Compact 28px height, 12px font)
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
 
@@ -101,17 +99,17 @@ const IndicesTicker = () => {
   const displayList = [...INDICES_CONFIG, ...INDICES_CONFIG];
 
   return (
-    <div className="bg-[#080d1a] border-b border-emerald-500 overflow-hidden py-1.5 select-none shrink-0">
+    <div className="bg-[#070b14] border-b border-emerald-500/80 overflow-hidden py-1 select-none shrink-0 h-7 flex items-center">
       <div className="ticker-track flex items-center">
         {displayList.map((item, index) => {
           const isOpen = item.id === 'gift_nifty' ? isGiftNiftySessionOpen(istTime) : isDomesticSessionOpen(istTime);
 
           return (
-            <div key={index} className="flex items-center text-xs font-medium px-3.5 whitespace-nowrap">
+            <div key={index} className="flex items-center text-xs font-medium px-4 whitespace-nowrap">
               <span className="text-gray-600 mr-3">|</span>
 
-              {/* Index Pulse Dot based on Market Hours */}
-              <div className="relative flex items-center justify-center h-2.5 w-2.5 mr-1.5">
+              {/* Precise 8px Status Dot */}
+              <div className="relative flex items-center justify-center h-2 w-2 mr-2">
                 <span
                   className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
                     isOpen ? 'bg-emerald-500' : 'bg-red-500'
@@ -125,8 +123,8 @@ const IndicesTicker = () => {
               </div>
 
               <span className="text-gray-200 font-semibold uppercase mr-1.5 tracking-wider">{item.name}</span>
-              <span className="text-gray-400 mr-1.5">{item.price}</span>
-              <span className="text-gray-500">{item.change}</span>
+              <span className="text-gray-400 mr-1.5 font-mono">{item.price}</span>
+              <span className="text-gray-500 font-mono">{item.change}</span>
             </div>
           );
         })}
@@ -135,31 +133,31 @@ const IndicesTicker = () => {
   );
 };
 
-// 4. Tab Pages
+// 4. Tab Pages (Takes 85%+ of screen space)
 const IntradayBooster = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold">Intraday Booster</h2>
+  <div className="p-4 text-white max-w-7xl mx-auto">
+    <h2 className="text-lg font-bold">Intraday Booster</h2>
   </div>
 );
 
 // Market Tab
 const Market = () => (
-  <div className="p-4 text-white"></div>
+  <div className="p-4 text-white max-w-7xl mx-auto"></div>
 );
 
 const SignalEngine = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold">Signal Engine</h2>
+  <div className="p-4 text-white max-w-7xl mx-auto">
+    <h2 className="text-lg font-bold">Signal Engine</h2>
   </div>
 );
 
 const Profile = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold">Profile</h2>
+  <div className="p-4 text-white max-w-7xl mx-auto">
+    <h2 className="text-lg font-bold">Profile</h2>
   </div>
 );
 
-// 5. Header Market Feed Status (With Sonar Pulse Effect)
+// 5. Header Market Feed Status (Compact Pill)
 const MarketFeedStatus = () => {
   const [isFeedLive, setIsFeedLive] = useState(false);
 
@@ -176,12 +174,12 @@ const MarketFeedStatus = () => {
 
   if (isFeedLive) {
     return (
-      <div className="flex items-center gap-2 bg-[#064e3b]/30 px-3 py-1 rounded-full border border-emerald-500">
-        <span className="relative flex h-2.5 w-2.5 items-center justify-center">
+      <div className="flex items-center gap-1.5 bg-[#064e3b]/30 px-2.5 py-0.5 rounded-full border border-emerald-500/80">
+        <span className="relative flex h-2 w-2 items-center justify-center">
           <span className="animate-sonar absolute inline-flex h-full w-full rounded-full bg-emerald-500"></span>
-          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
+          <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400"></span>
         </span>
-        <span className="text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
+        <span className="text-[10px] md:text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
           Feed Live
         </span>
       </div>
@@ -189,43 +187,43 @@ const MarketFeedStatus = () => {
   }
 
   return (
-    <div className="flex items-center gap-2 bg-[#450a0a]/30 px-3 py-1 rounded-full border border-red-500">
-      <span className="relative flex h-2.5 w-2.5 items-center justify-center">
+    <div className="flex items-center gap-1.5 bg-[#450a0a]/30 px-2.5 py-0.5 rounded-full border border-red-500/80">
+      <span className="relative flex h-2 w-2 items-center justify-center">
         <span className="animate-sonar absolute inline-flex h-full w-full rounded-full bg-red-500"></span>
-        <span className="relative inline-flex rounded-full h-2 w-2 bg-red-400"></span>
+        <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-red-400"></span>
       </span>
-      <span className="text-[11px] font-bold text-red-400 uppercase tracking-wider">
+      <span className="text-[10px] md:text-[11px] font-bold text-red-400 uppercase tracking-wider">
         Feed Closed
       </span>
     </div>
   );
 };
 
-// 6. Desktop Navigation
+// 6. Desktop Navigation (Compact 36px, 13px typography like Kite/Upstox)
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
+    `flex items-center gap-2 px-3.5 py-1.5 rounded-md text-[13px] font-semibold tracking-wide transition-all ${
       isActive
-        ? 'bg-[#1e293b] text-[var(--color-primary)] border border-gray-600 shadow-sm'
+        ? 'bg-[#1e293b] text-[var(--color-primary)] border border-emerald-500/60 shadow-sm'
         : 'text-gray-400 hover:text-gray-200 hover:bg-[#1e293b]/40'
     }`;
 
   return (
-    <div className="hidden md:flex items-center gap-2 px-4 py-2 border-b border-emerald-500 bg-[#0c1322] shrink-0">
+    <div className="hidden md:flex items-center gap-2 px-4 py-1.5 border-b border-emerald-500/80 bg-[#0b101d] shrink-0 h-10">
       <NavLink to="/intraday" className={navClass}>
-        <Zap size={15} />
+        <Zap size={14} />
         <span>Intraday Booster</span>
       </NavLink>
       <NavLink to="/market" className={navClass}>
-        <BarChart2 size={15} />
+        <BarChart2 size={14} />
         <span>Market</span>
       </NavLink>
       <NavLink to="/signal" className={navClass}>
-        <Crosshair size={15} />
+        <Crosshair size={14} />
         <span>Signal Engine</span>
       </NavLink>
       <NavLink to="/profile" className={navClass}>
-        <User size={15} />
+        <User size={14} />
         <span>Profile</span>
       </NavLink>
     </div>
@@ -242,33 +240,33 @@ const MobileNav = () => {
   return (
     <nav className="md:hidden flex bg-[#0f172a] border-t border-emerald-500 shrink-0 justify-between px-1 pb-1">
       <NavLink to="/intraday" className={mobileNavClass}>
-        <Zap size={18} />
+        <Zap size={17} />
         Intraday Booster
       </NavLink>
       <NavLink to="/market" className={mobileNavClass}>
-        <BarChart2 size={18} />
+        <BarChart2 size={17} />
         Market
       </NavLink>
       <NavLink to="/signal" className={mobileNavClass}>
-        <Crosshair size={18} />
+        <Crosshair size={17} />
         Signal Engine
       </NavLink>
       <NavLink to="/profile" className={mobileNavClass}>
-        <User size={18} />
+        <User size={17} />
         Profile
       </NavLink>
     </nav>
   );
 };
 
-// 8. Top Header (Larger Font, Clean Solid White & Neon Green, Zero Glow/Shadow)
+// 8. Top Header (Crisp 44px-46px height, 16px-18px solid typography)
 const Header = () => (
-  <header className="flex items-center justify-between px-3 md:px-4 py-2 bg-[#0f172a] border-b border-emerald-500 shrink-0">
-    <div className="flex items-center gap-2.5">
-      <div className="bg-[#1e293b] p-2 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
-        <Activity size={19} strokeWidth={2.5} />
+  <header className="flex items-center justify-between px-4 py-2 bg-[#0f172a] border-b border-emerald-500/80 shrink-0 h-11 md:h-12">
+    <div className="flex items-center gap-2">
+      <div className="bg-[#1e293b] p-1.5 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
+        <Activity size={16} strokeWidth={2.5} />
       </div>
-      <h1 className="text-xl md:text-2xl font-black tracking-wide uppercase select-none flex items-center leading-none">
+      <h1 className="text-base md:text-lg font-bold tracking-wider uppercase select-none flex items-center leading-none">
         <span className="text-white">Stock</span>
         <span className="text-emerald-400 ml-1">Pulse</span>
       </h1>
@@ -288,14 +286,13 @@ export default function App() {
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
         {/* Custom CSS for Sonar Pulse and Scrolling Marquee */}
         <style>{`
-          /* Sonar Pulse for Live/Closed Dots */
           @keyframes custom-sonar {
             0% {
               transform: scale(0.9);
               opacity: 0.85;
             }
             100% {
-              transform: scale(2.6);
+              transform: scale(2.2);
               opacity: 0;
             }
           }
@@ -303,7 +300,6 @@ export default function App() {
             animation: custom-sonar 2s cubic-bezier(0, 0, 0.2, 1) infinite;
           }
 
-          /* Continuous Scrolling Marquee */
           @keyframes ticker-scroll {
             0% { transform: translateX(0); }
             100% { transform: translateX(-50%); }
@@ -311,7 +307,7 @@ export default function App() {
           .ticker-track {
             display: flex;
             width: max-content;
-            animation: ticker-scroll 32s linear infinite;
+            animation: ticker-scroll 34s linear infinite;
           }
           .ticker-track:hover {
             animation-play-state: paused;

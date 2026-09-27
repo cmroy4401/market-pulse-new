@@ -25,7 +25,7 @@ const getISTDateTime = () => {
   return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes} ${ampm} IST`;
 };
 
-// 1. Page Level Date & Time (Logo Color)
+// 1. Page Level Date & Time (Theme Green Color)
 const PageDateTime = () => {
   const [formatted, setFormatted] = useState(getISTDateTime);
 
@@ -72,7 +72,7 @@ const Profile = () => (
   </div>
 );
 
-// 3. Header Timer Component
+// 3. Header LIVE Timer Component
 const LiveTimer = () => {
   const [time, setTime] = useState(new Date());
 
@@ -88,62 +88,78 @@ const LiveTimer = () => {
   );
 };
 
-// 4. Navigation Links Component with Icons
-const NavLinks = ({ isMobile }: { isMobile?: boolean }) => {
-  const baseClass = "transition-colors font-medium flex items-center justify-center gap-1.5";
-  const mobileClass = "flex-col flex-1 py-2 text-[10px]";
-  const desktopClass = "text-sm px-3 py-1 rounded-md";
-  
+// 4. Desktop Navigation (Sirf Desktop view me header ke theek neeche dikhega)
+const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `${baseClass} ${isMobile ? mobileClass : desktopClass} ${
-      isActive 
-        ? (isMobile ? 'text-[var(--color-primary)]' : 'bg-[#1e293b] text-[var(--color-primary)]') 
-        : 'text-gray-400 hover:text-gray-200'
+    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
+      isActive
+        ? 'bg-[#1e293b] text-[var(--color-primary)] border border-gray-700/60 shadow-sm'
+        : 'text-gray-400 hover:text-gray-200 hover:bg-[#1e293b]/40'
     }`;
 
   return (
-    <>
+    <div className="hidden md:flex items-center gap-2 px-4 py-2.5 border-b border-gray-800 bg-[#0c1322]">
       <NavLink to="/intraday" className={navClass}>
-        <Zap size={isMobile ? 18 : 15} />
-        Intraday Booster
+        <Zap size={15} />
+        <span>Intraday Booster</span>
       </NavLink>
       <NavLink to="/market" className={navClass}>
-        <BarChart2 size={isMobile ? 18 : 15} />
-        Market
+        <BarChart2 size={15} />
+        <span>Market</span>
       </NavLink>
       <NavLink to="/signal" className={navClass}>
-        <Crosshair size={isMobile ? 18 : 15} />
-        Signal Engine
+        <Crosshair size={15} />
+        <span>Signal Engine</span>
       </NavLink>
       <NavLink to="/profile" className={navClass}>
-        <User size={isMobile ? 18 : 15} />
-        Profile
+        <User size={15} />
+        <span>Profile</span>
       </NavLink>
-    </>
+    </div>
   );
 };
 
-// 5. Top Header
+// 5. Mobile Navigation (Sirf Mobile me screen ke bottom par dikhega)
+const MobileNav = () => {
+  const navClass = ({ isActive }: { isActive: boolean }) =>
+    `flex flex-col items-center justify-center flex-1 py-1.5 px-2 text-[10px] font-medium transition-colors gap-1 ${
+      isActive ? 'text-[var(--color-primary)]' : 'text-gray-400 hover:text-gray-200'
+    }`;
+
+  return (
+    <nav className="md:hidden flex bg-[#0f172a] border-t border-gray-800 shrink-0 justify-between px-1 pb-1">
+      <NavLink to="/intraday" className={navClass}>
+        <Zap size={18} />
+        <span>Intraday Booster</span>
+      </NavLink>
+      <NavLink to="/market" className={navClass}>
+        <BarChart2 size={18} />
+        <span>Market</span>
+      </NavLink>
+      <NavLink to="/signal" className={navClass}>
+        <Crosshair size={18} />
+        <span>Signal Engine</span>
+      </NavLink>
+      <NavLink to="/profile" className={navClass}>
+        <User size={18} />
+        <span>Profile</span>
+      </NavLink>
+    </nav>
+  );
+};
+
+// 6. Top Header (Clean: Logo + LIVE Timer only)
 const Header = () => (
   <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-gray-800 shrink-0">
-    <div className="flex items-center gap-4 overflow-hidden">
-      {/* Logo */}
-      <div className="flex items-center gap-2">
-        <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
-          <Activity size={16} strokeWidth={2.5} />
-        </div>
-        <h1 className="text-base font-bold text-white tracking-wide uppercase truncate">
-          Stock<span className="text-[var(--color-primary)]">Pulse</span>
-        </h1>
+    <div className="flex items-center gap-2 overflow-hidden">
+      <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
+        <Activity size={16} strokeWidth={2.5} />
       </div>
-      
-      {/* Desktop Nav */}
-      <nav className="hidden md:flex items-center gap-1">
-        <NavLinks />
-      </nav>
+      <h1 className="text-base font-bold text-white tracking-wide uppercase truncate">
+        Stock<span className="text-[var(--color-primary)]">Pulse</span>
+      </h1>
     </div>
 
-    {/* Right Side: LIVE Timer */}
     <div className="flex items-center gap-2 shrink-0">
       <div className="flex items-center gap-1.5 bg-[#064e3b]/30 px-2.5 py-1 rounded-full border border-[#064e3b]">
         <span className="relative flex h-2 w-2">
@@ -157,30 +173,32 @@ const Header = () => (
   </header>
 );
 
-// 6. Mobile Bottom Nav
-const MobileNav = () => (
-  <nav className="md:hidden flex bg-[#0f172a] border-t border-gray-800 shrink-0 justify-between px-1 pb-1">
-    <NavLinks isMobile={true} />
-  </nav>
-);
-
 // 7. Main Application Layout
 export default function App() {
   return (
     <Router>
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
+        {/* Top Header */}
         <Header />
-        
-        <main className="flex-1 overflow-y-auto">
-          <Routes>
-            <Route path="/" element={<Navigate to="/intraday" replace />} />
-            <Route path="/intraday" element={<IntradayBooster />} />
-            <Route path="/market" element={<Market />} />
-            <Route path="/signal" element={<SignalEngine />} />
-            <Route path="/profile" element={<Profile />} />
-          </Routes>
+
+        {/* Content Area */}
+        <main className="flex-1 overflow-y-auto flex flex-col">
+          {/* Desktop site: Tabs bar directly below header */}
+          <DesktopNav />
+
+          {/* Tab Views */}
+          <div className="flex-1">
+            <Routes>
+              <Route path="/" element={<Navigate to="/intraday" replace />} />
+              <Route path="/intraday" element={<IntradayBooster />} />
+              <Route path="/market" element={<Market />} />
+              <Route path="/signal" element={<SignalEngine />} />
+              <Route path="/profile" element={<Profile />} />
+            </Routes>
+          </div>
         </main>
 
+        {/* Mobile View: Bottom navigation untouched */}
         <MobileNav />
       </div>
     </Router>

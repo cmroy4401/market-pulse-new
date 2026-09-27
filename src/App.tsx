@@ -88,7 +88,7 @@ const LiveTimer = () => {
   );
 };
 
-// 4. Desktop Navigation (Sirf Desktop view me header ke theek neeche dikhega)
+// 4. Desktop Navigation (Sirf Desktop view me dikhega)
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
@@ -119,36 +119,36 @@ const DesktopNav = () => {
   );
 };
 
-// 5. Mobile Navigation (Sirf Mobile me screen ke bottom par dikhega)
+// 5. Mobile Bottom Nav (Purana layout wapas restore kiya, ek hi line me text)
 const MobileNav = () => {
-  const navClass = ({ isActive }: { isActive: boolean }) =>
-    `flex flex-col items-center justify-center flex-1 py-1.5 px-2 text-[10px] font-medium transition-colors gap-1 ${
+  const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
+    `flex-col flex-1 py-2 text-[10px] transition-colors font-medium flex items-center justify-center gap-1.5 whitespace-nowrap ${
       isActive ? 'text-[var(--color-primary)]' : 'text-gray-400 hover:text-gray-200'
     }`;
 
   return (
     <nav className="md:hidden flex bg-[#0f172a] border-t border-gray-800 shrink-0 justify-between px-1 pb-1">
-      <NavLink to="/intraday" className={navClass}>
+      <NavLink to="/intraday" className={mobileNavClass}>
         <Zap size={18} />
-        <span>Intraday Booster</span>
+        Intraday Booster
       </NavLink>
-      <NavLink to="/market" className={navClass}>
+      <NavLink to="/market" className={mobileNavClass}>
         <BarChart2 size={18} />
-        <span>Market</span>
+        Market
       </NavLink>
-      <NavLink to="/signal" className={navClass}>
+      <NavLink to="/signal" className={mobileNavClass}>
         <Crosshair size={18} />
-        <span>Signal Engine</span>
+        Signal Engine
       </NavLink>
-      <NavLink to="/profile" className={navClass}>
+      <NavLink to="/profile" className={mobileNavClass}>
         <User size={18} />
-        <span>Profile</span>
+        Profile
       </NavLink>
     </nav>
   );
 };
 
-// 6. Top Header (Clean: Logo + LIVE Timer only)
+// 6. Top Header (Logo + LIVE Timer)
 const Header = () => (
   <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-gray-800 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
@@ -178,15 +178,13 @@ export default function App() {
   return (
     <Router>
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
-        {/* Top Header */}
         <Header />
 
-        {/* Content Area */}
         <main className="flex-1 overflow-y-auto flex flex-col">
-          {/* Desktop site: Tabs bar directly below header */}
+          {/* Desktop nav header ke theek niche */}
           <DesktopNav />
 
-          {/* Tab Views */}
+          {/* Content Views */}
           <div className="flex-1">
             <Routes>
               <Route path="/" element={<Navigate to="/intraday" replace />} />
@@ -198,7 +196,7 @@ export default function App() {
           </div>
         </main>
 
-        {/* Mobile View: Bottom navigation untouched */}
+        {/* Mobile bottom nav bilkul pehle jaisa */}
         <MobileNav />
       </div>
     </Router>

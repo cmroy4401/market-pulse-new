@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
-import { Activity, Zap, BarChart2, Crosshair, User, AlertTriangle } from 'lucide-react';
+import { Activity, Zap, BarChart2, Crosshair, User } from 'lucide-react';
 
 // 1. Blank Pages
 const IntradayBooster = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Intraday Booster</h2></div>;
@@ -59,43 +59,28 @@ const NavLinks = ({ isMobile }: { isMobile?: boolean }) => {
   );
 };
 
-// 4. Top Header
+// 4. Top Header (Icon removed)
 const Header = () => (
-  <header className="flex items-center justify-between px-4 py-3 bg-[#0f172a] border-b border-gray-800 shrink-0">
-    <div className="flex items-center gap-6">
-      
+  <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-gray-800 shrink-0">
+    <div className="flex items-center gap-2 overflow-hidden">
       {/* Logo */}
-      <div className="flex items-center gap-2">
-        <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)]">
-          <Activity size={18} strokeWidth={2.5} />
-        </div>
-        <h1 className="text-lg font-bold text-white tracking-wide uppercase">
-          Stock<span className="text-[var(--color-primary)]">Pulse</span>
-        </h1>
+      <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
+        <Activity size={16} strokeWidth={2.5} />
       </div>
-      
-      {/* Desktop Nav */}
-      <nav className="hidden md:flex items-center gap-2 ml-4">
-        <NavLinks />
-      </nav>
+      <h1 className="text-base font-bold text-white tracking-wide uppercase truncate">
+        Stock<span className="text-[var(--color-primary)]">Pulse</span>
+      </h1>
     </div>
 
-    {/* Right Side: LIVE Timer & Alert */}
-    <div className="flex items-center gap-3">
-      <div className="flex items-center gap-2 bg-[#064e3b]/30 px-3 py-1.5 rounded-full border border-[#064e3b]">
+    {/* Right Side: LIVE Timer only */}
+    <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1.5 bg-[#064e3b]/30 px-2.5 py-1 rounded-full border border-[#064e3b]">
         <span className="relative flex h-2 w-2">
           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span>
           <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
         </span>
-        <span className="text-xs font-bold text-green-500 uppercase tracking-wider">LIVE</span>
+        <span className="text-[11px] font-bold text-green-500 uppercase tracking-wider">LIVE</span>
         <LiveTimer />
-      </div>
-
-      <div className="relative p-1.5 rounded-full border border-yellow-600/30 text-yellow-500 bg-yellow-900/20 cursor-pointer">
-        <AlertTriangle size={18} />
-        <span className="absolute top-0 right-0 flex h-3 w-3 items-center justify-center rounded-full bg-red-500 text-[8px] font-bold text-white translate-x-1 -translate-y-1">
-          1
-        </span>
       </div>
     </div>
   </header>

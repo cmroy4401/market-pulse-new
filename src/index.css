@@ -1,0 +1,25 @@
+@import "tailwindcss";
+
+@theme {
+  --color-dark: #0b0e11;
+  --color-card: #15191e;
+  --color-primary: #00ff88;
+  --color-danger: #ff4444;
+}
+
+body {
+  background-color: var(--color-dark);
+  color: white;
+  margin: 0;
+  font-family: system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Hide scrollbar for mobile tab navigation */
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

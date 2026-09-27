@@ -2,16 +2,18 @@ import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
 import { Activity, Zap, BarChart2, Crosshair, User } from 'lucide-react';
 
-// 1. Ticker Data: Sirf Index Names, koi fake/dummy data nahi (Blank Placeholders)
+// 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
 const INDICES_DATA = [
+  { name: 'GIFT NIFTY', price: '--', change: '--' },
   { name: 'NIFTY 50', price: '--', change: '--' },
   { name: 'SENSEX', price: '--', change: '--' },
   { name: 'BANK NIFTY', price: '--', change: '--' },
   { name: 'MIDCAP NIFTY', price: '--', change: '--' },
   { name: 'FINNIFTY', price: '--', change: '--' },
+  { name: 'INDIA VIX', price: '--', change: '--' },
 ];
 
-// Function: Calculate Exact IST DateTime (with Seconds)
+// Function: Calculate Exact IST DateTime with Seconds
 const getISTDateTime = () => {
   const now = new Date();
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -53,7 +55,7 @@ const DateTimeBar = () => {
   );
 };
 
-// 3. Continuous Scrolling Indices Ticker (Blank Data)
+// 3. Continuous Scrolling Indices Ticker Strip
 const IndicesTicker = () => {
   const displayList = [...INDICES_DATA, ...INDICES_DATA];
 
@@ -67,7 +69,7 @@ const IndicesTicker = () => {
         .ticker-track {
           display: flex;
           width: max-content;
-          animation: ticker-scroll 25s linear infinite;
+          animation: ticker-scroll 30s linear infinite;
         }
         .ticker-track:hover {
           animation-play-state: paused;
@@ -75,7 +77,7 @@ const IndicesTicker = () => {
       `}</style>
       <div className="ticker-track flex items-center">
         {displayList.map((item, index) => (
-          <div key={index} className="flex items-center text-xs font-medium px-3 whitespace-nowrap">
+          <div key={index} className="flex items-center text-xs font-medium px-3.5 whitespace-nowrap">
             <span className="text-gray-500 mr-3">|</span>
             <span className="text-gray-200 font-semibold uppercase mr-1.5 tracking-wider">{item.name}</span>
             <span className="text-gray-400 mr-1.5">{item.price}</span>
@@ -158,7 +160,7 @@ const DesktopNav = () => {
   );
 };
 
-// 7. Mobile Bottom Nav
+// 7. Mobile Bottom Navigation
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
     `flex-col flex-1 py-2 text-[10px] transition-colors font-medium flex items-center justify-center gap-1.5 whitespace-nowrap ${

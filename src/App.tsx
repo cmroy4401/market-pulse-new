@@ -88,17 +88,17 @@ const LiveTimer = () => {
   );
 };
 
-// 4. Desktop Navigation (Slate / Deep Navy Blue border)
+// 4. Desktop Navigation (Tabs ke neeche Green border line)
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
       isActive
-        ? 'bg-[#1e293b] text-[var(--color-primary)] border border-slate-600 shadow-sm'
+        ? 'bg-[#1e293b] text-[var(--color-primary)] border border-gray-600 shadow-sm'
         : 'text-gray-400 hover:text-gray-200 hover:bg-[#1e293b]/40'
     }`;
 
   return (
-    <div className="hidden md:flex items-center gap-2 px-4 py-2.5 border-b border-slate-700 bg-[#0c1322]">
+    <div className="hidden md:flex items-center gap-2 px-4 py-2.5 border-b border-emerald-500 bg-[#0c1322]">
       <NavLink to="/intraday" className={navClass}>
         <Zap size={15} />
         <span>Intraday Booster</span>
@@ -119,7 +119,7 @@ const DesktopNav = () => {
   );
 };
 
-// 5. Mobile Bottom Nav (Slate / Deep Navy Blue border)
+// 5. Mobile Bottom Nav (Ek hi line me text, no wrapping issue)
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
     `flex-col flex-1 py-2 text-[10px] transition-colors font-medium flex items-center justify-center gap-1.5 whitespace-nowrap ${
@@ -127,7 +127,7 @@ const MobileNav = () => {
     }`;
 
   return (
-    <nav className="md:hidden flex bg-[#0f172a] border-t border-slate-700 shrink-0 justify-between px-1 pb-1">
+    <nav className="md:hidden flex bg-[#0f172a] border-t border-gray-800 shrink-0 justify-between px-1 pb-1">
       <NavLink to="/intraday" className={mobileNavClass}>
         <Zap size={18} />
         Intraday Booster
@@ -148,15 +148,17 @@ const MobileNav = () => {
   );
 };
 
-// 6. Top Header (Slate / Deep Navy Blue border)
+// 6. Top Header ("Stock" Blue me + Green border line)
 const Header = () => (
-  <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-slate-700 shrink-0">
+  <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
       <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
         <Activity size={16} strokeWidth={2.5} />
       </div>
-      <h1 className="text-base font-bold text-white tracking-wide uppercase truncate">
-        Stock<span className="text-[var(--color-primary)]">Pulse</span>
+      {/* "Stock" in Blue, "Pulse" in Green */}
+      <h1 className="text-base font-bold tracking-wide uppercase truncate">
+        <span className="text-blue-400">Stock</span>
+        <span className="text-[var(--color-primary)]">Pulse</span>
       </h1>
     </div>
 

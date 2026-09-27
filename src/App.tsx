@@ -2,47 +2,48 @@ import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
 import { Activity, Zap, BarChart2, Crosshair, User } from 'lucide-react';
 
-// 1. Page Level Date & Time (Format: Monday, 28 Sept 2026 · 12:10 AM IST)
+// Function: Calculate Exact IST DateTime
+const getISTDateTime = () => {
+  const now = new Date();
+  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec'];
+  
+  const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
+  const istDate = new Date(utc + (3600000 * 5.5));
+
+  const dayName = days[istDate.getDay()];
+  const date = istDate.getDate();
+  const month = months[istDate.getMonth()];
+  const year = istDate.getFullYear();
+
+  let hours = istDate.getHours();
+  const minutes = istDate.getMinutes().toString().padStart(2, '0');
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12;
+  hours = hours ? hours : 12;
+
+  return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes} ${ampm} IST`;
+};
+
+// 1. Page Level Date & Time (Logo Color)
 const PageDateTime = () => {
-  const [formatted, setFormatted] = useState('');
+  const [formatted, setFormatted] = useState(getISTDateTime);
 
   useEffect(() => {
-    const update = () => {
-      const now = new Date();
-      const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec'];
-      
-      // Calculate exact IST time (UTC + 5:30)
-      const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
-      const istDate = new Date(utc + (3600000 * 5.5));
-
-      const dayName = days[istDate.getDay()];
-      const date = istDate.getDate();
-      const month = months[istDate.getMonth()];
-      const year = istDate.getFullYear();
-
-      let hours = istDate.getHours();
-      const minutes = istDate.getMinutes().toString().padStart(2, '0');
-      const ampm = hours >= 12 ? 'PM' : 'AM';
-      hours = hours % 12;
-      hours = hours ? hours : 12;
-
-      setFormatted(`${dayName}, ${date} ${month} ${year} · ${hours}:${minutes} ${ampm} IST`);
-    };
-
-    update();
-    const timer = setInterval(update, 1000);
+    const timer = setInterval(() => {
+      setFormatted(getISTDateTime());
+    }, 1000);
     return () => clearInterval(timer);
   }, []);
 
   return (
-    <div className="text-xs text-gray-400 font-medium mb-3 tracking-wide">
+    <div className="text-sm font-medium text-[var(--color-primary)] mb-4 tracking-wide">
       {formatted}
     </div>
   );
 };
 
-// 2. Tab Pages (Har page ke top me Date & Time)
+// 2. Tab Pages
 const IntradayBooster = () => (
   <div className="p-4 text-white">
     <PageDateTime />
@@ -170,7 +171,6 @@ export default function App() {
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
         <Header />
         
-        {/* Main Content Area */}
         <main className="flex-1 overflow-y-auto">
           <Routes>
             <Route path="/" element={<Navigate to="/intraday" replace />} />

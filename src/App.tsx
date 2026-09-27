@@ -1,85 +1,131 @@
+import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
+import { Activity, BarChart2, Crosshair, Zap, Plug, AlertTriangle } from 'lucide-react';
 
-// 1. Blank Pages (Sirf Headings, No Dummy Data)
-const IntradayBooster = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Intraday Booster</h2></div>;
+// 1. Blank Pages
 const Market = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Market</h2></div>;
-const SignalEngine = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Signal Engine</h2></div>;
-const Profile = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Profile</h2></div>;
+const Signals = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Signals</h2></div>;
+const Booster = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Booster</h2></div>;
+const Upstox = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Upstox</h2></div>;
 
-// 2. Navigation Links Component
+// 2. Timer Component for Header
+const LiveTimer = () => {
+  const [time, setTime] = useState(new Date());
+
+  useEffect(() => {
+    const timer = setInterval(() => setTime(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return (
+    <span className="text-xs font-semibold text-gray-400 uppercase tracking-wide ml-1">
+      {time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true })}
+    </span>
+  );
+};
+
+// 3. Navigation Links Component
 const NavLinks = ({ isMobile }: { isMobile?: boolean }) => {
-  const baseClass = "transition-colors font-medium text-center";
-  const mobileClass = "flex flex-col items-center justify-center flex-1 py-3 text-[11px] sm:text-xs";
-  const desktopClass = "text-sm";
+  const baseClass = "transition-colors font-medium flex items-center justify-center gap-2";
+  const mobileClass = "flex-col flex-1 py-2 text-[10px]";
+  const desktopClass = "text-sm px-3 py-1 rounded-md";
   
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `${baseClass} ${isMobile ? mobileClass : desktopClass} ${
-      isActive ? 'text-[var(--color-primary)]' : 'text-gray-500 hover:text-gray-300'
+      isActive 
+        ? (isMobile ? 'text-[var(--color-primary)]' : 'bg-[#1e293b] text-[var(--color-primary)]') 
+        : 'text-gray-400 hover:text-gray-200'
     }`;
 
   return (
     <>
-      <NavLink to="/intraday" className={navClass}>Intraday Booster</NavLink>
-      <NavLink to="/market" className={navClass}>Market</NavLink>
-      <NavLink to="/signal" className={navClass}>Signal Engine</NavLink>
-      <NavLink to="/profile" className={navClass}>Profile</NavLink>
+      <NavLink to="/market" className={navClass}>
+        <BarChart2 size={isMobile ? 20 : 16} />
+        Market
+      </NavLink>
+      <NavLink to="/signals" className={navClass}>
+        <Crosshair size={isMobile ? 20 : 16} />
+        Signals
+      </NavLink>
+      <NavLink to="/booster" className={navClass}>
+        <Zap size={isMobile ? 20 : 16} />
+        Booster
+      </NavLink>
+      <NavLink to="/upstox" className={navClass}>
+        <Plug size={isMobile ? 20 : 16} />
+        Upstox
+      </NavLink>
     </>
   );
 };
 
-// 3. Top Header
+// 4. Top Header
 const Header = () => (
-  <header className="flex items-center justify-between p-4 bg-[var(--color-card)] border-b border-gray-800 shrink-0">
+  <header className="flex items-center justify-between px-4 py-3 bg-[#0f172a] border-b border-gray-800 shrink-0">
     <div className="flex items-center gap-6">
-      {/* Left: Heading */}
-      <h1 className="text-xl font-bold text-white tracking-widest uppercase">
-        Stock<span className="text-[var(--color-primary)]">Pulse</span>
-      </h1>
+      
+      {/* Logo */}
+      <div className="flex items-center gap-2">
+        <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)]">
+          <Activity size={18} strokeWidth={2.5} />
+        </div>
+        <h1 className="text-lg font-bold text-white tracking-wide">
+          stock<span className="text-[var(--color-primary)]">pulse</span>
+        </h1>
+      </div>
       
       {/* Desktop Nav */}
-      <nav className="hidden md:flex items-center gap-6">
+      <nav className="hidden md:flex items-center gap-2 ml-4">
         <NavLinks />
       </nav>
     </div>
 
-    {/* Right: Live Signal Indicator */}
-    <div className="flex items-center gap-2 bg-[var(--color-dark)] px-3 py-1 rounded-full border border-gray-800 shrink-0">
-      <span className="relative flex h-2.5 w-2.5">
-        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--color-primary)] opacity-75"></span>
-        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[var(--color-primary)]"></span>
-      </span>
-      <span className="text-xs font-semibold tracking-wider text-[var(--color-primary)] uppercase whitespace-nowrap">Live Signal</span>
+    {/* Right Side: Timer & Alert */}
+    <div className="flex items-center gap-3">
+      {/* LIVE Indicator & Timer */}
+      <div className="flex items-center gap-2 bg-[#064e3b]/30 px-3 py-1.5 rounded-full border border-[#064e3b]">
+        <span className="relative flex h-2 w-2">
+          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span>
+          <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
+        </span>
+        <span className="text-xs font-bold text-green-500 uppercase tracking-wider">LIVE</span>
+        <LiveTimer />
+      </div>
+
+      {/* Alert Icon */}
+      <div className="relative p-1.5 rounded-full border border-yellow-600/30 text-yellow-500 bg-yellow-900/20">
+        <AlertTriangle size={18} />
+        <span className="absolute top-0 right-0 flex h-3 w-3 items-center justify-center rounded-full bg-red-500 text-[8px] font-bold text-white translate-x-1 -translate-y-1">
+          1
+        </span>
+      </div>
     </div>
   </header>
 );
 
-// 4. Mobile Bottom Nav
+// 5. Mobile Bottom Nav
 const MobileNav = () => (
-  <nav className="md:hidden flex bg-[var(--color-card)] border-t border-gray-800 shrink-0 justify-between px-1">
+  <nav className="md:hidden flex bg-[#0f172a] border-t border-gray-800 shrink-0 justify-between px-1 pb-1">
     <NavLinks isMobile={true} />
   </nav>
 );
 
-// 5. Main Application Layout (Cutoff Fix ke sath)
+// 6. Main Application Layout
 export default function App() {
   return (
     <Router>
-      <div className="fixed inset-0 flex flex-col bg-[var(--color-dark)] overflow-hidden text-white font-sans">
-        
+      <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
         <Header />
-        
         <main className="flex-1 overflow-y-auto">
           <Routes>
-            <Route path="/" element={<Navigate to="/intraday" replace />} />
-            <Route path="/intraday" element={<IntradayBooster />} />
+            <Route path="/" element={<Navigate to="/market" replace />} />
             <Route path="/market" element={<Market />} />
-            <Route path="/signal" element={<SignalEngine />} />
-            <Route path="/profile" element={<Profile />} />
+            <Route path="/signals" element={<Signals />} />
+            <Route path="/booster" element={<Booster />} />
+            <Route path="/upstox" element={<Upstox />} />
           </Routes>
         </main>
-
         <MobileNav />
-        
       </div>
     </Router>
   );

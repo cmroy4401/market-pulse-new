@@ -59,17 +59,24 @@ const NavLinks = ({ isMobile }: { isMobile?: boolean }) => {
   );
 };
 
-// 4. Top Header (Icon removed)
+// 4. Top Header
 const Header = () => (
   <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-gray-800 shrink-0">
-    <div className="flex items-center gap-2 overflow-hidden">
+    <div className="flex items-center gap-4 overflow-hidden">
       {/* Logo */}
-      <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
-        <Activity size={16} strokeWidth={2.5} />
+      <div className="flex items-center gap-2">
+        <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
+          <Activity size={16} strokeWidth={2.5} />
+        </div>
+        <h1 className="text-base font-bold text-white tracking-wide uppercase truncate">
+          Stock<span className="text-[var(--color-primary)]">Pulse</span>
+        </h1>
       </div>
-      <h1 className="text-base font-bold text-white tracking-wide uppercase truncate">
-        Stock<span className="text-[var(--color-primary)]">Pulse</span>
-      </h1>
+      
+      {/* Desktop Nav - Always visible on desktop screen mode */}
+      <nav className="hidden md:flex items-center gap-1">
+        <NavLinks />
+      </nav>
     </div>
 
     {/* Right Side: LIVE Timer only */}

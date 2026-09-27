@@ -261,26 +261,16 @@ const MobileNav = () => {
   );
 };
 
-// 8. Top Header (With Clean White & Green Text Shadow, Zero Shake)
+// 8. Top Header (Larger Font, Clean Solid White & Neon Green, Zero Glow/Shadow)
 const Header = () => (
-  <header className="flex items-center justify-between px-3 md:px-4 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
+  <header className="flex items-center justify-between px-3 md:px-4 py-2 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2.5">
-      <div className="bg-[#1e293b] p-1.5 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
-        <Activity size={17} strokeWidth={2.5} />
+      <div className="bg-[#1e293b] p-2 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
+        <Activity size={19} strokeWidth={2.5} />
       </div>
-      <h1 className="text-lg md:text-xl font-extrabold tracking-wide uppercase select-none flex items-center leading-none">
-        <span 
-          className="text-white"
-          style={{ textShadow: '0 0 10px rgba(255, 255, 255, 0.45)' }}
-        >
-          Stock
-        </span>
-        <span 
-          className="text-emerald-400 ml-1"
-          style={{ textShadow: '0 0 12px rgba(16, 185, 129, 0.65)' }}
-        >
-          Pulse
-        </span>
+      <h1 className="text-xl md:text-2xl font-black tracking-wide uppercase select-none flex items-center leading-none">
+        <span className="text-white">Stock</span>
+        <span className="text-emerald-400 ml-1">Pulse</span>
       </h1>
     </div>
 

@@ -261,7 +261,7 @@ const MobileNav = () => {
   );
 };
 
-// 8. Top Header (With Prominent Font Size and Heartbeat Pulse)
+// 8. Top Header (With Clean White & Green Text Shadow, Zero Shake)
 const Header = () => (
   <header className="flex items-center justify-between px-3 md:px-4 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2.5">
@@ -269,8 +269,18 @@ const Header = () => (
         <Activity size={17} strokeWidth={2.5} />
       </div>
       <h1 className="text-lg md:text-xl font-extrabold tracking-wide uppercase select-none flex items-center leading-none">
-        <span className="text-white animate-pulse-stock">Stock</span>
-        <span className="text-emerald-400 animate-pulse-pulse ml-1">Pulse</span>
+        <span 
+          className="text-white"
+          style={{ textShadow: '0 0 10px rgba(255, 255, 255, 0.45)' }}
+        >
+          Stock
+        </span>
+        <span 
+          className="text-emerald-400 ml-1"
+          style={{ textShadow: '0 0 12px rgba(16, 185, 129, 0.65)' }}
+        >
+          Pulse
+        </span>
       </h1>
     </div>
 
@@ -286,42 +296,8 @@ export default function App() {
   return (
     <Router>
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
-        {/* Custom CSS for Animations */}
+        {/* Custom CSS for Sonar Pulse and Scrolling Marquee */}
         <style>{`
-          /* Noticeable Heartbeat Pulse on StockPulse */
-          @keyframes stock-heartbeat {
-            0%, 100% {
-              transform: scale(1);
-              opacity: 1;
-              text-shadow: 0 0 0px rgba(255, 255, 255, 0);
-            }
-            50% {
-              transform: scale(1.04);
-              opacity: 0.88;
-              text-shadow: 0 0 10px rgba(255, 255, 255, 0.7);
-            }
-          }
-          @keyframes pulse-heartbeat {
-            0%, 100% {
-              transform: scale(1);
-              opacity: 1;
-              text-shadow: 0 0 0px rgba(16, 185, 129, 0);
-            }
-            50% {
-              transform: scale(1.06);
-              opacity: 0.92;
-              text-shadow: 0 0 12px rgba(16, 185, 129, 0.85);
-            }
-          }
-          .animate-pulse-stock {
-            display: inline-block;
-            animation: stock-heartbeat 2.2s ease-in-out infinite;
-          }
-          .animate-pulse-pulse {
-            display: inline-block;
-            animation: pulse-heartbeat 2.2s ease-in-out infinite;
-          }
-
           /* Sonar Pulse for Live/Closed Dots */
           @keyframes custom-sonar {
             0% {

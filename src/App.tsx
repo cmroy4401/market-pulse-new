@@ -13,14 +13,18 @@ const INDICES_DATA = [
   { name: 'INDIA VIX', price: '--', change: '--' },
 ];
 
-// Function: Calculate Exact IST DateTime with Seconds
-const getISTDateTime = () => {
+// Helper: Calculate Exact IST DateTime
+const getISTDateObject = () => {
   const now = new Date();
+  const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
+  return new Date(utc + (3600000 * 5.5));
+};
+
+// Function: Calculate Exact IST DateTime String with Seconds
+const getISTDateTime = () => {
+  const istDate = getISTDateObject();
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sept', 'Oct', 'Nov', 'Dec'];
-  
-  const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
-  const istDate = new Date(utc + (3600000 * 5.5));
 
   const dayName = days[istDate.getDay()];
   const date = istDate.getDate();
@@ -113,19 +117,53 @@ const Profile = () => (
   </div>
 );
 
-// 5. Header LIVE Timer (with Seconds)
-const LiveTimer = () => {
-  const [time, setTime] = useState(new Date());
+// 5. Header Market Feed Status (Feed Live vs Feed Closed)
+const MarketFeedStatus = () => {
+  const [isFeedLive, setIsFeedLive] = useState(false);
 
   useEffect(() => {
-    const timer = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(timer);
+    const checkMarketStatus = () => {
+      const ist = getISTDateObject();
+      const day = ist.getDay(); // 0 = Sunday, 6 = Saturday
+      const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
+
+      // Monday to Friday (1 to 5)
+      const isWeekday = day >= 1 && day <= 5;
+      // 9:00 AM = 540 mins, 3:30 PM = 930 mins
+      const isMarketHours = totalMinutes >= 540 && totalMinutes <= 930;
+
+      setIsFeedLive(isWeekday && isMarketHours);
+    };
+
+    checkMarketStatus();
+    const interval = setInterval(checkMarketStatus, 10000); // Har 10 second me check karega
+    return () => clearInterval(interval);
   }, []);
 
+  if (isFeedLive) {
+    return (
+      <div className="flex items-center gap-1.5 bg-[#064e3b]/30 px-2.5 py-1 rounded-full border border-emerald-500">
+        <span className="relative flex h-2 w-2">
+          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75"></span>
+          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+        </span>
+        <span className="text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
+          Feed Live
+        </span>
+      </div>
+    );
+  }
+
   return (
-    <span className="text-xs font-semibold text-gray-400 uppercase tracking-wide ml-1">
-      {time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}
-    </span>
+    <div className="flex items-center gap-1.5 bg-[#450a0a]/30 px-2.5 py-1 rounded-full border border-red-500">
+      <span className="relative flex h-2 w-2">
+        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-500 opacity-75"></span>
+        <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
+      </span>
+      <span className="text-[11px] font-bold text-red-400 uppercase tracking-wider">
+        Feed Closed
+      </span>
+    </div>
   );
 };
 
@@ -189,7 +227,7 @@ const MobileNav = () => {
   );
 };
 
-// 8. Top Header
+// 8. Top Header (With Feed Status Badge)
 const Header = () => (
   <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
@@ -202,15 +240,9 @@ const Header = () => (
       </h1>
     </div>
 
-    <div className="flex items-center gap-2 shrink-0">
-      <div className="flex items-center gap-1.5 bg-[#064e3b]/30 px-2.5 py-1 rounded-full border border-[#064e3b]">
-        <span className="relative flex h-2 w-2">
-          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span>
-          <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
-        </span>
-        <span className="text-[11px] font-bold text-green-500 uppercase tracking-wider">LIVE</span>
-        <LiveTimer />
-      </div>
+    {/* Live Status Badge */}
+    <div className="flex items-center shrink-0">
+      <MarketFeedStatus />
     </div>
   </header>
 );

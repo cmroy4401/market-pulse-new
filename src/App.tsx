@@ -3,21 +3,51 @@ import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react
 import { Activity, Zap, BarChart2, Crosshair, User } from 'lucide-react';
 
 // 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
-const INDICES_DATA = [
-  { name: 'GIFT NIFTY', price: '--', change: '--' },
-  { name: 'NIFTY 50', price: '--', change: '--' },
-  { name: 'SENSEX', price: '--', change: '--' },
-  { name: 'BANK NIFTY', price: '--', change: '--' },
-  { name: 'MIDCAP NIFTY', price: '--', change: '--' },
-  { name: 'FINNIFTY', price: '--', change: '--' },
-  { name: 'INDIA VIX', price: '--', change: '--' },
+const INDICES_CONFIG = [
+  { id: 'gift_nifty', name: 'GIFT NIFTY', price: '--', change: '--' },
+  { id: 'nifty_50', name: 'NIFTY 50', price: '--', change: '--' },
+  { id: 'sensex', name: 'SENSEX', price: '--', change: '--' },
+  { id: 'bank_nifty', name: 'BANK NIFTY', price: '--', change: '--' },
+  { id: 'midcap_nifty', name: 'MIDCAP NIFTY', price: '--', change: '--' },
+  { id: 'finnifty', name: 'FINNIFTY', price: '--', change: '--' },
+  { id: 'india_vix', name: 'INDIA VIX', price: '--', change: '--' },
 ];
 
-// Helper: Calculate Exact IST DateTime
+// Helper: Calculate Exact IST Date Object
 const getISTDateObject = () => {
   const now = new Date();
   const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
   return new Date(utc + (3600000 * 5.5));
+};
+
+// Market Timing Checks (IST)
+const isGiftNiftySessionOpen = (ist: Date): boolean => {
+  const day = ist.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
+
+  if (day === 0) return false; // Sunday closed
+  if (day === 6) {
+    // Saturday morning wrap-up
+    return totalMinutes <= 165; // up to 2:45 AM
+  }
+  if (day === 1) {
+    // Monday session opens at 6:30 AM
+    if (totalMinutes >= 390 && totalMinutes <= 940) return true; // Session 1: 6:30 AM - 3:40 PM
+    if (totalMinutes >= 1005) return true; // Session 2: 4:35 PM onwards
+    return false;
+  }
+  // Tuesday to Friday:
+  if (totalMinutes <= 165) return true; // 0:00 to 2:45 AM
+  if (totalMinutes >= 390 && totalMinutes <= 940) return true; // 6:30 AM to 3:40 PM
+  if (totalMinutes >= 1005) return true; // 4:35 PM onwards
+  return false;
+};
+
+const isDomesticSessionOpen = (ist: Date): boolean => {
+  const day = ist.getDay();
+  if (day < 1 || day > 5) return false; // Mon - Fri only
+  const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
+  return totalMinutes >= 540 && totalMinutes <= 930; // 9:00 AM to 3:30 PM
 };
 
 // Function: Calculate Exact IST DateTime String with Seconds
@@ -59,35 +89,49 @@ const DateTimeBar = () => {
   );
 };
 
-// 3. Continuous Scrolling Indices Ticker Strip
+// 3. Continuous Scrolling Indices Ticker Strip (With Market Hour Pulse Dots)
 const IndicesTicker = () => {
-  const displayList = [...INDICES_DATA, ...INDICES_DATA];
+  const [istTime, setIstTime] = useState(getISTDateObject);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setIstTime(getISTDateObject());
+    }, 10000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const displayList = [...INDICES_CONFIG, ...INDICES_CONFIG];
 
   return (
     <div className="bg-[#080d1a] border-b border-emerald-500 overflow-hidden py-1.5 select-none shrink-0">
-      <style>{`
-        @keyframes ticker-scroll {
-          0% { transform: translateX(0); }
-          100% { transform: translateX(-50%); }
-        }
-        .ticker-track {
-          display: flex;
-          width: max-content;
-          animation: ticker-scroll 30s linear infinite;
-        }
-        .ticker-track:hover {
-          animation-play-state: paused;
-        }
-      `}</style>
       <div className="ticker-track flex items-center">
-        {displayList.map((item, index) => (
-          <div key={index} className="flex items-center text-xs font-medium px-3.5 whitespace-nowrap">
-            <span className="text-gray-500 mr-3">|</span>
-            <span className="text-gray-200 font-semibold uppercase mr-1.5 tracking-wider">{item.name}</span>
-            <span className="text-gray-400 mr-1.5">{item.price}</span>
-            <span className="text-gray-500">{item.change}</span>
-          </div>
-        ))}
+        {displayList.map((item, index) => {
+          const isOpen = item.id === 'gift_nifty' ? isGiftNiftySessionOpen(istTime) : isDomesticSessionOpen(istTime);
+
+          return (
+            <div key={index} className="flex items-center text-xs font-medium px-3.5 whitespace-nowrap">
+              <span className="text-gray-600 mr-3">|</span>
+
+              {/* Index Pulse Dot based on Market Hours */}
+              <div className="relative flex items-center justify-center h-2.5 w-2.5 mr-1.5">
+                <span
+                  className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
+                    isOpen ? 'bg-emerald-500' : 'bg-red-500'
+                  }`}
+                ></span>
+                <span
+                  className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
+                    isOpen ? 'bg-emerald-400' : 'bg-red-400'
+                  }`}
+                ></span>
+              </div>
+
+              <span className="text-gray-200 font-semibold uppercase mr-1.5 tracking-wider">{item.name}</span>
+              <span className="text-gray-400 mr-1.5">{item.price}</span>
+              <span className="text-gray-500">{item.change}</span>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -117,35 +161,27 @@ const Profile = () => (
   </div>
 );
 
-// 5. Header Market Feed Status (Feed Live vs Feed Closed)
+// 5. Header Market Feed Status (With Sonar Pulse Effect)
 const MarketFeedStatus = () => {
   const [isFeedLive, setIsFeedLive] = useState(false);
 
   useEffect(() => {
     const checkMarketStatus = () => {
       const ist = getISTDateObject();
-      const day = ist.getDay(); // 0 = Sunday, 6 = Saturday
-      const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
-
-      // Monday to Friday (1 to 5)
-      const isWeekday = day >= 1 && day <= 5;
-      // 9:00 AM = 540 mins, 3:30 PM = 930 mins
-      const isMarketHours = totalMinutes >= 540 && totalMinutes <= 930;
-
-      setIsFeedLive(isWeekday && isMarketHours);
+      setIsFeedLive(isDomesticSessionOpen(ist));
     };
 
     checkMarketStatus();
-    const interval = setInterval(checkMarketStatus, 10000); // Har 10 second me check karega
+    const interval = setInterval(checkMarketStatus, 10000);
     return () => clearInterval(interval);
   }, []);
 
   if (isFeedLive) {
     return (
-      <div className="flex items-center gap-1.5 bg-[#064e3b]/30 px-2.5 py-1 rounded-full border border-emerald-500">
-        <span className="relative flex h-2 w-2">
-          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75"></span>
-          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+      <div className="flex items-center gap-2 bg-[#064e3b]/30 px-3 py-1 rounded-full border border-emerald-500">
+        <span className="relative flex h-2.5 w-2.5 items-center justify-center">
+          <span className="animate-sonar absolute inline-flex h-full w-full rounded-full bg-emerald-500"></span>
+          <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
         </span>
         <span className="text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
           Feed Live
@@ -155,10 +191,10 @@ const MarketFeedStatus = () => {
   }
 
   return (
-    <div className="flex items-center gap-1.5 bg-[#450a0a]/30 px-2.5 py-1 rounded-full border border-red-500">
-      <span className="relative flex h-2 w-2">
-        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-500 opacity-75"></span>
-        <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
+    <div className="flex items-center gap-2 bg-[#450a0a]/30 px-3 py-1 rounded-full border border-red-500">
+      <span className="relative flex h-2.5 w-2.5 items-center justify-center">
+        <span className="animate-sonar absolute inline-flex h-full w-full rounded-full bg-red-500"></span>
+        <span className="relative inline-flex rounded-full h-2 w-2 bg-red-400"></span>
       </span>
       <span className="text-[11px] font-bold text-red-400 uppercase tracking-wider">
         Feed Closed
@@ -227,20 +263,20 @@ const MobileNav = () => {
   );
 };
 
-// 8. Top Header (With Feed Status Badge)
+// 8. Top Header (With Subtle Pulse on Heading)
 const Header = () => (
   <header className="flex items-center justify-between px-3 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
       <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
         <Activity size={16} strokeWidth={2.5} />
       </div>
-      <h1 className="text-base font-bold tracking-wide uppercase truncate">
-        <span className="text-white">Stock</span>
-        <span className="text-[var(--color-primary)]">Pulse</span>
+      <h1 className="text-base font-bold tracking-wide uppercase select-none">
+        <span className="text-white animate-pulse-stock">Stock</span>
+        <span className="text-emerald-400 animate-pulse-pulse ml-0.5">Pulse</span>
       </h1>
     </div>
 
-    {/* Live Status Badge */}
+    {/* Enhanced Pulse Status Badge */}
     <div className="flex items-center shrink-0">
       <MarketFeedStatus />
     </div>
@@ -252,6 +288,66 @@ export default function App() {
   return (
     <Router>
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
+        {/* Custom CSS for Animations */}
+        <style>{`
+          /* Subtle Heartbeat Pulse for StockPulse Heading */
+          @keyframes gentle-stock-pulse {
+            0%, 100% {
+              opacity: 1;
+              filter: drop-shadow(0 0 0px rgba(255, 255, 255, 0));
+            }
+            50% {
+              opacity: 0.85;
+              filter: drop-shadow(0 0 6px rgba(255, 255, 255, 0.45));
+            }
+          }
+          @keyframes gentle-green-pulse {
+            0%, 100% {
+              opacity: 1;
+              filter: drop-shadow(0 0 0px rgba(16, 185, 129, 0));
+            }
+            50% {
+              opacity: 0.88;
+              filter: drop-shadow(0 0 7px rgba(16, 185, 129, 0.55));
+            }
+          }
+          .animate-pulse-stock {
+            animation: gentle-stock-pulse 2.8s ease-in-out infinite;
+          }
+          .animate-pulse-pulse {
+            animation: gentle-green-pulse 2.8s ease-in-out infinite;
+          }
+
+          /* Sonar Pulse for Live/Closed Dots */
+          @keyframes custom-sonar {
+            0% {
+              transform: scale(0.9);
+              opacity: 0.85;
+            }
+            100% {
+              transform: scale(2.6);
+              opacity: 0;
+            }
+          }
+          .animate-sonar {
+            animation: custom-sonar 2s cubic-bezier(0, 0, 0.2, 1) infinite;
+          }
+
+          /* Continuous Scrolling Marquee */
+          @keyframes ticker-scroll {
+            0% { transform: translateX(0); }
+            100% { transform: translateX(-50%); }
+          }
+          .ticker-track {
+            display: flex;
+            width: max-content;
+            animation: ticker-scroll 32s linear infinite;
+          }
+          .ticker-track:hover {
+            animation-play-state: paused;
+          }
+        `}</style>
+
         <Header />
         <DateTimeBar />
         <DesktopNav />

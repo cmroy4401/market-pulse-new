@@ -1,12 +1,12 @@
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
-import { Activity, BarChart2, Crosshair, Zap, Plug, AlertTriangle } from 'lucide-react';
+import { Activity, Zap, BarChart2, Crosshair, User, AlertTriangle } from 'lucide-react';
 
 // 1. Blank Pages
+const IntradayBooster = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Intraday Booster</h2></div>;
 const Market = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Market</h2></div>;
-const Signals = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Signals</h2></div>;
-const Booster = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Booster</h2></div>;
-const Upstox = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Upstox</h2></div>;
+const SignalEngine = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Signal Engine</h2></div>;
+const Profile = () => <div className="p-4 text-white"><h2 className="text-xl font-bold">Profile</h2></div>;
 
 // 2. Timer Component for Header
 const LiveTimer = () => {
@@ -24,9 +24,9 @@ const LiveTimer = () => {
   );
 };
 
-// 3. Navigation Links Component
+// 3. Navigation Links Component with Icons
 const NavLinks = ({ isMobile }: { isMobile?: boolean }) => {
-  const baseClass = "transition-colors font-medium flex items-center justify-center gap-2";
+  const baseClass = "transition-colors font-medium flex items-center justify-center gap-1.5";
   const mobileClass = "flex-col flex-1 py-2 text-[10px]";
   const desktopClass = "text-sm px-3 py-1 rounded-md";
   
@@ -39,21 +39,21 @@ const NavLinks = ({ isMobile }: { isMobile?: boolean }) => {
 
   return (
     <>
+      <NavLink to="/intraday" className={navClass}>
+        <Zap size={isMobile ? 18 : 15} />
+        Intraday Booster
+      </NavLink>
       <NavLink to="/market" className={navClass}>
-        <BarChart2 size={isMobile ? 20 : 16} />
+        <BarChart2 size={isMobile ? 18 : 15} />
         Market
       </NavLink>
-      <NavLink to="/signals" className={navClass}>
-        <Crosshair size={isMobile ? 20 : 16} />
-        Signals
+      <NavLink to="/signal" className={navClass}>
+        <Crosshair size={isMobile ? 18 : 15} />
+        Signal Engine
       </NavLink>
-      <NavLink to="/booster" className={navClass}>
-        <Zap size={isMobile ? 20 : 16} />
-        Booster
-      </NavLink>
-      <NavLink to="/upstox" className={navClass}>
-        <Plug size={isMobile ? 20 : 16} />
-        Upstox
+      <NavLink to="/profile" className={navClass}>
+        <User size={isMobile ? 18 : 15} />
+        Profile
       </NavLink>
     </>
   );
@@ -69,8 +69,8 @@ const Header = () => (
         <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)]">
           <Activity size={18} strokeWidth={2.5} />
         </div>
-        <h1 className="text-lg font-bold text-white tracking-wide">
-          stock<span className="text-[var(--color-primary)]">pulse</span>
+        <h1 className="text-lg font-bold text-white tracking-wide uppercase">
+          Stock<span className="text-[var(--color-primary)]">Pulse</span>
         </h1>
       </div>
       
@@ -80,9 +80,8 @@ const Header = () => (
       </nav>
     </div>
 
-    {/* Right Side: Timer & Alert */}
+    {/* Right Side: LIVE Timer & Alert */}
     <div className="flex items-center gap-3">
-      {/* LIVE Indicator & Timer */}
       <div className="flex items-center gap-2 bg-[#064e3b]/30 px-3 py-1.5 rounded-full border border-[#064e3b]">
         <span className="relative flex h-2 w-2">
           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-500 opacity-75"></span>
@@ -92,8 +91,7 @@ const Header = () => (
         <LiveTimer />
       </div>
 
-      {/* Alert Icon */}
-      <div className="relative p-1.5 rounded-full border border-yellow-600/30 text-yellow-500 bg-yellow-900/20">
+      <div className="relative p-1.5 rounded-full border border-yellow-600/30 text-yellow-500 bg-yellow-900/20 cursor-pointer">
         <AlertTriangle size={18} />
         <span className="absolute top-0 right-0 flex h-3 w-3 items-center justify-center rounded-full bg-red-500 text-[8px] font-bold text-white translate-x-1 -translate-y-1">
           1
@@ -118,11 +116,11 @@ export default function App() {
         <Header />
         <main className="flex-1 overflow-y-auto">
           <Routes>
-            <Route path="/" element={<Navigate to="/market" replace />} />
+            <Route path="/" element={<Navigate to="/intraday" replace />} />
+            <Route path="/intraday" element={<IntradayBooster />} />
             <Route path="/market" element={<Market />} />
-            <Route path="/signals" element={<Signals />} />
-            <Route path="/booster" element={<Booster />} />
-            <Route path="/upstox" element={<Upstox />} />
+            <Route path="/signal" element={<SignalEngine />} />
+            <Route path="/profile" element={<Profile />} />
           </Routes>
         </main>
         <MobileNav />

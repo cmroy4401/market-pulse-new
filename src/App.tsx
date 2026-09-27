@@ -9,7 +9,7 @@ const Profile = () => <div className="p-4 text-white"><h2 className="text-xl fon
 // 2. Navigation Links Component
 const NavLinks = ({ isMobile }: { isMobile?: boolean }) => {
   const baseClass = "transition-colors font-medium text-center";
-  const mobileClass = "flex flex-col items-center justify-center flex-1 py-3 text-[11px] sm:text-xs"; // Mobile me thoda chota text taaki fit ho jaye
+  const mobileClass = "flex flex-col items-center justify-center flex-1 py-3 text-[11px] sm:text-xs";
   const desktopClass = "text-sm";
   
   const navClass = ({ isActive }: { isActive: boolean }) =>
@@ -36,7 +36,7 @@ const Header = () => (
         Stock<span className="text-[var(--color-primary)]">Pulse</span>
       </h1>
       
-      {/* Desktop Nav: Sirf laptop/PC me left side logo ke bagal me dikhega */}
+      {/* Desktop Nav */}
       <nav className="hidden md:flex items-center gap-6">
         <NavLinks />
       </nav>
@@ -60,16 +60,14 @@ const MobileNav = () => (
   </nav>
 );
 
-// 5. Main Application Layout
+// 5. Main Application Layout (Cutoff Fix ke sath)
 export default function App() {
   return (
     <Router>
-      <div className="h-screen w-full flex flex-col bg-[var(--color-dark)] overflow-hidden text-white font-sans">
+      <div className="fixed inset-0 flex flex-col bg-[var(--color-dark)] overflow-hidden text-white font-sans">
         
-        {/* Top Header */}
         <Header />
         
-        {/* Main Blank Content Area */}
         <main className="flex-1 overflow-y-auto">
           <Routes>
             <Route path="/" element={<Navigate to="/intraday" replace />} />
@@ -80,7 +78,6 @@ export default function App() {
           </Routes>
         </main>
 
-        {/* Mobile Bottom Navigation */}
         <MobileNav />
         
       </div>

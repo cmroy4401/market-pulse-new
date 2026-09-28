@@ -4,7 +4,7 @@ import { INITIAL_SECTORS_DATA, SectorItem, StockItem } from '../data/sectorsData
 
 type StockSubTab = 'SECTOR' | 'INDICES';
 
-// Har sector ke badge ka visual color scheme
+// Har sector ke header badge ka unique color scheme
 const getSectorBadgeStyle = (id: string): { bg: string; text: string; border: string; abbr: string } => {
   switch (id) {
     case 'auto':
@@ -56,11 +56,41 @@ const getSectorBadgeStyle = (id: string): { bg: string; text: string; border: st
   }
 };
 
-// Stock 2-Letter Circular Abbreviation Badge
+// 12 Vibrant Terminal Badges for Stocks (Reference Screenshot ke mutabiq)
+const STOCK_COLOR_PALETTES = [
+  { bg: 'bg-[#581c87]/35', text: 'text-purple-300', border: 'border-purple-500/40' }, // Violet
+  { bg: 'bg-[#065f46]/35', text: 'text-emerald-300', border: 'border-emerald-500/40' }, // Emerald
+  { bg: 'bg-[#0e7490]/35', text: 'text-cyan-300', border: 'border-cyan-500/40' }, // Cyan
+  { bg: 'bg-[#9a3412]/35', text: 'text-orange-300', border: 'border-orange-500/40' }, // Orange
+  { bg: 'bg-[#78350f]/35', text: 'text-amber-300', border: 'border-amber-500/40' }, // Amber
+  { bg: 'bg-[#1e40af]/35', text: 'text-blue-300', border: 'border-blue-500/40' }, // Blue
+  { bg: 'bg-[#701a75]/35', text: 'text-fuchsia-300', border: 'border-fuchsia-500/40' }, // Magenta
+  { bg: 'bg-[#0f766e]/35', text: 'text-teal-300', border: 'border-teal-500/40' }, // Teal
+  { bg: 'bg-[#831843]/35', text: 'text-rose-300', border: 'border-rose-500/40' }, // Rose Pink
+  { bg: 'bg-[#3f6212]/35', text: 'text-lime-300', border: 'border-lime-500/40' }, // Lime Olive
+  { bg: 'bg-[#1e3a8a]/35', text: 'text-indigo-300', border: 'border-indigo-500/40' }, // Indigo
+  { bg: 'bg-[#854d0e]/35', text: 'text-yellow-300', border: 'border-yellow-500/40' }, // Gold
+];
+
+// Symbol name se consistent unique color nikalne ka hash helper
+const getStockPalette = (symbol: string) => {
+  let hash = 0;
+  for (let i = 0; i < symbol.length; i++) {
+    hash = symbol.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  const index = Math.abs(hash) % STOCK_COLOR_PALETTES.length;
+  return STOCK_COLOR_PALETTES[index];
+};
+
+// Stock 2-Letter Colorful Circular Abbreviation Badge
 const StockBadge = ({ symbol }: { symbol: string }) => {
   const abbr = symbol.slice(0, 2).toUpperCase();
+  const palette = getStockPalette(symbol);
+
   return (
-    <span className="w-5 h-5 md:w-6 md:h-6 rounded-full bg-[#1e293b] border border-gray-700 text-[9px] md:text-[10px] font-bold text-gray-300 flex items-center justify-center shrink-0">
+    <span
+      className={`w-5 h-5 md:w-6 md:h-6 rounded-full flex items-center justify-center text-[9px] md:text-[10px] font-extrabold shrink-0 border ${palette.bg} ${palette.text} ${palette.border}`}
+    >
       {abbr}
     </span>
   );
@@ -69,12 +99,12 @@ const StockBadge = ({ symbol }: { symbol: string }) => {
 export const StocksTab: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<StockSubTab>('SECTOR');
   
-  // Accordion open/close state
+  // Accordion state: AUTO sector default open
   const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({
-    auto: true, // AUTO sector default open rahega
+    auto: true,
   });
 
-  // Sectors ko Alphabetical (A to Z) order me sort karna
+  // Sectors A to Z Alphabetical Sorting
   const sortedSectors = useMemo(() => {
     return [...INITIAL_SECTORS_DATA].sort((a, b) => a.name.localeCompare(b.name));
   }, []);
@@ -113,7 +143,7 @@ export const StocksTab: React.FC = () => {
         </button>
       </div>
 
-      {/* 2. SECTOR VIEW: Alphabetically Sorted (A to Z) Accordion List */}
+      {/* 2. SECTOR VIEW: Accordion List with Colorful Stock Badges */}
       {activeSubTab === 'SECTOR' && (
         <div className="space-y-2 select-none">
           {sortedSectors.map((sector: SectorItem) => {
@@ -135,7 +165,7 @@ export const StocksTab: React.FC = () => {
                   onClick={() => toggleSector(sector.id)}
                   className="flex items-center justify-between px-3.5 py-3 md:px-5 md:py-3.5 cursor-pointer hover:bg-[#131c31]/50 transition-colors"
                 >
-                  {/* Left: 2-Letter Badge + Sector Name (Alphabetical) + Stocks Count */}
+                  {/* Left: 2-Letter Badge + Sector Name + Stocks Count */}
                   <div className="flex items-center gap-2.5 overflow-hidden">
                     <span
                       className={`w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-extrabold shrink-0 border ${badge.bg} ${badge.text} ${badge.border}`}

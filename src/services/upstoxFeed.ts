@@ -2,6 +2,11 @@ import protobuf from 'protobufjs';
 import { useMarketStore, Quote } from '../store/useMarketStore';
 import { TRACKED_STOCKS } from '../data/instruments';
 
+// Console debugging ke liye store ko window par bind kar diya
+if (typeof window !== 'undefined') {
+  (window as any).useMarketStore = useMarketStore;
+}
+
 const UPSTOX_PROTO_SCHEMA = `
 syntax = "proto3";
 package com.upstox.marketdatafeeder.rpc.proto;
@@ -59,19 +64,24 @@ message FeedResponse {
   Type type = 1;
   map<string, Feed> feeds = 2;
   int64 currentTs = 3;
+  map<string, Feed> liveFeeds = 4;
 }
 `;
 
 const root = protobuf.parse(UPSTOX_PROTO_SCHEMA).root;
 const FeedResponse = root.lookupType('com.upstox.marketdatafeeder.rpc.proto.FeedResponse');
 
-// 5 F&O Indices Mapping
+// 5 F&O Indices Mapping (All variations included)
 const INDEX_KEY_MAP: Record<string, string> = {
   'NSE_INDEX|Nifty 50': 'NIFTY',
+  'NSE_INDEX|NIFTY 50': 'NIFTY',
   'NSE_INDEX|Nifty Bank': 'BANKNIFTY',
+  'NSE_INDEX|NIFTY BANK': 'BANKNIFTY',
   'BSE_INDEX|SENSEX': 'SENSEX',
   'NSE_INDEX|Nifty Fin Service': 'FINNIFTY',
+  'NSE_INDEX|NIFTY FIN SERVICE': 'FINNIFTY',
   'NSE_INDEX|NIFTY MIDCAP 100': 'MIDCPNIFTY',
+  'NSE_INDEX|Nifty Midcap Select': 'MIDCPNIFTY',
 };
 
 class UpstoxLiveFeedEngine {
@@ -142,7 +152,14 @@ class UpstoxLiveFeedEngine {
       console.log('[UpstoxFeed] WebSocket Connected. Subscribing Indices + 232 Stocks...');
 
       // 1. Subscribe 5 Indices immediately
-      const indicesKeys = Object.keys(INDEX_KEY_MAP);
+      const indicesKeys = [
+        'NSE_INDEX|Nifty 50',
+        'NSE_INDEX|Nifty Bank',
+        'BSE_INDEX|SENSEX',
+        'NSE_INDEX|Nifty Fin Service',
+        'NSE_INDEX|NIFTY MIDCAP 100',
+      ];
+
       this.ws?.send(
         JSON.stringify({
           guid: 'stockpulse_indices',
@@ -172,7 +189,6 @@ class UpstoxLiveFeedEngine {
                 },
               })
             );
-            console.log(`[UpstoxFeed] Subscribed batch ${i / CHUNK_SIZE + 1} (${chunk.length} stocks)`);
           }
         }, ((i / CHUNK_SIZE) + 1) * 150);
 
@@ -203,11 +219,22 @@ class UpstoxLiveFeedEngine {
       const uint8 = new Uint8Array(arrayBuffer);
       const decoded: any = FeedResponse.decode(uint8);
 
-      if (!decoded || !decoded.feeds) return;
+      if (!decoded) return;
+
+      // Field 2 (feeds) ya Field 4 (liveFeeds) dono ko merge kar liya
+      const incomingFeeds = {
+        ...(decoded.feeds || {}),
+        ...(decoded.liveFeeds || {}),
+      };
+
+      const feedKeys = Object.keys(incomingFeeds);
+      if (feedKeys.length === 0) return;
+
+      console.log('[UpstoxFeed] Feeds Decoded for:', feedKeys);
 
       const currentQuotes = useMarketStore.getState().quotes;
 
-      for (const [instrumentKey, feedData] of Object.entries<any>(decoded.feeds)) {
+      for (const [instrumentKey, feedData] of Object.entries<any>(incomingFeeds)) {
         let symbol = INDEX_KEY_MAP[instrumentKey];
         if (!symbol && instrumentKey.startsWith('NSE_EQ|')) {
           symbol = instrumentKey.replace('NSE_EQ|', '');
@@ -320,3 +347,4 @@ class UpstoxLiveFeedEngine {
 }
 
 export const upstoxFeed = new UpstoxLiveFeedEngine();
+                

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
-import { Activity, Zap, BarChart2, Crosshair, User } from 'lucide-react';
+import { Activity, Zap, BarChart2, TrendingUp, Crosshair, User } from 'lucide-react';
 import { SectorHeatmap } from './components/SectorHeatmap';
 
 // 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
@@ -68,16 +68,16 @@ const getISTDateTime = () => {
   return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes}:${seconds} ${ampm} IST`;
 };
 
-// 2. Global Date & Time Strip (SIRF Mobile par dikhega - original clean look)
+// 2. Global Date & Time Strip (SIRF Mobile par dikhega)
 const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   return (
-    <div className="md:hidden px-4 py-1.5 bg-[#0a0f1d] border-b border-emerald-500 text-xs font-medium text-emerald-400 tracking-wide shrink-0">
+    <div className="md:hidden px-4 py-1.5 bg-[#0a0f1d] border-b border-emerald-500 text-xs font-bold text-emerald-400 tracking-wide shrink-0">
       {formattedTime}
     </div>
   );
 };
 
-// 3. Continuous Scrolling Indices Ticker Strip (With Market Hour Pulse Dots)
+// 3. Continuous Scrolling Indices Ticker Strip
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
 
@@ -97,10 +97,9 @@ const IndicesTicker = () => {
           const isOpen = item.id === 'gift_nifty' ? isGiftNiftySessionOpen(istTime) : isDomesticSessionOpen(istTime);
 
           return (
-            <div key={index} className="flex items-center text-xs font-medium px-3.5 whitespace-nowrap">
+            <div key={index} className="flex items-center text-xs font-bold px-3.5 whitespace-nowrap">
               <span className="text-gray-600 mr-3">|</span>
 
-              {/* Index Pulse Dot based on Market Hours */}
               <div className="relative flex items-center justify-center h-2.5 w-2.5 mr-1.5">
                 <span
                   className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
@@ -114,7 +113,7 @@ const IndicesTicker = () => {
                 ></span>
               </div>
 
-              <span className="text-gray-200 font-semibold uppercase mr-1.5 tracking-wider">{item.name}</span>
+              <span className="text-white font-bold uppercase mr-1.5 tracking-wider">{item.name}</span>
               <span className="text-gray-400 mr-1.5">{item.price}</span>
               <span className="text-gray-500">{item.change}</span>
             </div>
@@ -125,33 +124,38 @@ const IndicesTicker = () => {
   );
 };
 
-// 4. Tab Pages
+// 4. Tab Pages (Total 5 Tabs)
 const IntradayBooster = () => (
   <div className="p-4 text-white">
-    <h2 className="text-xl font-bold">Intraday Booster</h2>
+    <h2 className="text-xl font-bold uppercase">INTRADAY BOOSTER</h2>
   </div>
 );
 
-// Market Tab: Sector Heatmap Linked
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <SectorHeatmap />
   </div>
 );
 
+const Stocks = () => (
+  <div className="p-4 text-white">
+    <h2 className="text-xl font-bold uppercase">STOCKS</h2>
+  </div>
+);
+
 const SignalEngine = () => (
   <div className="p-4 text-white">
-    <h2 className="text-xl font-bold">Signal Engine</h2>
+    <h2 className="text-xl font-bold uppercase">SIGNAL ENGINE</h2>
   </div>
 );
 
 const Profile = () => (
   <div className="p-4 text-white">
-    <h2 className="text-xl font-bold">Profile</h2>
+    <h2 className="text-xl font-bold uppercase">PROFILE</h2>
   </div>
 );
 
-// 5. Header Market Feed Status (With Sonar Pulse Effect)
+// 5. Header Market Feed Status
 const MarketFeedStatus = () => {
   const [isFeedLive, setIsFeedLive] = useState(false);
 
@@ -193,82 +197,90 @@ const MarketFeedStatus = () => {
   );
 };
 
-// 6. Desktop Navigation
+// 6. Desktop Navigation: 5 Tabs, Pure White, All Caps, Bold
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
+    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider transition-all ${
       isActive
-        ? 'bg-[#1e293b] text-emerald-400 border border-gray-600 shadow-sm'
-        : 'text-gray-400 hover:text-gray-200 hover:bg-[#1e293b]/40'
+        ? 'bg-[#1e293b] text-emerald-400 border border-emerald-500/50 shadow-sm'
+        : 'text-white hover:text-emerald-400 hover:bg-[#1e293b]/40'
     }`;
 
   return (
     <div className="hidden md:flex items-center gap-2 px-4 py-2 border-b border-emerald-500 bg-[#0c1322] shrink-0">
       <NavLink to="/intraday" className={navClass}>
         <Zap size={15} />
-        <span>Intraday Booster</span>
+        <span>INTRADAY BOOSTER</span>
       </NavLink>
       <NavLink to="/market" className={navClass}>
         <BarChart2 size={15} />
-        <span>Market</span>
+        <span>MARKET</span>
+      </NavLink>
+      <NavLink to="/stocks" className={navClass}>
+        <TrendingUp size={15} />
+        <span>STOCKS</span>
       </NavLink>
       <NavLink to="/signal" className={navClass}>
         <Crosshair size={15} />
-        <span>Signal Engine</span>
+        <span>SIGNAL ENGINE</span>
       </NavLink>
       <NavLink to="/profile" className={navClass}>
         <User size={15} />
-        <span>Profile</span>
+        <span>PROFILE</span>
       </NavLink>
     </div>
   );
 };
 
-// 7. Mobile Bottom Navigation
+// 7. Mobile Bottom Navigation: 5 Tabs, Pure White, All Caps, Bold
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
-    `flex-col flex-1 py-2 text-[10px] transition-colors font-medium flex items-center justify-center gap-1.5 whitespace-nowrap ${
-      isActive ? 'text-emerald-400' : 'text-gray-400 hover:text-gray-200'
+    `flex-col flex-1 py-2 text-[9px] transition-colors font-bold uppercase tracking-tight flex items-center justify-center gap-1 whitespace-nowrap ${
+      isActive ? 'text-emerald-400' : 'text-white hover:text-emerald-400'
     }`;
 
   return (
-    <nav className="md:hidden flex bg-[#0f172a] border-t border-emerald-500 shrink-0 justify-between px-1 pb-1">
+    <nav className="md:hidden flex bg-[#0f172a] border-t border-emerald-500 shrink-0 justify-between px-0.5 pb-1">
       <NavLink to="/intraday" className={mobileNavClass}>
-        <Zap size={18} />
-        Intraday Booster
+        <Zap size={16} />
+        INTRADAY BOOSTER
       </NavLink>
       <NavLink to="/market" className={mobileNavClass}>
-        <BarChart2 size={18} />
-        Market
+        <BarChart2 size={16} />
+        MARKET
+      </NavLink>
+      <NavLink to="/stocks" className={mobileNavClass}>
+        <TrendingUp size={16} />
+        STOCKS
       </NavLink>
       <NavLink to="/signal" className={mobileNavClass}>
-        <Crosshair size={18} />
-        Signal Engine
+        <Crosshair size={16} />
+        SIGNAL ENGINE
       </NavLink>
       <NavLink to="/profile" className={mobileNavClass}>
-        <User size={18} />
-        Profile
+        <User size={16} />
+        PROFILE
       </NavLink>
     </nav>
   );
 };
 
-// 8. Top Header (Center Date-Time on Desktop, Clean Left-Right on Mobile)
+// 8. Top Header: Brand STOCK PULSE (All Caps, Bold)
 const Header = ({ formattedTime }: { formattedTime: string }) => (
   <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
-    {/* Left: Brand */}
+    {/* Left: Brand STOCK PULSE in all caps & bold */}
     <div className="flex items-center gap-2 overflow-hidden">
       <div className="bg-[#1e293b] p-1.5 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
         <Activity size={16} strokeWidth={2.5} />
       </div>
-      <h1 className="text-base md:text-lg font-bold tracking-wide uppercase select-none flex items-center leading-none">
-        <span className="text-white">Stock</span>
-        <span className="text-emerald-400 ml-1">Pulse</span>
+      <h1 className="text-base md:text-lg font-bold tracking-wider uppercase select-none flex items-center leading-none">
+        <span className="text-white font-bold">STOCK</span>
+        <span className="text-emerald-400 ml-1.5 font-bold">PULSE</span>
       </h1>
     </div>
 
-    {/* Center: Live Date & Time with Seconds (SIRF Desktop / Laptop par dikhega) */}
-    <div className="hidden md:flex items-center justify-center text-xs md:text-sm font-medium text-emerald-400 tracking-wide">
+    {/* Center: Live Date & Time with Seconds (SIRF Desktop / Laptop) */}
+    <div className="hidden md:flex items-center justify-center text-xs md:text-sm font-bold text-emerald-400 tracking-wide">
       {formattedTime}
     </div>
 
@@ -283,7 +295,6 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
 export default function App() {
   const [formattedTime, setFormattedTime] = useState(getISTDateTime);
 
-  // Single central timer for seamless sync
   useEffect(() => {
     const timer = setInterval(() => {
       setFormattedTime(getISTDateTime());
@@ -294,9 +305,7 @@ export default function App() {
   return (
     <Router>
       <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
-        {/* Custom CSS for Animations */}
         <style>{`
-          /* Sonar Pulse for Live/Closed Dots */
           @keyframes custom-sonar {
             0% {
               transform: scale(0.9);
@@ -311,7 +320,6 @@ export default function App() {
             animation: custom-sonar 2s cubic-bezier(0, 0, 0.2, 1) infinite;
           }
 
-          /* Continuous Scrolling Marquee */
           @keyframes ticker-scroll {
             0% { transform: translateX(0); }
             100% { transform: translateX(-50%); }
@@ -326,12 +334,8 @@ export default function App() {
           }
         `}</style>
 
-        {/* Desktop Header with Center Time */}
         <Header formattedTime={formattedTime} />
-
-        {/* Mobile Date & Time Bar */}
         <MobileDateTimeBar formattedTime={formattedTime} />
-
         <DesktopNav />
         <IndicesTicker />
 
@@ -340,6 +344,7 @@ export default function App() {
             <Route path="/" element={<Navigate to="/intraday" replace />} />
             <Route path="/intraday" element={<IntradayBooster />} />
             <Route path="/market" element={<Market />} />
+            <Route path="/stocks" element={<Stocks />} />
             <Route path="/signal" element={<SignalEngine />} />
             <Route path="/profile" element={<Profile />} />
           </Routes>

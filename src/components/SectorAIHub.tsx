@@ -1,239 +1,271 @@
 import React, { useMemo } from 'react';
+import { Cpu, TrendingUp, TrendingDown, Activity, ShieldCheck, Zap } from 'lucide-react';
 import { INITIAL_SECTORS_DATA, SectorItem } from '../data/sectorsData';
+import { useMarketStore, Quote } from '../store/useMarketStore';
 
 interface SectorAIHubProps {
   sectors?: SectorItem[];
 }
 
-export type AITagType = 'STRONG INFLOW' | 'BULL TRAP' | 'BEAR TRAP' | 'BROAD SELLING' | 'RANGE BOUND';
-
-interface EvaluatedSector extends SectorItem {
-  aiTag: AITagType | null;
-  advCount: number | null;
-  decCount: number | null;
-  keyDriver: string | null;
-  isTrap: boolean;
-  trapMessage: string | null;
-}
-
 export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
-  const hasLiveData = useMemo(() => {
-    return sectors.length > 0 && sectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
-  }, [sectors]);
+  const quotes = useMarketStore((state) => state.quotes);
 
-  const evaluatedSectors: EvaluatedSector[] = useMemo(() => {
-    if (!hasLiveData) return [];
-
+  // 1. Har sector ke real constituents ka calculation
+  const sectorMetrics = useMemo(() => {
     return sectors.map((sector) => {
-      const validStocks = sector.stocks.filter((st) => st.price !== '--');
-      const adv = validStocks.filter((st) => parseFloat(st.changePercent) > 0).length;
-      const dec = validStocks.filter((st) => parseFloat(st.changePercent) < 0).length;
+      const activeQuotes = sector.stocks
+        .map((s) => quotes[s.symbol])
+        .filter((q): q is Quote => Boolean(q && q.ltp > 0));
 
-      let driver = '--';
-      if (validStocks.length > 0) {
-        const sortedByMove = [...validStocks].sort(
-          (a, b) => Math.abs(parseFloat(b.changePercent) || 0) - Math.abs(parseFloat(a.changePercent) || 0)
-        );
-        driver = `${sortedByMove[0].symbol} (${sortedByMove[0].changePercent}%)`;
+      if (activeQuotes.length === 0) {
+        return {
+          ...sector,
+          hasData: false,
+          avgChange: null,
+          advances: 0,
+          declines: 0,
+          unchanged: 0,
+          breadthPct: null,
+        };
       }
 
-      let tag: AITagType = 'RANGE BOUND';
-      let isTrap = false;
-      let trapMsg: string | null = null;
+      let advances = 0;
+      let declines = 0;
+      let unchanged = 0;
+      let totalChange = 0;
 
-      const change = sector.changePercent ?? 0;
+      activeQuotes.forEach((q) => {
+        totalChange += q.changePct;
+        if (q.changePct > 0) advances++;
+        else if (q.changePct < 0) declines++;
+        else unchanged++;
+      });
 
-      if (change > 0.3 && adv <= 2 && dec >= 4) {
-        tag = 'BULL TRAP';
-        isTrap = true;
-        trapMsg = 'Low Breadth (Heavyweight Pulling Only)';
-      } else if (change < -0.3 && dec <= 2 && adv >= 4) {
-        tag = 'BEAR TRAP';
-        isTrap = true;
-        trapMsg = 'Fake Breakdown (Broad Stocks Stable)';
-      } else if (change > 0.5 && adv >= validStocks.length * 0.65) {
-        tag = 'STRONG INFLOW';
-      } else if (change < -0.5 && dec >= validStocks.length * 0.65) {
-        tag = 'BROAD SELLING';
-      }
+      const avgChange = Number((totalChange / activeQuotes.length).toFixed(2));
+      const breadthPct = Math.round((advances / activeQuotes.length) * 100);
 
       return {
         ...sector,
-        aiTag: tag,
-        advCount: adv,
-        decCount: dec,
-        keyDriver: driver,
-        isTrap,
-        trapMessage: trapMsg,
+        hasData: true,
+        avgChange,
+        advances,
+        declines,
+        unchanged,
+        breadthPct,
       };
     });
-  }, [sectors, hasLiveData]);
+  }, [sectors, quotes]);
 
-  const leaders = useMemo(() => {
-    if (!hasLiveData) return [];
-    return [...evaluatedSectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0)).slice(0, 4);
-  }, [evaluatedSectors, hasLiveData]);
+  const hasLiveData = useMemo(() => {
+    return sectorMetrics.some((s) => s.hasData);
+  }, [sectorMetrics]);
 
-  const draggers = useMemo(() => {
-    if (!hasLiveData) return [];
-    return [...evaluatedSectors].sort((a, b) => (a.changePercent ?? 0) - (b.changePercent ?? 0)).slice(0, 4);
-  }, [evaluatedSectors, hasLiveData]);
+  // 2. Market-wide Cumulative Stats
+  const marketStats = useMemo(() => {
+    if (!hasLiveData) return null;
 
-  const blankSlots = [0, 1, 2, 3];
+    let totalAdv = 0;
+    let totalDec = 0;
+    let totalTracked = 0;
 
-  const renderCard = (
-    sector: EvaluatedSector | null,
-    isLeaderZone: boolean,
-    slotIndex: number
-  ) => {
-    const responsiveClass = slotIndex >= 2 ? 'hidden md:flex' : 'flex';
+    sectorMetrics.forEach((s) => {
+      totalAdv += s.advances;
+      totalDec += s.declines;
+      totalTracked += s.advances + s.declines + s.unchanged;
+    });
 
-    if (!hasLiveData || !sector) {
-      return (
-        <div
-          key={slotIndex}
-          className={`${responsiveClass} flex-col justify-between bg-[#0b1222] border border-gray-800 rounded-lg p-3 text-white transition-all`}
-        >
-          <div className="flex items-center justify-between pb-1.5 border-b border-gray-800/80">
-            <span className="text-xs font-bold text-gray-500 font-mono">--</span>
-            <span className="text-xs font-bold font-mono text-gray-500">--</span>
-          </div>
+    const validSectors = sectorMetrics.filter((s) => s.avgChange !== null);
+    const sorted = [...validSectors].sort((a, b) => (b.avgChange ?? 0) - (a.avgChange ?? 0));
 
-          <div className="my-2">
-            <span className="inline-block px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-gray-800/60 text-gray-500 border border-gray-700/60">
-              --
-            </span>
-          </div>
+    const leader = sorted[0];
+    const laggard = sorted[sorted.length - 1];
 
-          <div className="space-y-1 text-[10px] font-mono text-gray-500 pt-1 border-t border-gray-800/60">
-            <div className="flex justify-between">
-              <span>ADV: --</span>
-              <span>DEC: --</span>
-            </div>
-            <div className="truncate">DRIVER: --</div>
-          </div>
+    const netRatio = totalTracked > 0 ? (totalAdv - totalDec) / totalTracked : 0;
 
-          <div className="mt-2 pt-1.5 border-t border-gray-800/60 text-[9px] font-mono text-gray-600">
-            TRAP: --
-          </div>
-        </div>
-      );
+    let regime = 'Range-bound / Neutral';
+    let regimeColor = 'text-amber-400 border-amber-500/40 bg-amber-500/10';
+
+    if (netRatio >= 0.25) {
+      regime = 'Broad Institutional Accumulation';
+      regimeColor = 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10';
+    } else if (netRatio > 0.05) {
+      regime = 'Selective Sector Rotation (Bullish Bias)';
+      regimeColor = 'text-emerald-300 border-emerald-600/30 bg-emerald-950/30';
+    } else if (netRatio <= -0.25) {
+      regime = 'Broad Institutional Distribution';
+      regimeColor = 'text-rose-400 border-rose-500/40 bg-rose-500/10';
+    } else if (netRatio < -0.05) {
+      regime = 'Profit Booking / Risk-Off Bias';
+      regimeColor = 'text-rose-300 border-rose-600/30 bg-rose-950/30';
     }
 
-    const borderClass = sector.isTrap
-      ? 'border-amber-500 shadow-[0_0_10px_rgba(245,158,11,0.25)]'
-      : isLeaderZone
-      ? 'border-emerald-500/80'
-      : 'border-rose-500/80';
-
-    return (
-      <div
-        key={sector.id}
-        className={`${responsiveClass} flex-col justify-between bg-[#0b1222] border ${borderClass} rounded-lg p-3 text-white transition-all`}
-      >
-        <div className="flex items-center justify-between pb-1.5 border-b border-gray-800/80">
-          <span className="text-xs font-bold text-white uppercase tracking-wider truncate">
-            {sector.name}
-          </span>
-          <span
-            className={`text-xs font-mono font-bold ${
-              (sector.changePercent ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
-            }`}
-          >
-            {(sector.changePercent ?? 0) >= 0 ? '+' : ''}
-            {(sector.changePercent ?? 0).toFixed(2)}%
-          </span>
-        </div>
-
-        <div className="my-2">
-          {sector.aiTag === 'STRONG INFLOW' && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-950/60 text-emerald-400 border border-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.3)]">
-              🚀 STRONG INFLOW
-            </span>
-          )}
-          {sector.aiTag === 'BULL TRAP' && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950/60 text-amber-400 border border-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.3)]">
-              ⚠️ BULL TRAP
-            </span>
-          )}
-          {sector.aiTag === 'BEAR TRAP' && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-purple-950/60 text-purple-400 border border-purple-500 shadow-[0_0_8px_rgba(168,85,247,0.3)]">
-              🪤 BEAR TRAP
-            </span>
-          )}
-          {sector.aiTag === 'BROAD SELLING' && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-rose-950/60 text-rose-400 border border-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.3)]">
-              🔻 BROAD SELLING
-            </span>
-          )}
-          {sector.aiTag === 'RANGE BOUND' && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-950/40 text-blue-400 border border-blue-500/50">
-              ⚖️ RANGE BOUND
-            </span>
-          )}
-        </div>
-
-        <div className="space-y-1 text-[10px] font-mono text-gray-300 pt-1 border-t border-gray-800/80">
-          <div className="flex justify-between">
-            <span className="text-emerald-400">ADV: {sector.advCount}</span>
-            <span className="text-rose-400">DEC: {sector.decCount}</span>
-          </div>
-          <div className="truncate text-gray-200" title={sector.keyDriver ?? '--'}>
-            DRIVER: {sector.keyDriver}
-          </div>
-        </div>
-
-        {sector.isTrap ? (
-          <div className="mt-2 pt-1.5 border-t border-amber-500/40 text-[9px] font-bold text-amber-400 flex items-center gap-1 tracking-tight">
-            <span>⚠️ TRAP ALERT:</span>
-            <span className="truncate">{sector.trapMessage}</span>
-          </div>
-        ) : (
-          <div className="mt-2 pt-1.5 border-t border-gray-800/80 text-[9px] font-mono text-gray-500">
-            TRAP: NONE
-          </div>
-        )}
-      </div>
-    );
-  };
+    return {
+      totalAdv,
+      totalDec,
+      totalTracked,
+      leader,
+      laggard,
+      regime,
+      regimeColor,
+    };
+  }, [sectorMetrics, hasLiveData]);
 
   return (
-    <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-3.5 md:p-4 text-white shadow-lg space-y-4">
-      <div className="pb-2 border-b border-gray-800">
-        <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider">
-          SECTOR A.I. INTELLIGENCE HUB
-        </h2>
-        <p className="text-[10px] md:text-[11px] text-gray-400">
-          Real-time Breadth · Smart Money Inflow · Trap Alert Radar
-        </p>
+    <div className="space-y-3 md:space-y-4 select-none">
+      {/* 1. Quantitative AI Intelligence Header */}
+      <div className="bg-[#0f172a] rounded-2xl border border-emerald-500/40 p-4 shadow-xl">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-gray-800">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 bg-emerald-500/15 rounded-xl border border-emerald-500/30 text-emerald-400">
+              <Cpu size={18} />
+            </div>
+            <div>
+              <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                Sector AI Hub
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30">
+                  REAL QUANT ENGINE
+                </span>
+              </h2>
+              <p className="text-[11px] text-gray-400">
+                Rule-based algorithmic sector breadth & momentum tracker
+              </p>
+            </div>
+          </div>
+
+          <div
+            className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold border tracking-wide ${
+              hasLiveData && marketStats
+                ? marketStats.regimeColor
+                : 'text-gray-500 border-gray-700 bg-gray-800/40'
+            }`}
+          >
+            {hasLiveData && marketStats ? marketStats.regime : 'WAITING FOR LIVE TICKS'}
+          </div>
+        </div>
+
+        {/* Real Breadth Cards */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 mt-3">
+          <div className="bg-[#111c30] p-3 rounded-xl border border-gray-800/90">
+            <div className="flex items-center justify-between text-gray-400 text-[11px]">
+              <span>Market Advance</span>
+              <TrendingUp size={13} className="text-emerald-400" />
+            </div>
+            <div className="text-base md:text-lg font-mono font-bold text-emerald-400 mt-1">
+              {hasLiveData && marketStats ? `${marketStats.totalAdv} Stocks` : '--'}
+            </div>
+          </div>
+
+          <div className="bg-[#111c30] p-3 rounded-xl border border-gray-800/90">
+            <div className="flex items-center justify-between text-gray-400 text-[11px]">
+              <span>Market Decline</span>
+              <TrendingDown size={13} className="text-rose-400" />
+            </div>
+            <div className="text-base md:text-lg font-mono font-bold text-rose-400 mt-1">
+              {hasLiveData && marketStats ? `${marketStats.totalDec} Stocks` : '--'}
+            </div>
+          </div>
+
+          <div className="bg-[#111c30] p-3 rounded-xl border border-gray-800/90">
+            <div className="flex items-center justify-between text-gray-400 text-[11px]">
+              <span>Top Outperformer</span>
+              <Zap size={13} className="text-amber-400" />
+            </div>
+            <div className="text-xs md:text-sm font-bold text-gray-200 truncate mt-1">
+              {hasLiveData && marketStats?.leader
+                ? `${marketStats.leader.name} (+${marketStats.leader.avgChange}%)`
+                : '--'}
+            </div>
+          </div>
+
+          <div className="bg-[#111c30] p-3 rounded-xl border border-gray-800/90">
+            <div className="flex items-center justify-between text-gray-400 text-[11px]">
+              <span>Top Laggard</span>
+              <ShieldCheck size={13} className="text-purple-400" />
+            </div>
+            <div className="text-xs md:text-sm font-bold text-gray-200 truncate mt-1">
+              {hasLiveData && marketStats?.laggard
+                ? `${marketStats.laggard.name} (${marketStats.laggard.avgChange}%)`
+                : '--'}
+            </div>
+          </div>
+        </div>
       </div>
 
-      <div className="space-y-1.5">
-        <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400 uppercase tracking-wider">
-          <span>🟢</span>
-          <span>TOP MOMENTUM LEADERS</span>
+      {/* 2. Institutional Sector Matrix */}
+      <div className="bg-[#0e1626] rounded-2xl border border-gray-800/90 overflow-hidden shadow-lg">
+        <div className="px-4 py-3 bg-[#111c30] border-b border-gray-800 flex items-center justify-between text-xs font-bold text-gray-400 uppercase tracking-wider">
+          <span>Sector & Breadth Split</span>
+          <span>Avg Change %</span>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-          {hasLiveData
-            ? leaders.map((sector, idx) => renderCard(sector, true, idx))
-            : blankSlots.map((idx) => renderCard(null, true, idx))}
-        </div>
-      </div>
+        <div className="divide-y divide-gray-800/70 max-h-[500px] overflow-y-auto">
+          {sectorMetrics.map((sec) => {
+            const hasVal = sec.hasData && sec.avgChange !== null;
+            const isPos = hasVal && (sec.avgChange ?? 0) >= 0;
 
-      <div className="space-y-1.5 pt-1">
-        <div className="flex items-center gap-1.5 text-xs font-bold text-rose-400 uppercase tracking-wider">
-          <span>🔴</span>
-          <span>TOP MOMENTUM DRAGGERS</span>
-        </div>
+            return (
+              <div
+                key={sec.id}
+                className="flex items-center justify-between px-4 py-3 hover:bg-[#131c31]/50 transition-colors"
+              >
+                <div className="flex flex-col gap-1 min-w-0 pr-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs md:text-sm font-bold text-gray-200 uppercase truncate">
+                      {sec.name}
+                    </span>
+                    <span className="text-[10px] text-gray-500 font-mono">
+                      ({sec.stocks.length})
+                    </span>
+                  </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-          {hasLiveData
-            ? draggers.map((sector, idx) => renderCard(sector, false, idx))
-            : blankSlots.map((idx) => renderCard(null, false, idx))}
+                  <div className="flex items-center gap-2 text-[10px] font-mono">
+                    {hasVal ? (
+                      <>
+                        <span className="text-emerald-400 font-bold">{sec.advances}↑</span>
+                        <span className="text-rose-400 font-bold">{sec.declines}↓</span>
+                        {sec.unchanged > 0 && (
+                          <span className="text-gray-500">{sec.unchanged}=</span>
+                        )}
+                        <span className="text-gray-400 ml-1">({sec.breadthPct}% Bullish)</span>
+                      </>
+                    ) : (
+                      <span className="text-gray-600">--↑ --↓ (--% Bullish)</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <div className="text-right">
+                    <div
+                      className={`text-xs md:text-sm font-mono font-bold ${
+                        !hasVal
+                          ? 'text-gray-600'
+                          : isPos
+                          ? 'text-emerald-400'
+                          : 'text-rose-400'
+                      }`}
+                    >
+                      {hasVal ? `${isPos ? '+' : ''}${sec.avgChange?.toFixed(2)}%` : '--'}
+                    </div>
+
+                    <div className="text-[9px] font-mono uppercase text-gray-500">
+                      {hasVal
+                        ? (sec.avgChange ?? 0) > 0.75
+                          ? 'ACCUMULATION'
+                          : (sec.avgChange ?? 0) < -0.75
+                          ? 'DISTRIBUTION'
+                          : 'NEUTRAL'
+                        : '--'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>
   );
 };
-              
+
+export default SectorAIHub;

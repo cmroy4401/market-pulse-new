@@ -4,6 +4,7 @@ import { Activity, Zap, BarChart2, TrendingUp, Crosshair, User } from 'lucide-re
 import { SectorHeatmap } from './components/SectorHeatmap';
 import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
+import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 
 // 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
 const INDICES_CONFIG = [
@@ -127,19 +128,17 @@ const IndicesTicker = () => {
 };
 
 // 4. Tab Pages (Total 5 Tabs)
+// Intraday Booster: Real Component Connected
 const IntradayBooster = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold uppercase">INTRADAY BOOSTER</h2>
+  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
+    <IntradayBoosterComponent />
   </div>
 );
 
 // Market Tab: Sector Heatmap + Sector AI Hub Linked
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
-    {/* 1. Waterfall Heatmap */}
     <SectorHeatmap />
-
-    {/* 2. Sector AI Intelligence Hub */}
     <SectorAIHub />
   </div>
 );
@@ -359,4 +358,4 @@ export default function App() {
       </div>
     </Router>
   );
-          }
+      }

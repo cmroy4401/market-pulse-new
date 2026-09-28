@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { ChevronDown, BarChart2, Search, X } from 'lucide-react';
 import { INITIAL_SECTORS_DATA, SectorItem, StockItem } from '../data/sectorsData';
 import { IndicesView } from './IndicesView';
+import { useMarketStore, useQuote } from '../store/useMarketStore';
 
 type StockSubTab = 'SECTOR' | 'INDICES';
 
@@ -93,11 +94,116 @@ const StockBadge = ({ symbol }: { symbol: string }) => {
   );
 };
 
+// Zero-Lag Micro Card (Left Side)
+const LeftStockCard = React.memo(({
+  stock,
+  isFocused,
+  onSelect,
+}: {
+  stock: StockItem;
+  isFocused: boolean;
+  onSelect: (sym: string) => void;
+}) => {
+  const quote = useQuote(stock.symbol);
+
+  const chgDisplay =
+    quote?.changePct !== undefined && quote.changePct !== 0
+      ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
+      : '--';
+
+  const chgColor =
+    !quote || quote.changePct === 0
+      ? 'text-gray-400'
+      : quote.changePct > 0
+      ? 'text-emerald-400'
+      : 'text-red-400';
+
+  return (
+    <div
+      onClick={() => onSelect(stock.symbol)}
+      className={`flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer overflow-hidden ${
+        isFocused
+          ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'
+          : 'bg-[#111c30] border-gray-800/90 hover:border-emerald-500/40'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden">
+        <StockBadge symbol={stock.symbol} />
+        <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
+          {stock.symbol}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1.5 shrink-0">
+        <span className={`text-[10px] md:text-xs font-mono font-medium ${chgColor}`}>
+          {chgDisplay}
+        </span>
+        <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
+      </div>
+    </div>
+  );
+});
+LeftStockCard.displayName = 'LeftStockCard';
+
+// Zero-Lag Micro Card (Right Side)
+const RightStockCard = React.memo(({
+  stock,
+  isFocused,
+  onSelect,
+}: {
+  stock: StockItem;
+  isFocused: boolean;
+  onSelect: (sym: string) => void;
+}) => {
+  const quote = useQuote(stock.symbol);
+
+  const chgDisplay =
+    quote?.changePct !== undefined && quote.changePct !== 0
+      ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
+      : '--';
+
+  const chgColor =
+    !quote || quote.changePct === 0
+      ? 'text-gray-400'
+      : quote.changePct > 0
+      ? 'text-emerald-400'
+      : 'text-red-400';
+
+  return (
+    <div
+      onClick={() => onSelect(stock.symbol)}
+      className={`flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer overflow-hidden ${
+        isFocused
+          ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'
+          : 'bg-[#111c30] border-gray-800/90 hover:border-red-500/40'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 shrink-0">
+        <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
+        <span className={`text-[10px] md:text-xs font-mono font-medium ${chgColor}`}>
+          {chgDisplay}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden justify-end">
+        <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
+          {stock.symbol}
+        </span>
+        <StockBadge symbol={stock.symbol} />
+      </div>
+    </div>
+  );
+});
+RightStockCard.displayName = 'RightStockCard';
+
 export const StocksTab: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<StockSubTab>('SECTOR');
   const [searchQuery, setSearchQuery] = useState('');
-  
   const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({});
+
+  // Store se focus aur setFocus
+  const focus = useMarketStore((state) => state.focus);
+  const setFocus = useMarketStore((state) => state.setFocus);
 
   const isSearching = searchQuery.trim().length > 0;
 
@@ -138,9 +244,8 @@ export const StocksTab: React.FC = () => {
 
   return (
     <div className="space-y-3 md:space-y-4">
-      {/* 1. Control Header: SECTOR & INDICES Bada, Bold & Spacious (PC & Mobile Balanced) */}
+      {/* 1. Control Header: SECTOR & INDICES Bada, Bold & Spacious */}
       <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 md:gap-4">
-        {/* Sub-Tabs Toggle: Mobile par 100% full width | PC par 480px wide & prominent */}
         <div className="w-full md:w-[480px] bg-[#131b2e] p-1.5 rounded-2xl border border-emerald-500/25 grid grid-cols-2 gap-1.5 select-none shrink-0 shadow-lg">
           <button
             onClick={() => setActiveSubTab('SECTOR')}
@@ -165,7 +270,7 @@ export const StocksTab: React.FC = () => {
           </button>
         </div>
 
-        {/* Real-time Search: Strictly PC / Desktop view (hidden md:block) with matching height */}
+        {/* Real-time Search: Strictly PC / Desktop view */}
         <div className="hidden md:block relative flex-1 max-w-md lg:max-w-lg">
           <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-500">
             <Search size={16} />
@@ -249,47 +354,23 @@ export const StocksTab: React.FC = () => {
                       <div className="grid grid-cols-2 gap-2 md:gap-3">
                         <div className="space-y-1.5 md:space-y-2">
                           {leftStocks.map((stock: StockItem) => (
-                            <div
+                            <LeftStockCard
                               key={stock.symbol}
-                              className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-emerald-500/40 transition-all overflow-hidden"
-                            >
-                              <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden">
-                                <StockBadge symbol={stock.symbol} />
-                                <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
-                                  {stock.symbol}
-                                </span>
-                              </div>
-
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <span className="text-[10px] md:text-xs font-mono text-gray-400">
-                                  {stock.changePercent}
-                                </span>
-                                <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
-                              </div>
-                            </div>
+                              stock={stock}
+                              isFocused={focus === stock.symbol}
+                              onSelect={setFocus}
+                            />
                           ))}
                         </div>
 
                         <div className="space-y-1.5 md:space-y-2">
                           {rightStocks.map((stock: StockItem) => (
-                            <div
+                            <RightStockCard
                               key={stock.symbol}
-                              className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-red-500/40 transition-all overflow-hidden"
-                            >
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
-                                <span className="text-[10px] md:text-xs font-mono text-gray-400">
-                                  {stock.changePercent}
-                                </span>
-                              </div>
-
-                              <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden justify-end">
-                                <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
-                                  {stock.symbol}
-                                </span>
-                                <StockBadge symbol={stock.symbol} />
-                              </div>
-                            </div>
+                              stock={stock}
+                              isFocused={focus === stock.symbol}
+                              onSelect={setFocus}
+                            />
                           ))}
                         </div>
                       </div>
@@ -307,4 +388,5 @@ export const StocksTab: React.FC = () => {
     </div>
   );
 };
-            
+
+export default StocksTab;

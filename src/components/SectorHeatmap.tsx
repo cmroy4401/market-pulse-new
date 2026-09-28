@@ -6,24 +6,23 @@ interface SectorHeatmapProps {
 }
 
 export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
-  // Check: Live ticks active hain ya nahi
+  // Check if live data is actively feeding
   const hasLiveData = useMemo(() => {
     return sectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
   }, [sectors]);
 
-  // Overall Market Sorted List (Rank 1 to 22)
+  // Overall Market Sorted List
   const displaySectors = useMemo(() => {
     if (!hasLiveData) return sectors;
     return [...sectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0));
   }, [sectors, hasLiveData]);
 
-  // 100% Dynamic Gainers (0 se lekar 22 tak jitne bhi positive honge)
+  // Live Gainers & Losers (Pure Data-driven)
   const gainersList = useMemo(() => {
     if (!hasLiveData) return [];
     return displaySectors.filter((s) => (s.changePercent ?? 0) >= 0);
   }, [displaySectors, hasLiveData]);
 
-  // 100% Dynamic Losers (0 se lekar 22 tak jitne bhi negative honge)
   const losersList = useMemo(() => {
     if (!hasLiveData) return [];
     return displaySectors.filter((s) => (s.changePercent ?? 0) < 0);
@@ -57,8 +56,19 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
     return maxVal > 0 ? maxVal : 1;
   }, [displaySectors, hasLiveData]);
 
+  // Placeholder Slots for Offline state (Clean neutral bars)
+  const offlinePlaceholderSlots = useMemo(() => {
+    return Array.from({ length: 11 }, (_, i) => ({
+      id: `placeholder-${i}`,
+      name: '--',
+      changePercent: null,
+      pointChange: null,
+      stocks: [],
+    }));
+  }, []);
+
   // Reusable Sector Column Bar
-  const renderSectorBar = (sector: SectorItem, rankNumber: number) => {
+  const renderSectorBar = (sector: SectorItem, rankNumber?: number) => {
     const hasVal = sector.changePercent !== null && sector.changePercent !== undefined;
     const isPositive = hasVal && (sector.changePercent ?? 0) >= 0;
 
@@ -71,7 +81,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
 
     return (
       <div
-        key={sector.id || rankNumber}
+        key={sector.id}
         className="flex flex-col items-center w-[66px] md:w-[72px] shrink-0"
       >
         {/* Upper Zone */}
@@ -122,7 +132,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
           </span>
 
           <span className="text-[9px] md:text-[10px] font-bold text-gray-300 uppercase truncate w-full tracking-tighter mt-0.5">
-            {hasLiveData ? `${rankNumber}. ${sector.name}` : `${rankNumber}.`}
+            {hasLiveData && rankNumber ? `${rankNumber}. ${sector.name}` : '--'}
           </span>
         </div>
       </div>
@@ -130,121 +140,162 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
   };
 
   return (
-    <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-3.5 md:p-4 text-white shadow-lg space-y-3">
-      {/* 1. Top Header Bar */}
-      <div className="flex items-center justify-between pb-2 border-b border-gray-800/80">
-        <div>
-          <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider">
-            SECTOR HEATMAP
-          </h2>
-          <p className="text-[10px] md:text-[11px] text-gray-400">
-            Strongest (left) to weakest (right) · scroll sideways
-          </p>
-        </div>
+    <>
+      {/* ============================================================== */}
+      {/* 1. MOBILE VIEW (md:hidden): Strictly 1 Single Heatmap Box     */}
+      {/* ============================================================== */}
+      <div className="block md:hidden bg-[#0f172a] rounded-xl border border-emerald-500 p-3.5 text-white shadow-lg space-y-3">
+        <div className="flex items-center justify-between pb-2 border-b border-gray-800/80">
+          <div>
+            <h2 className="text-sm font-bold text-white uppercase tracking-wider">
+              SECTOR HEATMAP
+            </h2>
+            <p className="text-[10px] text-gray-400">
+              Strongest (left) to weakest (right) · scroll sideways
+            </p>
+          </div>
 
-        <div className="flex items-center gap-1.5 text-xs font-semibold">
-          {hasLiveData ? (
-            <>
-              <span className="text-emerald-400">{upCount} up</span>
-              <span className="text-gray-500">·</span>
-              <span className="text-rose-400">{downCount} down</span>
-            </>
-          ) : (
-            <span className="text-gray-500 font-mono">-- up · -- down</span>
-          )}
-        </div>
-      </div>
-
-      {/* 2. Sentiment Progress Strip */}
-      <div>
-        <div className="flex items-center justify-between text-[10px] font-semibold text-gray-400 mb-1">
-          <span>Market sentiment</span>
-          <span className="font-mono text-gray-400">
+          <div className="flex items-center gap-1.5 text-xs font-semibold">
             {hasLiveData ? (
               <>
-                <span className="text-emerald-400">{greenRatio}%</span> vs{' '}
-                <span className="text-rose-400">{redRatio}%</span>
+                <span className="text-emerald-400">{upCount} up</span>
+                <span className="text-gray-500">·</span>
+                <span className="text-rose-400">{downCount} down</span>
               </>
             ) : (
-              '-- vs --'
+              <span className="text-gray-500 font-mono">-- up · -- down</span>
             )}
-          </span>
+          </div>
         </div>
 
-        <div className="w-full h-1.5 bg-gray-800 rounded-full overflow-hidden flex">
-          {hasLiveData ? (
-            <>
-              <div
-                className="h-full bg-emerald-500 transition-all duration-500"
-                style={{ width: `${greenRatio}%` }}
-              />
-              <div
-                className="h-full bg-rose-500 transition-all duration-500"
-                style={{ width: `${redRatio}%` }}
-              />
-            </>
-          ) : (
-            <div className="h-full w-full bg-gray-800/80" />
-          )}
+        {/* Sentiment Bar */}
+        <div>
+          <div className="flex items-center justify-between text-[10px] font-semibold text-gray-400 mb-1">
+            <span>Market sentiment</span>
+            <span className="font-mono text-gray-400">
+              {hasLiveData ? (
+                <>
+                  <span className="text-emerald-400">{greenRatio}%</span> vs{' '}
+                  <span className="text-rose-400">{redRatio}%</span>
+                </>
+              ) : (
+                '-- vs --'
+              )}
+            </span>
+          </div>
+
+          <div className="w-full h-1.5 bg-gray-800 rounded-full overflow-hidden flex">
+            {hasLiveData ? (
+              <>
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-500"
+                  style={{ width: `${greenRatio}%` }}
+                />
+                <div
+                  className="h-full bg-rose-500 transition-all duration-500"
+                  style={{ width: `${redRatio}%` }}
+                />
+              </>
+            ) : (
+              <div className="h-full w-full bg-gray-800/80" />
+            )}
+          </div>
+        </div>
+
+        {/* Sideways Scroll Track */}
+        <div className="overflow-x-auto pb-2 scrollbar-thin select-none">
+          <div className="flex items-center gap-1.5 min-w-max px-1">
+            {displaySectors.map((sector, index) => renderSectorBar(sector, index + 1))}
+          </div>
         </div>
       </div>
 
-      {/* 3. MOBILE VIEW: Single Horizontal Waterfall Track (0% Change) */}
-      <div className="block md:hidden overflow-x-auto pb-2 scrollbar-thin select-none">
-        <div className="flex items-center gap-1.5 min-w-max px-1">
-          {displaySectors.map((sector, index) => renderSectorBar(sector, index + 1))}
-        </div>
-      </div>
-
-      {/* 4. PC / DESKTOP VIEW: Pure Dynamic Split */}
-      <div className="hidden md:flex flex-col space-y-4 pt-1">
-        {hasLiveData ? (
-          <>
-            {/* Dynamic Gainers Track (Sirf tab aayega jab gainers honge) */}
-            {gainersList.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400 uppercase tracking-wider">
-                  <span>🟢</span>
-                  <span>GAINERS / STRONGEST SECTORS ({gainersList.length})</span>
-                </div>
-                <div className="overflow-x-auto pb-2 scrollbar-thin select-none">
-                  <div className="flex items-center gap-1.5 min-w-max px-1">
-                    {gainersList.map((sector) => {
-                      const overallRank = displaySectors.findIndex((s) => s.id === sector.id) + 1;
-                      return renderSectorBar(sector, overallRank);
-                    })}
-                  </div>
-                </div>
+      {/* ============================================================== */}
+      {/* 2. PC / DESKTOP VIEW (hidden md:flex): Strictly 2 SEPARATE BOXES */}
+      {/* ============================================================== */}
+      <div className="hidden md:flex flex-col space-y-4">
+        {/* PC BOX 1: GAINERS / STRONGEST SECTORS */}
+        <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-4 text-white shadow-lg space-y-3">
+          <div className="flex items-center justify-between pb-2 border-b border-gray-800/80">
+            <div className="flex items-center gap-2">
+              <span className="text-base">🟢</span>
+              <div>
+                <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider">
+                  SECTOR HEATMAP — STRONGEST (GAINERS)
+                </h2>
+                <p className="text-[11px] text-gray-400">
+                  Institutional accumulation & positive momentum sectors
+                </p>
               </div>
-            )}
+            </div>
 
-            {/* Dynamic Losers Track (Sirf tab aayega jab losers honge) */}
-            {losersList.length > 0 && (
-              <div className="space-y-1.5 pt-2 border-t border-gray-800/80">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-rose-400 uppercase tracking-wider">
-                  <span>🔴</span>
-                  <span>LOSERS / WEAKEST SECTORS ({losersList.length})</span>
-                </div>
-                <div className="overflow-x-auto pb-2 scrollbar-thin select-none">
-                  <div className="flex items-center gap-1.5 min-w-max px-1">
-                    {losersList.map((sector) => {
-                      const overallRank = displaySectors.findIndex((s) => s.id === sector.id) + 1;
-                      return renderSectorBar(sector, overallRank);
-                    })}
-                  </div>
-                </div>
-              </div>
-            )}
-          </>
-        ) : (
-          /* Offline Standby State: Bina kisi fake batware ke saare 22 neutral slots */
-          <div className="overflow-x-auto pb-2 scrollbar-thin select-none">
-            <div className="flex items-center gap-1.5 min-w-max px-1">
-              {displaySectors.map((sector, index) => renderSectorBar(sector, index + 1))}
+            <div className="text-xs font-bold font-mono text-emerald-400">
+              {hasLiveData ? `${gainersList.length} ACTIVE GAINERS` : '-- UP'}
             </div>
           </div>
-        )}
+
+          <div className="overflow-x-auto pb-2 scrollbar-thin select-none">
+            <div className="flex items-center gap-1.5 min-w-max px-1">
+              {hasLiveData ? (
+                gainersList.length > 0 ? (
+                  gainersList.map((sector) => {
+                    const rank = displaySectors.findIndex((s) => s.id === sector.id) + 1;
+                    return renderSectorBar(sector, rank);
+                  })
+                ) : (
+                  <div className="py-6 text-center w-full text-xs font-mono text-gray-500">
+                    NO ACTIVE GAINERS (BEARISH MARKET DOMINANCE)
+                  </div>
+                )
+              ) : (
+                /* Offline: Clean neutral slots with -- */
+                offlinePlaceholderSlots.map((item) => renderSectorBar(item))
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* PC BOX 2: LOSERS / WEAKEST SECTORS */}
+        <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-4 text-white shadow-lg space-y-3">
+          <div className="flex items-center justify-between pb-2 border-b border-gray-800/80">
+            <div className="flex items-center gap-2">
+              <span className="text-base">🔴</span>
+              <div>
+                <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider">
+                  SECTOR HEATMAP — WEAKEST (LOSERS)
+                </h2>
+                <p className="text-[11px] text-gray-400">
+                  Institutional distribution & selling pressure sectors
+                </p>
+              </div>
+            </div>
+
+            <div className="text-xs font-bold font-mono text-rose-400">
+              {hasLiveData ? `${losersList.length} ACTIVE DRAGGERS` : '-- DOWN'}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto pb-2 scrollbar-thin select-none">
+            <div className="flex items-center gap-1.5 min-w-max px-1">
+              {hasLiveData ? (
+                losersList.length > 0 ? (
+                  losersList.map((sector) => {
+                    const rank = displaySectors.findIndex((s) => s.id === sector.id) + 1;
+                    return renderSectorBar(sector, rank);
+                  })
+                ) : (
+                  <div className="py-6 text-center w-full text-xs font-mono text-gray-500">
+                    NO ACTIVE DRAGGERS (100% BULLISH MARKET RUN)
+                  </div>
+                )
+              ) : (
+                /* Offline: Clean neutral slots with -- */
+                offlinePlaceholderSlots.map((item) => renderSectorBar(item))
+              )}
+            </div>
+          </div>
+        </div>
       </div>
-    </div>
+    </>
   );
 };

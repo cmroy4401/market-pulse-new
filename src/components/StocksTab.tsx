@@ -97,9 +97,7 @@ export const StocksTab: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<StockSubTab>('SECTOR');
   const [searchQuery, setSearchQuery] = useState('');
   
-  const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({
-    auto: true,
-  });
+  const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({});
 
   const isSearching = searchQuery.trim().length > 0;
 

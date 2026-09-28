@@ -140,15 +140,15 @@ export const StocksTab: React.FC = () => {
 
   return (
     <div className="space-y-3 md:space-y-4">
-      {/* 1. Control Header: Mobile par 100% width pills | PC par Pills + Search Bar */}
-      <div className="flex items-center justify-between gap-3">
-        {/* Sub-Tabs Toggle: Mobile par 100% width | PC par Sleek Compact */}
-        <div className="w-full md:w-auto md:min-w-[320px] bg-[#131b2e] p-1 rounded-2xl border border-emerald-500/20 grid grid-cols-2 gap-1 select-none shrink-0">
+      {/* 1. Control Header: SECTOR & INDICES Bada, Bold & Spacious (PC & Mobile Balanced) */}
+      <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 md:gap-4">
+        {/* Sub-Tabs Toggle: Mobile par 100% full width | PC par 480px wide & prominent */}
+        <div className="w-full md:w-[480px] bg-[#131b2e] p-1.5 rounded-2xl border border-emerald-500/25 grid grid-cols-2 gap-1.5 select-none shrink-0 shadow-lg">
           <button
             onClick={() => setActiveSubTab('SECTOR')}
-            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+            className={`py-2.5 md:py-3 text-center text-xs md:text-sm font-black uppercase tracking-wider rounded-xl transition-all duration-200 ${
               activeSubTab === 'SECTOR'
-                ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30'
+                ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/40'
                 : 'text-gray-400 hover:text-white'
             }`}
           >
@@ -157,9 +157,9 @@ export const StocksTab: React.FC = () => {
 
           <button
             onClick={() => setActiveSubTab('INDICES')}
-            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+            className={`py-2.5 md:py-3 text-center text-xs md:text-sm font-black uppercase tracking-wider rounded-xl transition-all duration-200 ${
               activeSubTab === 'INDICES'
-                ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30'
+                ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/40'
                 : 'text-gray-400 hover:text-white'
             }`}
           >
@@ -167,24 +167,24 @@ export const StocksTab: React.FC = () => {
           </button>
         </div>
 
-        {/* Real-time Search: Strictly PC / Desktop view par dikhega (hidden md:block) */}
-        <div className="hidden md:block relative flex-1 max-w-xs lg:max-w-sm">
-          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
-            <Search size={14} />
+        {/* Real-time Search: Strictly PC / Desktop view (hidden md:block) with matching height */}
+        <div className="hidden md:block relative flex-1 max-w-md lg:max-w-lg">
+          <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-500">
+            <Search size={16} />
           </div>
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search stock symbol (e.g. TATA, HDFC)..."
-            className="w-full pl-9 pr-8 py-2 bg-[#0e1626] border border-gray-800 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-emerald-500/50 transition-colors"
+            className="w-full pl-10 pr-9 py-2.5 md:py-3 bg-[#0e1626] border border-gray-800 rounded-2xl text-xs md:text-sm text-white placeholder-gray-500 focus:outline-none focus:border-emerald-500/50 transition-colors shadow-inner"
           />
           {searchQuery && (
             <button
               onClick={() => setSearchQuery('')}
-              className="absolute inset-y-0 right-0 pr-3 flex items-center text-gray-400 hover:text-white"
+              className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-gray-400 hover:text-white"
             >
-              <X size={14} />
+              <X size={16} />
             </button>
           )}
         </div>
@@ -309,4 +309,4 @@ export const StocksTab: React.FC = () => {
     </div>
   );
 };
-          
+            

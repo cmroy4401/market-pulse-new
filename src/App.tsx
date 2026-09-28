@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react
 import { Activity, Zap, BarChart2, TrendingUp, Crosshair, User } from 'lucide-react';
 import { SectorHeatmap } from './components/SectorHeatmap';
 import { SectorAIHub } from './components/SectorAIHub';
+import { StocksTab } from './components/StocksTab';
 
 // 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
 const INDICES_CONFIG = [
@@ -143,9 +144,10 @@ const Market = () => (
   </div>
 );
 
+// Stocks Tab: Shows SECTOR & INDICES Sub-tabs
 const Stocks = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold uppercase">STOCKS</h2>
+  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
+    <StocksTab />
   </div>
 );
 
@@ -357,4 +359,4 @@ export default function App() {
       </div>
     </Router>
   );
-    }
+          }

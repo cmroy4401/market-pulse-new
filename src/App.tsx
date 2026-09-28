@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
 import { Activity, Zap, BarChart2, Crosshair, User } from 'lucide-react';
+import { SectorHeatmap } from './components/SectorHeatmap';
 
 // 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
 const INDICES_CONFIG = [
@@ -28,8 +29,8 @@ const isGiftNiftySessionOpen = (ist: Date): boolean => {
   if (day === 0) return false;
   if (day === 6) return totalMinutes <= 165; // Saturday up to 2:45 AM
   if (day === 1) {
-    if (totalMinutes >= 390 && totalMinutes <= 940) return true; // Session 1: 6:30 AM - 3:40 PM
-    if (totalMinutes >= 1005) return true; // Session 2: 4:35 PM onwards
+    if (totalMinutes >= 390 && totalMinutes <= 940) return true; // 6:30 AM - 3:40 PM
+    if (totalMinutes >= 1005) return true; // 4:35 PM onwards
     return false;
   }
   // Tuesday to Friday:
@@ -46,7 +47,7 @@ const isDomesticSessionOpen = (ist: Date): boolean => {
   return totalMinutes >= 540 && totalMinutes <= 930; // 9:00 AM to 3:30 PM
 };
 
-// Function: Calculate Exact IST DateTime String with Seconds (Exact 3:06 AM format)
+// Function: Calculate Exact IST DateTime String with Seconds
 const getISTDateTime = () => {
   const istDate = getISTDateObject();
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -67,10 +68,10 @@ const getISTDateTime = () => {
   return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes}:${seconds} ${ampm} IST`;
 };
 
-// 2. Global Date & Time Strip (SIRF Mobile par dikhega - 3:06 AM wali sundar look)
+// 2. Global Date & Time Strip (SIRF Mobile par dikhega - original clean look)
 const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   return (
-    <div className="md:hidden px-4 py-1.5 bg-[#0a0f1d] border-b border-emerald-500 text-xs font-medium text-[var(--color-primary)] tracking-wide shrink-0">
+    <div className="md:hidden px-4 py-1.5 bg-[#0a0f1d] border-b border-emerald-500 text-xs font-medium text-emerald-400 tracking-wide shrink-0">
       {formattedTime}
     </div>
   );
@@ -131,9 +132,11 @@ const IntradayBooster = () => (
   </div>
 );
 
-// Market Tab
+// Market Tab: Sector Heatmap Linked
 const Market = () => (
-  <div className="p-4 text-white"></div>
+  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
+    <SectorHeatmap />
+  </div>
 );
 
 const SignalEngine = () => (
@@ -195,7 +198,7 @@ const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all ${
       isActive
-        ? 'bg-[#1e293b] text-[var(--color-primary)] border border-gray-600 shadow-sm'
+        ? 'bg-[#1e293b] text-emerald-400 border border-gray-600 shadow-sm'
         : 'text-gray-400 hover:text-gray-200 hover:bg-[#1e293b]/40'
     }`;
 
@@ -225,7 +228,7 @@ const DesktopNav = () => {
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
     `flex-col flex-1 py-2 text-[10px] transition-colors font-medium flex items-center justify-center gap-1.5 whitespace-nowrap ${
-      isActive ? 'text-[var(--color-primary)]' : 'text-gray-400 hover:text-gray-200'
+      isActive ? 'text-emerald-400' : 'text-gray-400 hover:text-gray-200'
     }`;
 
   return (
@@ -255,17 +258,17 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
   <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     {/* Left: Brand */}
     <div className="flex items-center gap-2 overflow-hidden">
-      <div className="bg-[#1e293b] p-1.5 rounded-full text-[var(--color-primary)] shrink-0">
+      <div className="bg-[#1e293b] p-1.5 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
         <Activity size={16} strokeWidth={2.5} />
       </div>
       <h1 className="text-base md:text-lg font-bold tracking-wide uppercase select-none flex items-center leading-none">
         <span className="text-white">Stock</span>
-        <span className="text-[var(--color-primary)] ml-1">Pulse</span>
+        <span className="text-emerald-400 ml-1">Pulse</span>
       </h1>
     </div>
 
     {/* Center: Live Date & Time with Seconds (SIRF Desktop / Laptop par dikhega) */}
-    <div className="hidden md:flex items-center justify-center text-xs md:text-sm font-medium text-[var(--color-primary)] tracking-wide">
+    <div className="hidden md:flex items-center justify-center text-xs md:text-sm font-medium text-emerald-400 tracking-wide">
       {formattedTime}
     </div>
 
@@ -326,7 +329,7 @@ export default function App() {
         {/* Desktop Header with Center Time */}
         <Header formattedTime={formattedTime} />
 
-        {/* Mobile Date & Time Bar (3:06 AM original look) */}
+        {/* Mobile Date & Time Bar */}
         <MobileDateTimeBar formattedTime={formattedTime} />
 
         <DesktopNav />

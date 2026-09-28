@@ -1,11 +1,10 @@
 import React, { useState, useMemo } from 'react';
-import { ChevronDown, BarChart2 } from 'lucide-react';
+import { ChevronDown, BarChart2, Search, X } from 'lucide-react';
 import { INITIAL_SECTORS_DATA, SectorItem, StockItem } from '../data/sectorsData';
 import { IndicesView } from './IndicesView';
 
 type StockSubTab = 'SECTOR' | 'INDICES';
 
-// Har sector ke header badge ka unique color scheme
 const getSectorBadgeStyle = (id: string): { bg: string; text: string; border: string; abbr: string } => {
   switch (id) {
     case 'auto':
@@ -57,7 +56,6 @@ const getSectorBadgeStyle = (id: string): { bg: string; text: string; border: st
   }
 };
 
-// 12 Vibrant Terminal Badges for Stocks (Reference Screenshot ke mutabiq)
 const STOCK_COLOR_PALETTES = [
   { bg: 'bg-[#581c87]/35', text: 'text-purple-300', border: 'border-purple-500/40' },
   { bg: 'bg-[#065f46]/35', text: 'text-emerald-300', border: 'border-emerald-500/40' },
@@ -97,14 +95,41 @@ const StockBadge = ({ symbol }: { symbol: string }) => {
 
 export const StocksTab: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<StockSubTab>('SECTOR');
+  const [searchQuery, setSearchQuery] = useState('');
   
   const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({
     auto: true,
   });
 
+  const isSearching = searchQuery.trim().length > 0;
+
   const sortedSectors = useMemo(() => {
     return [...INITIAL_SECTORS_DATA].sort((a, b) => a.name.localeCompare(b.name));
   }, []);
+
+  const filteredSectors = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return sortedSectors;
+
+    return sortedSectors
+      .map((sector) => {
+        const matchesSector = sector.name.toLowerCase().includes(q) || sector.fullName.toLowerCase().includes(q);
+        const matchingStocks = sector.stocks.filter(
+          (stock) =>
+            stock.symbol.toLowerCase().includes(q) ||
+            stock.name.toLowerCase().includes(q)
+        );
+
+        if (matchesSector || matchingStocks.length > 0) {
+          return {
+            ...sector,
+            stocks: matchingStocks.length > 0 ? matchingStocks : sector.stocks,
+          };
+        }
+        return null;
+      })
+      .filter(Boolean) as SectorItem[];
+  }, [sortedSectors, searchQuery]);
 
   const toggleSector = (sectorId: string) => {
     setExpandedSectors((prev) => ({
@@ -115,140 +140,173 @@ export const StocksTab: React.FC = () => {
 
   return (
     <div className="space-y-3 md:space-y-4">
-      {/* 1. Sub-Tabs Toggle Strip: Mobile 50/50 Full Width | PC Sleek Compact */}
-      <div className="w-full md:max-w-md bg-[#131b2e] p-1 rounded-2xl border border-emerald-500/20 grid grid-cols-2 gap-1 select-none">
-        <button
-          onClick={() => setActiveSubTab('SECTOR')}
-          className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
-            activeSubTab === 'SECTOR'
-              ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          SECTOR
-        </button>
+      {/* 1. Control Header: Mobile par 100% width pills | PC par Pills + Search Bar */}
+      <div className="flex items-center justify-between gap-3">
+        {/* Sub-Tabs Toggle: Mobile par 100% width | PC par Sleek Compact */}
+        <div className="w-full md:w-auto md:min-w-[320px] bg-[#131b2e] p-1 rounded-2xl border border-emerald-500/20 grid grid-cols-2 gap-1 select-none shrink-0">
+          <button
+            onClick={() => setActiveSubTab('SECTOR')}
+            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+              activeSubTab === 'SECTOR'
+                ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30'
+                : 'text-gray-400 hover:text-white'
+            }`}
+          >
+            SECTOR
+          </button>
 
-        <button
-          onClick={() => setActiveSubTab('INDICES')}
-          className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
-            activeSubTab === 'INDICES'
-              ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30'
-              : 'text-gray-400 hover:text-white'
-          }`}
-        >
-          INDICES
-        </button>
+          <button
+            onClick={() => setActiveSubTab('INDICES')}
+            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+              activeSubTab === 'INDICES'
+                ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30'
+                : 'text-gray-400 hover:text-white'
+            }`}
+          >
+            INDICES
+          </button>
+        </div>
+
+        {/* Real-time Search: Strictly PC / Desktop view par dikhega (hidden md:block) */}
+        <div className="hidden md:block relative flex-1 max-w-xs lg:max-w-sm">
+          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-500">
+            <Search size={14} />
+          </div>
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search stock symbol (e.g. TATA, HDFC)..."
+            className="w-full pl-9 pr-8 py-2 bg-[#0e1626] border border-gray-800 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-emerald-500/50 transition-colors"
+          />
+          {searchQuery && (
+            <button
+              onClick={() => setSearchQuery('')}
+              className="absolute inset-y-0 right-0 pr-3 flex items-center text-gray-400 hover:text-white"
+            >
+              <X size={14} />
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* 2. SECTOR VIEW: Accordion List with Colorful Stock Badges */}
+      {/* 2. SECTOR VIEW */}
       {activeSubTab === 'SECTOR' && (
         <div className="space-y-2 select-none">
-          {sortedSectors.map((sector: SectorItem) => {
-            const isExpanded = !!expandedSectors[sector.id];
-            const badge = getSectorBadgeStyle(sector.id);
+          {filteredSectors.length === 0 ? (
+            <div className="p-8 text-center bg-[#0e1626] rounded-2xl border border-gray-800/80">
+              <p className="text-sm font-semibold text-gray-400">
+                No stocks found matching "<span className="text-emerald-400">{searchQuery}</span>"
+              </p>
+            </div>
+          ) : (
+            filteredSectors.map((sector: SectorItem) => {
+              const isExpanded = isSearching ? true : !!expandedSectors[sector.id];
+              const badge = getSectorBadgeStyle(sector.id);
 
-            const mid = Math.ceil(sector.stocks.length / 2);
-            const leftStocks = sector.stocks.slice(0, mid);
-            const rightStocks = sector.stocks.slice(mid);
+              const mid = Math.ceil(sector.stocks.length / 2);
+              const leftStocks = sector.stocks.slice(0, mid);
+              const rightStocks = sector.stocks.slice(mid);
 
-            return (
-              <div
-                key={sector.id}
-                className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-sm transition-colors duration-150"
-              >
+              return (
                 <div
-                  onClick={() => toggleSector(sector.id)}
-                  className="flex items-center justify-between px-3.5 py-3 md:px-5 md:py-3.5 cursor-pointer hover:bg-[#131c31]/50 transition-colors"
+                  key={sector.id}
+                  className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-sm transition-colors duration-150"
                 >
-                  <div className="flex items-center gap-2.5 overflow-hidden">
-                    <span
-                      className={`w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-extrabold shrink-0 border ${badge.bg} ${badge.text} ${badge.border}`}
-                    >
-                      {badge.abbr}
-                    </span>
-                    <span className="text-xs md:text-sm font-bold uppercase tracking-wide text-white whitespace-nowrap">
-                      {sector.name}
-                    </span>
-                    <span className="text-[10px] md:text-xs text-gray-500 font-medium whitespace-nowrap">
-                      {sector.stocks.length} stocks
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-3 shrink-0">
-                    <div className="flex items-center gap-2 text-[11px] md:text-xs font-mono font-bold">
-                      <span className="text-emerald-400">0↑</span>
-                      <span className="text-red-400">0↓</span>
+                  <div
+                    onClick={() => toggleSector(sector.id)}
+                    className="flex items-center justify-between px-3.5 py-3 md:px-5 md:py-3.5 cursor-pointer hover:bg-[#131c31]/50 transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 overflow-hidden">
+                      <span
+                        className={`w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-extrabold shrink-0 border ${badge.bg} ${badge.text} ${badge.border}`}
+                      >
+                        {badge.abbr}
+                      </span>
+                      <span className="text-xs md:text-sm font-bold uppercase tracking-wide text-white whitespace-nowrap">
+                        {sector.name}
+                      </span>
+                      <span className="text-[10px] md:text-xs text-gray-500 font-medium whitespace-nowrap">
+                        {sector.stocks.length} stocks
+                      </span>
                     </div>
 
-                    <ChevronDown
-                      size={16}
-                      className={`text-gray-400 transition-transform duration-200 ${
-                        isExpanded ? 'rotate-180 text-emerald-400' : ''
-                      }`}
-                    />
+                    <div className="flex items-center gap-3 shrink-0">
+                      <div className="flex items-center gap-2 text-[11px] md:text-xs font-mono font-bold">
+                        <span className="text-emerald-400">0↑</span>
+                        <span className="text-red-400">0↓</span>
+                      </div>
+
+                      <ChevronDown
+                        size={16}
+                        className={`text-gray-400 transition-transform duration-200 ${
+                          isExpanded ? 'rotate-180 text-emerald-400' : ''
+                        }`}
+                      />
+                    </div>
                   </div>
+
+                  {isExpanded && (
+                    <div className="border-t border-gray-800/70 bg-[#090f1d] p-2.5 md:p-4">
+                      <div className="grid grid-cols-2 gap-2 md:gap-3">
+                        <div className="space-y-1.5 md:space-y-2">
+                          {leftStocks.map((stock: StockItem) => (
+                            <div
+                              key={stock.symbol}
+                              className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-emerald-500/40 transition-all overflow-hidden"
+                            >
+                              <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden">
+                                <StockBadge symbol={stock.symbol} />
+                                <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
+                                  {stock.symbol}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[10px] md:text-xs font-mono text-gray-400">
+                                  {stock.changePercent}
+                                </span>
+                                <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="space-y-1.5 md:space-y-2">
+                          {rightStocks.map((stock: StockItem) => (
+                            <div
+                              key={stock.symbol}
+                              className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-red-500/40 transition-all overflow-hidden"
+                            >
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
+                                <span className="text-[10px] md:text-xs font-mono text-gray-400">
+                                  {stock.changePercent}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden justify-end">
+                                <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
+                                  {stock.symbol}
+                                </span>
+                                <StockBadge symbol={stock.symbol} />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
-
-                {isExpanded && (
-                  <div className="border-t border-gray-800/70 bg-[#090f1d] p-2.5 md:p-4">
-                    <div className="grid grid-cols-2 gap-2 md:gap-3">
-                      <div className="space-y-1.5 md:space-y-2">
-                        {leftStocks.map((stock: StockItem) => (
-                          <div
-                            key={stock.symbol}
-                            className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-emerald-500/40 transition-all overflow-hidden"
-                          >
-                            <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden">
-                              <StockBadge symbol={stock.symbol} />
-                              <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
-                                {stock.symbol}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <span className="text-[10px] md:text-xs font-mono text-gray-400">
-                                {stock.changePercent}
-                              </span>
-                              <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-
-                      <div className="space-y-1.5 md:space-y-2">
-                        {rightStocks.map((stock: StockItem) => (
-                          <div
-                            key={stock.symbol}
-                            className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-red-500/40 transition-all overflow-hidden"
-                          >
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
-                              <span className="text-[10px] md:text-xs font-mono text-gray-400">
-                                {stock.changePercent}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden justify-end">
-                              <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
-                                {stock.symbol}
-                              </span>
-                              <StockBadge symbol={stock.symbol} />
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       )}
 
-      {/* 3. INDICES VIEW: Modular Indices Component */}
-      {activeSubTab === 'INDICES' && <IndicesView />}
+      {/* 3. INDICES VIEW */}
+      {activeSubTab === 'INDICES' && <IndicesView searchQuery={searchQuery} />}
     </div>
   );
 };
-                  
+          

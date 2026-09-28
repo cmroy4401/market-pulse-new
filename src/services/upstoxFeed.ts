@@ -103,13 +103,18 @@ class UpstoxLiveFeedEngine {
     }
 
     const resJson = await response.json();
-    return resJson.data.authorizedRedirectUri;
+    // Support both snake_case and camelCase safely
+    const wsUrl = resJson.data?.authorized_redirect_uri || resJson.data?.authorizedRedirectUri;
+    if (!wsUrl) {
+      throw new Error('Authorized WebSocket redirect URL missing in response');
+    }
+    return wsUrl;
   }
 
   public async connect() {
     this.isDestroyed = false;
     const token =
-      useMarketStore.getState().settings.accessToken ||
+      useMarketStore.getState().settings?.accessToken ||
       import.meta.env.VITE_UPSTOX_ACCESS_TOKEN;
 
     if (!token) {
@@ -135,18 +140,25 @@ class UpstoxLiveFeedEngine {
     this.ws.binaryType = 'arraybuffer';
 
     this.ws.onopen = () => {
+      console.log('[UpstoxFeed] WebSocket Connected Successfully');
       this.retryCount = 0;
 
-      const subPayload = {
-        guid: 'stockpulse-client',
-        method: 'sub',
-        data: {
-          mode: 'full',
-          instrumentKeys: buildAllInstrumentKeys(),
-        },
-      };
+      const allKeys = buildAllInstrumentKeys();
+      const CHUNK_SIZE = 100;
 
-      this.ws?.send(JSON.stringify(subPayload));
+      // Send subscription in batches of 100 instruments
+      for (let i = 0; i < allKeys.length; i += CHUNK_SIZE) {
+        const chunk = allKeys.slice(i, i + CHUNK_SIZE);
+        const subPayload = {
+          guid: `stockpulse_${i}`,
+          method: 'sub',
+          data: {
+            mode: 'full',
+            instrumentKeys: chunk,
+          },
+        };
+        this.ws?.send(JSON.stringify(subPayload));
+      }
     };
 
     this.ws.onmessage = (event: MessageEvent) => {
@@ -283,4 +295,3 @@ class UpstoxLiveFeedEngine {
 }
 
 export const upstoxFeed = new UpstoxLiveFeedEngine();
-        

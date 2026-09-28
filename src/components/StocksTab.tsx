@@ -1,18 +1,42 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { ChevronDown, BarChart2 } from 'lucide-react';
 import { INITIAL_SECTORS_DATA, SectorItem, StockItem } from '../data/sectorsData';
 
 type StockSubTab = 'SECTOR' | 'INDICES';
 
-// Har sector ke badge ka unique visual color scheme (Screenshot ke reference ke mutabiq)
+// Har sector ke badge ka visual color scheme
 const getSectorBadgeStyle = (id: string): { bg: string; text: string; border: string; abbr: string } => {
   switch (id) {
     case 'auto':
       return { bg: 'bg-[#b45309]/20', text: 'text-amber-400', border: 'border-amber-500/30', abbr: 'AU' };
+    case 'auto_ancillary':
+      return { bg: 'bg-[#78350f]/25', text: 'text-amber-300', border: 'border-amber-600/30', abbr: 'AA' };
+    case 'breweries':
+      return { bg: 'bg-[#713f12]/30', text: 'text-yellow-400', border: 'border-yellow-600/30', abbr: 'BR' };
+    case 'cement':
+      return { bg: 'bg-[#334155]/30', text: 'text-slate-300', border: 'border-slate-600/30', abbr: 'CE' };
+    case 'chemicals':
+      return { bg: 'bg-[#3730a3]/20', text: 'text-indigo-400', border: 'border-indigo-600/30', abbr: 'CH' };
+    case 'consumer':
+      return { bg: 'bg-[#1d4ed8]/20', text: 'text-blue-400', border: 'border-blue-600/30', abbr: 'CO' };
+    case 'defence':
+      return { bg: 'bg-[#115e59]/25', text: 'text-teal-300', border: 'border-teal-600/30', abbr: 'DE' };
+    case 'energy':
+      return { bg: 'bg-[#881337]/25', text: 'text-rose-300', border: 'border-rose-600/30', abbr: 'EN' };
+    case 'financials':
+      return { bg: 'bg-[#365314]/30', text: 'text-lime-400', border: 'border-lime-600/30', abbr: 'FI' };
+    case 'fmcg':
+      return { bg: 'bg-[#4338ca]/20', text: 'text-indigo-300', border: 'border-indigo-600/30', abbr: 'FM' };
+    case 'infra':
+      return { bg: 'bg-[#065f46]/25', text: 'text-emerald-300', border: 'border-emerald-600/30', abbr: 'IN' };
+    case 'insurance':
+      return { bg: 'bg-[#1e3a8a]/25', text: 'text-blue-300', border: 'border-blue-600/30', abbr: 'IS' };
     case 'it':
       return { bg: 'bg-[#991b1b]/20', text: 'text-red-400', border: 'border-red-600/30', abbr: 'IT' };
     case 'metal':
       return { bg: 'bg-[#0e7490]/20', text: 'text-cyan-400', border: 'border-cyan-500/30', abbr: 'ME' };
+    case 'new_age':
+      return { bg: 'bg-[#581c87]/25', text: 'text-purple-400', border: 'border-purple-600/30', abbr: 'NA' };
     case 'oil_gas':
       return { bg: 'bg-[#c2410c]/20', text: 'text-orange-400', border: 'border-orange-600/30', abbr: 'OI' };
     case 'pharma':
@@ -23,34 +47,10 @@ const getSectorBadgeStyle = (id: string): { bg: string; text: string; border: st
       return { bg: 'bg-[#6b21a8]/20', text: 'text-purple-300', border: 'border-purple-600/30', abbr: 'PV' };
     case 'realty':
       return { bg: 'bg-[#86198f]/20', text: 'text-fuchsia-300', border: 'border-fuchsia-600/30', abbr: 'RE' };
-    case 'fmcg':
-      return { bg: 'bg-[#4338ca]/20', text: 'text-indigo-300', border: 'border-indigo-600/30', abbr: 'FM' };
-    case 'financials':
-      return { bg: 'bg-[#365314]/30', text: 'text-lime-400', border: 'border-lime-600/30', abbr: 'FI' };
-    case 'energy':
-      return { bg: 'bg-[#881337]/25', text: 'text-rose-300', border: 'border-rose-600/30', abbr: 'EN' };
-    case 'consumer':
-      return { bg: 'bg-[#1d4ed8]/20', text: 'text-blue-400', border: 'border-blue-600/30', abbr: 'CO' };
-    case 'chemicals':
-      return { bg: 'bg-[#3730a3]/20', text: 'text-indigo-400', border: 'border-indigo-600/30', abbr: 'CH' };
-    case 'infra':
-      return { bg: 'bg-[#065f46]/25', text: 'text-emerald-300', border: 'border-emerald-600/30', abbr: 'IN' };
-    case 'defence':
-      return { bg: 'bg-[#115e59]/25', text: 'text-teal-300', border: 'border-teal-600/30', abbr: 'DE' };
-    case 'auto_ancillary':
-      return { bg: 'bg-[#78350f]/25', text: 'text-amber-300', border: 'border-amber-600/30', abbr: 'AA' };
-    case 'cement':
-      return { bg: 'bg-[#334155]/30', text: 'text-slate-300', border: 'border-slate-600/30', abbr: 'CE' };
-    case 'breweries':
-      return { bg: 'bg-[#713f12]/30', text: 'text-yellow-400', border: 'border-yellow-600/30', abbr: 'BR' };
-    case 'telecom':
-      return { bg: 'bg-[#155e75]/25', text: 'text-cyan-300', border: 'border-cyan-600/30', abbr: 'TE' };
     case 'retail':
       return { bg: 'bg-[#9d174d]/20', text: 'text-pink-300', border: 'border-pink-600/30', abbr: 'RT' };
-    case 'insurance':
-      return { bg: 'bg-[#1e3a8a]/25', text: 'text-blue-300', border: 'border-blue-600/30', abbr: 'IS' };
-    case 'new_age':
-      return { bg: 'bg-[#581c87]/25', text: 'text-purple-400', border: 'border-purple-600/30', abbr: 'NA' };
+    case 'telecom':
+      return { bg: 'bg-[#155e75]/25', text: 'text-cyan-300', border: 'border-cyan-600/30', abbr: 'TE' };
     default:
       return { bg: 'bg-gray-800', text: 'text-gray-300', border: 'border-gray-700', abbr: id.slice(0, 2).toUpperCase() };
   }
@@ -69,10 +69,15 @@ const StockBadge = ({ symbol }: { symbol: string }) => {
 export const StocksTab: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<StockSubTab>('SECTOR');
   
-  // Independent Accordion State: ek sath multiple sectors khol ya band kar sakte hain
+  // Accordion open/close state
   const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({
-    auto: true, // AUTO sector default open rahega preview ke liye
+    auto: true, // AUTO sector default open rahega
   });
+
+  // Sectors ko Alphabetical (A to Z) order me sort karna
+  const sortedSectors = useMemo(() => {
+    return [...INITIAL_SECTORS_DATA].sort((a, b) => a.name.localeCompare(b.name));
+  }, []);
 
   const toggleSector = (sectorId: string) => {
     setExpandedSectors((prev) => ({
@@ -108,15 +113,14 @@ export const StocksTab: React.FC = () => {
         </button>
       </div>
 
-      {/* 2. SECTOR VIEW: Accordion List of 22 Sectors */}
+      {/* 2. SECTOR VIEW: Alphabetically Sorted (A to Z) Accordion List */}
       {activeSubTab === 'SECTOR' && (
         <div className="space-y-2 select-none">
-          {INITIAL_SECTORS_DATA.map((sector: SectorItem) => {
+          {sortedSectors.map((sector: SectorItem) => {
             const isExpanded = !!expandedSectors[sector.id];
             const badge = getSectorBadgeStyle(sector.id);
 
             // Symmetrical Waterfall Mirror Division
-            // Live aane par positive gainers left me aur negative losers right me sort honge
             const mid = Math.ceil(sector.stocks.length / 2);
             const leftStocks = sector.stocks.slice(0, mid);
             const rightStocks = sector.stocks.slice(mid);
@@ -131,7 +135,7 @@ export const StocksTab: React.FC = () => {
                   onClick={() => toggleSector(sector.id)}
                   className="flex items-center justify-between px-3.5 py-3 md:px-5 md:py-3.5 cursor-pointer hover:bg-[#131c31]/50 transition-colors"
                 >
-                  {/* Left: 2-Letter Badge + Sector Name + Stocks Count */}
+                  {/* Left: 2-Letter Badge + Sector Name (Alphabetical) + Stocks Count */}
                   <div className="flex items-center gap-2.5 overflow-hidden">
                     <span
                       className={`w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-extrabold shrink-0 border ${badge.bg} ${badge.text} ${badge.border}`}
@@ -222,7 +226,7 @@ export const StocksTab: React.FC = () => {
         </div>
       )}
 
-      {/* 3. INDICES VIEW (Standby - Jab bolenge tab banega) */}
+      {/* 3. INDICES VIEW */}
       {activeSubTab === 'INDICES' && <div></div>}
     </div>
   );

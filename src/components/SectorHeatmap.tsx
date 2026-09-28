@@ -1,21 +1,53 @@
 import React, { useMemo } from 'react';
 import { INITIAL_SECTORS_DATA, SectorItem } from '../data/sectorsData';
+import { useMarketStore, Quote } from '../store/useMarketStore';
 
 interface SectorHeatmapProps {
   sectors?: SectorItem[];
 }
 
 export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
+  // Central store se real quotes subscribe
+  const quotes = useMarketStore((state) => state.quotes);
+
+  // Har sector ka performance uske constituent real stocks se dynamically calculate hoga
+  const liveSectors = useMemo(() => {
+    return sectors.map((sector) => {
+      // Us sector ke sirf valid live stocks filter karo
+      const activeQuotes = sector.stocks
+        .map((s) => quotes[s.symbol])
+        .filter((q): q is Quote => Boolean(q && q.ltp > 0));
+
+      if (activeQuotes.length === 0) {
+        return {
+          ...sector,
+          changePercent: null,
+          pointChange: null,
+        };
+      }
+
+      // Real stocks ka accurate mathematical average
+      const avgChangePct =
+        activeQuotes.reduce((acc, q) => acc + q.changePct, 0) / activeQuotes.length;
+
+      return {
+        ...sector,
+        changePercent: Number(avgChangePct.toFixed(2)),
+        pointChange: null,
+      };
+    });
+  }, [sectors, quotes]);
+
   // Check if live data is actively feeding
   const hasLiveData = useMemo(() => {
-    return sectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
-  }, [sectors]);
+    return liveSectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
+  }, [liveSectors]);
 
   // Overall Market Sorted List
   const displaySectors = useMemo(() => {
-    if (!hasLiveData) return sectors;
-    return [...sectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0));
-  }, [sectors, hasLiveData]);
+    if (!hasLiveData) return liveSectors;
+    return [...liveSectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0));
+  }, [liveSectors, hasLiveData]);
 
   // Live Gainers & Losers
   const gainersList = useMemo(() => {
@@ -121,7 +153,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
           </span>
 
           <span className="text-[9px] md:text-[10px] font-bold text-gray-300 uppercase truncate w-full tracking-tighter mt-0.5">
-            {hasLiveData && rankNumber ? `${rankNumber}. ${sector.name}` : '--'}
+            {rankNumber ? `${rankNumber}. ${sector.name}` : sector.name}
           </span>
         </div>
       </div>
@@ -282,3 +314,4 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
     </>
   );
 };
+                   

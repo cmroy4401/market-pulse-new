@@ -5,16 +5,23 @@ import { SectorHeatmap } from './components/SectorHeatmap';
 import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
+import { useMarketStore } from './store/useMarketStore';
 
-// 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
-const INDICES_CONFIG = [
-  { id: 'gift_nifty', name: 'GIFT NIFTY', price: '--', change: '--' },
-  { id: 'nifty_50', name: 'NIFTY 50', price: '--', change: '--' },
-  { id: 'sensex', name: 'SENSEX', price: '--', change: '--' },
-  { id: 'bank_nifty', name: 'BANK NIFTY', price: '--', change: '--' },
-  { id: 'midcap_nifty', name: 'MIDCAP NIFTY', price: '--', change: '--' },
-  { id: 'finnifty', name: 'FINNIFTY', price: '--', change: '--' },
-  { id: 'india_vix', name: 'INDIA VIX', price: '--', change: '--' },
+// 1. Ticker Data: Mapped to Master Store Symbols
+interface TickerConfigItem {
+  id: string;
+  name: string;
+  symbolKey?: string; // Store quote lookup key
+}
+
+const INDICES_CONFIG: TickerConfigItem[] = [
+  { id: 'gift_nifty', name: 'GIFT NIFTY' },
+  { id: 'nifty_50', name: 'NIFTY 50', symbolKey: 'NIFTY' },
+  { id: 'sensex', name: 'SENSEX', symbolKey: 'SENSEX' },
+  { id: 'bank_nifty', name: 'BANK NIFTY', symbolKey: 'BANKNIFTY' },
+  { id: 'midcap_nifty', name: 'MIDCAP NIFTY', symbolKey: 'MIDCPNIFTY' },
+  { id: 'finnifty', name: 'FINNIFTY', symbolKey: 'FINNIFTY' },
+  { id: 'india_vix', name: 'INDIA VIX' },
 ];
 
 // Helper: Calculate Exact IST Date Object
@@ -80,9 +87,10 @@ const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   );
 };
 
-// 3. Continuous Scrolling Indices Ticker Strip
+// 3. Continuous Scrolling Indices Ticker Strip (Linked with Zero-Fake-Data Store)
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
+  const quotes = useMarketStore((state) => state.quotes);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -98,6 +106,21 @@ const IndicesTicker = () => {
       <div className="ticker-track flex items-center">
         {displayList.map((item, index) => {
           const isOpen = item.id === 'gift_nifty' ? isGiftNiftySessionOpen(istTime) : isDomesticSessionOpen(istTime);
+          
+          // Real Quote Lookup
+          const quote = item.symbolKey ? quotes[item.symbolKey] : null;
+          const hasData = quote && quote.ltp > 0;
+
+          const priceDisplay = hasData ? `₹${quote.ltp.toFixed(2)}` : '--';
+          const changeDisplay = hasData
+            ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
+            : '--';
+
+          const changeColor = !hasData
+            ? 'text-gray-500'
+            : quote.changePct > 0
+            ? 'text-emerald-400'
+            : 'text-rose-400';
 
           return (
             <div key={index} className="flex items-center text-xs font-bold px-3.5 whitespace-nowrap">
@@ -117,8 +140,8 @@ const IndicesTicker = () => {
               </div>
 
               <span className="text-white font-bold uppercase mr-1.5 tracking-wider">{item.name}</span>
-              <span className="text-gray-400 mr-1.5">{item.price}</span>
-              <span className="text-gray-500">{item.change}</span>
+              <span className="text-gray-400 mr-1.5 font-mono">{priceDisplay}</span>
+              <span className={`font-mono ${changeColor}`}>{changeDisplay}</span>
             </div>
           );
         })}
@@ -128,14 +151,12 @@ const IndicesTicker = () => {
 };
 
 // 4. Tab Pages (Total 5 Tabs)
-// Intraday Booster: Real Component Connected
 const IntradayBooster = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <IntradayBoosterComponent />
   </div>
 );
 
-// Market Tab: Sector Heatmap + Sector AI Hub Linked
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <SectorHeatmap />
@@ -143,7 +164,6 @@ const Market = () => (
   </div>
 );
 
-// Stocks Tab: Shows SECTOR & INDICES Sub-tabs
 const Stocks = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <StocksTab />
@@ -358,4 +378,4 @@ export default function App() {
       </div>
     </Router>
   );
-      }
+              }

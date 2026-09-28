@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
 import { Activity, Zap, BarChart2, TrendingUp, Crosshair, User } from 'lucide-react';
 import { SectorHeatmap } from './components/SectorHeatmap';
+import { SectorAIHub } from './components/SectorAIHub';
 
 // 1. Ticker Data: Complete sequence with blank placeholders (--), zero fake data
 const INDICES_CONFIG = [
@@ -131,9 +132,14 @@ const IntradayBooster = () => (
   </div>
 );
 
+// Market Tab: Sector Heatmap + Sector AI Hub Linked
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
+    {/* 1. Waterfall Heatmap */}
     <SectorHeatmap />
+
+    {/* 2. Sector AI Intelligence Hub */}
+    <SectorAIHub />
   </div>
 );
 
@@ -268,7 +274,6 @@ const MobileNav = () => {
 // 8. Top Header: Brand STOCK PULSE (All Caps, Bold)
 const Header = ({ formattedTime }: { formattedTime: string }) => (
   <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
-    {/* Left: Brand STOCK PULSE in all caps & bold */}
     <div className="flex items-center gap-2 overflow-hidden">
       <div className="bg-[#1e293b] p-1.5 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
         <Activity size={16} strokeWidth={2.5} />
@@ -279,12 +284,10 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
       </h1>
     </div>
 
-    {/* Center: Live Date & Time with Seconds (SIRF Desktop / Laptop) */}
     <div className="hidden md:flex items-center justify-center text-xs md:text-sm font-bold text-emerald-400 tracking-wide">
       {formattedTime}
     </div>
 
-    {/* Right: Live Status Badge */}
     <div className="flex items-center shrink-0">
       <MarketFeedStatus />
     </div>
@@ -354,4 +357,4 @@ export default function App() {
       </div>
     </Router>
   );
-}
+                                         }

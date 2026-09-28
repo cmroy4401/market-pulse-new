@@ -6,12 +6,12 @@ import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 import { useMarketStore } from './store/useMarketStore';
+import { upstoxFeed } from './services/upstoxFeed';
 
-// 1. Ticker Data: Mapped to Master Store Symbols
 interface TickerConfigItem {
   id: string;
   name: string;
-  symbolKey?: string; // Store quote lookup key
+  symbolKey?: string;
 }
 
 const INDICES_CONFIG: TickerConfigItem[] = [
@@ -24,40 +24,36 @@ const INDICES_CONFIG: TickerConfigItem[] = [
   { id: 'india_vix', name: 'INDIA VIX' },
 ];
 
-// Helper: Calculate Exact IST Date Object
 const getISTDateObject = () => {
   const now = new Date();
-  const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
-  return new Date(utc + (3600000 * 5.5));
+  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+  return new Date(utc + 3600000 * 5.5);
 };
 
-// Market Timing Checks (IST)
 const isGiftNiftySessionOpen = (ist: Date): boolean => {
-  const day = ist.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const day = ist.getDay();
   const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
 
   if (day === 0) return false;
-  if (day === 6) return totalMinutes <= 165; // Saturday up to 2:45 AM
+  if (day === 6) return totalMinutes <= 165;
   if (day === 1) {
-    if (totalMinutes >= 390 && totalMinutes <= 940) return true; // 6:30 AM - 3:40 PM
-    if (totalMinutes >= 1005) return true; // 4:35 PM onwards
+    if (totalMinutes >= 390 && totalMinutes <= 940) return true;
+    if (totalMinutes >= 1005) return true;
     return false;
   }
-  // Tuesday to Friday:
-  if (totalMinutes <= 165) return true; // 0:00 to 2:45 AM
-  if (totalMinutes >= 390 && totalMinutes <= 940) return true; // 6:30 AM to 3:40 PM
-  if (totalMinutes >= 1005) return true; // 4:35 PM onwards
+  if (totalMinutes <= 165) return true;
+  if (totalMinutes >= 390 && totalMinutes <= 940) return true;
+  if (totalMinutes >= 1005) return true;
   return false;
 };
 
 const isDomesticSessionOpen = (ist: Date): boolean => {
   const day = ist.getDay();
-  if (day < 1 || day > 5) return false; // Mon - Fri only
+  if (day < 1 || day > 5) return false;
   const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
-  return totalMinutes >= 540 && totalMinutes <= 930; // 9:00 AM to 3:30 PM
+  return totalMinutes >= 540 && totalMinutes <= 930;
 };
 
-// Function: Calculate Exact IST DateTime String with Seconds
 const getISTDateTime = () => {
   const istDate = getISTDateObject();
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -78,7 +74,6 @@ const getISTDateTime = () => {
   return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes}:${seconds} ${ampm} IST`;
 };
 
-// 2. Global Date & Time Strip (SIRF Mobile par dikhega)
 const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   return (
     <div className="md:hidden px-4 py-1.5 bg-[#0a0f1d] border-b border-emerald-500 text-xs font-bold text-emerald-400 tracking-wide shrink-0">
@@ -87,7 +82,6 @@ const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   );
 };
 
-// 3. Continuous Scrolling Indices Ticker Strip (Linked with Zero-Fake-Data Store)
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
@@ -106,8 +100,6 @@ const IndicesTicker = () => {
       <div className="ticker-track flex items-center">
         {displayList.map((item, index) => {
           const isOpen = item.id === 'gift_nifty' ? isGiftNiftySessionOpen(istTime) : isDomesticSessionOpen(istTime);
-          
-          // Real Quote Lookup
           const quote = item.symbolKey ? quotes[item.symbolKey] : null;
           const hasData = quote && quote.ltp > 0;
 
@@ -150,7 +142,6 @@ const IndicesTicker = () => {
   );
 };
 
-// 4. Tab Pages (Total 5 Tabs)
 const IntradayBooster = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <IntradayBoosterComponent />
@@ -182,7 +173,6 @@ const Profile = () => (
   </div>
 );
 
-// 5. Header Market Feed Status
 const MarketFeedStatus = () => {
   const [isFeedLive, setIsFeedLive] = useState(false);
 
@@ -224,7 +214,6 @@ const MarketFeedStatus = () => {
   );
 };
 
-// 6. Desktop Navigation: 5 Tabs, Pure White, All Caps, Bold
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider transition-all ${
@@ -259,7 +248,6 @@ const DesktopNav = () => {
   );
 };
 
-// 7. Mobile Bottom Navigation: 5 Tabs, Pure White, All Caps, Bold
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
     `flex-col flex-1 py-2 text-[9px] transition-colors font-bold uppercase tracking-tight flex items-center justify-center gap-1 whitespace-nowrap ${
@@ -292,7 +280,6 @@ const MobileNav = () => {
   );
 };
 
-// 8. Top Header: Brand STOCK PULSE (All Caps, Bold)
 const Header = ({ formattedTime }: { formattedTime: string }) => (
   <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
@@ -315,15 +302,23 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
   </header>
 );
 
-// 9. Main Application Layout
 export default function App() {
   const [formattedTime, setFormattedTime] = useState(getISTDateTime);
 
+  // Time ticker effect
   useEffect(() => {
     const timer = setInterval(() => {
       setFormattedTime(getISTDateTime());
     }, 1000);
     return () => clearInterval(timer);
+  }, []);
+
+  // Upstox Live WebSocket Feed Connection Hook
+  useEffect(() => {
+    upstoxFeed.connect();
+    return () => {
+      upstoxFeed.disconnect();
+    };
   }, []);
 
   return (
@@ -378,4 +373,4 @@ export default function App() {
       </div>
     </Router>
   );
-              }
+}

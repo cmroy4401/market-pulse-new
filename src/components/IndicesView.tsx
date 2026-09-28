@@ -62,9 +62,7 @@ const StockBadge = ({ symbol }: { symbol: string }) => {
 };
 
 export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) => {
-  const [expandedIndices, setExpandedIndices] = useState<Record<string, boolean>>({
-    nifty_50: true,
-  });
+  const [expandedIndices, setExpandedIndices] = useState<Record<string, boolean>>({});
 
   const isSearching = searchQuery.trim().length > 0;
 

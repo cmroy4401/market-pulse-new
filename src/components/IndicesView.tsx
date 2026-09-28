@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { ChevronDown, BarChart2 } from 'lucide-react';
 import { INITIAL_INDICES_DATA, IndexItem } from '../data/indicesData';
 import { StockItem } from '../data/sectorsData';
 
-// Har Index Header ka Visual Badge
+interface IndicesViewProps {
+  searchQuery?: string;
+}
+
 const getIndexBadgeStyle = (id: string): { bg: string; text: string; border: string; abbr: string } => {
   switch (id) {
     case 'nifty_50':
@@ -21,7 +24,6 @@ const getIndexBadgeStyle = (id: string): { bg: string; text: string; border: str
   }
 };
 
-// 12 Vibrant Palettes for Stocks
 const STOCK_COLOR_PALETTES = [
   { bg: 'bg-[#581c87]/35', text: 'text-purple-300', border: 'border-purple-500/40' },
   { bg: 'bg-[#065f46]/35', text: 'text-emerald-300', border: 'border-emerald-500/40' },
@@ -59,11 +61,33 @@ const StockBadge = ({ symbol }: { symbol: string }) => {
   );
 };
 
-export const IndicesView: React.FC = () => {
-  // NIFTY 50 default open rahega preview ke liye
+export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) => {
   const [expandedIndices, setExpandedIndices] = useState<Record<string, boolean>>({
     nifty_50: true,
   });
+
+  const isSearching = searchQuery.trim().length > 0;
+
+  // Real-time Search Filter for Indices & Constituent Stocks
+  const filteredIndices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return INITIAL_INDICES_DATA;
+
+    return INITIAL_INDICES_DATA.map((idx) => {
+      const matchIndex = idx.name.toLowerCase().includes(q) || idx.fullName.toLowerCase().includes(q);
+      const matchStocks = idx.stocks.filter(
+        (s) => s.symbol.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)
+      );
+
+      if (matchIndex || matchStocks.length > 0) {
+        return {
+          ...idx,
+          stocks: matchStocks.length > 0 ? matchStocks : idx.stocks,
+        };
+      }
+      return null;
+    }).filter(Boolean) as IndexItem[];
+  }, [searchQuery]);
 
   const toggleIndex = (indexId: string) => {
     setExpandedIndices((prev) => ({
@@ -72,10 +96,20 @@ export const IndicesView: React.FC = () => {
     }));
   };
 
+  if (filteredIndices.length === 0) {
+    return (
+      <div className="p-8 text-center bg-[#0e1626] rounded-2xl border border-gray-800/80">
+        <p className="text-sm font-semibold text-gray-400">
+          No indices or stocks found matching "<span className="text-emerald-400">{searchQuery}</span>"
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-2 select-none">
-      {INITIAL_INDICES_DATA.map((idx: IndexItem) => {
-        const isExpanded = !!expandedIndices[idx.id];
+      {filteredIndices.map((idx: IndexItem) => {
+        const isExpanded = isSearching ? true : !!expandedIndices[idx.id];
         const badge = getIndexBadgeStyle(idx.id);
 
         const mid = Math.ceil(idx.stocks.length / 2);
@@ -87,12 +121,11 @@ export const IndicesView: React.FC = () => {
             key={idx.id}
             className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-sm transition-colors duration-150"
           >
-            {/* Index Collapsed Header Row */}
+            {/* Index Header Row */}
             <div
               onClick={() => toggleIndex(idx.id)}
               className="flex items-center justify-between px-3.5 py-3 md:px-5 md:py-3.5 cursor-pointer hover:bg-[#131c31]/50 transition-colors"
             >
-              {/* Left: 2-Letter Badge + Index Name + Count */}
               <div className="flex items-center gap-2.5 overflow-hidden">
                 <span
                   className={`w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-extrabold shrink-0 border ${badge.bg} ${badge.text} ${badge.border}`}
@@ -107,7 +140,6 @@ export const IndicesView: React.FC = () => {
                 </span>
               </div>
 
-              {/* Right: Advance/Decline (0↑ 0↓ Baseline) + Chevron */}
               <div className="flex items-center gap-3 shrink-0">
                 <div className="flex items-center gap-2 text-[11px] md:text-xs font-mono font-bold">
                   <span className="text-emerald-400">0↑</span>
@@ -123,11 +155,11 @@ export const IndicesView: React.FC = () => {
               </div>
             </div>
 
-            {/* Index Expanded State: Symmetrical Waterfall Grid */}
+            {/* Symmetrical Waterfall Grid */}
             {isExpanded && (
               <div className="border-t border-gray-800/70 bg-[#090f1d] p-2.5 md:p-4">
                 <div className="grid grid-cols-2 gap-2 md:gap-3">
-                  {/* Left Column (Gainers Stream) */}
+                  {/* Left Column (Gainers) */}
                   <div className="space-y-1.5 md:space-y-2">
                     {leftStocks.map((stock: StockItem) => (
                       <div
@@ -151,7 +183,7 @@ export const IndicesView: React.FC = () => {
                     ))}
                   </div>
 
-                  {/* Right Column (Losers Stream - Mirror Symmetry) */}
+                  {/* Right Column (Losers - Mirror Symmetry) */}
                   <div className="space-y-1.5 md:space-y-2">
                     {rightStocks.map((stock: StockItem) => (
                       <div
@@ -183,4 +215,3 @@ export const IndicesView: React.FC = () => {
     </div>
   );
 };
-                    

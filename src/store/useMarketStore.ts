@@ -1,8 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { sectorWatchlist } from '../data/sectorsData';
 
-// Types definition
+// Types definition (Direct Upstox WebSocket Format)
 export interface UpstoxSettings {
   clientId: string;
   clientSecret: string;
@@ -22,12 +21,12 @@ export interface Quote {
   volume: number;
 }
 
-export type MarketSource = 'demo' | 'upstox';
+export type MarketSource = 'real' | 'disconnected';
 
 interface MarketState {
   // State
   settings: UpstoxSettings;
-  quotes: Record<string, Quote>;
+  quotes: Record<string, Quote>; // Bilkul empty rahega jab tak real tick na aaye
   focus: string;
   source: MarketSource;
 
@@ -35,14 +34,14 @@ interface MarketState {
   setSettings: (newSettings: Partial<UpstoxSettings>) => void;
   clearSettings: () => void;
   setFocus: (symbol: string) => void;
-  setSource: (source: MarketSource) => void;
-  updateQuotes: (quotes: Record<string, Quote>) => void;
+  updateQuote: (symbol: string, quote: Quote) => void;
+  updateBatchQuotes: (quotes: Record<string, Quote>) => void;
 }
 
-// 1-Year token check (.env se)
+// .env se 1-Year analytical token check
 const envToken = import.meta.env.VITE_UPSTOX_ACCESS_TOKEN || null;
 
-// Live Cloudflare / Production domain auto-detect
+// Dynamic Cloudflare domain auto-detect
 const getRedirectUri = (): string => {
   if (typeof window !== 'undefined' && window.location?.origin) {
     return `${window.location.origin}/callback`;
@@ -58,39 +57,13 @@ const DEFAULT_SETTINGS: UpstoxSettings = {
   connectedAt: envToken ? Date.now() : null,
 };
 
-// 232 stocks ke liye realistic demo quotes
-const generateInitialQuotes = (): Record<string, Quote> => {
-  const initialQuotes: Record<string, Quote> = {};
-  
-  sectorWatchlist.forEach((sector) => {
-    sector.stocks.forEach((stock) => {
-      const base = 250 + Math.abs(stock.symbol.charCodeAt(0) * 25);
-      const changePct = Number(((Math.sin(stock.symbol.length * 7) * 2.4)).toFixed(2));
-      const ltp = Number((base * (1 + changePct / 100)).toFixed(2));
-      
-      initialQuotes[stock.symbol] = {
-        symbol: stock.symbol,
-        ltp,
-        open: Number((base * 0.998).toFixed(2)),
-        high: Number((Math.max(base, ltp) * 1.012).toFixed(2)),
-        low: Number((Math.min(base, ltp) * 0.988).toFixed(2)),
-        prevClose: base,
-        changePct,
-        volume: 350000 + Math.floor(Math.abs(Math.sin(stock.symbol.length) * 500000)),
-      };
-    });
-  });
-
-  return initialQuotes;
-};
-
 export const useMarketStore = create<MarketState>()(
   persist(
     (set) => ({
       settings: DEFAULT_SETTINGS,
-      quotes: generateInitialQuotes(),
+      quotes: {}, // ZERO FAKE DATA: Khali object, koi fake number nahi
       focus: 'NIFTY',
-      source: envToken ? 'upstox' : 'demo',
+      source: envToken ? 'real' : 'disconnected',
 
       setSettings: (newSettings) =>
         set((state) => ({
@@ -110,19 +83,27 @@ export const useMarketStore = create<MarketState>()(
           focus: symbol.toUpperCase(),
         })),
 
-      setSource: (source) =>
-        set(() => ({
-          source,
+      // Single real tick aane par update
+      updateQuote: (symbol, quote) =>
+        set((state) => ({
+          quotes: {
+            ...state.quotes,
+            [symbol]: quote,
+          },
         })),
 
-      updateQuotes: (newQuotes) =>
+      // Batch WebSocket ticks aane par bulk update
+      updateBatchQuotes: (newQuotes) =>
         set((state) => ({
-          quotes: { ...state.quotes, ...newQuotes },
+          quotes: {
+            ...state.quotes,
+            ...newQuotes,
+          },
         })),
     }),
     {
       name: 'stockpulse-market-settings',
-      // Sirf Upstox settings persist hongi (Zero lag & Fast reload)
+      // Sirf settings persist hongi
       partialize: (state) => ({
         settings: state.settings,
       }),
@@ -130,6 +111,6 @@ export const useMarketStore = create<MarketState>()(
   )
 );
 
-// High-speed micro-selector hook: Sirf required single stock re-render hoga
+// High-speed micro-selector: Single stock read karne ke liye
 export const useQuote = (symbol: string) =>
   useMarketStore((state) => state.quotes[symbol]);

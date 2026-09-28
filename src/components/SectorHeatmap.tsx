@@ -1,187 +1,243 @@
 import React, { useMemo } from 'react';
 import { INITIAL_SECTORS_DATA, SectorItem } from '../data/sectorsData';
 
-interface SectorHeatmapProps {
+interface SectorAIHubProps {
   sectors?: SectorItem[];
 }
 
-export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
-  // Check: Live data sach me aaya hai ya nahi
+export type AITagType = 'STRONG INFLOW' | 'BULL TRAP' | 'BEAR TRAP' | 'BROAD SELLING' | 'RANGE BOUND';
+
+interface EvaluatedSector extends SectorItem {
+  aiTag: AITagType | null;
+  advCount: number | null;
+  decCount: number | null;
+  keyDriver: string | null;
+  isTrap: boolean;
+  trapMessage: string | null;
+}
+
+export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
+  // Check if live data is actively feeding
   const hasLiveData = useMemo(() => {
-    return sectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
+    return sectors.length > 0 && sectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
   }, [sectors]);
 
-  // Dynamic Sorting: Live feed me % ke hisaab se sort, offline me sequential neutral
-  const displaySectors = useMemo(() => {
-    if (!hasLiveData) return sectors;
-    return [...sectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0));
+  // Real-time Breadth & Trap Calculation
+  const evaluatedSectors: EvaluatedSector[] = useMemo(() => {
+    if (!hasLiveData) return [];
+
+    return sectors.map((sector) => {
+      const validStocks = sector.stocks.filter((st) => st.price !== '--');
+      const adv = validStocks.filter((st) => parseFloat(st.changePercent) > 0).length;
+      const dec = validStocks.filter((st) => parseFloat(st.changePercent) < 0).length;
+
+      let driver = '--';
+      if (validStocks.length > 0) {
+        const sortedByMove = [...validStocks].sort(
+          (a, b) => Math.abs(parseFloat(b.changePercent) || 0) - Math.abs(parseFloat(a.changePercent) || 0)
+        );
+        driver = `${sortedByMove[0].symbol} (${sortedByMove[0].changePercent}%)`;
+      }
+
+      let tag: AITagType = 'RANGE BOUND';
+      let isTrap = false;
+      let trapMsg: string | null = null;
+
+      const change = sector.changePercent ?? 0;
+
+      if (change > 0.3 && adv <= 2 && dec >= 4) {
+        tag = 'BULL TRAP';
+        isTrap = true;
+        trapMsg = 'Low Breadth (Heavyweight Pulling Only)';
+      } else if (change < -0.3 && dec <= 2 && adv >= 4) {
+        tag = 'BEAR TRAP';
+        isTrap = true;
+        trapMsg = 'Fake Breakdown (Broad Stocks Stable)';
+      } else if (change > 0.5 && adv >= validStocks.length * 0.65) {
+        tag = 'STRONG INFLOW';
+      } else if (change < -0.5 && dec >= validStocks.length * 0.65) {
+        tag = 'BROAD SELLING';
+      }
+
+      return {
+        ...sector,
+        aiTag: tag,
+        advCount: adv,
+        decCount: dec,
+        keyDriver: driver,
+        isTrap,
+        trapMessage: trapMsg,
+      };
+    });
   }, [sectors, hasLiveData]);
 
-  // Dynamic Up / Down Counts
-  const upCount = useMemo(() => {
-    if (!hasLiveData) return null;
-    return displaySectors.filter((s) => s.changePercent !== null && (s.changePercent ?? 0) >= 0).length;
-  }, [displaySectors, hasLiveData]);
+  // Top 4 Leaders & Draggers
+  const leaders = useMemo(() => {
+    if (!hasLiveData) return [];
+    return [...evaluatedSectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0)).slice(0, 4);
+  }, [evaluatedSectors, hasLiveData]);
 
-  const downCount = useMemo(() => {
-    if (!hasLiveData || upCount === null) return null;
-    return displaySectors.filter((s) => s.changePercent !== null && (s.changePercent ?? 0) < 0).length;
-  }, [displaySectors, hasLiveData, upCount]);
+  const draggers = useMemo(() => {
+    if (!hasLiveData) return [];
+    return [...evaluatedSectors].sort((a, b) => (a.changePercent ?? 0) - (b.changePercent ?? 0)).slice(0, 4);
+  }, [evaluatedSectors, hasLiveData]);
 
-  const greenRatio = useMemo(() => {
-    if (!hasLiveData || upCount === null) return null;
-    const totalWithData = displaySectors.filter((s) => s.changePercent !== null).length;
-    return totalWithData > 0 ? Math.round((upCount / totalWithData) * 100) : null;
-  }, [displaySectors, hasLiveData, upCount]);
+  const blankSlots = [0, 1, 2, 3];
 
-  const redRatio = greenRatio !== null ? 100 - greenRatio : null;
+  const renderCard = (
+    sector: EvaluatedSector | null,
+    isLeaderZone: boolean,
+    slotIndex: number
+  ) => {
+    // Pure CSS: Slot 0 & 1 visible on mobile; Slot 2 & 3 hidden on mobile, visible on desktop
+    const responsiveClass = slotIndex >= 2 ? 'hidden md:flex' : 'flex';
 
-  // Bar height scaling (Max 58px)
-  const maxAbsChange = useMemo(() => {
-    if (!hasLiveData) return 1;
-    const maxVal = Math.max(
-      ...displaySectors.map((s) => (s.changePercent !== null ? Math.abs(s.changePercent) : 0))
-    );
-    return maxVal > 0 ? maxVal : 1;
-  }, [displaySectors, hasLiveData]);
+    if (!hasLiveData || !sector) {
+      return (
+        <div
+          key={slotIndex}
+          className={`${responsiveClass} flex-col justify-between bg-[#0b1222] border border-gray-800 rounded-lg p-3 text-white transition-all`}
+        >
+          <div className="flex items-center justify-between pb-1.5 border-b border-gray-800/80">
+            <span className="text-xs font-bold text-gray-500 font-mono">--</span>
+            <span className="text-xs font-bold font-mono text-gray-500">--</span>
+          </div>
 
-  return (
-    // Box Border: Green (border-emerald-500)
-    <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-3.5 md:p-4 text-white shadow-lg">
-      {/* 1. Header Bar */}
-      <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-800/80">
-        <div>
-          {/* SECTOR HEATMAP: Bold, White, All Capital */}
-          <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider">
-            SECTOR HEATMAP
-          </h2>
-          <p className="text-[10px] md:text-[11px] text-gray-400">
-            Strongest (left) to weakest (right) · scroll sideways
-          </p>
+          <div className="my-2">
+            <span className="inline-block px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-gray-800/60 text-gray-500 border border-gray-700/60">
+              --
+            </span>
+          </div>
+
+          <div className="space-y-1 text-[10px] font-mono text-gray-500 pt-1 border-t border-gray-800/60">
+            <div className="flex justify-between">
+              <span>ADV: --</span>
+              <span>DEC: --</span>
+            </div>
+            <div className="truncate">DRIVER: --</div>
+          </div>
+
+          <div className="mt-2 pt-1.5 border-t border-gray-800/60 text-[9px] font-mono text-gray-600">
+            TRAP: --
+          </div>
         </div>
+      );
+    }
 
-        {/* Dynamic Up/Down Summary */}
-        <div className="flex items-center gap-1.5 text-xs font-semibold">
-          {hasLiveData ? (
-            <>
-              <span className="text-emerald-400">{upCount} up</span>
-              <span className="text-gray-500">·</span>
-              <span className="text-rose-400">{downCount} down</span>
-            </>
-          ) : (
-            <span className="text-gray-500 font-mono">-- up · -- down</span>
-          )}
-        </div>
-      </div>
+    const borderClass = sector.isTrap
+      ? 'border-amber-500 shadow-[0_0_10px_rgba(245,158,11,0.25)]'
+      : isLeaderZone
+      ? 'border-emerald-500/80'
+      : 'border-rose-500/80';
 
-      {/* 2. Sentiment Progress Strip */}
-      <div className="mb-4">
-        <div className="flex items-center justify-between text-[10px] font-semibold text-gray-400 mb-1">
-          <span>Market sentiment</span>
-          <span className="font-mono text-gray-400">
-            {hasLiveData ? (
-              <>
-                <span className="text-emerald-400">{greenRatio}%</span> vs{' '}
-                <span className="text-rose-400">{redRatio}%</span>
-              </>
-            ) : (
-              '-- vs --'
-            )}
+    return (
+      <div
+        key={sector.id}
+        className={`${responsiveClass} flex-col justify-between bg-[#0b1222] border ${borderClass} rounded-lg p-3 text-white transition-all`}
+      >
+        <div className="flex items-center justify-between pb-1.5 border-b border-gray-800/80">
+          <span className="text-xs font-bold text-white uppercase tracking-wider truncate">
+            {sector.name}
+          </span>
+          <span
+            className={`text-xs font-mono font-bold ${
+              (sector.changePercent ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+            }`}
+          >
+            {(sector.changePercent ?? 0) >= 0 ? '+' : ''}
+            {(sector.changePercent ?? 0).toFixed(2)}%
           </span>
         </div>
 
-        <div className="w-full h-1.5 bg-gray-800 rounded-full overflow-hidden flex">
-          {hasLiveData ? (
-            <>
-              <div
-                className="h-full bg-emerald-500 transition-all duration-500"
-                style={{ width: `${greenRatio}%` }}
-              />
-              <div
-                className="h-full bg-rose-500 transition-all duration-500"
-                style={{ width: `${redRatio}%` }}
-              />
-            </>
-          ) : (
-            <div className="h-full w-full bg-gray-800/80" />
+        <div className="my-2">
+          {sector.aiTag === 'STRONG INFLOW' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-950/60 text-emerald-400 border border-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.3)]">
+              🚀 STRONG INFLOW
+            </span>
           )}
+          {sector.aiTag === 'BULL TRAP' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950/60 text-amber-400 border border-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.3)]">
+              ⚠️ BULL TRAP
+            </span>
+          )}
+          {sector.aiTag === 'BEAR TRAP' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-purple-950/60 text-purple-400 border border-purple-500 shadow-[0_0_8px_rgba(168,85,247,0.3)]">
+              🪤 BEAR TRAP
+            </span>
+          )}
+          {sector.aiTag === 'BROAD SELLING' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-rose-950/60 text-rose-400 border border-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.3)]">
+              🔻 BROAD SELLING
+            </span>
+          )}
+          {sector.aiTag === 'RANGE BOUND' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-950/40 text-blue-400 border border-blue-500/50">
+              ⚖️ RANGE BOUND
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-1 text-[10px] font-mono text-gray-300 pt-1 border-t border-gray-800/80">
+          <div className="flex justify-between">
+            <span className="text-emerald-400">ADV: {sector.advCount}</span>
+            <span className="text-rose-400">DEC: {sector.decCount}</span>
+          </div>
+          <div className="truncate text-gray-200" title={sector.keyDriver ?? '--'}>
+            DRIVER: {sector.keyDriver}
+          </div>
+        </div>
+
+        {sector.isTrap ? (
+          <div className="mt-2 pt-1.5 border-t border-amber-500/40 text-[9px] font-bold text-amber-400 flex items-center gap-1 tracking-tight">
+            <span>⚠️ TRAP ALERT:</span>
+            <span className="truncate">{sector.trapMessage}</span>
+          </div>
+        ) : (
+          <div className="mt-2 pt-1.5 border-t border-gray-800/80 text-[9px] font-mono text-gray-500">
+            TRAP: NONE
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-3.5 md:p-4 text-white shadow-lg space-y-4">
+      {/* 1. Header Bar: Pure Clean Title & Subtitle */}
+      <div className="pb-2 border-b border-gray-800">
+        <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider">
+          SECTOR A.I. INTELLIGENCE HUB
+        </h2>
+        <p className="text-[10px] md:text-[11px] text-gray-400">
+          Real-time Breadth · Smart Money Inflow · Trap Alert Radar
+        </p>
+      </div>
+
+      {/* 2. Top Momentum Leaders */}
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400 uppercase tracking-wider">
+          <span>🟢</span>
+          <span>TOP MOMENTUM LEADERS</span>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+          {hasLiveData
+            ? leaders.map((sector, idx) => renderCard(sector, true, idx))
+            : blankSlots.map((idx) => renderCard(null, true, idx))}
         </div>
       </div>
 
-      {/* 3. Horizontal Scrollable Waterfall Bar Track */}
-      <div className="overflow-x-auto pb-2 scrollbar-thin select-none">
-        <div className="flex items-center gap-1.5 min-w-max px-1">
-          {displaySectors.map((sector, index) => {
-            const hasVal = sector.changePercent !== null && sector.changePercent !== undefined;
-            const isPositive = hasVal && (sector.changePercent ?? 0) >= 0;
+      {/* 3. Top Momentum Draggers */}
+      <div className="space-y-1.5 pt-1">
+        <div className="flex items-center gap-1.5 text-xs font-bold text-rose-400 uppercase tracking-wider">
+          <span>🔴</span>
+          <span>TOP MOMENTUM DRAGGERS</span>
+        </div>
 
-            const barHeight = hasVal
-              ? Math.max(
-                  8,
-                  Math.min(58, Math.round((Math.abs(sector.changePercent ?? 0) / maxAbsChange) * 58))
-                )
-              : 0;
-
-            return (
-              <div
-                key={sector.id || index}
-                className="flex flex-col items-center w-[66px] md:w-[72px] shrink-0"
-              >
-                {/* Upper Zone */}
-                <div className="h-[75px] w-full flex flex-col justify-end items-center">
-                  {hasVal && isPositive ? (
-                    <>
-                      <span className="text-[10px] md:text-[11px] font-mono font-bold text-emerald-400 mb-1 leading-none">
-                        +{(sector.changePercent ?? 0).toFixed(2)}%
-                      </span>
-                      <div
-                        className="w-11 md:w-12 bg-emerald-500 rounded-t-md shadow-sm transition-all duration-300"
-                        style={{ height: `${barHeight}px` }}
-                      />
-                    </>
-                  ) : !hasVal ? (
-                    <span className="text-[10px] font-mono text-gray-600 mb-1">--</span>
-                  ) : null}
-                </div>
-
-                {/* Zero Baseline Neutral Axis */}
-                <div className="w-full border-t border-gray-700/80 my-0" />
-
-                {/* Lower Zone */}
-                <div className="h-[75px] w-full flex flex-col justify-start items-center">
-                  {hasVal && !isPositive ? (
-                    <>
-                      <div
-                        className="w-11 md:w-12 bg-rose-500 rounded-b-md shadow-sm transition-all duration-300"
-                        style={{ height: `${barHeight}px` }}
-                      />
-                      <span className="text-[10px] md:text-[11px] font-mono font-bold text-rose-400 mt-1 leading-none">
-                        {(sector.changePercent ?? 0).toFixed(2)}%
-                      </span>
-                    </>
-                  ) : !hasVal ? (
-                    <span className="text-[10px] font-mono text-gray-600 mt-1">--</span>
-                  ) : null}
-                </div>
-
-                {/* Bottom Details */}
-                <div className="flex flex-col items-center text-center mt-1 w-full">
-                  <span className="text-[9px] font-mono text-gray-500">
-                    {sector.pointChange !== null && sector.pointChange !== undefined
-                      ? sector.pointChange > 0
-                        ? `+₹${sector.pointChange.toFixed(2)}`
-                        : `-₹${Math.abs(sector.pointChange).toFixed(2)}`
-                      : '--'}
-                  </span>
-
-                  {/* Offline me strictly '1.', '2.' ... Live aane par name ke sath */}
-                  <span className="text-[9px] md:text-[10px] font-bold text-gray-300 uppercase truncate w-full tracking-tighter mt-0.5">
-                    {hasLiveData ? `${index + 1}. ${sector.name}` : `${index + 1}.`}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+          {hasLiveData
+            ? draggers.map((sector, idx) => renderCard(sector, false, idx))
+            : blankSlots.map((idx) => renderCard(null, false, idx))}
         </div>
       </div>
     </div>

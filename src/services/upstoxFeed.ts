@@ -90,7 +90,7 @@ class UpstoxLiveFeedEngine {
   private isDestroyed: boolean = false;
 
   private async getAuthorizedWebSocketUrl(accessToken: string): Promise<string> {
-    const response = await fetch('https://api.upstox.com/v2/feed/market-data-feed/authorize', {
+    const response = await fetch('https://api.upstox.com/v3/feed/market-data-feed/authorize', {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${accessToken}`,

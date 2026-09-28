@@ -11,8 +11,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
     return sectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
   }, [sectors]);
 
-  // Dynamic Sorting:
-  // Live feed me % ke hisaab se sort hoga, offline me 1 se 22 ka fixed sequence rahega
+  // Dynamic Sorting: Live feed me % ke hisaab se sort, offline me sequential neutral
   const displaySectors = useMemo(() => {
     if (!hasLiveData) return sectors;
     return [...sectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0));
@@ -52,8 +51,9 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
       {/* 1. Header Bar */}
       <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-800/80">
         <div>
-          <h2 className="text-sm md:text-base font-bold text-white tracking-wide">
-            Sector heatmap
+          {/* SECTOR HEATMAP: Bold, White, All Capital */}
+          <h2 className="text-sm md:text-base font-bold text-white uppercase tracking-wider">
+            SECTOR HEATMAP
           </h2>
           <p className="text-[10px] md:text-[11px] text-gray-400">
             Strongest (left) to weakest (right) · scroll sideways

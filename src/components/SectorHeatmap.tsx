@@ -18,7 +18,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
     return [...sectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0));
   }, [sectors, hasLiveData]);
 
-  // Dynamic Up / Down Counts (Sirf live market me calculate hoga)
+  // Dynamic Up / Down Counts
   const upCount = useMemo(() => {
     if (!hasLiveData) return null;
     return displaySectors.filter((s) => s.changePercent !== null && (s.changePercent ?? 0) >= 0).length;
@@ -47,8 +47,9 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
   }, [displaySectors, hasLiveData]);
 
   return (
-    <div className="bg-[#0f172a] rounded-xl border border-gray-800 p-3.5 md:p-4 text-white shadow-lg">
-      {/* 1. Header Bar: Title, Subtitle aur Dynamic Up/Down Summary */}
+    // Box Border: Green (border-emerald-500)
+    <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-3.5 md:p-4 text-white shadow-lg">
+      {/* 1. Header Bar */}
       <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-800/80">
         <div>
           <h2 className="text-sm md:text-base font-bold text-white tracking-wide">
@@ -59,7 +60,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
           </p>
         </div>
 
-        {/* Counter: Offline me strictly '--', live aane par exact numbers */}
+        {/* Dynamic Up/Down Summary */}
         <div className="flex items-center gap-1.5 text-xs font-semibold">
           {hasLiveData ? (
             <>
@@ -126,7 +127,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
                 key={sector.id || index}
                 className="flex flex-col items-center w-[66px] md:w-[72px] shrink-0"
               >
-                {/* Upper Zone: % Label + Positive Bar (Data na hone par sirf --) */}
+                {/* Upper Zone */}
                 <div className="h-[75px] w-full flex flex-col justify-end items-center">
                   {hasVal && isPositive ? (
                     <>
@@ -146,7 +147,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
                 {/* Zero Baseline Neutral Axis */}
                 <div className="w-full border-t border-gray-700/80 my-0" />
 
-                {/* Lower Zone: Negative Bar + % Label (Data na hone par sirf --) */}
+                {/* Lower Zone */}
                 <div className="h-[75px] w-full flex flex-col justify-start items-center">
                   {hasVal && !isPositive ? (
                     <>
@@ -163,7 +164,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
                   ) : null}
                 </div>
 
-                {/* Bottom Details: Point Change + Rank Numbering */}
+                {/* Bottom Details */}
                 <div className="flex flex-col items-center text-center mt-1 w-full">
                   <span className="text-[9px] font-mono text-gray-500">
                     {sector.pointChange !== null && sector.pointChange !== undefined
@@ -173,8 +174,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
                       : '--'}
                   </span>
 
-                  {/* Offline me sirf '1.', '2.', '3.'... 
-                      Live aane par auto-sort hokar '1. AUTO', '2. REALTY'... */}
+                  {/* Offline me strictly '1.', '2.' ... Live aane par name ke sath */}
                   <span className="text-[9px] md:text-[10px] font-bold text-gray-300 uppercase truncate w-full tracking-tighter mt-0.5">
                     {hasLiveData ? `${index + 1}. ${sector.name}` : `${index + 1}.`}
                   </span>

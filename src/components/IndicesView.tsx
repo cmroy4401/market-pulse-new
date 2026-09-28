@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { ChevronDown, BarChart2 } from 'lucide-react';
 import { INITIAL_INDICES_DATA, IndexItem } from '../data/indicesData';
 import { StockItem } from '../data/sectorsData';
+import { useMarketStore, useQuote } from '../store/useMarketStore';
 
 interface IndicesViewProps {
   searchQuery?: string;
@@ -61,12 +62,118 @@ const StockBadge = ({ symbol }: { symbol: string }) => {
   );
 };
 
+// Micro-Selector Left Card (Gainers Column)
+const LeftStockCard = React.memo(({
+  stock,
+  isFocused,
+  onSelect,
+}: {
+  stock: StockItem;
+  isFocused: boolean;
+  onSelect: (sym: string) => void;
+}) => {
+  const quote = useQuote(stock.symbol);
+
+  const chgDisplay =
+    quote?.changePct !== undefined && quote.changePct !== 0
+      ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
+      : '--';
+
+  const chgColor =
+    !quote || quote.changePct === 0
+      ? 'text-gray-400'
+      : quote.changePct > 0
+      ? 'text-emerald-400'
+      : 'text-red-400';
+
+  return (
+    <div
+      onClick={() => onSelect(stock.symbol)}
+      className={`flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer overflow-hidden ${
+        isFocused
+          ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'
+          : 'bg-[#111c30] border-gray-800/90 hover:border-emerald-500/40'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden">
+        <StockBadge symbol={stock.symbol} />
+        <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
+          {stock.symbol}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1.5 shrink-0">
+        <span className={`text-[10px] md:text-xs font-mono font-medium ${chgColor}`}>
+          {chgDisplay}
+        </span>
+        <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
+      </div>
+    </div>
+  );
+});
+LeftStockCard.displayName = 'LeftStockCard';
+
+// Micro-Selector Right Card (Losers Column)
+const RightStockCard = React.memo(({
+  stock,
+  isFocused,
+  onSelect,
+}: {
+  stock: StockItem;
+  isFocused: boolean;
+  onSelect: (sym: string) => void;
+}) => {
+  const quote = useQuote(stock.symbol);
+
+  const chgDisplay =
+    quote?.changePct !== undefined && quote.changePct !== 0
+      ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
+      : '--';
+
+  const chgColor =
+    !quote || quote.changePct === 0
+      ? 'text-gray-400'
+      : quote.changePct > 0
+      ? 'text-emerald-400'
+      : 'text-red-400';
+
+  return (
+    <div
+      onClick={() => onSelect(stock.symbol)}
+      className={`flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer overflow-hidden ${
+        isFocused
+          ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'
+          : 'bg-[#111c30] border-gray-800/90 hover:border-red-500/40'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 shrink-0">
+        <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
+        <span className={`text-[10px] md:text-xs font-mono font-medium ${chgColor}`}>
+          {chgDisplay}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden justify-end">
+        <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
+          {stock.symbol}
+        </span>
+        <StockBadge symbol={stock.symbol} />
+      </div>
+    </div>
+  );
+});
+RightStockCard.displayName = 'RightStockCard';
+
 export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) => {
   const [expandedIndices, setExpandedIndices] = useState<Record<string, boolean>>({});
 
+  const quotes = useMarketStore((state) => state.quotes);
+  const focus = useMarketStore((state) => state.focus);
+  const setFocus = useMarketStore((state) => state.setFocus);
+
   const isSearching = searchQuery.trim().length > 0;
 
-  // Real-time Search Filter for Indices & Constituent Stocks
+  // Real-time Search Filter
   const filteredIndices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return INITIAL_INDICES_DATA;
@@ -110,6 +217,22 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
         const isExpanded = isSearching ? true : !!expandedIndices[idx.id];
         const badge = getIndexBadgeStyle(idx.id);
 
+        // Real Breadth calculation per Index (Zero fake data: only counts stocks with actual ticks)
+        let advCount = 0;
+        let decCount = 0;
+        let activeTickCount = 0;
+
+        idx.stocks.forEach((s) => {
+          const q = quotes[s.symbol];
+          if (q && q.ltp > 0) {
+            activeTickCount++;
+            if (q.changePct > 0) advCount++;
+            else if (q.changePct < 0) decCount++;
+          }
+        });
+
+        const hasIndexLiveTicks = activeTickCount > 0;
+
         const mid = Math.ceil(idx.stocks.length / 2);
         const leftStocks = idx.stocks.slice(0, mid);
         const rightStocks = idx.stocks.slice(mid);
@@ -140,8 +263,17 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
 
               <div className="flex items-center gap-3 shrink-0">
                 <div className="flex items-center gap-2 text-[11px] md:text-xs font-mono font-bold">
-                  <span className="text-emerald-400">0↑</span>
-                  <span className="text-red-400">0↓</span>
+                  {hasIndexLiveTicks ? (
+                    <>
+                      <span className="text-emerald-400">{advCount}↑</span>
+                      <span className="text-red-400">{decCount}↓</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-gray-500">--↑</span>
+                      <span className="text-gray-500">--↓</span>
+                    </>
+                  )}
                 </div>
 
                 <ChevronDown
@@ -157,51 +289,27 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
             {isExpanded && (
               <div className="border-t border-gray-800/70 bg-[#090f1d] p-2.5 md:p-4">
                 <div className="grid grid-cols-2 gap-2 md:gap-3">
-                  {/* Left Column (Gainers) */}
+                  {/* Left Column */}
                   <div className="space-y-1.5 md:space-y-2">
                     {leftStocks.map((stock: StockItem) => (
-                      <div
+                      <LeftStockCard
                         key={stock.symbol}
-                        className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-emerald-500/40 transition-all overflow-hidden"
-                      >
-                        <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden">
-                          <StockBadge symbol={stock.symbol} />
-                          <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
-                            {stock.symbol}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className="text-[10px] md:text-xs font-mono text-gray-400">
-                            {stock.changePercent}
-                          </span>
-                          <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
-                        </div>
-                      </div>
+                        stock={stock}
+                        isFocused={focus === stock.symbol}
+                        onSelect={setFocus}
+                      />
                     ))}
                   </div>
 
-                  {/* Right Column (Losers - Mirror Symmetry) */}
+                  {/* Right Column */}
                   <div className="space-y-1.5 md:space-y-2">
                     {rightStocks.map((stock: StockItem) => (
-                      <div
+                      <RightStockCard
                         key={stock.symbol}
-                        className="flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl bg-[#111c30] border border-gray-800/90 hover:border-red-500/40 transition-all overflow-hidden"
-                      >
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <BarChart2 size={12} className="text-gray-500 hidden sm:block" />
-                          <span className="text-[10px] md:text-xs font-mono text-gray-400">
-                            {stock.changePercent}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 md:gap-2 overflow-hidden justify-end">
-                          <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
-                            {stock.symbol}
-                          </span>
-                          <StockBadge symbol={stock.symbol} />
-                        </div>
-                      </div>
+                        stock={stock}
+                        isFocused={focus === stock.symbol}
+                        onSelect={setFocus}
+                      />
                     ))}
                   </div>
                 </div>
@@ -213,3 +321,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
     </div>
   );
 };
+
+export default IndicesView;
+            

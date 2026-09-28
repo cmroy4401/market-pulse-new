@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import { INITIAL_SECTORS_DATA, SectorItem } from '../data/sectorsData';
+import { useMarketStore } from '../store/useMarketStore';
 
 interface SectorAIHubProps {
   sectors?: SectorItem[];
@@ -17,31 +18,49 @@ interface EvaluatedSector extends SectorItem {
 }
 
 export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
+  // Central Zustand Store se real quotes subscribe
+  const quotes = useMarketStore((state) => state.quotes);
+
+  // Check if live data is actively feeding
   const hasLiveData = useMemo(() => {
-    return sectors.length > 0 && sectors.some((s) => s.changePercent !== null && s.changePercent !== undefined);
-  }, [sectors]);
+    return Object.values(quotes).some((q) => q && q.ltp > 0);
+  }, [quotes]);
 
   const evaluatedSectors: EvaluatedSector[] = useMemo(() => {
     if (!hasLiveData) return [];
 
     return sectors.map((sector) => {
-      const validStocks = sector.stocks.filter((st) => st.price !== '--');
-      const adv = validStocks.filter((st) => parseFloat(st.changePercent) > 0).length;
-      const dec = validStocks.filter((st) => parseFloat(st.changePercent) < 0).length;
+      // Sector ke valid live stocks filter karo
+      const validStocks = sector.stocks
+        .map((st) => {
+          const q = quotes[st.symbol];
+          return q && q.ltp > 0
+            ? { symbol: st.symbol, changePct: q.changePct, ltp: q.ltp }
+            : null;
+        })
+        .filter((st): st is { symbol: string; changePct: number; ltp: number } => Boolean(st));
+
+      const adv = validStocks.filter((st) => st.changePct > 0).length;
+      const dec = validStocks.filter((st) => st.changePct < 0).length;
 
       let driver = '--';
       if (validStocks.length > 0) {
         const sortedByMove = [...validStocks].sort(
-          (a, b) => Math.abs(parseFloat(b.changePercent) || 0) - Math.abs(parseFloat(a.changePercent) || 0)
+          (a, b) => Math.abs(b.changePct) - Math.abs(a.changePct)
         );
-        driver = `${sortedByMove[0].symbol} (${sortedByMove[0].changePercent}%)`;
+        const top = sortedByMove[0];
+        driver = `${top.symbol} (${top.changePct > 0 ? '+' : ''}${top.changePct.toFixed(2)}%)`;
       }
+
+      // Sector ka average change percentage calculate karo
+      const totalChange = validStocks.reduce((acc, st) => acc + st.changePct, 0);
+      const sectorChange = validStocks.length > 0 ? totalChange / validStocks.length : 0;
 
       let tag: AITagType = 'RANGE BOUND';
       let isTrap = false;
       let trapMsg: string | null = null;
 
-      const change = sector.changePercent ?? 0;
+      const change = sectorChange;
 
       if (change > 0.3 && adv <= 2 && dec >= 4) {
         tag = 'BULL TRAP';
@@ -59,6 +78,7 @@ export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECT
 
       return {
         ...sector,
+        changePercent: Number(sectorChange.toFixed(2)),
         aiTag: tag,
         advCount: adv,
         decCount: dec,
@@ -67,7 +87,7 @@ export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECT
         trapMessage: trapMsg,
       };
     });
-  }, [sectors, hasLiveData]);
+  }, [sectors, quotes, hasLiveData]);
 
   const leaders = useMemo(() => {
     if (!hasLiveData) return [];
@@ -236,4 +256,5 @@ export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECT
     </div>
   );
 };
-              
+
+export default SectorAIHub;

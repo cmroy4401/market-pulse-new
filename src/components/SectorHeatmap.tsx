@@ -17,7 +17,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
     return [...sectors].sort((a, b) => (b.changePercent ?? 0) - (a.changePercent ?? 0));
   }, [sectors, hasLiveData]);
 
-  // Live Gainers & Losers (Pure Data-driven)
+  // Live Gainers & Losers
   const gainersList = useMemo(() => {
     if (!hasLiveData) return [];
     return displaySectors.filter((s) => (s.changePercent ?? 0) >= 0);
@@ -35,9 +35,9 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
   }, [gainersList, hasLiveData]);
 
   const downCount = useMemo(() => {
-    if (!hasLiveData) return null;
+    if (!hasLiveData || upCount === null) return null;
     return losersList.length;
-  }, [losersList, hasLiveData]);
+  }, [losersList, hasLiveData, upCount]);
 
   const greenRatio = useMemo(() => {
     if (!hasLiveData || upCount === null) return null;
@@ -55,17 +55,6 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
     );
     return maxVal > 0 ? maxVal : 1;
   }, [displaySectors, hasLiveData]);
-
-  // Placeholder Slots for Offline state (Clean neutral bars)
-  const offlinePlaceholderSlots = useMemo(() => {
-    return Array.from({ length: 11 }, (_, i) => ({
-      id: `placeholder-${i}`,
-      name: '--',
-      changePercent: null,
-      pointChange: null,
-      stocks: [],
-    }));
-  }, []);
 
   // Reusable Sector Column Bar
   const renderSectorBar = (sector: SectorItem, rankNumber?: number) => {
@@ -141,9 +130,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
 
   return (
     <>
-      {/* ============================================================== */}
-      {/* 1. MOBILE VIEW (md:hidden): Strictly 1 Single Heatmap Box     */}
-      {/* ============================================================== */}
+      {/* 1. MOBILE VIEW: 1 Single Waterfall Track */}
       <div className="block md:hidden bg-[#0f172a] rounded-xl border border-emerald-500 p-3.5 text-white shadow-lg space-y-3">
         <div className="flex items-center justify-between pb-2 border-b border-gray-800/80">
           <div>
@@ -210,11 +197,9 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
         </div>
       </div>
 
-      {/* ============================================================== */}
-      {/* 2. PC / DESKTOP VIEW (hidden md:flex): Strictly 2 SEPARATE BOXES */}
-      {/* ============================================================== */}
+      {/* 2. PC / DESKTOP VIEW: 2 Separate Boxes */}
       <div className="hidden md:flex flex-col space-y-4">
-        {/* PC BOX 1: GAINERS / STRONGEST SECTORS */}
+        {/* PC Box 1: GAINERS */}
         <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-4 text-white shadow-lg space-y-3">
           <div className="flex items-center justify-between pb-2 border-b border-gray-800/80">
             <div className="flex items-center gap-2">
@@ -244,18 +229,17 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
                   })
                 ) : (
                   <div className="py-6 text-center w-full text-xs font-mono text-gray-500">
-                    NO ACTIVE GAINERS (BEARISH MARKET DOMINANCE)
+                    NO ACTIVE GAINERS
                   </div>
                 )
               ) : (
-                /* Offline: Clean neutral slots with -- */
-                offlinePlaceholderSlots.map((item) => renderSectorBar(item))
+                displaySectors.map((sector) => renderSectorBar(sector))
               )}
             </div>
           </div>
         </div>
 
-        {/* PC BOX 2: LOSERS / WEAKEST SECTORS */}
+        {/* PC Box 2: LOSERS */}
         <div className="bg-[#0f172a] rounded-xl border border-emerald-500 p-4 text-white shadow-lg space-y-3">
           <div className="flex items-center justify-between pb-2 border-b border-gray-800/80">
             <div className="flex items-center gap-2">
@@ -285,12 +269,11 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
                   })
                 ) : (
                   <div className="py-6 text-center w-full text-xs font-mono text-gray-500">
-                    NO ACTIVE DRAGGERS (100% BULLISH MARKET RUN)
+                    NO ACTIVE DRAGGERS
                   </div>
                 )
               ) : (
-                /* Offline: Clean neutral slots with -- */
-                offlinePlaceholderSlots.map((item) => renderSectorBar(item))
+                displaySectors.map((sector) => renderSectorBar(sector))
               )}
             </div>
           </div>

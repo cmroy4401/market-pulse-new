@@ -201,7 +201,8 @@ export const StocksTab: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({});
 
-  // Store se focus aur setFocus
+  // Central Store se quotes, focus aur setFocus
+  const quotes = useMarketStore((state) => state.quotes);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
 
@@ -217,11 +218,11 @@ export const StocksTab: React.FC = () => {
 
     return sortedSectors
       .map((sector) => {
-        const matchesSector = sector.name.toLowerCase().includes(q) || sector.fullName.toLowerCase().includes(q);
+        const matchesSector = sector.name?.toLowerCase().includes(q) || sector.fullName?.toLowerCase().includes(q);
         const matchingStocks = sector.stocks.filter(
           (stock) =>
-            stock.symbol.toLowerCase().includes(q) ||
-            stock.name.toLowerCase().includes(q)
+            stock.symbol?.toLowerCase().includes(q) ||
+            stock.name?.toLowerCase().includes(q)
         );
 
         if (matchesSector || matchingStocks.length > 0) {
@@ -244,7 +245,7 @@ export const StocksTab: React.FC = () => {
 
   return (
     <div className="space-y-3 md:space-y-4">
-      {/* 1. Control Header: SECTOR & INDICES Bada, Bold & Spacious */}
+      {/* 1. Control Header: SECTOR & INDICES Switcher */}
       <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 md:gap-4">
         <div className="w-full md:w-[480px] bg-[#131b2e] p-1.5 rounded-2xl border border-emerald-500/25 grid grid-cols-2 gap-1.5 select-none shrink-0 shadow-lg">
           <button
@@ -270,7 +271,7 @@ export const StocksTab: React.FC = () => {
           </button>
         </div>
 
-        {/* Real-time Search: Strictly PC / Desktop view */}
+        {/* Real-time Search */}
         <div className="hidden md:block relative flex-1 max-w-md lg:max-w-lg">
           <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-500">
             <Search size={16} />
@@ -307,6 +308,22 @@ export const StocksTab: React.FC = () => {
               const isExpanded = isSearching ? true : !!expandedSectors[sector.id];
               const badge = getSectorBadgeStyle(sector.id);
 
+              // Live Advance/Decline Breadth calculation
+              let advCount = 0;
+              let decCount = 0;
+              let activeTickCount = 0;
+
+              sector.stocks.forEach((s) => {
+                const q = quotes[s.symbol];
+                if (q && q.ltp > 0) {
+                  activeTickCount++;
+                  if (q.changePct > 0) advCount++;
+                  else if (q.changePct < 0) decCount++;
+                }
+              });
+
+              const hasSectorLiveTicks = activeTickCount > 0;
+
               const mid = Math.ceil(sector.stocks.length / 2);
               const leftStocks = sector.stocks.slice(0, mid);
               const rightStocks = sector.stocks.slice(mid);
@@ -336,8 +353,17 @@ export const StocksTab: React.FC = () => {
 
                     <div className="flex items-center gap-3 shrink-0">
                       <div className="flex items-center gap-2 text-[11px] md:text-xs font-mono font-bold">
-                        <span className="text-emerald-400">0↑</span>
-                        <span className="text-red-400">0↓</span>
+                        {hasSectorLiveTicks ? (
+                          <>
+                            <span className="text-emerald-400">{advCount}↑</span>
+                            <span className="text-red-400">{decCount}↓</span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-gray-500">--↑</span>
+                            <span className="text-gray-500">--↓</span>
+                          </>
+                        )}
                       </div>
 
                       <ChevronDown
@@ -390,4 +416,4 @@ export const StocksTab: React.FC = () => {
 };
 
 export default StocksTab;
-    
+      

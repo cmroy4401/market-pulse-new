@@ -9,7 +9,7 @@ if (typeof window !== 'undefined') {
 
 const UPSTOX_PROTO_SCHEMA = `
 syntax = "proto3";
-package com.upstox.marketdatafeeder.rpc.proto;
+package com.upstox.marketdatafeederv3udapi.rpc.proto;
 
 message LTPC {
   double ltp = 1;
@@ -24,7 +24,7 @@ message OHLC {
   double high = 3;
   double low = 4;
   double close = 5;
-  int32 volume = 6;
+  int64 vol = 6;
   int64 ts = 7;
 }
 
@@ -35,6 +35,7 @@ message MarketOHLC {
 message MarketFullFeed {
   LTPC ltpc = 1;
   MarketOHLC marketOHLC = 2;
+  int64 vtt = 6;
 }
 
 message IndexFullFeed {
@@ -60,16 +61,16 @@ message FeedResponse {
   enum Type {
     initial_feed = 0;
     live_feed = 1;
+    market_info = 2;
   }
   Type type = 1;
   map<string, Feed> feeds = 2;
   int64 currentTs = 3;
-  map<string, Feed> liveFeeds = 4;
 }
 `;
 
 const root = protobuf.parse(UPSTOX_PROTO_SCHEMA).root;
-const FeedResponse = root.lookupType('com.upstox.marketdatafeeder.rpc.proto.FeedResponse');
+const FeedResponse = root.lookupType('com.upstox.marketdatafeederv3udapi.rpc.proto.FeedResponse');
 
 // Multi-Alias Resolver: UI kisi bhi format me quote maange, data hamesha milega
 const resolveAliases = (instrumentKey: string): string[] => {
@@ -106,6 +107,7 @@ class UpstoxLiveFeedEngine {
   private reconnectTimeout: number | null = null;
   private subTimers: number[] = [];
   private isDestroyed: boolean = false;
+  private isConnecting: boolean = false;
 
   private async getAuthorizedWebSocketUrl(accessToken: string): Promise<string> {
     const response = await fetch('https://api.upstox.com/v3/feed/market-data-feed/authorize', {
@@ -128,7 +130,16 @@ class UpstoxLiveFeedEngine {
     return wsUrl;
   }
 
+  // Upstox V3 requires binary format frames over WebSocket
+  private sendBinary(payload: object) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const jsonStr = JSON.stringify(payload);
+    const binaryData = new TextEncoder().encode(jsonStr);
+    this.ws.send(binaryData);
+  }
+
   public async connect() {
+    if (this.isConnecting) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -143,12 +154,15 @@ class UpstoxLiveFeedEngine {
       return;
     }
 
+    this.isConnecting = true;
     try {
       const wsUrl = await this.getAuthorizedWebSocketUrl(token);
       this.initWebSocket(wsUrl);
     } catch (err) {
       console.error('[UpstoxFeed] Connection failure:', err);
       this.scheduleReconnect();
+    } finally {
+      this.isConnecting = false;
     }
   }
 
@@ -166,52 +180,47 @@ class UpstoxLiveFeedEngine {
     this.ws.onopen = () => {
       console.log('[UpstoxFeed] WebSocket Connected. Subscribing Verified Instruments...');
 
-      // POINT 2 & 4 FIX: Direct instruments.ts se verified indices keys uthayi
+      // Subscribing Indices in Binary Format
       const indicesKeys = TRACKED_INDICES.map((i) => i.instrumentKey).filter(Boolean);
 
       if (indicesKeys.length > 0) {
-        this.ws?.send(
-          JSON.stringify({
-            guid: 'stockpulse_indices',
-            method: 'sub',
-            data: {
-              mode: 'full',
-              instrumentKeys: indicesKeys,
-            },
-          })
-        );
+        this.sendBinary({
+          guid: 'stockpulse_indices',
+          method: 'sub',
+          data: {
+            mode: 'full',
+            instrumentKeys: indicesKeys,
+          },
+        });
       }
 
-      // Safe Stocks Subscription in Chunks (300ms intervals)
+      // Safe Stocks Subscription in Chunks (100 items per chunk, 100ms intervals)
       const stockKeys = TRACKED_STOCKS
         .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
         .map((s) => s.instrumentKey);
 
       if (stockKeys.length > 0) {
-        const CHUNK_SIZE = 50;
+        const CHUNK_SIZE = 100;
         for (let i = 0; i < stockKeys.length; i += CHUNK_SIZE) {
           const chunk = stockKeys.slice(i, i + CHUNK_SIZE);
           const timerId = window.setTimeout(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.ws.send(
-                JSON.stringify({
-                  guid: `stockpulse_stocks_${i}`,
-                  method: 'sub',
-                  data: {
-                    mode: 'full',
-                    instrumentKeys: chunk,
-                  },
-                })
-              );
+              this.sendBinary({
+                guid: `stockpulse_stocks_${i}`,
+                method: 'sub',
+                data: {
+                  mode: 'full',
+                  instrumentKeys: chunk,
+                },
+              });
             }
-          }, ((i / CHUNK_SIZE) + 1) * 300);
+          }, ((i / CHUNK_SIZE) + 1) * 100);
 
           this.subTimers.push(timerId);
         }
       }
     };
 
-    // POINT 3 FIX: Async message handler jo Blob aur ArrayBuffer dono ko handle kare
     this.ws.onmessage = async (event: MessageEvent) => {
       try {
         let arrayBuffer: ArrayBuffer;
@@ -241,7 +250,6 @@ class UpstoxLiveFeedEngine {
     };
   }
 
-  // POINT 1 FIX: Direct safe property access, no toObject crash
   private processBinaryTick(arrayBuffer: ArrayBuffer) {
     try {
       const uint8 = new Uint8Array(arrayBuffer);
@@ -272,7 +280,6 @@ class UpstoxLiveFeedEngine {
         let low = 0;
         let volume = 0;
 
-        // Null-safe access for Market Feed
         const mff = feedData.fullFeed?.marketFF;
         const iff = feedData.fullFeed?.indexFF;
         const directLtpc = feedData.ltpc;
@@ -285,7 +292,7 @@ class UpstoxLiveFeedEngine {
             open = Number(ohlc.open) || 0;
             high = Number(ohlc.high) || 0;
             low = Number(ohlc.low) || 0;
-            volume = Number(ohlc.volume) || 0;
+            volume = Number(ohlc.vol || ohlc.volume) || Number(mff.vtt) || 0;
           }
         } else if (iff) {
           ltp = Number(iff.ltpc?.ltp) || 0;
@@ -358,6 +365,7 @@ class UpstoxLiveFeedEngine {
 
   public disconnect() {
     this.isDestroyed = true;
+    this.isConnecting = false;
     this.clearSubTimers();
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
@@ -368,7 +376,9 @@ class UpstoxLiveFeedEngine {
       this.reconnectTimeout = null;
     }
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch (e) {}
       this.ws = null;
     }
     this.buffer = {};
@@ -376,3 +386,4 @@ class UpstoxLiveFeedEngine {
 }
 
 export const upstoxFeed = new UpstoxLiveFeedEngine();
+      

@@ -201,7 +201,6 @@ export const StocksTab: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedSectors, setExpandedSectors] = useState<Record<string, boolean>>({});
 
-  // Central Store se quotes, focus aur setFocus
   const quotes = useMarketStore((state) => state.quotes);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
@@ -212,17 +211,21 @@ export const StocksTab: React.FC = () => {
     return [...INITIAL_SECTORS_DATA].sort((a, b) => a.name.localeCompare(b.name));
   }, []);
 
+  // Real-time Search Filter (100% Crash-Proof with Fallback String)
   const filteredSectors = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return sortedSectors;
 
     return sortedSectors
       .map((sector) => {
-        const matchesSector = sector.name?.toLowerCase().includes(q) || sector.fullName?.toLowerCase().includes(q);
+        const matchesSector =
+          (sector.name || '').toLowerCase().includes(q) ||
+          (sector.fullName || '').toLowerCase().includes(q);
+
         const matchingStocks = sector.stocks.filter(
           (stock) =>
-            stock.symbol?.toLowerCase().includes(q) ||
-            stock.name?.toLowerCase().includes(q)
+            (stock.symbol || '').toLowerCase().includes(q) ||
+            (stock.name || '').toLowerCase().includes(q)
         );
 
         if (matchesSector || matchingStocks.length > 0) {
@@ -308,7 +311,6 @@ export const StocksTab: React.FC = () => {
               const isExpanded = isSearching ? true : !!expandedSectors[sector.id];
               const badge = getSectorBadgeStyle(sector.id);
 
-              // Live Advance/Decline Breadth calculation
               let advCount = 0;
               let decCount = 0;
               let activeTickCount = 0;
@@ -416,4 +418,4 @@ export const StocksTab: React.FC = () => {
 };
 
 export default StocksTab;
-      
+                              

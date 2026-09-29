@@ -1,6 +1,6 @@
 import protobuf from 'protobufjs';
 import { useMarketStore, Quote } from '../store/useMarketStore';
-import { TRACKED_STOCKS } from '../data/instruments';
+import { TRACKED_INDICES, TRACKED_STOCKS } from '../data/instruments';
 
 // Console debugging ke liye store ko window par bind kiya
 if (typeof window !== 'undefined') {
@@ -88,7 +88,7 @@ const resolveAliases = (instrumentKey: string): string[] => {
     return ['FINNIFTY', 'FinNifty', 'NSE_INDEX|Nifty Fin Service'];
   }
   if (upper.includes('MIDCAP') || upper.includes('MIDCPNIFTY')) {
-    return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|NIFTY MIDCAP 100'];
+    return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|Nifty Midcap Select'];
   }
 
   if (instrumentKey.startsWith('NSE_EQ|')) {
@@ -166,27 +166,23 @@ class UpstoxLiveFeedEngine {
     this.ws.onopen = () => {
       console.log('[UpstoxFeed] WebSocket Connected. Subscribing Verified Instruments...');
 
-      // 1. Subscribe 5 Core Indices
-      const indicesKeys = [
-        'NSE_INDEX|Nifty 50',
-        'NSE_INDEX|Nifty Bank',
-        'BSE_INDEX|SENSEX',
-        'NSE_INDEX|Nifty Fin Service',
-        'NSE_INDEX|NIFTY MIDCAP 100',
-      ];
+      // POINT 2 & 4 FIX: Direct instruments.ts se verified indices keys uthayi
+      const indicesKeys = TRACKED_INDICES.map((i) => i.instrumentKey).filter(Boolean);
 
-      this.ws?.send(
-        JSON.stringify({
-          guid: 'stockpulse_indices',
-          method: 'sub',
-          data: {
-            mode: 'full',
-            instrumentKeys: indicesKeys,
-          },
-        })
-      );
+      if (indicesKeys.length > 0) {
+        this.ws?.send(
+          JSON.stringify({
+            guid: 'stockpulse_indices',
+            method: 'sub',
+            data: {
+              mode: 'full',
+              instrumentKeys: indicesKeys,
+            },
+          })
+        );
+      }
 
-      // 2. Safe Stocks Subscription
+      // Safe Stocks Subscription in Chunks (300ms intervals)
       const stockKeys = TRACKED_STOCKS
         .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
         .map((s) => s.instrumentKey);
@@ -208,16 +204,28 @@ class UpstoxLiveFeedEngine {
                 })
               );
             }
-          }, ((i / CHUNK_SIZE) + 1) * 200);
+          }, ((i / CHUNK_SIZE) + 1) * 300);
 
           this.subTimers.push(timerId);
         }
       }
     };
 
-    this.ws.onmessage = (event: MessageEvent) => {
-      if (!(event.data instanceof ArrayBuffer)) return;
-      this.processBinaryTick(event.data);
+    // POINT 3 FIX: Async message handler jo Blob aur ArrayBuffer dono ko handle kare
+    this.ws.onmessage = async (event: MessageEvent) => {
+      try {
+        let arrayBuffer: ArrayBuffer;
+        if (event.data instanceof Blob) {
+          arrayBuffer = await event.data.arrayBuffer();
+        } else if (event.data instanceof ArrayBuffer) {
+          arrayBuffer = event.data;
+        } else {
+          return;
+        }
+        this.processBinaryTick(arrayBuffer);
+      } catch (err: any) {
+        console.error('[UpstoxFeed] Binary message extract failed:', err?.message || err);
+      }
     };
 
     this.ws.onerror = (err) => {
@@ -233,7 +241,7 @@ class UpstoxLiveFeedEngine {
     };
   }
 
-  // POINT 1 FIX: Safe Decode & Store Access Logic
+  // POINT 1 FIX: Direct safe property access, no toObject crash
   private processBinaryTick(arrayBuffer: ArrayBuffer) {
     try {
       const uint8 = new Uint8Array(arrayBuffer);
@@ -241,21 +249,14 @@ class UpstoxLiveFeedEngine {
 
       if (!decoded) return;
 
-      // Protobuf map ko standard JS Object me convert kiya taaki undefined keys ya getters crash na karein
-      const decodedObj: any = FeedResponse.toObject(decoded, {
-        defaults: true,
-        longs: Number,
-      });
-
       const incomingFeeds = {
-        ...(decodedObj.feeds || {}),
-        ...(decodedObj.liveFeeds || {}),
+        ...(decoded.feeds || {}),
+        ...(decoded.liveFeeds || {}),
       };
 
       const feedKeys = Object.keys(incomingFeeds);
       if (feedKeys.length === 0) return;
 
-      // Safe store access (agar quotes shuru me undefined ho toh crash na ho)
       const currentQuotes = useMarketStore.getState().quotes || {};
 
       for (const [instrumentKey, feedData] of Object.entries<any>(incomingFeeds)) {
@@ -271,30 +272,33 @@ class UpstoxLiveFeedEngine {
         let low = 0;
         let volume = 0;
 
-        if (feedData.fullFeed?.marketFF) {
-          const mff = feedData.fullFeed.marketFF;
-          ltp = mff.ltpc?.ltp || 0;
-          prevClose = mff.ltpc?.cp || 0;
+        // Null-safe access for Market Feed
+        const mff = feedData.fullFeed?.marketFF;
+        const iff = feedData.fullFeed?.indexFF;
+        const directLtpc = feedData.ltpc;
+
+        if (mff) {
+          ltp = Number(mff.ltpc?.ltp) || 0;
+          prevClose = Number(mff.ltpc?.cp) || 0;
           const ohlc = mff.marketOHLC?.ohlc?.[0];
           if (ohlc) {
-            open = ohlc.open || 0;
-            high = ohlc.high || 0;
-            low = ohlc.low || 0;
-            volume = ohlc.volume || 0;
+            open = Number(ohlc.open) || 0;
+            high = Number(ohlc.high) || 0;
+            low = Number(ohlc.low) || 0;
+            volume = Number(ohlc.volume) || 0;
           }
-        } else if (feedData.fullFeed?.indexFF) {
-          const iff = feedData.fullFeed.indexFF;
-          ltp = iff.ltpc?.ltp || 0;
-          prevClose = iff.ltpc?.cp || 0;
+        } else if (iff) {
+          ltp = Number(iff.ltpc?.ltp) || 0;
+          prevClose = Number(iff.ltpc?.cp) || 0;
           const ohlc = iff.marketOHLC?.ohlc?.[0];
           if (ohlc) {
-            open = ohlc.open || 0;
-            high = ohlc.high || 0;
-            low = ohlc.low || 0;
+            open = Number(ohlc.open) || 0;
+            high = Number(ohlc.high) || 0;
+            low = Number(ohlc.low) || 0;
           }
-        } else if (feedData.ltpc) {
-          ltp = feedData.ltpc.ltp || 0;
-          prevClose = feedData.ltpc.cp || 0;
+        } else if (directLtpc) {
+          ltp = Number(directLtpc.ltp) || 0;
+          prevClose = Number(directLtpc.cp) || 0;
         }
 
         if (ltp <= 0) continue;

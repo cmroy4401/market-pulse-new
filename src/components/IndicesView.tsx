@@ -75,12 +75,12 @@ const LeftStockCard = React.memo(({
   const quote = useQuote(stock.symbol);
 
   const chgDisplay =
-    quote?.changePct !== undefined && quote.changePct !== 0
+    quote?.ltp !== undefined && quote.ltp > 0
       ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
       : '--';
 
   const chgColor =
-    !quote || quote.changePct === 0
+    !quote || quote.ltp === 0 || quote.changePct === 0
       ? 'text-gray-400'
       : quote.changePct > 0
       ? 'text-emerald-400'
@@ -126,12 +126,12 @@ const RightStockCard = React.memo(({
   const quote = useQuote(stock.symbol);
 
   const chgDisplay =
-    quote?.changePct !== undefined && quote.changePct !== 0
+    quote?.ltp !== undefined && quote.ltp > 0
       ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
       : '--';
 
   const chgColor =
-    !quote || quote.changePct === 0
+    !quote || quote.ltp === 0 || quote.changePct === 0
       ? 'text-gray-400'
       : quote.changePct > 0
       ? 'text-emerald-400'
@@ -323,4 +323,4 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
 };
 
 export default IndicesView;
-            
+    

@@ -173,15 +173,20 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
 
   const isSearching = searchQuery.trim().length > 0;
 
-  // Real-time Search Filter
+  // Real-time Search Filter (100% Crash-Proof with Fallback String)
   const filteredIndices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return INITIAL_INDICES_DATA;
 
     return INITIAL_INDICES_DATA.map((idx) => {
-      const matchIndex = idx.name.toLowerCase().includes(q) || idx.fullName.toLowerCase().includes(q);
+      const matchIndex =
+        (idx.name || '').toLowerCase().includes(q) ||
+        (idx.fullName || '').toLowerCase().includes(q);
+
       const matchStocks = idx.stocks.filter(
-        (s) => s.symbol.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)
+        (s) =>
+          (s.symbol || '').toLowerCase().includes(q) ||
+          (s.name || '').toLowerCase().includes(q)
       );
 
       if (matchIndex || matchStocks.length > 0) {
@@ -217,7 +222,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
         const isExpanded = isSearching ? true : !!expandedIndices[idx.id];
         const badge = getIndexBadgeStyle(idx.id);
 
-        // Real Breadth calculation per Index (Zero fake data: only counts stocks with actual ticks)
         let advCount = 0;
         let decCount = 0;
         let activeTickCount = 0;
@@ -289,7 +293,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
             {isExpanded && (
               <div className="border-t border-gray-800/70 bg-[#090f1d] p-2.5 md:p-4">
                 <div className="grid grid-cols-2 gap-2 md:gap-3">
-                  {/* Left Column */}
                   <div className="space-y-1.5 md:space-y-2">
                     {leftStocks.map((stock: StockItem) => (
                       <LeftStockCard
@@ -301,7 +304,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
                     ))}
                   </div>
 
-                  {/* Right Column */}
                   <div className="space-y-1.5 md:space-y-2">
                     {rightStocks.map((stock: StockItem) => (
                       <RightStockCard
@@ -323,4 +325,4 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
 };
 
 export default IndicesView;
-    
+                                  

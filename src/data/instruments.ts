@@ -1,367 +1,277 @@
-import protobuf from 'protobufjs';
-import { useMarketStore, Quote } from '../store/useMarketStore';
-import { TRACKED_STOCKS } from '../data/instruments';
-
-// Console debugging ke liye store ko window par bind kiya
-if (typeof window !== 'undefined') {
-  (window as any).useMarketStore = useMarketStore;
+export interface InstrumentInfo {
+  symbol: string;
+  name: string;
+  instrumentKey: string;
+  isIndex?: boolean;
 }
 
-const UPSTOX_PROTO_SCHEMA = `
-syntax = "proto3";
-package com.upstox.marketdatafeeder.rpc.proto;
+// 1. F&O INDICES (5)
+export const TRACKED_INDICES: InstrumentInfo[] = [
+  {
+    symbol: 'NIFTY',
+    name: 'Nifty 50',
+    instrumentKey: 'NSE_INDEX|Nifty 50',
+    isIndex: true,
+  },
+  {
+    symbol: 'BANKNIFTY',
+    name: 'Bank Nifty',
+    instrumentKey: 'NSE_INDEX|Nifty Bank',
+    isIndex: true,
+  },
+  {
+    symbol: 'FINNIFTY',
+    name: 'FinNifty',
+    instrumentKey: 'NSE_INDEX|Nifty Fin Service',
+    isIndex: true,
+  },
+  {
+    symbol: 'MIDCPNIFTY',
+    name: 'Nifty Midcap Select',
+    instrumentKey: 'NSE_INDEX|NIFTY MIDCAP 100',
+    isIndex: true,
+  },
+  {
+    symbol: 'SENSEX',
+    name: 'Sensex',
+    instrumentKey: 'BSE_INDEX|SENSEX',
+    isIndex: true,
+  },
+];
 
-message LTPC {
-  double ltp = 1;
-  int64 ltt = 2;
-  int64 ltq = 3;
-  double cp = 4;
-}
+// 2. F&O STOCKS (232)
+export const TRACKED_STOCKS: InstrumentInfo[] = [
+  { symbol: 'AARTIIND', name: 'Aarti Industries', instrumentKey: 'NSE_EQ|AARTIIND' },
+  { symbol: 'ABB', name: 'ABB India', instrumentKey: 'NSE_EQ|ABB' },
+  { symbol: 'ABBOTINDIA', name: 'Abbott India', instrumentKey: 'NSE_EQ|ABBOTINDIA' },
+  { symbol: 'ACC', name: 'ACC', instrumentKey: 'NSE_EQ|ACC' },
+  { symbol: 'ADANIENSOL', name: 'Adani Energy Solutions', instrumentKey: 'NSE_EQ|ADANIENSOL' },
+  { symbol: 'ADANIGREEN', name: 'Adani Green Energy', instrumentKey: 'NSE_EQ|ADANIGREEN' },
+  { symbol: 'ADANIPORTS', name: 'Adani Ports', instrumentKey: 'NSE_EQ|ADANIPORTS' },
+  { symbol: 'ADANIPOWER', name: 'Adani Power', instrumentKey: 'NSE_EQ|ADANIPOWER' },
+  { symbol: 'ABFRL', name: 'Aditya Birla Fashion', instrumentKey: 'NSE_EQ|ABFRL' },
+  { symbol: 'ALKEM', name: 'Alkem Laboratories', instrumentKey: 'NSE_EQ|ALKEM' },
+  { symbol: 'AMBUJACEM', name: 'Ambuja Cements', instrumentKey: 'NSE_EQ|AMBUJACEM' },
+  { symbol: 'ANGELONE', name: 'Angel One', instrumentKey: 'NSE_EQ|ANGELONE' },
+  { symbol: 'APOLLOHOSP', name: 'Apollo Hospitals', instrumentKey: 'NSE_EQ|APOLLOHOSP' },
+  { symbol: 'APOLLOTYRE', name: 'Apollo Tyres', instrumentKey: 'NSE_EQ|APOLLOTYRE' },
+  { symbol: 'ASHOKLEY', name: 'Ashok Leyland', instrumentKey: 'NSE_EQ|ASHOKLEY' },
+  { symbol: 'ASTRAL', name: 'Astral', instrumentKey: 'NSE_EQ|ASTRAL' },
+  { symbol: 'ATUL', name: 'Atul Ltd', instrumentKey: 'NSE_EQ|ATUL' },
+  { symbol: 'AUBANK', name: 'AU Small Finance Bank', instrumentKey: 'NSE_EQ|AUBANK' },
+  { symbol: 'AUROPHARMA', name: 'Aurobindo Pharma', instrumentKey: 'NSE_EQ|AUROPHARMA' },
+  { symbol: 'DMART', name: 'Avenue Supermarts', instrumentKey: 'NSE_EQ|DMART' },
+  { symbol: 'AXISBANK', name: 'Axis Bank', instrumentKey: 'NSE_EQ|AXISBANK' },
+  { symbol: 'BAJAJ-AUTO', name: 'Bajaj Auto', instrumentKey: 'NSE_EQ|BAJAJ-AUTO' },
+  { symbol: 'BAJFINANCE', name: 'Bajaj Finance', instrumentKey: 'NSE_EQ|BAJFINANCE' },
+  { symbol: 'BAJAJFINSV', name: 'Bajaj Finserv', instrumentKey: 'NSE_EQ|BAJAJFINSV' },
+  { symbol: 'BALKRISIND', name: 'Balkrishna Industries', instrumentKey: 'NSE_EQ|BALKRISIND' },
+  { symbol: 'BALRAMCHIN', name: 'Balrampur Chini Mills', instrumentKey: 'NSE_EQ|BALRAMCHIN' },
+  { symbol: 'BANDHANBNK', name: 'Bandhan Bank', instrumentKey: 'NSE_EQ|BANDHANBNK' },
+  { symbol: 'BANKBARODA', name: 'Bank of Baroda', instrumentKey: 'NSE_EQ|BANKBARODA' },
+  { symbol: 'BANKINDIA', name: 'Bank of India', instrumentKey: 'NSE_EQ|BANKINDIA' },
+  { symbol: 'MAHABANK', name: 'Bank of Maharashtra', instrumentKey: 'NSE_EQ|MAHABANK' },
+  { symbol: 'BATAINDIA', name: 'Bata India', instrumentKey: 'NSE_EQ|BATAINDIA' },
+  { symbol: 'BDL', name: 'Bharat Dynamics', instrumentKey: 'NSE_EQ|BDL' },
+  { symbol: 'BEL', name: 'Bharat Electronics', instrumentKey: 'NSE_EQ|BEL' },
+  { symbol: 'BHARATFORG', name: 'Bharat Forge', instrumentKey: 'NSE_EQ|BHARATFORG' },
+  { symbol: 'BHEL', name: 'BHEL', instrumentKey: 'NSE_EQ|BHEL' },
+  { symbol: 'BPCL', name: 'Bharat Petroleum', instrumentKey: 'NSE_EQ|BPCL' },
+  { symbol: 'BHARTIARTL', name: 'Bharti Airtel', instrumentKey: 'NSE_EQ|BHARTIARTL' },
+  { symbol: 'BIOCON', name: 'Biocon', instrumentKey: 'NSE_EQ|BIOCON' },
+  { symbol: 'BSOFT', name: 'Birlasoft', instrumentKey: 'NSE_EQ|BSOFT' },
+  { symbol: 'BLUESTARCO', name: 'Blue Star', instrumentKey: 'NSE_EQ|BLUESTARCO' },
+  { symbol: 'BOSCHLTD', name: 'Bosch', instrumentKey: 'NSE_EQ|BOSCHLTD' },
+  { symbol: 'BSE', name: 'BSE Limited', instrumentKey: 'NSE_EQ|BSE' },
+  { symbol: 'BRITANNIA', name: 'Britannia Industries', instrumentKey: 'NSE_EQ|BRITANNIA' },
+  { symbol: 'CAMS', name: 'CAMS', instrumentKey: 'NSE_EQ|CAMS' },
+  { symbol: 'CANBK', name: 'Canara Bank', instrumentKey: 'NSE_EQ|CANBK' },
+  { symbol: 'CDSL', name: 'CDSL', instrumentKey: 'NSE_EQ|CDSL' },
+  { symbol: 'CESC', name: 'CESC', instrumentKey: 'NSE_EQ|CESC' },
+  { symbol: 'CGPOWER', name: 'CG Power', instrumentKey: 'NSE_EQ|CGPOWER' },
+  { symbol: 'CHAMBLFERT', name: 'Chambal Fertilisers', instrumentKey: 'NSE_EQ|CHAMBLFERT' },
+  { symbol: 'CHOLAFIN', name: 'Chola Finance', instrumentKey: 'NSE_EQ|CHOLAFIN' },
+  { symbol: 'CIPLA', name: 'Cipla', instrumentKey: 'NSE_EQ|CIPLA' },
+  { symbol: 'COALINDIA', name: 'Coal India', instrumentKey: 'NSE_EQ|COALINDIA' },
+  { symbol: 'COCHINSHIP', name: 'Cochin Shipyard', instrumentKey: 'NSE_EQ|COCHINSHIP' },
+  { symbol: 'COFORGE', name: 'Coforge', instrumentKey: 'NSE_EQ|COFORGE' },
+  { symbol: 'COLPAL', name: 'Colgate Palmolive', instrumentKey: 'NSE_EQ|COLPAL' },
+  { symbol: 'CONCOR', name: 'Concor', instrumentKey: 'NSE_EQ|CONCOR' },
+  { symbol: 'COROMANDEL', name: 'Coromandel International', instrumentKey: 'NSE_EQ|COROMANDEL' },
+  { symbol: 'CROMPTON', name: 'Crompton Greaves', instrumentKey: 'NSE_EQ|CROMPTON' },
+  { symbol: 'CUMMINSIND', name: 'Cummins India', instrumentKey: 'NSE_EQ|CUMMINSIND' },
+  { symbol: 'CYIENT', name: 'Cyient', instrumentKey: 'NSE_EQ|CYIENT' },
+  { symbol: 'DABUR', name: 'Dabur India', instrumentKey: 'NSE_EQ|DABUR' },
+  { symbol: 'DALBHARAT', name: 'Dalmia Bharat', instrumentKey: 'NSE_EQ|DALBHARAT' },
+  { symbol: 'DEEPAKNTR', name: 'Deepak Nitrite', instrumentKey: 'NSE_EQ|DEEPAKNTR' },
+  { symbol: 'DELHIVERY', name: 'Delhivery', instrumentKey: 'NSE_EQ|DELHIVERY' },
+  { symbol: 'DIVISLAB', name: 'Divis Lab', instrumentKey: 'NSE_EQ|DIVISLAB' },
+  { symbol: 'DIXON', name: 'Dixon Technologies', instrumentKey: 'NSE_EQ|DIXON' },
+  { symbol: 'DLF', name: 'DLF', instrumentKey: 'NSE_EQ|DLF' },
+  { symbol: 'LALPATHLAB', name: 'Dr. Lal PathLabs', instrumentKey: 'NSE_EQ|LALPATHLAB' },
+  { symbol: 'DRREDDY', name: 'Dr. Reddys Laboratories', instrumentKey: 'NSE_EQ|DRREDDY' },
+  { symbol: 'EICHERMOT', name: 'Eicher Motors', instrumentKey: 'NSE_EQ|EICHERMOT' },
+  { symbol: 'ESCORTS', name: 'Escorts Kubota', instrumentKey: 'NSE_EQ|ESCORTS' },
+  { symbol: 'EXIDEIND', name: 'Exide Industries', instrumentKey: 'NSE_EQ|EXIDEIND' },
+  { symbol: 'FEDERALBNK', name: 'Federal Bank', instrumentKey: 'NSE_EQ|FEDERALBNK' },
+  { symbol: 'FORCEMOT', name: 'Force Motors', instrumentKey: 'NSE_EQ|FORCEMOT' },
+  { symbol: 'FORTIS', name: 'Fortis Healthcare', instrumentKey: 'NSE_EQ|FORTIS' },
+  { symbol: 'GAIL', name: 'GAIL', instrumentKey: 'NSE_EQ|GAIL' },
+  { symbol: 'GLENMARK', name: 'Glenmark Pharma', instrumentKey: 'NSE_EQ|GLENMARK' },
+  { symbol: 'GMRINFRA', name: 'GMR Infra', instrumentKey: 'NSE_EQ|GMRINFRA' },
+  { symbol: 'GNFC', name: 'GNFC', instrumentKey: 'NSE_EQ|GNFC' },
+  { symbol: 'GODFRYPHLP', name: 'Godfrey Phillips', instrumentKey: 'NSE_EQ|GODFRYPHLP' },
+  { symbol: 'GODREJCP', name: 'Godrej Consumer Products', instrumentKey: 'NSE_EQ|GODREJCP' },
+  { symbol: 'GODREJPROP', name: 'Godrej Properties', instrumentKey: 'NSE_EQ|GODREJPROP' },
+  { symbol: 'GRANULES', name: 'Granules India', instrumentKey: 'NSE_EQ|GRANULES' },
+  { symbol: 'GUJGASLTD', name: 'Gujarat Gas', instrumentKey: 'NSE_EQ|GUJGASLTD' },
+  { symbol: 'HAL', name: 'Hindustan Aeronautics', instrumentKey: 'NSE_EQ|HAL' },
+  { symbol: 'HAVELLS', name: 'Havells India', instrumentKey: 'NSE_EQ|HAVELLS' },
+  { symbol: 'HCLTECH', name: 'HCL Tech', instrumentKey: 'NSE_EQ|HCLTECH' },
+  { symbol: 'HDFCAMC', name: 'HDFCAMC', instrumentKey: 'NSE_EQ|HDFCAMC' },
+  { symbol: 'HDFCBANK', name: 'HDFC Bank', instrumentKey: 'NSE_EQ|HDFCBANK' },
+  { symbol: 'HDFCLIFE', name: 'HDFC Life', instrumentKey: 'NSE_EQ|HDFCLIFE' },
+  { symbol: 'HEROMOTOCO', name: 'Hero MotoCorp', instrumentKey: 'NSE_EQ|HEROMOTOCO' },
+  { symbol: 'HFCL', name: 'HFCL', instrumentKey: 'NSE_EQ|HFCL' },
+  { symbol: 'HINDALCO', name: 'Hindalco Industries', instrumentKey: 'NSE_EQ|HINDALCO' },
+  { symbol: 'HINDCOPPER', name: 'Hindustan Copper', instrumentKey: 'NSE_EQ|HINDCOPPER' },
+  { symbol: 'HINDPETRO', name: 'Hindustan Petroleum', instrumentKey: 'NSE_EQ|HINDPETRO' },
+  { symbol: 'HINDUNILVR', name: 'Hindustan Unilever', instrumentKey: 'NSE_EQ|HINDUNILVR' },
+  { symbol: 'HUDCO', name: 'HUDCO', instrumentKey: 'NSE_EQ|HUDCO' },
+  { symbol: 'HYUNDAI', name: 'Hyundai Motor India', instrumentKey: 'NSE_EQ|HYUNDAI' },
+  { symbol: 'ICICIBANK', name: 'ICICI Bank', instrumentKey: 'NSE_EQ|ICICIBANK' },
+  { symbol: 'ICICIGI', name: 'ICICI Lombard', instrumentKey: 'NSE_EQ|ICICIGI' },
+  { symbol: 'ICICIPRULI', name: 'ICICI Pru Life', instrumentKey: 'NSE_EQ|ICICIPRULI' },
+  { symbol: 'IDFCFIRSTB', name: 'IDFC First Bank', instrumentKey: 'NSE_EQ|IDFCFIRSTB' },
+  { symbol: 'IEX', name: 'IEX', instrumentKey: 'NSE_EQ|IEX' },
+  { symbol: 'IGL', name: 'Indraprastha Gas', instrumentKey: 'NSE_EQ|IGL' },
+  { symbol: 'INDIACEM', name: 'India Cements', instrumentKey: 'NSE_EQ|INDIACEM' },
+  { symbol: 'INDIAMART', name: 'IndiaMart', instrumentKey: 'NSE_EQ|INDIAMART' },
+  { symbol: 'INDIANB', name: 'Indian Bank', instrumentKey: 'NSE_EQ|INDIANB' },
+  { symbol: 'INDHOTEL', name: 'Indian Hotels', instrumentKey: 'NSE_EQ|INDHOTEL' },
+  { symbol: 'IOC', name: 'Indian Oil Corp', instrumentKey: 'NSE_EQ|IOC' },
+  { symbol: 'INDUSTOWER', name: 'Indus Towers', instrumentKey: 'NSE_EQ|INDUSTOWER' },
+  { symbol: 'INDUSINDBK', name: 'IndusInd Bank', instrumentKey: 'NSE_EQ|INDUSINDBK' },
+  { symbol: 'NAUKRI', name: 'Info Edge', instrumentKey: 'NSE_EQ|NAUKRI' },
+  { symbol: 'INFY', name: 'Infosys', instrumentKey: 'NSE_EQ|INFY' },
+  { symbol: 'INDIGO', name: 'InterGlobe Aviation', instrumentKey: 'NSE_EQ|INDIGO' },
+  { symbol: 'IRB', name: 'IRB Infrastructure', instrumentKey: 'NSE_EQ|IRB' },
+  { symbol: 'IRCTC', name: 'IRCTC', instrumentKey: 'NSE_EQ|IRCTC' },
+  { symbol: 'IRFC', name: 'IRFC', instrumentKey: 'NSE_EQ|IRFC' },
+  { symbol: 'ITC', name: 'ITC', instrumentKey: 'NSE_EQ|ITC' },
+  { symbol: 'JSL', name: 'Jindal Stainless', instrumentKey: 'NSE_EQ|JSL' },
+  { symbol: 'JINDALSTEL', name: 'Jindal Steel & Power', instrumentKey: 'NSE_EQ|JINDALSTEL' },
+  { symbol: 'JIOFIN', name: 'Jio Financial Services', instrumentKey: 'NSE_EQ|JIOFIN' },
+  { symbol: 'JSWENERGY', name: 'JSW Energy', instrumentKey: 'NSE_EQ|JSWENERGY' },
+  { symbol: 'JSWSTEEL', name: 'JSW Steel', instrumentKey: 'NSE_EQ|JSWSTEEL' },
+  { symbol: 'JUBLFOOD', name: 'Jubilant FoodWorks', instrumentKey: 'NSE_EQ|JUBLFOOD' },
+  { symbol: 'KALYANKJIL', name: 'Kalyan Jewellers', instrumentKey: 'NSE_EQ|KALYANKJIL' },
+  { symbol: 'KAYNES', name: 'Kaynes Technology', instrumentKey: 'NSE_EQ|KAYNES' },
+  { symbol: 'KEI', name: 'KEI Industries', instrumentKey: 'NSE_EQ|KEI' },
+  { symbol: 'KOTAKBANK', name: 'Kotak Mahindra Bank', instrumentKey: 'NSE_EQ|KOTAKBANK' },
+  { symbol: 'KPITTECH', name: 'KPIT Technologies', instrumentKey: 'NSE_EQ|KPITTECH' },
+  { symbol: 'LTTS', name: 'L&T Technology Services', instrumentKey: 'NSE_EQ|LTTS' },
+  { symbol: 'LT', name: 'Larsen & Toubro', instrumentKey: 'NSE_EQ|LT' },
+  { symbol: 'LAURUSLABS', name: 'Laurus Labs', instrumentKey: 'NSE_EQ|LAURUSLABS' },
+  { symbol: 'LICHSGFIN', name: 'LIC Housing Finance', instrumentKey: 'NSE_EQ|LICHSGFIN' },
+  { symbol: 'LICI', name: 'Life Insurance Corporation', instrumentKey: 'NSE_EQ|LICI' },
+  { symbol: 'LTIM', name: 'LTIMindtree', instrumentKey: 'NSE_EQ|LTIM' },
+  { symbol: 'LUPIN', name: 'Lupin', instrumentKey: 'NSE_EQ|LUPIN' },
+  { symbol: 'LODHA', name: 'Macrotech Developers', instrumentKey: 'NSE_EQ|LODHA' },
+  { symbol: 'MGL', name: 'Mahanagar Gas', instrumentKey: 'NSE_EQ|MGL' },
+  { symbol: 'M&M', name: 'Mahindra & Mahindra', instrumentKey: 'NSE_EQ|M&M' },
+  { symbol: 'M&MFIN', name: 'M&M Financial Services', instrumentKey: 'NSE_EQ|M&MFIN' },
+  { symbol: 'MANAPPURAM', name: 'Manappuram Finance', instrumentKey: 'NSE_EQ|MANAPPURAM' },
+  { symbol: 'MANKIND', name: 'Mankind Pharma', instrumentKey: 'NSE_EQ|MANKIND' },
+  { symbol: 'MARICO', name: 'Marico', instrumentKey: 'NSE_EQ|MARICO' },
+  { symbol: 'MARUTI', name: 'Maruti Suzuki', instrumentKey: 'NSE_EQ|MARUTI' },
+  { symbol: 'MAXHEALTH', name: 'Max Healthcare', instrumentKey: 'NSE_EQ|MAXHEALTH' },
+  { symbol: 'MAZDOCK', name: 'Mazagon Dock', instrumentKey: 'NSE_EQ|MAZDOCK' },
+  { symbol: 'MCX', name: 'MCX', instrumentKey: 'NSE_EQ|MCX' },
+  { symbol: 'METROPOLIS', name: 'Metropolis', instrumentKey: 'NSE_EQ|METROPOLIS' },
+  { symbol: 'MOTILALOFS', name: 'Motilal Oswal', instrumentKey: 'NSE_EQ|MOTILALOFS' },
+  { symbol: 'MPHASIS', name: 'Mphasis', instrumentKey: 'NSE_EQ|MPHASIS' },
+  { symbol: 'MRF', name: 'MRF', instrumentKey: 'NSE_EQ|MRF' },
+  { symbol: 'MUTHOOTFIN', name: 'Muthoot Finance', instrumentKey: 'NSE_EQ|MUTHOOTFIN' },
+  { symbol: 'NATIONALUM', name: 'National Aluminium', instrumentKey: 'NSE_EQ|NATIONALUM' },
+  { symbol: 'NAVINFLUOR', name: 'Navin Fluorine', instrumentKey: 'NSE_EQ|NAVINFLUOR' },
+  { symbol: 'NBCC', name: 'NBCC', instrumentKey: 'NSE_EQ|NBCC' },
+  { symbol: 'NCC', name: 'NCC', instrumentKey: 'NSE_EQ|NCC' },
+  { symbol: 'NESTLEIND', name: 'Nestle India', instrumentKey: 'NSE_EQ|NESTLEIND' },
+  { symbol: 'NHPC', name: 'NHPC', instrumentKey: 'NSE_EQ|NHPC' },
+  { symbol: 'NAM-INDIA', name: 'Nippon Life India', instrumentKey: 'NSE_EQ|NAM-INDIA' },
+  { symbol: 'NMDC', name: 'NMDC', instrumentKey: 'NSE_EQ|NMDC' },
+  { symbol: 'NTPC', name: 'NTPC', instrumentKey: 'NSE_EQ|NTPC' },
+  { symbol: 'NYKAA', name: 'Nykaa', instrumentKey: 'NSE_EQ|NYKAA' },
+  { symbol: 'OBEROIRLTY', name: 'Oberoi Realty', instrumentKey: 'NSE_EQ|OBEROIRLTY' },
+  { symbol: 'OIL', name: 'Oil India', instrumentKey: 'NSE_EQ|OIL' },
+  { symbol: 'ONGC', name: 'ONGC', instrumentKey: 'NSE_EQ|ONGC' },
+  { symbol: 'OFSS', name: 'Oracle Financial', instrumentKey: 'NSE_EQ|OFSS' },
+  { symbol: 'PAGEIND', name: 'Page Industries', instrumentKey: 'NSE_EQ|PAGEIND' },
+  { symbol: 'PAYTM', name: 'Paytm', instrumentKey: 'NSE_EQ|PAYTM' },
+  { symbol: 'POLICYBZR', name: 'PB Fintech', instrumentKey: 'NSE_EQ|POLICYBZR' },
+  { symbol: 'PERSISTENT', name: 'Persistent Systems', instrumentKey: 'NSE_EQ|PERSISTENT' },
+  { symbol: 'PETRONET', name: 'Petronet LNG', instrumentKey: 'NSE_EQ|PETRONET' },
+  { symbol: 'PIIND', name: 'PI Industries', instrumentKey: 'NSE_EQ|PIIND' },
+  { symbol: 'PPLPHARMA', name: 'Piramal Pharma', instrumentKey: 'NSE_EQ|PPLPHARMA' },
+  { symbol: 'POLYCAB', name: 'Polycab', instrumentKey: 'NSE_EQ|POLYCAB' },
+  { symbol: 'POONAWALLA', name: 'Poonawalla Fincorp', instrumentKey: 'NSE_EQ|POONAWALLA' },
+  { symbol: 'PFC', name: 'Power Finance Corp', instrumentKey: 'NSE_EQ|PFC' },
+  { symbol: 'POWERGRID', name: 'Power Grid', instrumentKey: 'NSE_EQ|POWERGRID' },
+  { symbol: 'PRESTIGE', name: 'Prestige Estates', instrumentKey: 'NSE_EQ|PRESTIGE' },
+  { symbol: 'PNB', name: 'Punjab National Bank', instrumentKey: 'NSE_EQ|PNB' },
+  { symbol: 'PVRINOX', name: 'PVR Inox', instrumentKey: 'NSE_EQ|PVRINOX' },
+  { symbol: 'RVNL', name: 'Rail Vikas Nigam', instrumentKey: 'NSE_EQ|RVNL' },
+  { symbol: 'RAMCOCEM', name: 'Ramco Cements', instrumentKey: 'NSE_EQ|RAMCOCEM' },
+  { symbol: 'RBLBANK', name: 'RBL Bank', instrumentKey: 'NSE_EQ|RBLBANK' },
+  { symbol: 'RECLTD', name: 'REC Ltd', instrumentKey: 'NSE_EQ|RECLTD' },
+  { symbol: 'RELIANCE', name: 'Reliance Industries', instrumentKey: 'NSE_EQ|RELIANCE' },
+  { symbol: 'SAIL', name: 'SAIL', instrumentKey: 'NSE_EQ|SAIL' },
+  { symbol: 'MOTHERSON', name: 'Samvardhana Motherson', instrumentKey: 'NSE_EQ|MOTHERSON' },
+  { symbol: 'SBICARD', name: 'SBI Cards', instrumentKey: 'NSE_EQ|SBICARD' },
+  { symbol: 'SBILIFE', name: 'SBI Life', instrumentKey: 'NSE_EQ|SBILIFE' },
+  { symbol: 'SHREECEM', name: 'Shree Cement', instrumentKey: 'NSE_EQ|SHREECEM' },
+  { symbol: 'SHRIRAMFIN', name: 'Shriram Finance', instrumentKey: 'NSE_EQ|SHRIRAMFIN' },
+  { symbol: 'SIEMENS', name: 'Siemens', instrumentKey: 'NSE_EQ|SIEMENS' },
+  { symbol: 'SJVN', name: 'SJVN', instrumentKey: 'NSE_EQ|SJVN' },
+  { symbol: 'SONACOMS', name: 'Sona BLW Precision', instrumentKey: 'NSE_EQ|SONACOMS' },
+  { symbol: 'SRF', name: 'SRF', instrumentKey: 'NSE_EQ|SRF' },
+  { symbol: 'SBIN', name: 'State Bank of India', instrumentKey: 'NSE_EQ|SBIN' },
+  { symbol: 'SUNPHARMA', name: 'Sun Pharma', instrumentKey: 'NSE_EQ|SUNPHARMA' },
+  { symbol: 'SUNTV', name: 'Sun TV', instrumentKey: 'NSE_EQ|SUNTV' },
+  { symbol: 'SUPREMEIND', name: 'Supreme Industries', instrumentKey: 'NSE_EQ|SUPREMEIND' },
+  { symbol: 'SYNGENE', name: 'Syngene International', instrumentKey: 'NSE_EQ|SYNGENE' },
+  { symbol: 'TATACHEM', name: 'Tata Chemicals', instrumentKey: 'NSE_EQ|TATACHEM' },
+  { symbol: 'TATACOMM', name: 'Tata Communications', instrumentKey: 'NSE_EQ|TATACOMM' },
+  { symbol: 'TATACONSUM', name: 'Tata Consumer Products', instrumentKey: 'NSE_EQ|TATACONSUM' },
+  { symbol: 'TATAELXSI', name: 'Tata Elxsi', instrumentKey: 'NSE_EQ|TATAELXSI' },
+  { symbol: 'TATAMOTORS', name: 'Tata Motors', instrumentKey: 'NSE_EQ|TATAMOTORS' },
+  { symbol: 'TATAPOWER', name: 'Tata Power', instrumentKey: 'NSE_EQ|TATAPOWER' },
+  { symbol: 'TATASTEEL', name: 'Tata Steel', instrumentKey: 'NSE_EQ|TATASTEEL' },
+  { symbol: 'TCS', name: 'TCS', instrumentKey: 'NSE_EQ|TCS' },
+  { symbol: 'TECHM', name: 'Tech Mahindra', instrumentKey: 'NSE_EQ|TECHM' },
+  { symbol: 'TITAN', name: 'Titan', instrumentKey: 'NSE_EQ|TITAN' },
+  { symbol: 'TORNTPHARM', name: 'Torrent Pharma', instrumentKey: 'NSE_EQ|TORNTPHARM' },
+  { symbol: 'TORNTPOWER', name: 'Torrent Power', instrumentKey: 'NSE_EQ|TORNTPOWER' },
+  { symbol: 'TRENT', name: 'Trent', instrumentKey: 'NSE_EQ|TRENT' },
+  { symbol: 'TIINDIA', name: 'Tube Investments', instrumentKey: 'NSE_EQ|TIINDIA' },
+  { symbol: 'TVSMOTOR', name: 'TVS Motor', instrumentKey: 'NSE_EQ|TVSMOTOR' },
+  { symbol: 'ULTRACEMCO', name: 'UltraTech Cement', instrumentKey: 'NSE_EQ|ULTRACEMCO' },
+  { symbol: 'UNIONBANK', name: 'Union Bank of India', instrumentKey: 'NSE_EQ|UNIONBANK' },
+  { symbol: 'UBL', name: 'United Breweries', instrumentKey: 'NSE_EQ|UBL' },
+  { symbol: 'MCDOWELL-N', name: 'United Spirits', instrumentKey: 'NSE_EQ|MCDOWELL-N' },
+  { symbol: 'UNOMINDA', name: 'UNO Minda', instrumentKey: 'NSE_EQ|UNOMINDA' },
+  { symbol: 'UPL', name: 'UPL', instrumentKey: 'NSE_EQ|UPL' },
+  { symbol: 'VBL', name: 'Varun Beverages', instrumentKey: 'NSE_EQ|VBL' },
+  { symbol: 'VEDL', name: 'Vedanta', instrumentKey: 'NSE_EQ|VEDL' },
+  { symbol: 'IDEA', name: 'Vodafone Idea', instrumentKey: 'NSE_EQ|IDEA' },
+  { symbol: 'VOLTAS', name: 'Voltas', instrumentKey: 'NSE_EQ|VOLTAS' },
+  { symbol: 'WIPRO', name: 'Wipro', instrumentKey: 'NSE_EQ|WIPRO' },
+  { symbol: 'YESBANK', name: 'Yes Bank', instrumentKey: 'NSE_EQ|YESBANK' },
+  { symbol: 'ZOMATO', name: 'Zomato', instrumentKey: 'NSE_EQ|ZOMATO' },
+  { symbol: 'ZYDUSLIFE', name: 'Zydus Lifesciences', instrumentKey: 'NSE_EQ|ZYDUSLIFE' },
+];
 
-message OHLC {
-  string interval = 1;
-  double open = 2;
-  double high = 3;
-  double low = 4;
-  double close = 5;
-  int32 volume = 6;
-  int64 ts = 7;
-}
-
-message MarketOHLC {
-  repeated OHLC ohlc = 1;
-}
-
-message MarketFullFeed {
-  LTPC ltpc = 1;
-  MarketOHLC marketOHLC = 2;
-}
-
-message IndexFullFeed {
-  LTPC ltpc = 1;
-  MarketOHLC marketOHLC = 2;
-}
-
-message FullFeed {
-  oneof FullFeedUnion {
-    MarketFullFeed marketFF = 1;
-    IndexFullFeed indexFF = 2;
-  }
-}
-
-message Feed {
-  oneof FeedUnion {
-    LTPC ltpc = 1;
-    FullFeed fullFeed = 2;
-  }
-}
-
-message FeedResponse {
-  enum Type {
-    initial_feed = 0;
-    live_feed = 1;
-  }
-  Type type = 1;
-  map<string, Feed> feeds = 2;
-  int64 currentTs = 3;
-  map<string, Feed> liveFeeds = 4;
-}
-`;
-
-const root = protobuf.parse(UPSTOX_PROTO_SCHEMA).root;
-const FeedResponse = root.lookupType('com.upstox.marketdatafeeder.rpc.proto.FeedResponse');
-
-// Multi-Alias Resolver: UI kisi bhi format me quote maange, data hamesha milega
-const resolveAliases = (instrumentKey: string): string[] => {
-  const upper = instrumentKey.toUpperCase();
-
-  if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) {
-    return ['NIFTY', 'NIFTY 50', 'Nifty 50', 'NSE_INDEX|Nifty 50'];
-  }
-  if (upper.includes('BANK')) {
-    return ['BANKNIFTY', 'Bank Nifty', 'BANK NIFTY', 'NSE_INDEX|Nifty Bank'];
-  }
-  if (upper.includes('SENSEX') || upper.includes('BSE_INDEX')) {
-    return ['SENSEX', 'Sensex', 'BSE_INDEX|SENSEX'];
-  }
-  if (upper.includes('FIN')) {
-    return ['FINNIFTY', 'FinNifty', 'NSE_INDEX|Nifty Fin Service'];
-  }
-  if (upper.includes('MIDCAP') || upper.includes('MIDCPNIFTY')) {
-    return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|NIFTY MIDCAP 100'];
-  }
-
-  if (instrumentKey.startsWith('NSE_EQ|')) {
-    const sym = instrumentKey.replace('NSE_EQ|', '');
-    return [sym, instrumentKey];
-  }
-
-  return [instrumentKey];
-};
-
-class UpstoxLiveFeedEngine {
-  private ws: WebSocket | null = null;
-  private buffer: Record<string, Quote> = {};
-  private flushTimer: number | null = null;
-  private reconnectTimeout: number | null = null;
-  private subTimers: number[] = [];
-  private isDestroyed: boolean = false;
-
-  private async getAuthorizedWebSocketUrl(accessToken: string): Promise<string> {
-    const response = await fetch('https://api.upstox.com/v3/feed/market-data-feed/authorize', {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
-      },
-    });
-
-    if (!response.ok) {
-      throw new Error(`Upstox Feed Authorize Error: ${response.status} ${response.statusText}`);
-    }
-
-    const resJson = await response.json();
-    const wsUrl = resJson.data?.authorized_redirect_uri || resJson.data?.authorizedRedirectUri;
-    if (!wsUrl) {
-      throw new Error('Authorized WebSocket redirect URL missing in response');
-    }
-    return wsUrl;
-  }
-
-  public async connect() {
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-
-    this.isDestroyed = false;
-    const token =
-      useMarketStore.getState().settings?.accessToken ||
-      import.meta.env.VITE_UPSTOX_ACCESS_TOKEN;
-
-    if (!token) {
-      console.warn('[UpstoxFeed] Access token missing: VITE_UPSTOX_ACCESS_TOKEN');
-      return;
-    }
-
-    try {
-      const wsUrl = await this.getAuthorizedWebSocketUrl(token);
-      this.initWebSocket(wsUrl);
-    } catch (err) {
-      console.error('[UpstoxFeed] Connection failure:', err);
-      this.scheduleReconnect();
-    }
-  }
-
-  private initWebSocket(wsUrl: string) {
-    this.clearSubTimers();
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch (e) {}
-    }
-
-    this.ws = new WebSocket(wsUrl);
-    this.ws.binaryType = 'arraybuffer';
-
-    this.ws.onopen = () => {
-      console.log('[UpstoxFeed] WebSocket Connected. Subscribing Verified Instruments...');
-
-      // 1. Subscribe 5 Core Indices
-      const indicesKeys = [
-        'NSE_INDEX|Nifty 50',
-        'NSE_INDEX|Nifty Bank',
-        'BSE_INDEX|SENSEX',
-        'NSE_INDEX|Nifty Fin Service',
-        'NSE_INDEX|NIFTY MIDCAP 100',
-      ];
-
-      this.ws?.send(
-        JSON.stringify({
-          guid: 'stockpulse_indices',
-          method: 'sub',
-          data: {
-            mode: 'full',
-            instrumentKeys: indicesKeys,
-          },
-        })
-      );
-
-      // 2. Safe Stocks Subscription
-      // Note: Upstox server invalid keys milte hi 1006 drop kar deta hai.
-      // Sirf valid keys bhejte hain taaki socket zinda rahe.
-      const stockKeys = TRACKED_STOCKS
-        .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
-        .map((s) => s.instrumentKey);
-
-      if (stockKeys.length > 0) {
-        const CHUNK_SIZE = 50;
-        for (let i = 0; i < stockKeys.length; i += CHUNK_SIZE) {
-          const chunk = stockKeys.slice(i, i + CHUNK_SIZE);
-          const timerId = window.setTimeout(() => {
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.ws.send(
-                JSON.stringify({
-                  guid: `stockpulse_stocks_${i}`,
-                  method: 'sub',
-                  data: {
-                    mode: 'full',
-                    instrumentKeys: chunk,
-                  },
-                })
-              );
-            }
-          }, ((i / CHUNK_SIZE) + 1) * 200);
-
-          this.subTimers.push(timerId);
-        }
-      }
-    };
-
-    this.ws.onmessage = (event: MessageEvent) => {
-      if (!(event.data instanceof ArrayBuffer)) return;
-      this.processBinaryTick(event.data);
-    };
-
-    this.ws.onerror = (err) => {
-      console.error('[UpstoxFeed] WebSocket Error:', err);
-    };
-
-    this.ws.onclose = (event: CloseEvent) => {
-      console.warn(`[UpstoxFeed] WebSocket Closed (Code: ${event.code})`);
-      this.clearSubTimers();
-      if (!this.isDestroyed) {
-        this.scheduleReconnect();
-      }
-    };
-  }
-
-  private processBinaryTick(arrayBuffer: ArrayBuffer) {
-    try {
-      const uint8 = new Uint8Array(arrayBuffer);
-      const decoded: any = FeedResponse.decode(uint8);
-
-      if (!decoded) return;
-
-      const incomingFeeds = {
-        ...(decoded.feeds || {}),
-        ...(decoded.liveFeeds || {}),
-      };
-
-      const feedKeys = Object.keys(incomingFeeds);
-      if (feedKeys.length === 0) return;
-
-      const currentQuotes = useMarketStore.getState().quotes;
-
-      for (const [instrumentKey, feedData] of Object.entries<any>(incomingFeeds)) {
-        const targetAliases = resolveAliases(instrumentKey);
-
-        let ltp = 0;
-        let prevClose = 0;
-        let open = 0;
-        let high = 0;
-        let low = 0;
-        let volume = 0;
-
-        if (feedData.fullFeed?.marketFF) {
-          const mff = feedData.fullFeed.marketFF;
-          ltp = mff.ltpc?.ltp || 0;
-          prevClose = mff.ltpc?.cp || 0;
-          const ohlc = mff.marketOHLC?.ohlc?.[0];
-          if (ohlc) {
-            open = ohlc.open || 0;
-            high = ohlc.high || 0;
-            low = ohlc.low || 0;
-            volume = ohlc.volume || 0;
-          }
-        } else if (feedData.fullFeed?.indexFF) {
-          const iff = feedData.fullFeed.indexFF;
-          ltp = iff.ltpc?.ltp || 0;
-          prevClose = iff.ltpc?.cp || 0;
-          const ohlc = iff.marketOHLC?.ohlc?.[0];
-          if (ohlc) {
-            open = ohlc.open || 0;
-            high = ohlc.high || 0;
-            low = ohlc.low || 0;
-          }
-        } else if (feedData.ltpc) {
-          ltp = feedData.ltpc.ltp || 0;
-          prevClose = feedData.ltpc.cp || 0;
-        }
-
-        if (ltp <= 0) continue;
-
-        const primaryKey = targetAliases[0];
-        const oldQuote = currentQuotes[primaryKey];
-        const effectivePrevClose = prevClose > 0 ? prevClose : (oldQuote?.prevClose || ltp);
-        const changePct =
-          effectivePrevClose > 0
-            ? Number((((ltp - effectivePrevClose) / effectivePrevClose) * 100).toFixed(2))
-            : 0;
-
-        // Har alias key ke liye quote store buffer me daala
-        for (const alias of targetAliases) {
-          this.buffer[alias] = {
-            symbol: alias,
-            ltp,
-            open: open || oldQuote?.open || ltp,
-            high: high || oldQuote?.high || ltp,
-            low: low || oldQuote?.low || ltp,
-            prevClose: effectivePrevClose,
-            changePct,
-            volume: volume || oldQuote?.volume || 0,
-          };
-        }
-      }
-
-      if (!this.flushTimer && Object.keys(this.buffer).length > 0) {
-        this.flushTimer = window.setTimeout(() => {
-          this.flushBuffer();
-        }, 50);
-      }
-    } catch (err) {
-      console.error('[UpstoxFeed] Protobuf decode failed:', err);
-    }
-  }
-
-  private flushBuffer() {
-    if (Object.keys(this.buffer).length > 0) {
-      useMarketStore.getState().updateBatchQuotes(this.buffer);
-      this.buffer = {};
-    }
-    this.flushTimer = null;
-  }
-
-  private clearSubTimers() {
-    this.subTimers.forEach((t) => clearTimeout(t));
-    this.subTimers = [];
-  }
-
-  private scheduleReconnect() {
-    if (this.reconnectTimeout) return;
-    this.reconnectTimeout = window.setTimeout(() => {
-      this.reconnectTimeout = null;
-      this.connect();
-    }, 5000);
-  }
-
-  public disconnect() {
-    this.isDestroyed = true;
-    this.clearSubTimers();
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-    if (this.reconnectTimeout) {
-      clearTimeout(this.reconnectTimeout);
-      this.reconnectTimeout = null;
-    }
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
-    this.buffer = {};
-  }
-}
-
-export const upstoxFeed = new UpstoxLiveFeedEngine();
-                    
+// Combined Export (Indices + Stocks = 237 Instruments)
+export const ALL_INSTRUMENTS: InstrumentInfo[] = [...TRACKED_INDICES, ...TRACKED_STOCKS];
+   

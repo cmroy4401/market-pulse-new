@@ -24,112 +24,81 @@ export const IntradayBooster: React.FC = () => {
       }
     });
 
+    if (activeList.length === 0) {
+      return { topGainers: [], topLosers: [] };
+    }
+
+    // Sort descending for Gainers
     const gainers = [...activeList]
-      .filter((a) => a.quote.changePct > 0)
+      .filter((x) => x.quote.changePct >= 0)
       .sort((a, b) => b.quote.changePct - a.quote.changePct)
       .slice(0, 5);
 
+    // Sort ascending for Losers
     const losers = [...activeList]
-      .filter((a) => a.quote.changePct < 0)
+      .filter((x) => x.quote.changePct < 0)
       .sort((a, b) => a.quote.changePct - b.quote.changePct)
       .slice(0, 5);
 
     return { topGainers: gainers, topLosers: losers };
   }, [quotes]);
 
-  const displayedMovers = activeMoverTab === 'GAINERS' ? topGainers : topLosers;
-
-  return (
-    <div className="bg-[#111827] border border-gray-800 rounded-xl p-4 flex flex-col gap-4">
-      {/* Header with Switch */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold tracking-wide text-gray-300">
-            MOMENTUM RADAR
+  // Top Gainers Card
+  const renderGainersCard = () => (
+    <div className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-lg p-3 md:p-4">
+      {/* Header */}
+      <div className="flex items-center justify-between pb-3 border-b border-gray-800/70 mb-3">
+        <div className="flex items-center gap-2.5">
+          <span className="w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-black bg-amber-500/20 text-amber-400 border border-amber-500/30">
+            GA
           </span>
-          <span className="text-[10px] bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded-full font-mono">
-            LIVE 5
+          <span className="text-xs md:text-sm font-black uppercase tracking-wider text-white">
+            Top Gainers
           </span>
         </div>
-
-        {/* Gainers / Losers Segmented Toggle */}
-        <div className="flex bg-[#0b0f19] p-0.5 rounded-lg border border-gray-800">
-          <button
-            onClick={() => setActiveMoverTab('GAINERS')}
-            className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${
-              activeMoverTab === 'GAINERS'
-                ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                : 'text-gray-400 hover:text-gray-200'
-            }`}
-          >
-            Gainers
-          </button>
-          <button
-            onClick={() => setActiveMoverTab('LOSERS')}
-            className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${
-              activeMoverTab === 'LOSERS'
-                ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                : 'text-gray-400 hover:text-gray-200'
-            }`}
-          >
-            Losers
-          </button>
-        </div>
+        <span className="text-[11px] md:text-xs font-mono font-bold text-emerald-400">
+          {topGainers.length > 0 ? `${topGainers.length} active` : '5 slots'}
+        </span>
       </div>
 
-      {/* Grid of 5 Cards */}
-      <div className="grid grid-cols-5 gap-2">
-        {SLOTS.map((idx) => {
-          const entry = displayedMovers[idx];
-
-          if (!entry) {
-            return (
-              <div
-                key={idx}
-                className="bg-[#0b0f19]/40 border border-dashed border-gray-800/80 rounded-lg p-2.5 flex flex-col justify-center items-center h-20 text-center"
-              >
-                <span className="text-[11px] text-gray-600 font-mono">-- Waiting --</span>
-              </div>
-            );
-          }
-
-          const { item, quote } = entry;
-          const isSelected = focus?.symbol === item.symbol;
-          const isPos = quote.changePct >= 0;
+      {/* 5 Slots */}
+      <div className="space-y-2">
+        {SLOTS.map((index) => {
+          const entry = topGainers[index];
+          const hasData = Boolean(entry);
+          const isFocused = hasData && focus === entry.item.symbol;
 
           return (
             <div
-              key={item.symbol}
-              onClick={() => setFocus(item.symbol)}
-              className={`cursor-pointer transition-all bg-[#0b0f19] border rounded-lg p-2.5 flex flex-col justify-between h-20 hover:border-gray-600 ${
-                isSelected
-                  ? 'border-blue-500 shadow-sm shadow-blue-500/20'
-                  : 'border-gray-800/80'
-              }`}
+              key={`gainer-${index}`}
+              onClick={() => hasData && setFocus(entry.item.symbol)}
+              className={`flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${
+                isFocused
+                  ? 'bg-[#15233d] border-blue-500'
+                  : 'bg-[#091515] border-emerald-950 hover:border-emerald-800/50'
+              } ${hasData ? 'cursor-pointer' : ''}`}
             >
-              <div className="flex justify-between items-start gap-1">
-                <span className="font-bold text-xs tracking-tight text-gray-200 truncate">
-                  {item.symbol}
+              {/* Left */}
+              <div className="flex items-center gap-2 md:gap-3">
+                <span className="text-[11px] md:text-xs font-mono font-bold text-gray-400 w-4">
+                  {index + 1}.
                 </span>
-                <span
-                  className={`text-[10px] font-mono px-1 py-0.5 rounded font-semibold ${
-                    isPos
-                      ? 'text-emerald-400 bg-emerald-500/10'
-                      : 'text-rose-400 bg-rose-500/10'
-                  }`}
-                >
-                  {isPos ? '+' : ''}
-                  {quote.changePct.toFixed(2)}%
+                <span className="w-5 h-5 rounded-full bg-emerald-950 border border-emerald-800/60 text-[9px] font-bold text-emerald-300 flex items-center justify-center">
+                  {hasData ? entry.item.symbol.slice(0, 2) : '--'}
+                </span>
+                <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
+                  {hasData ? entry.item.symbol : '--'}
                 </span>
               </div>
 
-              <div className="flex justify-between items-end">
-                <span className="text-xs font-mono font-medium text-gray-300">
-                  ₹{quote.ltp.toFixed(2)}
-                </span>
-                <span className="text-[9px] text-gray-500 font-mono">
-                  {quote.volume ? `${(quote.volume / 1000).toFixed(1)}k` : ''}
-                </span>
+              {/* Right */}
+              <div className="text-right">
+                <div className="text-xs md:text-sm font-mono font-bold text-gray-300">
+                  {hasData ? `₹${entry.quote.ltp.toFixed(2)}` : '--'}
+                </div>
+                <div className="text-[10px] md:text-xs font-mono font-semibold text-emerald-400">
+                  {hasData ? `+${entry.quote.changePct.toFixed(2)}%` : '--'}
+                </div>
               </div>
             </div>
           );
@@ -137,4 +106,119 @@ export const IntradayBooster: React.FC = () => {
       </div>
     </div>
   );
+
+  // Top Losers Card
+  const renderLosersCard = () => (
+    <div className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-lg p-3 md:p-4">
+      {/* Header */}
+      <div className="flex items-center justify-between pb-3 border-b border-gray-800/70 mb-3">
+        <div className="flex items-center gap-2.5">
+          <span className="w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-black bg-teal-500/20 text-teal-400 border border-teal-500/30">
+            LO
+          </span>
+          <span className="text-xs md:text-sm font-black uppercase tracking-wider text-white">
+            Top Losers
+          </span>
+        </div>
+        <span className="text-[11px] md:text-xs font-mono font-bold text-red-400">
+          {topLosers.length > 0 ? `${topLosers.length} active` : '5 slots'}
+        </span>
+      </div>
+
+      {/* 5 Slots */}
+      <div className="space-y-2">
+        {SLOTS.map((index) => {
+          const entry = topLosers[index];
+          const hasData = Boolean(entry);
+          const isFocused = hasData && focus === entry.item.symbol;
+
+          return (
+            <div
+              key={`loser-${index}`}
+              onClick={() => hasData && setFocus(entry.item.symbol)}
+              className={`flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${
+                isFocused
+                  ? 'bg-[#15233d] border-blue-500'
+                  : 'bg-[#170a0e] border-red-950 hover:border-red-800/50'
+              } ${hasData ? 'cursor-pointer' : ''}`}
+            >
+              {/* Left */}
+              <div className="flex items-center gap-2 md:gap-3">
+                <span className="text-[11px] md:text-xs font-mono font-bold text-gray-400 w-4">
+                  {index + 1}.
+                </span>
+                <span className="w-5 h-5 rounded-full bg-red-950 border border-red-800/60 text-[9px] font-bold text-red-300 flex items-center justify-center">
+                  {hasData ? entry.item.symbol.slice(0, 2) : '--'}
+                </span>
+                <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
+                  {hasData ? entry.item.symbol : '--'}
+                </span>
+              </div>
+
+              {/* Right */}
+              <div className="text-right">
+                <div className="text-xs md:text-sm font-mono font-bold text-gray-300">
+                  {hasData ? `₹${entry.quote.ltp.toFixed(2)}` : '--'}
+                </div>
+                <div className="text-[10px] md:text-xs font-mono font-semibold text-red-400">
+                  {hasData ? `${entry.quote.changePct.toFixed(2)}%` : '--'}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-4 md:space-y-6 select-none">
+      {/* 1. Main Header */}
+      <div className="flex items-center justify-between">
+        <h1 className="text-xl md:text-2xl font-black uppercase tracking-wider text-white">
+          MARKET MOVERS
+        </h1>
+        <span className="text-[10px] md:text-xs font-mono text-gray-500 font-semibold">
+          F&O Basket ({TRACKED_STOCKS.length} Stocks)
+        </span>
+      </div>
+
+      {/* 2. MOBILE VIEW */}
+      <div className="block md:hidden space-y-3">
+        <div className="w-full bg-[#131b2e] p-1 rounded-2xl border border-gray-800 grid grid-cols-2 gap-1">
+          <button
+            onClick={() => setActiveMoverTab('GAINERS')}
+            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+              activeMoverTab === 'GAINERS'
+                ? 'bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30'
+                : 'text-gray-400 hover:text-white'
+            }`}
+          >
+            Top Gainers
+          </button>
+
+          <button
+            onClick={() => setActiveMoverTab('LOSERS')}
+            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+              activeMoverTab === 'LOSERS'
+                ? 'bg-[#1e293b] text-red-400 shadow-md border border-red-500/30'
+                : 'text-gray-400 hover:text-white'
+            }`}
+          >
+            Top Losers
+          </button>
+        </div>
+
+        {activeMoverTab === 'GAINERS' ? renderGainersCard() : renderLosersCard()}
+      </div>
+
+      {/* 3. PC VIEW */}
+      <div className="hidden md:grid md:grid-cols-2 gap-4">
+        {renderGainersCard()}
+        {renderLosersCard()}
+      </div>
+    </div>
+  );
 };
+
+export default IntradayBooster;

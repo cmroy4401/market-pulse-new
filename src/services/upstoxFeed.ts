@@ -171,7 +171,7 @@ class UpstoxLiveFeedEngine {
         })
       );
 
-      // 2. Subscribe 232 Stocks in safe batches of 50 with 150ms delay
+      // 2. Subscribe 232 Stocks in safe batches of 50 with 100ms delay
       const stockKeys = TRACKED_STOCKS.map((s) => `NSE_EQ|${s.symbol}`);
       const CHUNK_SIZE = 50;
 
@@ -190,7 +190,7 @@ class UpstoxLiveFeedEngine {
               })
             );
           }
-        }, ((i / CHUNK_SIZE) + 1) * 150);
+        }, ((i / CHUNK_SIZE) + 1) * 100);
 
         this.subTimers.push(timerId);
       }

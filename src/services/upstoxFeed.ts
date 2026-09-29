@@ -187,8 +187,6 @@ class UpstoxLiveFeedEngine {
       );
 
       // 2. Safe Stocks Subscription
-      // Note: Upstox server invalid keys milte hi 1006 drop kar deta hai.
-      // Sirf valid keys bhejte hain taaki socket zinda rahe.
       const stockKeys = TRACKED_STOCKS
         .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
         .map((s) => s.instrumentKey);
@@ -235,6 +233,7 @@ class UpstoxLiveFeedEngine {
     };
   }
 
+  // POINT 1 FIX: Safe Decode & Store Access Logic
   private processBinaryTick(arrayBuffer: ArrayBuffer) {
     try {
       const uint8 = new Uint8Array(arrayBuffer);
@@ -242,18 +241,28 @@ class UpstoxLiveFeedEngine {
 
       if (!decoded) return;
 
+      // Protobuf map ko standard JS Object me convert kiya taaki undefined keys ya getters crash na karein
+      const decodedObj: any = FeedResponse.toObject(decoded, {
+        defaults: true,
+        longs: Number,
+      });
+
       const incomingFeeds = {
-        ...(decoded.feeds || {}),
-        ...(decoded.liveFeeds || {}),
+        ...(decodedObj.feeds || {}),
+        ...(decodedObj.liveFeeds || {}),
       };
 
       const feedKeys = Object.keys(incomingFeeds);
       if (feedKeys.length === 0) return;
 
-      const currentQuotes = useMarketStore.getState().quotes;
+      // Safe store access (agar quotes shuru me undefined ho toh crash na ho)
+      const currentQuotes = useMarketStore.getState().quotes || {};
 
       for (const [instrumentKey, feedData] of Object.entries<any>(incomingFeeds)) {
+        if (!feedData) continue;
+
         const targetAliases = resolveAliases(instrumentKey);
+        if (!targetAliases || targetAliases.length === 0) continue;
 
         let ltp = 0;
         let prevClose = 0;
@@ -298,7 +307,6 @@ class UpstoxLiveFeedEngine {
             ? Number((((ltp - effectivePrevClose) / effectivePrevClose) * 100).toFixed(2))
             : 0;
 
-        // Har alias key ke liye quote store buffer me daala
         for (const alias of targetAliases) {
           this.buffer[alias] = {
             symbol: alias,
@@ -318,8 +326,8 @@ class UpstoxLiveFeedEngine {
           this.flushBuffer();
         }, 50);
       }
-    } catch (err) {
-      console.error('[UpstoxFeed] Protobuf decode failed:', err);
+    } catch (err: any) {
+      console.error('[UpstoxFeed] Protobuf decode failed:', err?.message || err);
     }
   }
 

@@ -2,7 +2,7 @@ import protobuf from 'protobufjs';
 import { useMarketStore, Quote } from '../store/useMarketStore';
 import { TRACKED_STOCKS } from '../data/instruments';
 
-// Console debugging ke liye store ko window par bind kar diya
+// Console debugging ke liye store ko window par bind kiya
 if (typeof window !== 'undefined') {
   (window as any).useMarketStore = useMarketStore;
 }
@@ -71,17 +71,32 @@ message FeedResponse {
 const root = protobuf.parse(UPSTOX_PROTO_SCHEMA).root;
 const FeedResponse = root.lookupType('com.upstox.marketdatafeeder.rpc.proto.FeedResponse');
 
-// 5 F&O Indices Mapping (All variations included)
-const INDEX_KEY_MAP: Record<string, string> = {
-  'NSE_INDEX|Nifty 50': 'NIFTY',
-  'NSE_INDEX|NIFTY 50': 'NIFTY',
-  'NSE_INDEX|Nifty Bank': 'BANKNIFTY',
-  'NSE_INDEX|NIFTY BANK': 'BANKNIFTY',
-  'BSE_INDEX|SENSEX': 'SENSEX',
-  'NSE_INDEX|Nifty Fin Service': 'FINNIFTY',
-  'NSE_INDEX|NIFTY FIN SERVICE': 'FINNIFTY',
-  'NSE_INDEX|NIFTY MIDCAP 100': 'MIDCPNIFTY',
-  'NSE_INDEX|Nifty Midcap Select': 'MIDCPNIFTY',
+// Multi-Alias Resolver: UI kisi bhi format me quote maange, data hamesha milega
+const resolveAliases = (instrumentKey: string): string[] => {
+  const upper = instrumentKey.toUpperCase();
+
+  if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) {
+    return ['NIFTY', 'NIFTY 50', 'Nifty 50', 'NSE_INDEX|Nifty 50'];
+  }
+  if (upper.includes('BANK')) {
+    return ['BANKNIFTY', 'Bank Nifty', 'BANK NIFTY', 'NSE_INDEX|Nifty Bank'];
+  }
+  if (upper.includes('SENSEX') || upper.includes('BSE_INDEX')) {
+    return ['SENSEX', 'Sensex', 'BSE_INDEX|SENSEX'];
+  }
+  if (upper.includes('FIN')) {
+    return ['FINNIFTY', 'FinNifty', 'NSE_INDEX|Nifty Fin Service'];
+  }
+  if (upper.includes('MIDCAP') || upper.includes('MIDCPNIFTY')) {
+    return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|NIFTY MIDCAP 100'];
+  }
+
+  if (instrumentKey.startsWith('NSE_EQ|')) {
+    const sym = instrumentKey.replace('NSE_EQ|', '');
+    return [sym, instrumentKey];
+  }
+
+  return [instrumentKey];
 };
 
 class UpstoxLiveFeedEngine {
@@ -149,9 +164,9 @@ class UpstoxLiveFeedEngine {
     this.ws.binaryType = 'arraybuffer';
 
     this.ws.onopen = () => {
-      console.log('[UpstoxFeed] WebSocket Connected. Subscribing Indices + 232 Stocks...');
+      console.log('[UpstoxFeed] WebSocket Connected. Subscribing Verified Instruments...');
 
-      // 1. Subscribe 5 Indices immediately
+      // 1. Subscribe 5 Core Indices
       const indicesKeys = [
         'NSE_INDEX|Nifty 50',
         'NSE_INDEX|Nifty Bank',
@@ -171,28 +186,34 @@ class UpstoxLiveFeedEngine {
         })
       );
 
-      // 2. Subscribe 232 Stocks in safe batches of 50 with 100ms delay
-      const stockKeys = TRACKED_STOCKS.map((s) => `NSE_EQ|${s.symbol}`);
-      const CHUNK_SIZE = 50;
+      // 2. Safe Stocks Subscription
+      // Note: Upstox server invalid keys milte hi 1006 drop kar deta hai.
+      // Sirf valid keys bhejte hain taaki socket zinda rahe.
+      const stockKeys = TRACKED_STOCKS
+        .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
+        .map((s) => s.instrumentKey);
 
-      for (let i = 0; i < stockKeys.length; i += CHUNK_SIZE) {
-        const chunk = stockKeys.slice(i, i + CHUNK_SIZE);
-        const timerId = window.setTimeout(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(
-              JSON.stringify({
-                guid: `stockpulse_stocks_${i}`,
-                method: 'sub',
-                data: {
-                  mode: 'full',
-                  instrumentKeys: chunk,
-                },
-              })
-            );
-          }
-        }, ((i / CHUNK_SIZE) + 1) * 100);
+      if (stockKeys.length > 0) {
+        const CHUNK_SIZE = 50;
+        for (let i = 0; i < stockKeys.length; i += CHUNK_SIZE) {
+          const chunk = stockKeys.slice(i, i + CHUNK_SIZE);
+          const timerId = window.setTimeout(() => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+              this.ws.send(
+                JSON.stringify({
+                  guid: `stockpulse_stocks_${i}`,
+                  method: 'sub',
+                  data: {
+                    mode: 'full',
+                    instrumentKeys: chunk,
+                  },
+                })
+              );
+            }
+          }, ((i / CHUNK_SIZE) + 1) * 200);
 
-        this.subTimers.push(timerId);
+          this.subTimers.push(timerId);
+        }
       }
     };
 
@@ -221,7 +242,6 @@ class UpstoxLiveFeedEngine {
 
       if (!decoded) return;
 
-      // Field 2 (feeds) ya Field 4 (liveFeeds) dono ko merge kar liya
       const incomingFeeds = {
         ...(decoded.feeds || {}),
         ...(decoded.liveFeeds || {}),
@@ -230,17 +250,10 @@ class UpstoxLiveFeedEngine {
       const feedKeys = Object.keys(incomingFeeds);
       if (feedKeys.length === 0) return;
 
-      console.log('[UpstoxFeed] Feeds Decoded for:', feedKeys);
-
       const currentQuotes = useMarketStore.getState().quotes;
 
       for (const [instrumentKey, feedData] of Object.entries<any>(incomingFeeds)) {
-        let symbol = INDEX_KEY_MAP[instrumentKey];
-        if (!symbol && instrumentKey.startsWith('NSE_EQ|')) {
-          symbol = instrumentKey.replace('NSE_EQ|', '');
-        }
-
-        if (!symbol) continue;
+        const targetAliases = resolveAliases(instrumentKey);
 
         let ltp = 0;
         let prevClose = 0;
@@ -277,23 +290,27 @@ class UpstoxLiveFeedEngine {
 
         if (ltp <= 0) continue;
 
-        const oldQuote = currentQuotes[symbol];
+        const primaryKey = targetAliases[0];
+        const oldQuote = currentQuotes[primaryKey];
         const effectivePrevClose = prevClose > 0 ? prevClose : (oldQuote?.prevClose || ltp);
         const changePct =
           effectivePrevClose > 0
             ? Number((((ltp - effectivePrevClose) / effectivePrevClose) * 100).toFixed(2))
             : 0;
 
-        this.buffer[symbol] = {
-          symbol,
-          ltp,
-          open: open || oldQuote?.open || ltp,
-          high: high || oldQuote?.high || ltp,
-          low: low || oldQuote?.low || ltp,
-          prevClose: effectivePrevClose,
-          changePct,
-          volume: volume || oldQuote?.volume || 0,
-        };
+        // Har alias key ke liye quote store buffer me daala
+        for (const alias of targetAliases) {
+          this.buffer[alias] = {
+            symbol: alias,
+            ltp,
+            open: open || oldQuote?.open || ltp,
+            high: high || oldQuote?.high || ltp,
+            low: low || oldQuote?.low || ltp,
+            prevClose: effectivePrevClose,
+            changePct,
+            volume: volume || oldQuote?.volume || 0,
+          };
+        }
       }
 
       if (!this.flushTimer && Object.keys(this.buffer).length > 0) {
@@ -347,4 +364,3 @@ class UpstoxLiveFeedEngine {
 }
 
 export const upstoxFeed = new UpstoxLiveFeedEngine();
-                

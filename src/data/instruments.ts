@@ -150,7 +150,7 @@ export const TRACKED_STOCKS: InstrumentInfo[] = [
   { symbol: 'LAURUSLABS', name: 'LAURUS LABS LIMITED', instrumentKey: 'NSE_EQ|INE947Q01028' },
   { symbol: 'LICHSGFIN', name: 'LIC HOUSING FINANCE LTD', instrumentKey: 'NSE_EQ|INE115A01026' },
   { symbol: 'LICI', name: 'LIFE INSURA CORP OF INDIA', instrumentKey: 'NSE_EQ|INE0J1Y01017' },
-  { symbol: 'LTIM', name: 'EDELAMC - EMULTIMQ', instrumentKey: 'NSE_EQ|INF754K01TF1' },
+  { symbol: 'LTIM', name: 'LTIMINDTREE LIMITED', instrumentKey: 'NSE_EQ|INE214T01019' },
   { symbol: 'LUPIN', name: 'LUPIN LIMITED', instrumentKey: 'NSE_EQ|INE326A01037' },
   { symbol: 'LODHA', name: 'LODHA DEVELOPERS LIMITED', instrumentKey: 'NSE_EQ|INE670K01029' },
   { symbol: 'MGL', name: 'MAHANAGAR GAS LTD.', instrumentKey: 'NSE_EQ|INE002S01010' },

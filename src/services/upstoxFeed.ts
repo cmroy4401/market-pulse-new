@@ -70,9 +70,23 @@ message FeedResponse {
 const root = protobuf.parse(UPSTOX_PROTO_SCHEMA).root;
 const FeedResponse = root.lookupType('com.upstox.marketdatafeeder.rpc.proto.FeedResponse');
 
+// ------------------------------------------------------------------
+// DIRECT LOOKUP MAP: instrumentKey ('NSE_EQ|INE...') -> symbol ('AARTIIND')
+// ------------------------------------------------------------------
+const KEY_TO_SYMBOL_MAP = new Map<string, string>();
+[...TRACKED_INDICES, ...TRACKED_STOCKS].forEach((item) => {
+  if (item.instrumentKey && item.symbol) {
+    KEY_TO_SYMBOL_MAP.set(item.instrumentKey, item.symbol);
+    KEY_TO_SYMBOL_MAP.set(item.instrumentKey.toUpperCase(), item.symbol);
+    KEY_TO_SYMBOL_MAP.set(item.instrumentKey.toLowerCase(), item.symbol);
+  }
+});
+
+// Multi-Alias Resolver: UI symbol chahe ya key, dono match honge
 const resolveAliases = (instrumentKey: string): string[] => {
   const upper = instrumentKey.toUpperCase();
 
+  // 1. Indices Check
   if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) {
     return ['NIFTY', 'NIFTY 50', 'Nifty 50', 'NSE_INDEX|Nifty 50'];
   }
@@ -87,6 +101,14 @@ const resolveAliases = (instrumentKey: string): string[] => {
   }
   if (upper.includes('MIDCAP') || upper.includes('MIDCPNIFTY')) {
     return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|Nifty Midcap Select'];
+  }
+
+  // 2. Direct Stock Symbol Mapping (e.g. NSE_EQ|INE769A01020 -> AARTIIND)
+  const mappedSymbol =
+    KEY_TO_SYMBOL_MAP.get(instrumentKey) || KEY_TO_SYMBOL_MAP.get(upper);
+
+  if (mappedSymbol) {
+    return [mappedSymbol, instrumentKey];
   }
 
   if (instrumentKey.startsWith('NSE_EQ|')) {
@@ -104,7 +126,6 @@ class UpstoxLiveFeedEngine {
   private reconnectTimeout: number | null = null;
   private subTimers: number[] = [];
   private isDestroyed: boolean = false;
-  private textEncoder = new TextEncoder();
 
   private async getAuthorizedWebSocketUrl(accessToken: string): Promise<string> {
     const response = await fetch('https://api.upstox.com/v3/feed/market-data-feed/authorize', {
@@ -116,8 +137,7 @@ class UpstoxLiveFeedEngine {
     });
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(`Auth Error: HTTP ${response.status} ${response.statusText} ${errText}`);
+      throw new Error(`Upstox Feed Authorize Error: ${response.status} ${response.statusText}`);
     }
 
     const resJson = await response.json();
@@ -140,30 +160,28 @@ class UpstoxLiveFeedEngine {
 
     if (!token) {
       console.warn('[UpstoxFeed] Access token missing: VITE_UPSTOX_ACCESS_TOKEN');
-      useMarketStore.getState().setConnectionStatus('no-token', 'Access token missing in .env or Settings');
       return;
     }
 
     try {
-      useMarketStore.getState().setConnectionStatus('connecting', 'Authorizing with Upstox API...');
       const wsUrl = await this.getAuthorizedWebSocketUrl(token);
       this.initWebSocket(wsUrl);
     } catch (err: any) {
-      console.error('[UpstoxFeed] Connection failure:', err);
-      useMarketStore.getState().setConnectionStatus('error', err?.message || 'Authorization failed');
+      console.error('[UpstoxFeed] Connection failure:', err?.message || err);
       this.scheduleReconnect();
     }
   }
 
-  // Safe helper to send subscriptions as binary frames (Upstox V3 requirement)
-  private sendSubscription(payload: object) {
+  // Binary subscription helper (Upstox V3 expects Uint8Array)
+  private sendBinarySubscription(payload: object) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
       const jsonStr = JSON.stringify(payload);
-      const binaryData = this.textEncoder.encode(jsonStr);
+      const encoder = new TextEncoder();
+      const binaryData = encoder.encode(jsonStr);
       this.ws.send(binaryData);
-    } catch (err) {
-      console.error('[UpstoxFeed] Send subscription error:', err);
+    } catch (e) {
+      console.error('[UpstoxFeed] Subscription send failed:', e);
     }
   }
 
@@ -175,18 +193,16 @@ class UpstoxLiveFeedEngine {
       } catch (e) {}
     }
 
-    useMarketStore.getState().setConnectionStatus('connecting', 'Opening WebSocket handshake...');
     this.ws = new WebSocket(wsUrl);
     this.ws.binaryType = 'arraybuffer';
 
     this.ws.onopen = () => {
-      console.log('[UpstoxFeed] WebSocket Connected. Subscribing Verified Instruments...');
-      useMarketStore.getState().setConnectionStatus('connected', null);
+      console.log('[UpstoxFeed] WebSocket Connected. Subscribing all instruments...');
 
-      // Batch 1: Indices (5 indices)
+      // 1. Subscribe 5 F&O Indices first
       const indicesKeys = TRACKED_INDICES.map((i) => i.instrumentKey).filter(Boolean);
       if (indicesKeys.length > 0) {
-        this.sendSubscription({
+        this.sendBinarySubscription({
           guid: 'stockpulse_indices',
           method: 'sub',
           data: {
@@ -196,7 +212,7 @@ class UpstoxLiveFeedEngine {
         });
       }
 
-      // Batch 2, 3, 4: Stocks in chunks of 75-80 (300ms intervals)
+      // 2. Subscribe 232 Stocks in safe chunks (75 each) with 300ms intervals
       const stockKeys = TRACKED_STOCKS
         .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
         .map((s) => s.instrumentKey);
@@ -205,18 +221,18 @@ class UpstoxLiveFeedEngine {
         const CHUNK_SIZE = 75;
         for (let i = 0; i < stockKeys.length; i += CHUNK_SIZE) {
           const chunk = stockKeys.slice(i, i + CHUNK_SIZE);
+          const chunkIndex = i / CHUNK_SIZE;
+
           const timerId = window.setTimeout(() => {
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.sendSubscription({
-                guid: `stockpulse_stocks_${i}`,
-                method: 'sub',
-                data: {
-                  mode: 'full',
-                  instrumentKeys: chunk,
-                },
-              });
-            }
-          }, ((i / CHUNK_SIZE) + 1) * 350);
+            this.sendBinarySubscription({
+              guid: `stockpulse_stocks_${chunkIndex}`,
+              method: 'sub',
+              data: {
+                mode: 'full',
+                instrumentKeys: chunk,
+              },
+            });
+          }, (chunkIndex + 1) * 300);
 
           this.subTimers.push(timerId);
         }
@@ -241,13 +257,10 @@ class UpstoxLiveFeedEngine {
 
     this.ws.onerror = (err) => {
       console.error('[UpstoxFeed] WebSocket Error:', err);
-      useMarketStore.getState().setConnectionStatus('error', 'WebSocket network connection error');
     };
 
     this.ws.onclose = (event: CloseEvent) => {
-      const reason = event.reason ? `${event.reason} (Code: ${event.code})` : `Closed (Code: ${event.code})`;
-      console.warn(`[UpstoxFeed] WebSocket Closed: ${reason}`);
-      useMarketStore.getState().setConnectionStatus('disconnected', reason);
+      console.warn(`[UpstoxFeed] WebSocket Closed (Code: ${event.code}, Reason: ${event.reason || 'None'})`);
       this.clearSubTimers();
       if (!this.isDestroyed) {
         this.scheduleReconnect();
@@ -325,7 +338,7 @@ class UpstoxLiveFeedEngine {
 
         for (const alias of targetAliases) {
           this.buffer[alias] = {
-            symbol: alias,
+            symbol: primaryKey,
             ltp,
             open: open || oldQuote?.open || ltp,
             high: high || oldQuote?.high || ltp,
@@ -337,22 +350,31 @@ class UpstoxLiveFeedEngine {
         }
       }
 
-      if (!this.flushTimer && Object.keys(this.buffer).length > 0) {
-        this.flushTimer = window.setTimeout(() => {
-          this.flushBuffer();
-        }, 50);
-      }
+      this.scheduleBufferFlush();
     } catch (err: any) {
       console.error('[UpstoxFeed] Protobuf decode failed:', err?.message || err);
     }
   }
 
-  private flushBuffer() {
-    if (Object.keys(this.buffer).length > 0) {
-      useMarketStore.getState().updateBatchQuotes(this.buffer);
-      this.buffer = {};
-    }
-    this.flushTimer = null;
+  private scheduleBufferFlush() {
+    if (this.flushTimer !== null) return;
+
+    this.flushTimer = window.setTimeout(() => {
+      const bufferedCount = Object.keys(this.buffer).length;
+      if (bufferedCount > 0) {
+        useMarketStore.getState().updateBatchQuotes(this.buffer);
+        this.buffer = {};
+      }
+      this.flushTimer = null;
+    }, 50);
+  }
+
+  private scheduleReconnect() {
+    if (this.reconnectTimeout !== null || this.isDestroyed) return;
+    this.reconnectTimeout = window.setTimeout(() => {
+      this.reconnectTimeout = null;
+      this.connect();
+    }, 5000);
   }
 
   private clearSubTimers() {
@@ -360,31 +382,26 @@ class UpstoxLiveFeedEngine {
     this.subTimers = [];
   }
 
-  private scheduleReconnect() {
-    if (this.reconnectTimeout) return;
-    this.reconnectTimeout = window.setTimeout(() => {
-      this.reconnectTimeout = null;
-      this.connect();
-    }, 5000);
-  }
-
   public disconnect() {
     this.isDestroyed = true;
     this.clearSubTimers();
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-    if (this.reconnectTimeout) {
+
+    if (this.reconnectTimeout !== null) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
+
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch (e) {}
       this.ws = null;
     }
-    this.buffer = {};
-    useMarketStore.getState().setConnectionStatus('disconnected', 'Disconnected by user');
   }
 }
 

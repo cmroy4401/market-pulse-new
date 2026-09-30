@@ -1,6 +1,6 @@
 import protobuf from 'protobufjs';
 import { useMarketStore, Quote } from '../store/useMarketStore';
-import { TRACKED_INDICES, TRACKED_STOCKS } from '../data/instruments';
+import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../data/instruments';
 
 if (typeof window !== 'undefined') {
   (window as any).useMarketStore = useMarketStore;
@@ -74,7 +74,7 @@ const FeedResponse = root.lookupType('com.upstox.marketdatafeeder.rpc.proto.Feed
 // DIRECT LOOKUP MAP: instrumentKey ('NSE_EQ|INE...') -> symbol ('AARTIIND')
 // ------------------------------------------------------------------
 const KEY_TO_SYMBOL_MAP = new Map<string, string>();
-[...TRACKED_INDICES, ...TRACKED_STOCKS].forEach((item) => {
+[...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS].forEach((item) => {
   if (item.instrumentKey && item.symbol) {
     KEY_TO_SYMBOL_MAP.set(item.instrumentKey, item.symbol);
     KEY_TO_SYMBOL_MAP.set(item.instrumentKey.toUpperCase(), item.symbol);
@@ -85,6 +85,14 @@ const KEY_TO_SYMBOL_MAP = new Map<string, string>();
 // Multi-Alias Resolver
 const resolveAliases = (instrumentKey: string): string[] => {
   const upper = instrumentKey.toUpperCase();
+
+  // Pehle EXACT map match — taaki 'Nifty Pvt Bank'/'Nifty PSU Bank' galati se
+  // BANKNIFTY me na chale jayein (substring 'BANK' match se pehle exact check)
+  const exactSymbol =
+    KEY_TO_SYMBOL_MAP.get(instrumentKey) || KEY_TO_SYMBOL_MAP.get(upper);
+  if (exactSymbol) {
+    return [exactSymbol, instrumentKey];
+  }
 
   if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) {
     return ['NIFTY', 'NIFTY 50', 'Nifty 50', 'NSE_INDEX|Nifty 50'];
@@ -205,7 +213,9 @@ class UpstoxLiveFeedEngine {
       console.log('[UpstoxFeed] WebSocket Connected. Subscribing all instruments...');
       useMarketStore.getState().setConnectionStatus('connected', null);
 
-      const indicesKeys = TRACKED_INDICES.map((i) => i.instrumentKey).filter(Boolean);
+      const indicesKeys = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES]
+        .map((i) => i.instrumentKey)
+        .filter(Boolean);
       if (indicesKeys.length > 0) {
         this.sendBinarySubscription({
           guid: 'stockpulse_indices',
@@ -411,6 +421,7 @@ class UpstoxLiveFeedEngine {
 
     const allKeys = [
       ...TRACKED_INDICES.map((i) => i.instrumentKey),
+      ...TRACKED_SECTOR_INDICES.map((i) => i.instrumentKey),
       ...TRACKED_STOCKS.map((s) => s.instrumentKey),
     ].filter(Boolean);
 

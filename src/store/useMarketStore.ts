@@ -129,9 +129,11 @@ export const useMarketStore = create<MarketState>()(
     }),
     {
       name: 'stockpulse-market-settings',
-      // Sirf settings persist hongi, runtime diagnostics fresh rahenge
+      // Settings + last known quotes persist (market close ke baad bhi last price dikhe)
       partialize: (state) => ({
         settings: state.settings,
+        quotes: state.quotes,
+        lastTickAt: state.lastTickAt,
       }),
     }
   )

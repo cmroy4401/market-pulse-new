@@ -82,7 +82,7 @@ const getISTDateTime = () => {
   hours = hours % 12;
   hours = hours ? hours : 12;
 
-  return `${dayName}, ${date} ${month} ${year} · \( {hours}: \){minutes}:${seconds} ${ampm} IST`;
+  return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes}:${seconds} ${ampm} IST`;
 };
 
 const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
@@ -147,8 +147,8 @@ const IndicesTicker = () => {
             isPositive = pointsChange > 0 || pctChange > 0;
             isNegative = pointsChange < 0 || pctChange < 0;
 
-            changePtsDisplay = `\( {isPositive ? '+' : ''} \){pointsChange.toFixed(2)}`;
-            changePctDisplay = `\( {isPositive ? '+' : ''} \){pctChange.toFixed(2)}%`;
+            changePtsDisplay = `${isPositive ? '+' : ''}${pointsChange.toFixed(2)}`;
+            changePctDisplay = `${isPositive ? '+' : ''}${pctChange.toFixed(2)}%`;
           }
 
           const changeColor = !hasData
@@ -571,4 +571,36 @@ export default function App() {
 
           @keyframes ticker-scroll {
             0% { transform: translateX(0); }
-     
+            100% { transform: translateX(-50%); }
+          }
+          .ticker-track {
+            display: flex;
+            width: max-content;
+            animation: ticker-scroll 32s linear infinite;
+          }
+          .ticker-track:hover {
+            animation-play-state: paused;
+          }
+        `}</style>
+
+        <Header formattedTime={formattedTime} />
+        <MobileDateTimeBar formattedTime={formattedTime} />
+        <DesktopNav />
+        <IndicesTicker />
+
+        <main className="flex-1 overflow-y-auto">
+          <Routes>
+            <Route path="/" element={<Navigate to="/intraday" replace />} />
+            <Route path="/intraday" element={<IntradayBooster />} />
+            <Route path="/market" element={<Market />} />
+            <Route path="/stocks" element={<Stocks />} />
+            <Route path="/signal" element={<SignalEngine />} />
+            <Route path="/profile" element={<Profile />} />
+          </Routes>
+        </main>
+
+        <MobileNav />
+      </div>
+    </Router>
+  );
+}

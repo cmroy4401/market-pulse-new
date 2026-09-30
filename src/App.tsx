@@ -32,7 +32,7 @@ const INDICES_CONFIG: TickerConfigItem[] = [
   { id: 'bank_nifty', name: 'BANK NIFTY', symbolKey: 'BANKNIFTY' },
   { id: 'midcap_nifty', name: 'MIDCAP NIFTY', symbolKey: 'MIDCPNIFTY' },
   { id: 'finnifty', name: 'FINNIFTY', symbolKey: 'FINNIFTY' },
-  { id: 'india_vix', name: 'INDIA VIX' },
+  { id: 'india_vix', name: 'INDIA VIX', symbolKey: 'INDIAVIX' },
 ];
 
 const getISTDateObject = () => {

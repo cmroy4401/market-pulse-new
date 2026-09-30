@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { INITIAL_SECTORS_DATA, SectorItem } from '../data/sectorsData';
-import { useMarketStore, Quote } from '../store/useMarketStore';
+import { useMarketStore } from '../store/useMarketStore';
 
 interface SectorHeatmapProps {
   sectors?: SectorItem[];
@@ -10,29 +10,22 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
   // Central store se real quotes subscribe
   const quotes = useMarketStore((state) => state.quotes);
 
-  // Har sector ka performance uske constituent real stocks se dynamically calculate hoga
+  // Har sector ka % directly uske OFFICIAL NSE index quote se — koi stock-average fallback NAHI
   const liveSectors = useMemo(() => {
     return sectors.map((sector) => {
-      // Us sector ke sirf valid live stocks filter karo
-      const activeQuotes = sector.stocks
-        .map((s) => quotes[s.symbol])
-        .filter((q): q is Quote => Boolean(q && q.ltp > 0));
-
-      if (activeQuotes.length === 0) {
+      const indexQuote = sector.indexSymbol ? quotes[sector.indexSymbol] : undefined;
+      if (indexQuote && indexQuote.ltp > 0) {
         return {
           ...sector,
-          changePercent: null,
+          changePercent: Number(indexQuote.changePct.toFixed(2)),
           pointChange: null,
         };
       }
 
-      // Real stocks ka accurate mathematical average
-      const avgChangePct =
-        activeQuotes.reduce((acc, q) => acc + q.changePct, 0) / activeQuotes.length;
-
+      // Index ka data nahi aaya — tile blank (--) dikhega, AlertNotificationCenter me warning jayegi
       return {
         ...sector,
-        changePercent: Number(avgChangePct.toFixed(2)),
+        changePercent: null,
         pointChange: null,
       };
     });

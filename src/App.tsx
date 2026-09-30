@@ -18,6 +18,7 @@ import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 import { useMarketStore } from './store/useMarketStore';
 import { upstoxFeed } from './services/upstoxFeed';
+import { TRACKED_STOCKS, TRACKED_INDICES } from './data/instruments';
 
 interface TickerConfigItem {
   id: string;
@@ -221,7 +222,9 @@ const AlertNotificationCenter = () => {
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
   const connectionError = useMarketStore((state) => state.connectionError);
 
-  const quotesCount = Object.keys(quotes || {}).length;
+  const quotesCount = [...TRACKED_STOCKS, ...TRACKED_INDICES].filter(
+    (item) => Boolean(quotes[item.symbol] && quotes[item.symbol].ltp > 0)
+  ).length;
   const hasToken = Boolean(
     settings?.accessToken || import.meta.env.VITE_UPSTOX_ACCESS_TOKEN
   );
@@ -252,11 +255,33 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  if (hasToken && connectionStatus !== 'connecting' && quotesCount === 0) {
+  const allTracked = [...TRACKED_STOCKS, ...TRACKED_INDICES];
+  const validQuotesCount = allTracked.filter(
+    (s) => Boolean(quotes[s.symbol] && quotes[s.symbol].ltp > 0)
+  ).length;
+  const totalExpected = allTracked.length; // 219
+
+  // 1. Agar ek bhi valid quote nahi mila
+  if (hasToken && connectionStatus === 'connected' && validQuotesCount === 0) {
     alerts.push({
       id: 'no-quotes',
       title: 'No Market Data Received',
-      detail: 'WebSocket connected hai par quotes 0 hain (market band ya subscription pending).',
+      detail: 'WebSocket connected hai par ek bhi stock/index ka live tick nahi mila.',
+      severity: 'error',
+    });
+  }
+
+  // 2. Agar aadhi-adhuri quotes aayi (e.g. market chal raha hai par 80% se kam data aaya)
+  if (
+    hasToken &&
+    connectionStatus === 'connected' &&
+    validQuotesCount > 0 &&
+    validQuotesCount < totalExpected * 0.8
+  ) {
+    alerts.push({
+      id: 'partial-feed',
+      title: 'Incomplete Feed Data',
+      detail: `${validQuotesCount}/${totalExpected} instruments ka data mil raha hai. Kuch subscriptions miss ho sakti hain.`,
       severity: 'warning',
     });
   }

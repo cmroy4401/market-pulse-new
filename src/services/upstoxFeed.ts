@@ -105,7 +105,6 @@ const resolveAliases = (instrumentKey: string): string[] => {
     return ['INDIAVIX', 'India VIX', 'NSE_INDEX|India VIX'];
   }
 
-
   const mappedSymbol =
     KEY_TO_SYMBOL_MAP.get(instrumentKey) || KEY_TO_SYMBOL_MAP.get(upper);
 
@@ -387,6 +386,143 @@ class UpstoxLiveFeedEngine {
   private clearSubTimers() {
     this.subTimers.forEach((t) => clearTimeout(t));
     this.subTimers = [];
+  }
+
+  /** IST domestic cash session ~ 9:15–15:30 Mon–Fri */
+  private isDomesticMarketOpen(): boolean {
+    const now = new Date();
+    const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+    const ist = new Date(utc + 3600000 * 5.5);
+    const day = ist.getDay();
+    if (day < 1 || day > 5) return false;
+    const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
+    return totalMinutes >= 555 && totalMinutes <= 930; // 9:15–15:30
+  }
+
+  /**
+   * REST snapshot — market close / empty store backup.
+   * Does NOT block WebSocket. Safe to call in parallel.
+   */
+  public async fetchSnapshotQuotes(): Promise<number> {
+    const token =
+      useMarketStore.getState().settings?.accessToken ||
+      import.meta.env.VITE_UPSTOX_ACCESS_TOKEN;
+    if (!token) return 0;
+
+    const allKeys = [
+      ...TRACKED_INDICES.map((i) => i.instrumentKey),
+      ...TRACKED_STOCKS.map((s) => s.instrumentKey),
+    ].filter(Boolean);
+
+    const CHUNK = 400;
+    const merged: Record<string, Quote> = {};
+
+    for (let i = 0; i < allKeys.length; i += CHUNK) {
+      const chunk = allKeys.slice(i, i + CHUNK);
+      const qs = chunk.map(encodeURIComponent).join(',');
+      try {
+        const res = await fetch(
+          `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${qs}`,
+          {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
+        if (!res.ok) {
+          console.warn('[UpstoxFeed] Snapshot API status:', res.status);
+          continue;
+        }
+        const json = await res.json();
+        const data = json?.data || {};
+
+        for (const row of Object.values<any>(data)) {
+          if (!row) continue;
+          const instrumentKey =
+            row.instrument_token || row.instrumentKey || '';
+          const ltp = Number(row.last_price) || 0;
+          if (ltp <= 0 || !instrumentKey) continue;
+
+          const ohlc = row.ohlc || {};
+          const open = Number(ohlc.open) || 0;
+          const high = Number(ohlc.high) || 0;
+          const low = Number(ohlc.low) || 0;
+          const close = Number(ohlc.close) || 0;
+          const netChange = Number(row.net_change);
+          const prevClose =
+            Number.isFinite(netChange) && netChange !== 0
+              ? ltp - netChange
+              : close > 0
+              ? close
+              : ltp;
+          const changePct =
+            prevClose > 0
+              ? Number((((ltp - prevClose) / prevClose) * 100).toFixed(2))
+              : 0;
+          const volume = Number(row.volume) || 0;
+
+          const aliases = resolveAliases(instrumentKey);
+          const primary = aliases[0] || instrumentKey;
+          for (const alias of aliases) {
+            merged[alias] = {
+              symbol: primary,
+              ltp,
+              open: open || ltp,
+              high: high || ltp,
+              low: low || ltp,
+              prevClose,
+              changePct,
+              volume,
+            };
+          }
+        }
+      } catch (e) {
+        console.warn('[UpstoxFeed] Snapshot fetch failed:', e);
+      }
+    }
+
+    const count = Object.keys(merged).length;
+    if (count > 0) {
+      useMarketStore.getState().updateBatchQuotes(merged);
+      console.log('[UpstoxFeed] REST snapshot loaded:', count, 'symbols');
+    }
+    return count;
+  }
+
+  /**
+   * Smart start:
+   * 1) WebSocket turant connect
+   * 2) Persist quotes already UI me hain
+   * 3) API sirf market close / empty store (parallel, non-blocking)
+   */
+  public start() {
+    // 1. Live feed first — never wait on API
+    void this.connect();
+
+    const quotes = useMarketStore.getState().quotes || {};
+    const quoteCount = Object.keys(quotes).length;
+    const marketOpen = this.isDomesticMarketOpen();
+
+    // 2. Market closed → always refresh last prices via API
+    if (!marketOpen) {
+      void this.fetchSnapshotQuotes();
+      return;
+    }
+
+    // 3. Market open + empty store → API parallel backup (WS still primary)
+    if (quoteCount === 0) {
+      void this.fetchSnapshotQuotes();
+      // Agar 2s baad bhi empty (WS slow) → ek baar aur try
+      window.setTimeout(() => {
+        const stillEmpty =
+          Object.keys(useMarketStore.getState().quotes || {}).length === 0;
+        if (stillEmpty && !this.isDestroyed) {
+          void this.fetchSnapshotQuotes();
+        }
+      }, 2000);
+    }
+    // Market open + quotes already present → sirf WS, API skip (fast refresh)
   }
 
   public disconnect() {

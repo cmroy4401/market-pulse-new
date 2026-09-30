@@ -7,9 +7,6 @@ export default defineConfig({
     react(),
     tailwindcss(),
   ],
-  resolve: {
-    tsconfigPaths: true, // Naye Vite me paths automatically yahan se resolve hote hain
-  },
   server: {
     host: "0.0.0.0",
     port: process.env.PORT ? parseInt(process.env.PORT) : 5173,
@@ -25,5 +22,3 @@ export default defineConfig({
     sourcemap: false,
   },
 });
-
-

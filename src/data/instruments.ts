@@ -5,13 +5,14 @@ export interface InstrumentInfo {
   isIndex?: boolean;
 }
 
-// 1. F&O INDICES (5)
+// 1. F&O INDICES + VIX
 export const TRACKED_INDICES: InstrumentInfo[] = [
   { symbol: 'NIFTY', name: 'Nifty 50', instrumentKey: 'NSE_INDEX|Nifty 50', isIndex: true },
   { symbol: 'BANKNIFTY', name: 'Bank Nifty', instrumentKey: 'NSE_INDEX|Nifty Bank', isIndex: true },
   { symbol: 'FINNIFTY', name: 'FinNifty', instrumentKey: 'NSE_INDEX|Nifty Fin Service', isIndex: true },
-  { symbol: 'MIDCPNIFTY', name: 'Nifty Midcap Select', instrumentKey: 'NSE_INDEX|Nifty Midcap Select', isIndex: true },
+  { symbol: 'MIDCPNIFTY', name: 'Nifty Midcap Select', instrumentKey: 'NSE_INDEX|NIFTY MID SELECT', isIndex: true },
   { symbol: 'SENSEX', name: 'Sensex', instrumentKey: 'BSE_INDEX|SENSEX', isIndex: true },
+  { symbol: 'INDIAVIX', name: 'India VIX', instrumentKey: 'NSE_INDEX|India VIX', isIndex: true },
 ];
 
 // 2. F&O STOCKS (232)

@@ -13,8 +13,8 @@ export interface SectorItem {
   id: string;
   name: string;
   fullName: string;
-  changePercent: number | null; // Real-time WebSocket/REST feed calculate 
-  pointChange: number | null;   // Real-time WebSocket/REST feed calculate
+  changePercent: number | null; // Real-time WebSocket/REST feed calculate karega
+  pointChange: number | null;   // Real-time WebSocket/REST feed calculate karega
   stocks: StockItem[];
 }
 

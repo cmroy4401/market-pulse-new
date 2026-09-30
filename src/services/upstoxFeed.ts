@@ -98,9 +98,13 @@ const resolveAliases = (instrumentKey: string): string[] => {
   if (upper.includes('FIN')) {
     return ['FINNIFTY', 'FinNifty', 'NSE_INDEX|Nifty Fin Service'];
   }
-  if (upper.includes('MIDCAP') || upper.includes('MIDCPNIFTY')) {
-    return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|Nifty Midcap Select'];
+  if (upper.includes('MIDCAP') || upper.includes('MIDCPNIFTY') || upper.includes('MID SELECT') || upper.includes('NIFTY MID')) {
+    return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|NIFTY MID SELECT'];
   }
+  if (upper.includes('VIX') || upper.includes('INDIA VIX')) {
+    return ['INDIAVIX', 'India VIX', 'NSE_INDEX|India VIX'];
+  }
+
 
   const mappedSymbol =
     KEY_TO_SYMBOL_MAP.get(instrumentKey) || KEY_TO_SYMBOL_MAP.get(upper);

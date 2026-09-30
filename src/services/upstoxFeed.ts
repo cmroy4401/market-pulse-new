@@ -103,7 +103,7 @@ const resolveAliases = (instrumentKey: string): string[] => {
     return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|Nifty Midcap Select'];
   }
 
-  // 2. Direct Stock Symbol Mapping (e.g. NSE_EQ|INE769A01020 -> AARTIIND)
+  // 2. Direct Stock Symbol Mapping
   const mappedSymbol =
     KEY_TO_SYMBOL_MAP.get(instrumentKey) || KEY_TO_SYMBOL_MAP.get(upper);
 
@@ -160,14 +160,19 @@ class UpstoxLiveFeedEngine {
 
     if (!token) {
       console.warn('[UpstoxFeed] Access token missing: VITE_UPSTOX_ACCESS_TOKEN');
+      useMarketStore.getState().setConnectionStatus('no-token', 'Access token missing in .env or settings');
       return;
     }
+
+    useMarketStore.getState().setConnectionStatus('connecting', null);
 
     try {
       const wsUrl = await this.getAuthorizedWebSocketUrl(token);
       this.initWebSocket(wsUrl);
     } catch (err: any) {
-      console.error('[UpstoxFeed] Connection failure:', err?.message || err);
+      const msg = err?.message || String(err);
+      console.error('[UpstoxFeed] Connection failure:', msg);
+      useMarketStore.getState().setConnectionStatus('error', msg);
       this.scheduleReconnect();
     }
   }
@@ -198,6 +203,7 @@ class UpstoxLiveFeedEngine {
 
     this.ws.onopen = () => {
       console.log('[UpstoxFeed] WebSocket Connected. Subscribing all instruments...');
+      useMarketStore.getState().setConnectionStatus('connected', null);
 
       // 1. Subscribe 5 F&O Indices first
       const indicesKeys = TRACKED_INDICES.map((i) => i.instrumentKey).filter(Boolean);
@@ -257,12 +263,14 @@ class UpstoxLiveFeedEngine {
 
     this.ws.onerror = (err) => {
       console.error('[UpstoxFeed] WebSocket Error:', err);
+      useMarketStore.getState().setConnectionStatus('error', 'WebSocket error occurred');
     };
 
     this.ws.onclose = (event: CloseEvent) => {
       console.warn(`[UpstoxFeed] WebSocket Closed (Code: ${event.code}, Reason: ${event.reason || 'None'})`);
       this.clearSubTimers();
       if (!this.isDestroyed) {
+        useMarketStore.getState().setConnectionStatus('disconnected', event.reason || 'Connection closed');
         this.scheduleReconnect();
       }
     };

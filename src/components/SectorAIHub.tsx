@@ -52,9 +52,15 @@ export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECT
         driver = `${top.symbol} (${top.changePct > 0 ? '+' : ''}${top.changePct.toFixed(2)}%)`;
       }
 
-      // Sector ka average change percentage calculate karo
+      // Sector ka change % — pehle OFFICIAL NSE index quote, fallback stocks average
+      const indexQuote = sector.indexSymbol ? quotes[sector.indexSymbol] : undefined;
       const totalChange = validStocks.reduce((acc, st) => acc + st.changePct, 0);
-      const sectorChange = validStocks.length > 0 ? totalChange / validStocks.length : 0;
+      const sectorChange =
+        indexQuote && indexQuote.ltp > 0
+          ? indexQuote.changePct
+          : validStocks.length > 0
+          ? totalChange / validStocks.length
+          : 0;
 
       let tag: AITagType = 'RANGE BOUND';
       let isTrap = false;

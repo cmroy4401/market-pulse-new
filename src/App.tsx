@@ -1,6 +1,17 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
-import { Activity, Zap, BarChart2, TrendingUp, Crosshair, User, AlertTriangle, CheckCircle2, X, RefreshCw } from 'lucide-react';
+import { 
+  Activity, 
+  Zap, 
+  BarChart2, 
+  TrendingUp, 
+  Crosshair, 
+  User, 
+  AlertTriangle, 
+  CheckCircle2, 
+  X, 
+  RefreshCw 
+} from 'lucide-react';
 import { SectorHeatmap } from './components/SectorHeatmap';
 import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
@@ -82,6 +93,9 @@ const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   );
 };
 
+// -------------------------------------------------------------
+// INDICES TICKER: Price | Change (Pts) | % Change
+// -------------------------------------------------------------
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
@@ -99,25 +113,64 @@ const IndicesTicker = () => {
     <div className="bg-[#080d1a] border-b border-emerald-500 overflow-hidden py-1.5 select-none shrink-0">
       <div className="ticker-track flex items-center">
         {displayList.map((item, index) => {
-          const isOpen = item.id === 'gift_nifty' ? isGiftNiftySessionOpen(istTime) : isDomesticSessionOpen(istTime);
+          const isOpen =
+            item.id === 'gift_nifty'
+              ? isGiftNiftySessionOpen(istTime)
+              : isDomesticSessionOpen(istTime);
+
           const quote = item.symbolKey ? quotes[item.symbolKey] : null;
-          const hasData = quote && quote.ltp > 0;
+          const hasData = Boolean(quote && quote.ltp > 0);
 
-          const priceDisplay = hasData ? `₹${quote.ltp.toFixed(2)}` : '--';
-          const changeDisplay = hasData
-            ? `${quote.changePct > 0 ? '+' : ''}${quote.changePct.toFixed(2)}%`
-            : '--';
+          let priceDisplay = '--';
+          let changePtsDisplay = '--';
+          let changePctDisplay = '--';
+          let isPositive = false;
+          let isNegative = false;
 
+          if (hasData && quote) {
+            // 1. Current Price (bina ₹ sign ke)
+            priceDisplay = quote.ltp.toFixed(2);
+
+            // 2. Change Points (Previous day close se kitne points uper/niche)
+            const effectivePrevClose =
+              quote.prevClose > 0
+                ? quote.prevClose
+                : quote.changePct !== 0
+                ? quote.ltp / (1 + quote.changePct / 100)
+                : quote.ltp;
+
+            const pointsChange =
+              quote.prevClose > 0
+                ? quote.ltp - quote.prevClose
+                : quote.ltp - effectivePrevClose;
+
+            // 3. Percentage Change
+            const pctChange = quote.changePct;
+
+            isPositive = pointsChange > 0 || pctChange > 0;
+            isNegative = pointsChange < 0 || pctChange < 0;
+
+            changePtsDisplay = `${isPositive ? '+' : ''}${pointsChange.toFixed(2)}`;
+            changePctDisplay = `${isPositive ? '+' : ''}${pctChange.toFixed(2)}%`;
+          }
+
+          // Rang: Uper hai to Green, Niche hai to Red
           const changeColor = !hasData
             ? 'text-gray-500'
-            : quote.changePct > 0
+            : isPositive
             ? 'text-emerald-400'
-            : 'text-rose-400';
+            : isNegative
+            ? 'text-rose-400'
+            : 'text-gray-400';
 
           return (
-            <div key={index} className="flex items-center text-xs font-bold px-3.5 whitespace-nowrap">
+            <div
+              key={index}
+              className="flex items-center text-xs font-bold px-3.5 whitespace-nowrap"
+            >
               <span className="text-gray-600 mr-3">|</span>
 
+              {/* Status Dot */}
               <div className="relative flex items-center justify-center h-2.5 w-2.5 mr-1.5">
                 <span
                   className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
@@ -131,9 +184,25 @@ const IndicesTicker = () => {
                 ></span>
               </div>
 
-              <span className="text-white font-bold uppercase mr-1.5 tracking-wider">{item.name}</span>
-              <span className="text-gray-400 mr-1.5 font-mono">{priceDisplay}</span>
-              <span className={`font-mono ${changeColor}`}>{changeDisplay}</span>
+              {/* Index Name */}
+              <span className="text-white font-bold uppercase mr-2 tracking-wider">
+                {item.name}
+              </span>
+
+              {/* 1. Price (Current LTP) */}
+              <span className="text-gray-200 font-mono mr-2">
+                {priceDisplay}
+              </span>
+
+              {/* 2. Change (Points - Green if up, Red if down) */}
+              <span className={`font-mono mr-1.5 ${changeColor}`}>
+                {changePtsDisplay}
+              </span>
+
+              {/* 3. % Change (Percentage - Green if up, Red if down) */}
+              <span className={`font-mono ${changeColor}`}>
+                {changePctDisplay}
+              </span>
             </div>
           );
         })}
@@ -142,7 +211,9 @@ const IndicesTicker = () => {
   );
 };
 
-// Compact Alert Notification Center (Top-Right Icon)
+// -------------------------------------------------------------
+// TOP-RIGHT ALERT & STATUS NOTIFICATION CENTER
+// -------------------------------------------------------------
 interface SystemAlert {
   id: string;
   title: string;
@@ -154,172 +225,222 @@ const AlertNotificationCenter = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
 
-  const connectionStatus = useMarketStore((s: any) => s.connectionStatus);
-  const connectionError = useMarketStore((s: any) => s.connectionError);
-  const quotes = useMarketStore((s) => s.quotes);
-  const settings = useMarketStore((s) => s.settings);
+  const settings = useMarketStore((state) => state.settings);
+  const quotes = useMarketStore((state) => state.quotes);
+  const connectionStatus = useMarketStore(
+    (state) => (state as any).connectionStatus || 'connected'
+  );
+  const connectionError = useMarketStore(
+    (state) => (state as any).connectionError
+  );
 
-  const totalQuotes = useMemo(() => Object.keys(quotes || {}).length, [quotes]);
-  const token = settings?.accessToken || (import.meta as any).env?.VITE_UPSTOX_ACCESS_TOKEN;
+  const quotesCount = Object.keys(quotes || {}).length;
+  const hasToken = Boolean(
+    settings?.accessToken || import.meta.env.VITE_UPSTOX_ACCESS_TOKEN
+  );
 
-  const alerts = useMemo<SystemAlert[]>(() => {
-    const list: SystemAlert[] = [];
+  const alerts: SystemAlert[] = [];
 
-    if (!token) {
-      list.push({
-        id: 'token_missing',
-        title: 'Access Token Missing',
-        detail: 'Upstox Access Token set nahi hai (.env ya Settings me daalein).',
-        severity: 'error',
-      });
-    }
+  if (!hasToken) {
+    alerts.push({
+      id: 'token-missing',
+      title: 'Upstox Token Missing',
+      detail: 'Access token nahi mila. .env file ya Settings me paste karein.',
+      severity: 'error',
+    });
+  }
 
-    if (connectionStatus === 'error' || connectionStatus === 'disconnected') {
-      list.push({
-        id: 'ws_offline',
-        title: 'WebSocket Disconnected',
-        detail: connectionError || 'Upstox live market feed se connection disconnect ho gaya.',
-        severity: 'error',
-      });
-    }
+  if (connectionStatus === 'error' || connectionStatus === 'disconnected') {
+    alerts.push({
+      id: 'ws-disconnected',
+      title: 'WebSocket Disconnected',
+      detail:
+        connectionError || 'Upstox live feed se connection disconnect ho gaya hai.',
+      severity: 'error',
+    });
+  } else if (connectionStatus === 'connecting') {
+    alerts.push({
+      id: 'ws-connecting',
+      title: 'Connecting to Upstox',
+      detail: 'Live feed se handshake ho raha hai...',
+      severity: 'warning',
+    });
+  }
 
-    if (token && connectionStatus === 'connected' && totalQuotes === 0) {
-      list.push({
-        id: 'quotes_zero',
-        title: '0 Live Quotes Received',
-        detail: 'WebSocket connected hai par market feed se abhi tak koi quotes push nahi hue.',
-        severity: 'warning',
-      });
-    }
+  if (hasToken && connectionStatus !== 'connecting' && quotesCount === 0) {
+    alerts.push({
+      id: 'no-quotes',
+      title: 'No Market Data Received',
+      detail: 'WebSocket connected hai par quotes 0 hain (market band ya subscription pending).',
+      severity: 'warning',
+    });
+  }
 
-    return list;
-  }, [token, connectionStatus, connectionError, totalQuotes]);
+  const hasNifty = Boolean(quotes['NIFTY'] && quotes['NIFTY'].ltp > 0);
+  const hasBankNifty = Boolean(quotes['BANKNIFTY'] && quotes['BANKNIFTY'].ltp > 0);
+  if (hasToken && (!hasNifty || !hasBankNifty) && quotesCount > 0) {
+    alerts.push({
+      id: 'indices-missing',
+      title: 'Indices Data Incomplete',
+      detail: 'NIFTY ya BANK NIFTY ka tick data abhi receive nahi hua.',
+      severity: 'warning',
+    });
+  }
 
   const errorCount = alerts.filter((a) => a.severity === 'error').length;
-  const hasIssues = alerts.length > 0;
+  const totalIssues = alerts.length;
+  const isHealthy = totalIssues === 0;
 
-  const handleReconnect = async () => {
+  const handleReconnect = () => {
     setIsReconnecting(true);
-    try {
-      upstoxFeed.disconnect();
-      setTimeout(() => {
-        upstoxFeed.connect();
-        setIsReconnecting(false);
-      }, 600);
-    } catch {
+    upstoxFeed.disconnect();
+    setTimeout(() => {
+      upstoxFeed.connect();
       setIsReconnecting(false);
-    }
+    }, 600);
   };
 
   return (
     <div className="relative">
-      {/* Top-Right Circular Button */}
       <button
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
-        aria-label="System Alerts"
-        className={`relative flex items-center justify-center w-8 h-8 rounded-full border transition-all ${
-          hasIssues
-            ? 'bg-rose-500/20 border-rose-500/60 text-rose-400 hover:bg-rose-500/30'
-            : 'bg-emerald-500/20 border-emerald-500/60 text-emerald-400 hover:bg-emerald-500/30'
+        onClick={() => setIsOpen((prev) => !prev)}
+        title={isHealthy ? 'All Systems OK' : `${totalIssues} Issues Found`}
+        className={`relative flex items-center justify-center w-8 h-8 rounded-full transition-all focus:outline-none ${
+          isHealthy
+            ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25'
+            : 'bg-red-500/15 border border-red-500/50 text-red-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20'
         }`}
       >
-        {hasIssues ? (
-          <AlertTriangle size={15} className="animate-pulse" />
+        {isHealthy ? (
+          <CheckCircle2 size={16} strokeWidth={2.5} />
         ) : (
-          <CheckCircle2 size={15} />
+          <AlertTriangle size={16} strokeWidth={2.5} className="animate-pulse" />
         )}
 
-        {/* Badge when errors are present */}
-        {hasIssues && (
-          <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 bg-red-600 text-white text-[10px] font-black rounded-full flex items-center justify-center shadow-lg border border-[#0f172a]">
-            {errorCount > 0 ? errorCount : '!'}
+        {!isHealthy && (
+          <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 bg-red-600 text-white text-[10px] font-black rounded-full flex items-center justify-center shadow">
+            {errorCount > 0 ? errorCount : totalIssues}
           </span>
         )}
       </button>
 
-      {/* Click-outside backdrop */}
       {isOpen && (
-        <div
-          className="fixed inset-0 z-40 bg-black/40 backdrop-blur-[1px]"
-          onClick={() => setIsOpen(false)}
-        />
-      )}
+        <>
+          <div
+            className="fixed inset-0 z-40 bg-black/40 backdrop-blur-[1px]"
+            onClick={() => setIsOpen(false)}
+          />
 
-      {/* Dropdown Modal */}
-      {isOpen && (
-        <div className="absolute right-0 top-10 z-50 w-[290px] sm:w-[330px] bg-[#0c1322] border border-gray-700/80 rounded-xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-          <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#131b2e] border-b border-gray-700/60">
-            <div className="flex items-center gap-2">
-              <span className={`w-2 h-2 rounded-full ${hasIssues ? 'bg-rose-500 animate-ping' : 'bg-emerald-400'}`} />
-              <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                {hasIssues ? `${alerts.length} System Issues` : 'All Systems OK'}
-              </h3>
-            </div>
-            <button
-              type="button"
-              onClick={() => setIsOpen(false)}
-              className="text-gray-400 hover:text-white p-0.5 rounded transition"
-            >
-              <X size={14} />
-            </button>
-          </div>
-
-          <div className="p-3 max-h-[300px] overflow-y-auto space-y-2">
-            {alerts.length === 0 ? (
-              <div className="text-center py-4">
-                <CheckCircle2 size={32} className="text-emerald-400 mx-auto mb-1.5 opacity-80" />
-                <p className="text-xs font-semibold text-emerald-400">Sab kuch theek chal raha hai</p>
-                <p className="text-[10px] text-gray-400 mt-0.5">Live WebSocket stream active hai.</p>
-              </div>
-            ) : (
-              alerts.map((alert, index) => (
-                <div
-                  key={alert.id}
-                  className={`p-2.5 rounded-lg border text-left ${
-                    alert.severity === 'error'
-                      ? 'bg-rose-950/40 border-rose-800/60'
-                      : 'bg-amber-950/40 border-amber-800/60'
+          <div className="absolute right-0 top-10 z-50 w-[290px] sm:w-[330px] bg-[#0c1322] border border-emerald-500/40 rounded-xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#0f172a] border-b border-gray-800">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isHealthy ? 'bg-emerald-400 animate-pulse' : 'bg-red-500 animate-ping'
                   }`}
-                >
-                  <div className="flex items-start gap-2">
-                    <span
-                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded mt-0.5 ${
-                        alert.severity === 'error' ? 'bg-rose-600 text-white' : 'bg-amber-600 text-black'
-                      }`}
-                    >
-                      #{index + 1}
-                    </span>
-                    <div className="flex-1">
-                      <p className="text-xs font-bold text-white">{alert.title}</p>
-                      <p className="text-[11px] text-gray-300 mt-0.5 leading-snug">{alert.detail}</p>
-                    </div>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+                />
+                <span className="text-xs font-bold uppercase tracking-wider text-white">
+                  {isHealthy ? 'All Systems OK' : `${totalIssues} Active Issues`}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsOpen(false)}
+                className="text-gray-400 hover:text-white p-1 rounded-md"
+              >
+                <X size={15} />
+              </button>
+            </div>
 
-          <div className="px-3 py-2 bg-[#080d1a] border-t border-gray-800 flex items-center justify-between text-[11px]">
-            <span className="text-gray-400 font-mono">
-              Quotes: <strong className="text-emerald-400">{totalQuotes}</strong>
-            </span>
-            <button
-              type="button"
-              onClick={handleReconnect}
-              disabled={isReconnecting}
-              className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold rounded uppercase tracking-wider transition disabled:opacity-50"
-            >
-              <RefreshCw size={11} className={isReconnecting ? 'animate-spin' : ''} />
-              {isReconnecting ? 'Connecting...' : 'Reconnect Feed'}
-            </button>
+            <div className="p-3 max-h-[320px] overflow-y-auto space-y-2 text-xs">
+              {isHealthy ? (
+                <div className="p-3 bg-emerald-950/20 border border-emerald-500/30 rounded-lg text-emerald-300">
+                  <p className="font-bold">Koi error nahi hai!</p>
+                  <p className="text-[11px] text-gray-400 mt-0.5">
+                    Token valid hai, WebSocket open hai aur live feed active hai.
+                  </p>
+                </div>
+              ) : (
+                alerts.map((alert, idx) => (
+                  <div
+                    key={alert.id}
+                    className={`p-2.5 rounded-lg border ${
+                      alert.severity === 'error'
+                        ? 'bg-red-950/25 border-red-500/40 text-red-300'
+                        : 'bg-amber-950/25 border-amber-500/40 text-amber-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-bold">
+                      <span className="text-[10px] opacity-75">#{idx + 1}</span>
+                      <span>{alert.title}</span>
+                    </div>
+                    <p className="text-[11px] text-gray-300 mt-1 leading-relaxed">
+                      {alert.detail}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="px-3.5 py-2.5 bg-[#0a0f1d] border-t border-gray-800 flex items-center justify-between text-[11px]">
+              <span className="text-gray-400 font-mono">
+                Quotes: <b className="text-emerald-400">{quotesCount}</b>
+              </span>
+              <button
+                type="button"
+                onClick={handleReconnect}
+                disabled={isReconnecting}
+                className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-md transition-colors"
+              >
+                <RefreshCw size={11} className={isReconnecting ? 'animate-spin' : ''} />
+                <span>{isReconnecting ? 'Connecting...' : 'Reconnect Feed'}</span>
+              </button>
+            </div>
           </div>
-        </div>
+        </>
       )}
     </div>
   );
 };
 
+// -------------------------------------------------------------
+// PAGE VIEWS
+// -------------------------------------------------------------
+const IntradayBooster = () => (
+  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
+    <IntradayBoosterComponent />
+  </div>
+);
+
+const Market = () => (
+  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
+    <SectorHeatmap />
+    <SectorAIHub />
+  </div>
+);
+
+const Stocks = () => (
+  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
+    <StocksTab />
+  </div>
+);
+
+const SignalEngine = () => (
+  <div className="p-4 text-white">
+    <h2 className="text-xl font-bold uppercase">SIGNAL ENGINE</h2>
+  </div>
+);
+
+const Profile = () => (
+  <div className="p-4 text-white">
+    <h2 className="text-xl font-bold uppercase">PROFILE</h2>
+  </div>
+);
+
+// -------------------------------------------------------------
+// NAVIGATION BARS
+// -------------------------------------------------------------
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider transition-all ${
@@ -386,37 +507,9 @@ const MobileNav = () => {
   );
 };
 
-const IntradayBooster = () => (
-  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
-    <IntradayBoosterComponent />
-  </div>
-);
-
-const Market = () => (
-  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
-    <SectorHeatmap />
-    <SectorAIHub />
-  </div>
-);
-
-const Stocks = () => (
-  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
-    <StocksTab />
-  </div>
-);
-
-const SignalEngine = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold uppercase">SIGNAL ENGINE</h2>
-  </div>
-);
-
-const Profile = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold uppercase">PROFILE</h2>
-  </div>
-);
-
+// -------------------------------------------------------------
+// HEADER: Feed Live/Closed badge removed, clean Alert icon
+// -------------------------------------------------------------
 const Header = ({ formattedTime }: { formattedTime: string }) => (
   <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
     <div className="flex items-center gap-2 overflow-hidden">
@@ -433,17 +526,18 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
       {formattedTime}
     </div>
 
-    {/* Top Right: Alert Notification Icon */}
     <div className="flex items-center shrink-0">
       <AlertNotificationCenter />
     </div>
   </header>
 );
 
+// -------------------------------------------------------------
+// ROOT APP
+// -------------------------------------------------------------
 export default function App() {
   const [formattedTime, setFormattedTime] = useState(getISTDateTime);
 
-  // Time ticker effect
   useEffect(() => {
     const timer = setInterval(() => {
       setFormattedTime(getISTDateTime());
@@ -451,7 +545,6 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // Upstox Live WebSocket Feed Connection Hook
   useEffect(() => {
     upstoxFeed.connect();
     return () => {

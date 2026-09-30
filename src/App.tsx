@@ -282,7 +282,7 @@ const AlertNotificationCenter = () => {
     setIsReconnecting(true);
     upstoxFeed.disconnect();
     setTimeout(() => {
-      upstoxFeed.connect();
+      upstoxFeed.start();
       setIsReconnecting(false);
     }, 600);
   };
@@ -545,7 +545,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    upstoxFeed.connect();
+    upstoxFeed.start();
     return () => {
       upstoxFeed.disconnect();
     };

@@ -1,7 +1,3 @@
-// src/data/sectorsData.ts
-// Moneycontrol Sector Taxonomy Aligned Data
-// Total 20 Sectors covering all 213 active NSE F&O Stocks (100% matched with instruments.ts)
-
 export interface StockItem {
   symbol: string;
   name: string;
@@ -148,9 +144,9 @@ export const INITIAL_SECTORS_DATA: SectorItem[] = [
     pointChange: null,
     stocks: [
       { symbol: 'SUNPHARMA', name: 'Sun Pharmaceutical', price: '--', changePercent: '--' },
-      { symbol: 'DRREDDY', name: 'Dr. Reddy's Laboratories', price: '--', changePercent: '--' },
+      { symbol: 'DRREDDY', name: "Dr. Reddy's Laboratories", price: '--', changePercent: '--' },
       { symbol: 'CIPLA', name: 'Cipla Ltd', price: '--', changePercent: '--' },
-      { symbol: 'DIVISLAB', name: 'Divi's Laboratories', price: '--', changePercent: '--' },
+      { symbol: 'DIVISLAB', name: "Divi's Laboratories", price: '--', changePercent: '--' },
       { symbol: 'LUPIN', name: 'Lupin Ltd', price: '--', changePercent: '--' },
       { symbol: 'TORNTPHARM', name: 'Torrent Pharmaceuticals', price: '--', changePercent: '--' },
       { symbol: 'MANKIND', name: 'Mankind Pharma', price: '--', changePercent: '--' },
@@ -336,7 +332,8 @@ export const INITIAL_SECTORS_DATA: SectorItem[] = [
       { symbol: 'APLAPOLLO', name: 'APL Apollo Tubes', price: '--', changePercent: '--' },
     ],
   },
-  {
+  
+    {
     id: 'telecom',
     name: 'TELECOM',
     fullName: 'Telecommunication Services & Infrastructure',

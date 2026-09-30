@@ -19,6 +19,7 @@ import { IntradayBooster as IntradayBoosterComponent } from './components/Intrad
 import { useMarketStore } from './store/useMarketStore';
 import { upstoxFeed } from './services/upstoxFeed';
 import { TRACKED_STOCKS, TRACKED_INDICES } from './data/instruments';
+import { INITIAL_SECTORS_DATA } from './data/sectorsData';
 
 interface TickerConfigItem {
   id: string;
@@ -297,6 +298,31 @@ const AlertNotificationCenter = () => {
     });
   }
 
+  // 3. SECTOR HEATMAP — har sector ke official NSE index ka data check karo
+  const sectorIndexStatus = INITIAL_SECTORS_DATA.filter((s) => s.indexSymbol).map((s) => ({
+    name: s.name,
+    symbol: s.indexSymbol!,
+    ok: Boolean(quotes[s.indexSymbol!] && quotes[s.indexSymbol!].ltp > 0),
+  }));
+  const missingSectors = sectorIndexStatus.filter((s) => !s.ok);
+  const totalSectors = sectorIndexStatus.length;
+
+  if (
+    hasToken &&
+    connectionStatus === 'connected' &&
+    validQuotesCount > 0 &&
+    missingSectors.length > 0
+  ) {
+    alerts.push({
+      id: 'sector-data-missing',
+      title: 'Sector Data Missing',
+      detail: `${missingSectors.length}/${totalSectors} sectors ka index data nahi aa raha hai: ${missingSectors
+        .map((s) => `${s.name} (${s.symbol})`)
+        .join(', ')}.`,
+      severity: 'warning',
+    });
+  }
+
   const errorCount = alerts.filter((a) => a.severity === 'error').length;
   const warningCount = alerts.filter((a) => a.severity === 'warning').length;
   const totalIssues = alerts.length;
@@ -380,9 +406,9 @@ const AlertNotificationCenter = () => {
             <div className="p-3 max-h-[320px] overflow-y-auto space-y-2 text-xs">
               {isHealthy ? (
                 <div className="p-3 bg-emerald-950/20 border border-emerald-500/30 rounded-lg text-emerald-300">
-                  <p className="font-bold">Koi error nahi hai!</p>
+                  <p className="font-bold">Heatmap OK</p>
                   <p className="text-[11px] text-gray-400 mt-0.5">
-                    Token valid hai, WebSocket open hai aur live feed active hai.
+                    Sabhi {totalSectors} sectors ka live index data aa raha hai. Token valid hai, WebSocket open hai aur live feed active hai.
                   </p>
                 </div>
               ) : (
@@ -530,7 +556,6 @@ const MobileNav = () => {
     </nav>
   );
 };
-
 // -------------------------------------------------------------
 // HEADER
 // -------------------------------------------------------------

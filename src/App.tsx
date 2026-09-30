@@ -82,7 +82,7 @@ const getISTDateTime = () => {
   hours = hours % 12;
   hours = hours ? hours : 12;
 
-  return `${dayName}, ${date} ${month} ${year} · ${hours}:${minutes}:${seconds} ${ampm} IST`;
+  return `${dayName}, ${date} ${month} ${year} · \( {hours}: \){minutes}:${seconds} ${ampm} IST`;
 };
 
 const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
@@ -94,7 +94,7 @@ const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
 };
 
 // -------------------------------------------------------------
-// INDICES TICKER: Price | Change (Pts) | % Change
+// INDICES TICKER
 // -------------------------------------------------------------
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
@@ -128,10 +128,8 @@ const IndicesTicker = () => {
           let isNegative = false;
 
           if (hasData && quote) {
-            // 1. Current Price (bina ₹ sign ke)
             priceDisplay = quote.ltp.toFixed(2);
 
-            // 2. Change Points (Previous day close se kitne points uper/niche)
             const effectivePrevClose =
               quote.prevClose > 0
                 ? quote.prevClose
@@ -144,17 +142,15 @@ const IndicesTicker = () => {
                 ? quote.ltp - quote.prevClose
                 : quote.ltp - effectivePrevClose;
 
-            // 3. Percentage Change
             const pctChange = quote.changePct;
 
             isPositive = pointsChange > 0 || pctChange > 0;
             isNegative = pointsChange < 0 || pctChange < 0;
 
-            changePtsDisplay = `${isPositive ? '+' : ''}${pointsChange.toFixed(2)}`;
-            changePctDisplay = `${isPositive ? '+' : ''}${pctChange.toFixed(2)}%`;
+            changePtsDisplay = `\( {isPositive ? '+' : ''} \){pointsChange.toFixed(2)}`;
+            changePctDisplay = `\( {isPositive ? '+' : ''} \){pctChange.toFixed(2)}%`;
           }
 
-          // Rang: Uper hai to Green, Niche hai to Red
           const changeColor = !hasData
             ? 'text-gray-500'
             : isPositive
@@ -170,7 +166,6 @@ const IndicesTicker = () => {
             >
               <span className="text-gray-600 mr-3">|</span>
 
-              {/* Status Dot */}
               <div className="relative flex items-center justify-center h-2.5 w-2.5 mr-1.5">
                 <span
                   className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
@@ -184,22 +179,18 @@ const IndicesTicker = () => {
                 ></span>
               </div>
 
-              {/* Index Name */}
               <span className="text-white font-bold uppercase mr-2 tracking-wider">
                 {item.name}
               </span>
 
-              {/* 1. Price (Current LTP) */}
               <span className="text-gray-200 font-mono mr-2">
                 {priceDisplay}
               </span>
 
-              {/* 2. Change (Points - Green if up, Red if down) */}
               <span className={`font-mono mr-1.5 ${changeColor}`}>
                 {changePtsDisplay}
               </span>
 
-              {/* 3. % Change (Percentage - Green if up, Red if down) */}
               <span className={`font-mono ${changeColor}`}>
                 {changePctDisplay}
               </span>
@@ -212,7 +203,7 @@ const IndicesTicker = () => {
 };
 
 // -------------------------------------------------------------
-// TOP-RIGHT ALERT & STATUS NOTIFICATION CENTER
+// ALERT NOTIFICATION CENTER
 // -------------------------------------------------------------
 interface SystemAlert {
   id: string;
@@ -227,12 +218,8 @@ const AlertNotificationCenter = () => {
 
   const settings = useMarketStore((state) => state.settings);
   const quotes = useMarketStore((state) => state.quotes);
-  const connectionStatus = useMarketStore(
-    (state) => (state as any).connectionStatus || 'connected'
-  );
-  const connectionError = useMarketStore(
-    (state) => (state as any).connectionError
-  );
+  const connectionStatus = useMarketStore((state) => state.connectionStatus);
+  const connectionError = useMarketStore((state) => state.connectionError);
 
   const quotesCount = Object.keys(quotes || {}).length;
   const hasToken = Boolean(
@@ -241,16 +228,14 @@ const AlertNotificationCenter = () => {
 
   const alerts: SystemAlert[] = [];
 
-  if (!hasToken) {
+  if (!hasToken || connectionStatus === 'no-token') {
     alerts.push({
       id: 'token-missing',
       title: 'Upstox Token Missing',
-      detail: 'Access token nahi mila. .env file ya Settings me paste karein.',
+      detail: 'Access token nahi mila. Cloudflare env ya .env me token set karein.',
       severity: 'error',
     });
-  }
-
-  if (connectionStatus === 'error' || connectionStatus === 'disconnected') {
+  } else if (connectionStatus === 'error' || connectionStatus === 'disconnected') {
     alerts.push({
       id: 'ws-disconnected',
       title: 'WebSocket Disconnected',
@@ -288,8 +273,10 @@ const AlertNotificationCenter = () => {
   }
 
   const errorCount = alerts.filter((a) => a.severity === 'error').length;
+  const warningCount = alerts.filter((a) => a.severity === 'warning').length;
   const totalIssues = alerts.length;
   const isHealthy = totalIssues === 0;
+  const hasErrors = errorCount > 0;
 
   const handleReconnect = () => {
     setIsReconnecting(true);
@@ -300,17 +287,31 @@ const AlertNotificationCenter = () => {
     }, 600);
   };
 
+  const iconBtnClass = isHealthy
+    ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25'
+    : hasErrors
+    ? 'bg-red-500/15 border border-red-500/50 text-red-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20'
+    : 'bg-amber-500/15 border border-amber-500/50 text-amber-400 hover:bg-amber-500/25 shadow-sm shadow-amber-500/20';
+
+  const badgeClass = hasErrors ? 'bg-red-600' : 'bg-amber-500';
+  const dotClass = isHealthy
+    ? 'bg-emerald-400 animate-pulse'
+    : hasErrors
+    ? 'bg-red-500 animate-ping'
+    : 'bg-amber-400 animate-pulse';
+  const headerTitle = isHealthy
+    ? 'All Systems OK'
+    : hasErrors
+    ? `${errorCount} Error(s)`
+    : `${warningCount} Warning(s)`;
+
   return (
     <div className="relative">
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
-        title={isHealthy ? 'All Systems OK' : `${totalIssues} Issues Found`}
-        className={`relative flex items-center justify-center w-8 h-8 rounded-full transition-all focus:outline-none ${
-          isHealthy
-            ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25'
-            : 'bg-red-500/15 border border-red-500/50 text-red-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20'
-        }`}
+        title={headerTitle}
+        className={`relative flex items-center justify-center w-8 h-8 rounded-full transition-all focus:outline-none ${iconBtnClass}`}
       >
         {isHealthy ? (
           <CheckCircle2 size={16} strokeWidth={2.5} />
@@ -319,8 +320,10 @@ const AlertNotificationCenter = () => {
         )}
 
         {!isHealthy && (
-          <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 bg-red-600 text-white text-[10px] font-black rounded-full flex items-center justify-center shadow">
-            {errorCount > 0 ? errorCount : totalIssues}
+          <span
+            className={`absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 ${badgeClass} text-white text-[10px] font-black rounded-full flex items-center justify-center shadow`}
+          >
+            {hasErrors ? errorCount : warningCount}
           </span>
         )}
       </button>
@@ -335,13 +338,9 @@ const AlertNotificationCenter = () => {
           <div className="absolute right-0 top-10 z-50 w-[290px] sm:w-[330px] bg-[#0c1322] border border-emerald-500/40 rounded-xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#0f172a] border-b border-gray-800">
               <div className="flex items-center gap-2">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    isHealthy ? 'bg-emerald-400 animate-pulse' : 'bg-red-500 animate-ping'
-                  }`}
-                />
+                <span className={`w-2 h-2 rounded-full ${dotClass}`} />
                 <span className="text-xs font-bold uppercase tracking-wider text-white">
-                  {isHealthy ? 'All Systems OK' : `${totalIssues} Active Issues`}
+                  {headerTitle}
                 </span>
               </div>
               <button
@@ -439,7 +438,7 @@ const Profile = () => (
 );
 
 // -------------------------------------------------------------
-// NAVIGATION BARS
+// NAVIGATION
 // -------------------------------------------------------------
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
@@ -508,7 +507,7 @@ const MobileNav = () => {
 };
 
 // -------------------------------------------------------------
-// HEADER: Feed Live/Closed badge removed, clean Alert icon
+// HEADER
 // -------------------------------------------------------------
 const Header = ({ formattedTime }: { formattedTime: string }) => (
   <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
@@ -572,36 +571,4 @@ export default function App() {
 
           @keyframes ticker-scroll {
             0% { transform: translateX(0); }
-            100% { transform: translateX(-50%); }
-          }
-          .ticker-track {
-            display: flex;
-            width: max-content;
-            animation: ticker-scroll 32s linear infinite;
-          }
-          .ticker-track:hover {
-            animation-play-state: paused;
-          }
-        `}</style>
-
-        <Header formattedTime={formattedTime} />
-        <MobileDateTimeBar formattedTime={formattedTime} />
-        <DesktopNav />
-        <IndicesTicker />
-
-        <main className="flex-1 overflow-y-auto">
-          <Routes>
-            <Route path="/" element={<Navigate to="/intraday" replace />} />
-            <Route path="/intraday" element={<IntradayBooster />} />
-            <Route path="/market" element={<Market />} />
-            <Route path="/stocks" element={<Stocks />} />
-            <Route path="/signal" element={<SignalEngine />} />
-            <Route path="/profile" element={<Profile />} />
-          </Routes>
-        </main>
-
-        <MobileNav />
-      </div>
-    </Router>
-  );
-}
+     

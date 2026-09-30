@@ -22,13 +22,19 @@ export interface Quote {
 }
 
 export type MarketSource = 'real' | 'disconnected';
+export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'error' | 'no-token';
 
 interface MarketState {
   // State
   settings: UpstoxSettings;
-  quotes: Record<string, Quote>; // Bilkul empty rahega jab tak real tick na aaye
+  quotes: Record<string, Quote>;
   focus: string;
   source: MarketSource;
+
+  // Diagnostics & Status
+  connectionStatus: ConnectionStatus;
+  connectionError: string | null;
+  lastTickAt: number | null;
 
   // Actions
   setSettings: (newSettings: Partial<UpstoxSettings>) => void;
@@ -36,12 +42,14 @@ interface MarketState {
   setFocus: (symbol: string) => void;
   updateQuote: (symbol: string, quote: Quote) => void;
   updateBatchQuotes: (quotes: Record<string, Quote>) => void;
+  setConnectionStatus: (status: ConnectionStatus, error?: string | null) => void;
+  setLastTickAt: (time: number) => void;
 }
 
-// .env se 1-Year analytical token check
+// .env se token check
 const envToken = import.meta.env.VITE_UPSTOX_ACCESS_TOKEN || null;
 
-// Dynamic Cloudflare domain auto-detect
+// Dynamic domain auto-detect
 const getRedirectUri = (): string => {
   if (typeof window !== 'undefined' && window.location?.origin) {
     return `${window.location.origin}/callback`;
@@ -61,9 +69,13 @@ export const useMarketStore = create<MarketState>()(
   persist(
     (set) => ({
       settings: DEFAULT_SETTINGS,
-      quotes: {}, // ZERO FAKE DATA: Khali object, koi fake number nahi
+      quotes: {},
       focus: 'NIFTY',
       source: envToken ? 'real' : 'disconnected',
+
+      connectionStatus: envToken ? 'connecting' : 'no-token',
+      connectionError: envToken ? null : 'Access token missing in .env or settings',
+      lastTickAt: null,
 
       setSettings: (newSettings) =>
         set((state) => ({
@@ -76,6 +88,8 @@ export const useMarketStore = create<MarketState>()(
             ...DEFAULT_SETTINGS,
             redirectUri: getRedirectUri(),
           },
+          connectionStatus: 'no-token',
+          connectionError: 'Settings cleared',
         })),
 
       setFocus: (symbol) =>
@@ -83,27 +97,39 @@ export const useMarketStore = create<MarketState>()(
           focus: symbol.toUpperCase(),
         })),
 
-      // Single real tick aane par update
       updateQuote: (symbol, quote) =>
         set((state) => ({
           quotes: {
             ...state.quotes,
             [symbol]: quote,
           },
+          lastTickAt: Date.now(),
         })),
 
-      // Batch WebSocket ticks aane par bulk update
       updateBatchQuotes: (newQuotes) =>
         set((state) => ({
           quotes: {
             ...state.quotes,
             ...newQuotes,
           },
+          lastTickAt: Date.now(),
+        })),
+
+      setConnectionStatus: (status, error = null) =>
+        set(() => ({
+          connectionStatus: status,
+          connectionError: error,
+          source: status === 'connected' ? 'real' : 'disconnected',
+        })),
+
+      setLastTickAt: (time) =>
+        set(() => ({
+          lastTickAt: time,
         })),
     }),
     {
       name: 'stockpulse-market-settings',
-      // Sirf settings persist hongi
+      // Sirf settings persist hongi, runtime diagnostics fresh rahenge
       partialize: (state) => ({
         settings: state.settings,
       }),
@@ -111,6 +137,5 @@ export const useMarketStore = create<MarketState>()(
   )
 );
 
-// High-speed micro-selector: Single stock read karne ke liye
 export const useQuote = (symbol: string) =>
   useMarketStore((state) => state.quotes[symbol]);

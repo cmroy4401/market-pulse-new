@@ -82,11 +82,10 @@ const KEY_TO_SYMBOL_MAP = new Map<string, string>();
   }
 });
 
-// Multi-Alias Resolver: UI symbol chahe ya key, dono match honge
+// Multi-Alias Resolver
 const resolveAliases = (instrumentKey: string): string[] => {
   const upper = instrumentKey.toUpperCase();
 
-  // 1. Indices Check
   if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) {
     return ['NIFTY', 'NIFTY 50', 'Nifty 50', 'NSE_INDEX|Nifty 50'];
   }
@@ -103,7 +102,6 @@ const resolveAliases = (instrumentKey: string): string[] => {
     return ['MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|Nifty Midcap Select'];
   }
 
-  // 2. Direct Stock Symbol Mapping
   const mappedSymbol =
     KEY_TO_SYMBOL_MAP.get(instrumentKey) || KEY_TO_SYMBOL_MAP.get(upper);
 
@@ -177,7 +175,6 @@ class UpstoxLiveFeedEngine {
     }
   }
 
-  // Binary subscription helper (Upstox V3 expects Uint8Array)
   private sendBinarySubscription(payload: object) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
@@ -205,7 +202,6 @@ class UpstoxLiveFeedEngine {
       console.log('[UpstoxFeed] WebSocket Connected. Subscribing all instruments...');
       useMarketStore.getState().setConnectionStatus('connected', null);
 
-      // 1. Subscribe 5 F&O Indices first
       const indicesKeys = TRACKED_INDICES.map((i) => i.instrumentKey).filter(Boolean);
       if (indicesKeys.length > 0) {
         this.sendBinarySubscription({
@@ -218,7 +214,6 @@ class UpstoxLiveFeedEngine {
         });
       }
 
-      // 2. Subscribe 232 Stocks in safe chunks (75 each) with 300ms intervals
       const stockKeys = TRACKED_STOCKS
         .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
         .map((s) => s.instrumentKey);

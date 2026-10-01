@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { BrowserRouter as Router, Routes, Route, NavLink, Navigate } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
 import { 
   Activity, 
   Zap, 
@@ -91,6 +91,119 @@ const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   return (
     <div className="md:hidden px-4 py-1.5 bg-[#0a0f1d] border-b border-emerald-500 text-xs font-bold text-emerald-400 tracking-wide shrink-0">
       {formattedTime}
+    </div>
+  );
+};
+
+
+// -------------------------------------------------------------
+// INDICES GRID (FOR INTRADAY BOOSTER TAB)
+// -------------------------------------------------------------
+const GRID_ROWS: TickerConfigItem[][] = [
+  [
+    { id: 'nifty_50', name: 'NIFTY 50', symbolKey: 'NIFTY' },
+    { id: 'sensex', name: 'SENSEX', symbolKey: 'SENSEX' },
+    { id: 'bank_nifty', name: 'BANK NIFTY', symbolKey: 'BANKNIFTY' },
+  ],
+  [
+    { id: 'finnifty', name: 'FINNIFTY', symbolKey: 'FINNIFTY' },
+    { id: 'midcap_nifty', name: 'MIDCAP NIFTY', symbolKey: 'MIDCPNIFTY' },
+    { id: 'india_vix', name: 'INDIA VIX', symbolKey: 'INDIAVIX' },
+  ],
+];
+
+const IndicesGrid = () => {
+  const [istTime, setIstTime] = useState(getISTDateObject);
+  const quotes = useMarketStore((state) => state.quotes);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setIstTime(getISTDateObject());
+    }, 10000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return (
+    <div className="bg-[#080d1a] border-b border-emerald-500/60 p-2 md:px-4 shrink-0 select-none">
+      <div className="max-w-7xl mx-auto space-y-1.5">
+        {GRID_ROWS.map((row, rIdx) => (
+          <div key={rIdx} className="grid grid-cols-3 gap-2">
+            {row.map((item) => {
+              const isOpen = isDomesticSessionOpen(istTime);
+              const quote = item.symbolKey ? quotes[item.symbolKey] : null;
+              const hasData = Boolean(quote && quote.ltp > 0);
+
+              let priceDisplay = '--';
+              let changePtsDisplay = '--';
+              let changePctDisplay = '--';
+              let isPositive = false;
+              let isNegative = false;
+
+              if (hasData && quote) {
+                priceDisplay = quote.ltp.toFixed(2);
+
+                const effectivePrevClose =
+                  quote.prevClose > 0
+                    ? quote.prevClose
+                    : quote.changePct !== 0
+                    ? quote.ltp / (1 + quote.changePct / 100)
+                    : quote.ltp;
+
+                const pointsChange =
+                  quote.prevClose > 0
+                    ? quote.ltp - quote.prevClose
+                    : quote.ltp - effectivePrevClose;
+
+                const pctChange = quote.changePct;
+
+                isPositive = pointsChange > 0 || pctChange > 0;
+                isNegative = pointsChange < 0 || pctChange < 0;
+
+                changePtsDisplay = `${isPositive ? '+' : ''}${pointsChange.toFixed(2)}`;
+                changePctDisplay = `${isPositive ? '+' : ''}${pctChange.toFixed(2)}%`;
+              }
+
+              const changeColor = !hasData
+                ? 'text-gray-400'
+                : isPositive
+                ? 'text-emerald-400'
+                : isNegative
+                ? 'text-rose-400'
+                : 'text-gray-300';
+
+              return (
+                <div
+                  key={item.id}
+                  className="bg-[#0f172a] border border-gray-800/80 hover:border-emerald-500/50 rounded-lg px-2.5 py-1.5 flex flex-col justify-between transition-colors shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          isOpen ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'
+                        }`}
+                      />
+                      <span className="text-[10px] sm:text-xs font-bold uppercase text-gray-200 truncate tracking-wide">
+                        {item.name}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] sm:text-xs md:text-sm font-bold text-white shrink-0">
+                      {priceDisplay}
+                    </span>
+                  </div>
+
+                  <div
+                    className={`flex items-center justify-end gap-1.5 text-[10px] sm:text-[11px] font-mono font-medium mt-0.5 ${changeColor}`}
+                  >
+                    <span>{changePtsDisplay}</span>
+                    <span>({changePctDisplay})</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ))}
+      </div>
     </div>
   );
 };
@@ -584,6 +697,64 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
 // -------------------------------------------------------------
 // ROOT APP
 // -------------------------------------------------------------
+function AppContent({ formattedTime }: { formattedTime: string }) {
+  const location = useLocation();
+  const isIntradayTab = location.pathname === '/intraday' || location.pathname === '/';
+
+  return (
+    <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
+      <style>{`
+        @keyframes custom-sonar {
+          0% {
+            transform: scale(0.9);
+            opacity: 0.85;
+          }
+          100% {
+            transform: scale(2.6);
+            opacity: 0;
+          }
+        }
+        .animate-sonar {
+          animation: custom-sonar 2s cubic-bezier(0, 0, 0.2, 1) infinite;
+        }
+
+        @keyframes ticker-scroll {
+          0% { transform: translateX(0); }
+          100% { transform: translateX(-50%); }
+        }
+        .ticker-track {
+          display: flex;
+          width: max-content;
+          animation: ticker-scroll 32s linear infinite;
+        }
+        .ticker-track:hover {
+          animation-play-state: paused;
+        }
+      `}</style>
+
+      <Header formattedTime={formattedTime} />
+      <MobileDateTimeBar formattedTime={formattedTime} />
+      <DesktopNav />
+
+      {/* Intraday Booster tab me 2x3 Grid boxes, baaki tabs me continuous ticker */}
+      {isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
+
+      <main className="flex-1 overflow-y-auto">
+        <Routes>
+          <Route path="/" element={<Navigate to="/intraday" replace />} />
+          <Route path="/intraday" element={<IntradayBooster />} />
+          <Route path="/market" element={<Market />} />
+          <Route path="/stocks" element={<Stocks />} />
+          <Route path="/signal" element={<SignalEngine />} />
+          <Route path="/profile" element={<Profile />} />
+        </Routes>
+      </main>
+
+      <MobileNav />
+    </div>
+  );
+}
+
 export default function App() {
   const [formattedTime, setFormattedTime] = useState(getISTDateTime);
 
@@ -603,54 +774,7 @@ export default function App() {
 
   return (
     <Router>
-      <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
-        <style>{`
-          @keyframes custom-sonar {
-            0% {
-              transform: scale(0.9);
-              opacity: 0.85;
-            }
-            100% {
-              transform: scale(2.6);
-              opacity: 0;
-            }
-          }
-          .animate-sonar {
-            animation: custom-sonar 2s cubic-bezier(0, 0, 0.2, 1) infinite;
-          }
-
-          @keyframes ticker-scroll {
-            0% { transform: translateX(0); }
-            100% { transform: translateX(-50%); }
-          }
-          .ticker-track {
-            display: flex;
-            width: max-content;
-            animation: ticker-scroll 32s linear infinite;
-          }
-          .ticker-track:hover {
-            animation-play-state: paused;
-          }
-        `}</style>
-
-        <Header formattedTime={formattedTime} />
-        <MobileDateTimeBar formattedTime={formattedTime} />
-        <DesktopNav />
-        <IndicesTicker />
-
-        <main className="flex-1 overflow-y-auto">
-          <Routes>
-            <Route path="/" element={<Navigate to="/intraday" replace />} />
-            <Route path="/intraday" element={<IntradayBooster />} />
-            <Route path="/market" element={<Market />} />
-            <Route path="/stocks" element={<Stocks />} />
-            <Route path="/signal" element={<SignalEngine />} />
-            <Route path="/profile" element={<Profile />} />
-          </Routes>
-        </main>
-
-        <MobileNav />
-      </div>
+      <AppContent formattedTime={formattedTime} />
     </Router>
   );
 }

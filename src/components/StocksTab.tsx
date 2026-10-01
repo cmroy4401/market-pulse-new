@@ -416,6 +416,21 @@ export const StocksTab: React.FC = () => {
 
               const hasSectorLiveTicks = activeTickCount > 0;
 
+              // Butterfly effect sorting:
+              // Gainers side: High to Low (+% descending, e.g. +4.11% -> +0.09%)
+              gainers.sort((a, b) => {
+                const pA = quotes[a.symbol]?.changePct ?? 0;
+                const pB = quotes[b.symbol]?.changePct ?? 0;
+                return pB - pA;
+              });
+
+              // Losers side: High to Low drop (most negative first, e.g. -7.62% -> -0.15%)
+              losers.sort((a, b) => {
+                const pA = quotes[a.symbol]?.changePct ?? 0;
+                const pB = quotes[b.symbol]?.changePct ?? 0;
+                return pA - pB;
+              });
+
               // Left side gets Gainers then Flat stocks, Right side gets Losers
               const leftStocks = [...gainers, ...flatStocks];
               const rightStocks = losers;

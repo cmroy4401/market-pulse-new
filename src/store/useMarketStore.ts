@@ -21,6 +21,14 @@ export interface Quote {
   volume: number;
 }
 
+export interface ActiveChart {
+  symbol: string;
+  title?: string;
+  price?: string | number | null;
+  change?: string | number | null;
+  changePercent?: string | number | null;
+}
+
 export type MarketSource = 'real' | 'disconnected';
 export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'error' | 'no-token';
 
@@ -36,6 +44,9 @@ interface MarketState {
   connectionError: string | null;
   lastTickAt: number | null;
 
+  // Global Active TradingView Chart
+  activeChart: ActiveChart | null;
+
   // Actions
   setSettings: (newSettings: Partial<UpstoxSettings>) => void;
   clearSettings: () => void;
@@ -44,6 +55,10 @@ interface MarketState {
   updateBatchQuotes: (quotes: Record<string, Quote>) => void;
   setConnectionStatus: (status: ConnectionStatus, error?: string | null) => void;
   setLastTickAt: (time: number) => void;
+
+  // Chart Actions
+  openChart: (chart: ActiveChart) => void;
+  closeChart: () => void;
 }
 
 // .env se token check
@@ -76,6 +91,7 @@ export const useMarketStore = create<MarketState>()(
       connectionStatus: envToken ? 'connecting' : 'no-token',
       connectionError: envToken ? null : 'Access token missing in .env or settings',
       lastTickAt: null,
+      activeChart: null,
 
       setSettings: (newSettings) =>
         set((state) => ({
@@ -125,6 +141,16 @@ export const useMarketStore = create<MarketState>()(
       setLastTickAt: (time) =>
         set(() => ({
           lastTickAt: time,
+        })),
+
+      openChart: (chart) =>
+        set(() => ({
+          activeChart: chart,
+        })),
+
+      closeChart: () =>
+        set(() => ({
+          activeChart: null,
         })),
     }),
     {

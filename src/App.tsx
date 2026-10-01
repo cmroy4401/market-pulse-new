@@ -99,17 +99,13 @@ const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
 // -------------------------------------------------------------
 // INDICES GRID (FOR INTRADAY BOOSTER TAB)
 // -------------------------------------------------------------
-const GRID_ROWS: TickerConfigItem[][] = [
-  [
-    { id: 'nifty_50', name: 'NIFTY 50', symbolKey: 'NIFTY' },
-    { id: 'sensex', name: 'SENSEX', symbolKey: 'SENSEX' },
-    { id: 'bank_nifty', name: 'BANK NIFTY', symbolKey: 'BANKNIFTY' },
-  ],
-  [
-    { id: 'finnifty', name: 'FINNIFTY', symbolKey: 'FINNIFTY' },
-    { id: 'midcap_nifty', name: 'MIDCAP NIFTY', symbolKey: 'MIDCPNIFTY' },
-    { id: 'india_vix', name: 'INDIA VIX', symbolKey: 'INDIAVIX' },
-  ],
+const GRID_INDICES: TickerConfigItem[] = [
+  { id: 'nifty_50', name: 'NIFTY 50', symbolKey: 'NIFTY' },
+  { id: 'sensex', name: 'SENSEX', symbolKey: 'SENSEX' },
+  { id: 'bank_nifty', name: 'BANK NIFTY', symbolKey: 'BANKNIFTY' },
+  { id: 'finnifty', name: 'FINNIFTY', symbolKey: 'FINNIFTY' },
+  { id: 'midcap_nifty', name: 'MIDCAP NIFTY', symbolKey: 'MIDCPNIFTY' },
+  { id: 'india_vix', name: 'INDIA VIX', symbolKey: 'INDIAVIX' },
 ];
 
 const IndicesGrid = () => {
@@ -124,95 +120,94 @@ const IndicesGrid = () => {
   }, []);
 
   return (
-    <div className="bg-[#080d1a] border-b border-emerald-500/60 px-2 py-1.5 md:px-4 shrink-0 select-none">
-      <div className="max-w-7xl mx-auto space-y-1.5">
-        {GRID_ROWS.map((row, rIdx) => (
-          <div key={rIdx} className="grid grid-cols-3 gap-1.5 sm:gap-2">
-            {row.map((item) => {
-              const isOpen = isDomesticSessionOpen(istTime);
-              const quote = item.symbolKey ? quotes[item.symbolKey] : null;
-              const hasData = Boolean(quote && quote.ltp > 0);
+    <div className="bg-[#080d1a] border-b border-emerald-500/60 px-2 py-1.5 md:py-2.5 md:px-6 shrink-0 select-none">
+      <div className="max-w-7xl mx-auto">
+        {/* Mobile: 2 rows of 3 boxes (grid-cols-3) | Desktop: 1 single row of 6 boxes (md:grid-cols-6) */}
+        <div className="grid grid-cols-3 md:grid-cols-6 gap-1.5 sm:gap-2 md:gap-3">
+          {GRID_INDICES.map((item) => {
+            const isOpen = isDomesticSessionOpen(istTime);
+            const quote = item.symbolKey ? quotes[item.symbolKey] : null;
+            const hasData = Boolean(quote && quote.ltp > 0);
 
-              let priceDisplay = '--';
-              let changePtsDisplay = '--';
-              let changePctDisplay = '--';
-              let isPositive = false;
-              let isNegative = false;
+            let priceDisplay = '--';
+            let changePtsDisplay = '--';
+            let changePctDisplay = '--';
+            let isPositive = false;
+            let isNegative = false;
 
-              if (hasData && quote) {
-                priceDisplay = quote.ltp.toFixed(2);
+            if (hasData && quote) {
+              priceDisplay = quote.ltp.toFixed(2);
 
-                const effectivePrevClose =
-                  quote.prevClose > 0
-                    ? quote.prevClose
-                    : quote.changePct !== 0
-                    ? quote.ltp / (1 + quote.changePct / 100)
-                    : quote.ltp;
+              const effectivePrevClose =
+                quote.prevClose > 0
+                  ? quote.prevClose
+                  : quote.changePct !== 0
+                  ? quote.ltp / (1 + quote.changePct / 100)
+                  : quote.ltp;
 
-                const pointsChange =
-                  quote.prevClose > 0
-                    ? quote.ltp - quote.prevClose
-                    : quote.ltp - effectivePrevClose;
+              const pointsChange =
+                quote.prevClose > 0
+                  ? quote.ltp - quote.prevClose
+                  : quote.ltp - effectivePrevClose;
 
-                const pctChange = quote.changePct;
+              const pctChange = quote.changePct;
 
-                isPositive = pointsChange > 0 || pctChange > 0;
-                isNegative = pointsChange < 0 || pctChange < 0;
+              isPositive = pointsChange > 0 || pctChange > 0;
+              isNegative = pointsChange < 0 || pctChange < 0;
 
-                changePtsDisplay = `${isPositive ? '+' : ''}${pointsChange.toFixed(2)}`;
-                changePctDisplay = `${isPositive ? '+' : ''}${pctChange.toFixed(2)}%`;
-              }
+              changePtsDisplay = `${isPositive ? '+' : ''}${pointsChange.toFixed(2)}`;
+              changePctDisplay = `${isPositive ? '+' : ''}${pctChange.toFixed(2)}%`;
+            }
 
-              const changeColor = !hasData
-                ? 'text-gray-400'
-                : isPositive
-                ? 'text-emerald-400'
-                : isNegative
-                ? 'text-rose-400'
-                : 'text-gray-300';
+            const changeColor = !hasData
+              ? 'text-gray-400'
+              : isPositive
+              ? 'text-emerald-400'
+              : isNegative
+              ? 'text-rose-400'
+              : 'text-gray-300';
 
-              return (
-                <div
-                  key={item.id}
-                  className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 flex flex-col items-center justify-center transition-colors shadow-sm min-w-0 text-center"
-                >
-                  {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
-                  <div className="flex items-center justify-center gap-1.5 w-full">
-                    <div className="relative flex items-center justify-center h-2.5 w-2.5 shrink-0">
-                      <span
-                        className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
-                          isOpen ? 'bg-emerald-500' : 'bg-red-500'
-                        }`}
-                      ></span>
-                      <span
-                        className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
-                          isOpen ? 'bg-emerald-400' : 'bg-red-400'
-                        }`}
-                      ></span>
-                    </div>
-
-                    <span className="text-[10px] sm:text-[11px] font-bold uppercase text-gray-200 tracking-tight whitespace-nowrap">
-                      {item.name}
-                    </span>
+            return (
+              <div
+                key={item.id}
+                className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-colors shadow-sm min-w-0 text-center"
+              >
+                {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
+                <div className="flex items-center justify-center gap-1.5 w-full">
+                  <div className="relative flex items-center justify-center h-2.5 w-2.5 md:h-3 md:w-3 shrink-0">
+                    <span
+                      className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
+                        isOpen ? 'bg-emerald-500' : 'bg-red-500'
+                      }`}
+                    ></span>
+                    <span
+                      className={`relative inline-flex rounded-full h-1.5 w-1.5 md:h-2 md:w-2 ${
+                        isOpen ? 'bg-emerald-400' : 'bg-red-400'
+                      }`}
+                    ></span>
                   </div>
 
-                  {/* Line 2: Center Aligned Price */}
-                  <div className="font-mono text-xs sm:text-sm font-bold text-white mt-1 leading-tight tracking-tight">
-                    {priceDisplay}
-                  </div>
-
-                  {/* Line 3: Center Aligned Change & Percentage */}
-                  <div
-                    className={`flex items-center justify-center gap-1 text-[9px] sm:text-[10px] font-mono font-semibold mt-0.5 leading-tight ${changeColor}`}
-                  >
-                    <span>{changePtsDisplay}</span>
-                    <span className="opacity-90">({changePctDisplay})</span>
-                  </div>
+                  <span className="text-[10px] sm:text-[11px] md:text-xs font-bold uppercase text-gray-200 tracking-tight whitespace-nowrap">
+                    {item.name}
+                  </span>
                 </div>
-              );
-            })}
-          </div>
-        ))}
+
+                {/* Line 2: Center Aligned Price (larger on desktop) */}
+                <div className="font-mono text-xs sm:text-sm md:text-base font-bold text-white mt-1 leading-tight tracking-tight">
+                  {priceDisplay}
+                </div>
+
+                {/* Line 3: Center Aligned Change & Percentage */}
+                <div
+                  className={`flex items-center justify-center gap-1 text-[9px] sm:text-[10px] md:text-[11.5px] font-mono font-semibold mt-0.5 leading-tight ${changeColor}`}
+                >
+                  <span>{changePtsDisplay}</span>
+                  <span className="opacity-90">({changePctDisplay})</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

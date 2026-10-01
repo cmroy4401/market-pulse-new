@@ -172,7 +172,16 @@ const IndicesGrid = () => {
             return (
               <div
                 key={item.id}
-                className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-colors shadow-sm min-w-0 text-center"
+                onClick={() => {
+                  openChart({
+                    symbol: item.symbolKey,
+                    title: item.name,
+                    price: hasData ? priceDisplay : null,
+                    changePercent: hasData ? changePctDisplay : null
+                  });
+                }}
+                className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer hover:bg-[#111a30] active:scale-95"
+                title="Click to view TradingView Chart"
               >
                 {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
                 <div className="flex items-center justify-center gap-1.5 w-full">

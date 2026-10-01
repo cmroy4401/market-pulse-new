@@ -675,6 +675,58 @@ const MobileNav = () => {
   );
 };
 
+
+// -------------------------------------------------------------
+// LIVE DELAY BADGE (Price: Xs)
+// -------------------------------------------------------------
+interface LiveDelayBadgeProps {
+  at?: number | null;
+}
+
+const LiveDelayBadge = ({ at }: LiveDelayBadgeProps) => {
+  const storeLastTickAt = useMarketStore((state) => state.lastTickAt);
+  const tickTime = at !== undefined ? at : storeLastTickAt;
+
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNow(Date.now());
+    }, 500);
+    return () => clearInterval(timer);
+  }, []);
+
+  if (!tickTime) {
+    return (
+      <div className="flex items-center px-2 py-1 rounded-md text-[10px] md:text-[11px] font-semibold bg-gray-800/70 border border-gray-700/60 text-gray-400 select-none whitespace-nowrap">
+        Price: —
+      </div>
+    );
+  }
+
+  const diffSec = Math.max(0, (now - tickTime) / 1000);
+  const formattedSec = diffSec >= 60 ? `${Math.floor(diffSec / 60)}m` : `${diffSec.toFixed(1)}s`;
+
+  // colour: <2s green, 2–5s amber, >5s red
+  let colorClasses = "";
+  if (diffSec < 2) {
+    colorClasses = "bg-emerald-500/15 border-emerald-500/40 text-emerald-400";
+  } else if (diffSec <= 5) {
+    colorClasses = "bg-amber-500/15 border-amber-500/40 text-amber-400";
+  } else {
+    colorClasses = "bg-red-500/15 border-red-500/40 text-red-400";
+  }
+
+  return (
+    <div
+      title={`Last price tick: ${new Date(tickTime).toLocaleTimeString()}`}
+      className={`flex items-center px-2 py-1 rounded-md text-[10px] md:text-[11px] font-semibold tracking-tight border transition-colors select-none whitespace-nowrap ${colorClasses}`}
+    >
+      Price: {formattedSec}
+    </div>
+  );
+};
+
 // -------------------------------------------------------------
 // WEBSOCKET (WS) STATUS INDICATOR
 // -------------------------------------------------------------
@@ -731,7 +783,8 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
       {formattedTime}
     </div>
 
-    <div className="flex items-center gap-2 shrink-0">
+    <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
+      <LiveDelayBadge />
       <WebSocketStatusBadge />
       <AlertNotificationCenter />
     </div>

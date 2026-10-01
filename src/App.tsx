@@ -124,10 +124,10 @@ const IndicesGrid = () => {
   }, []);
 
   return (
-    <div className="bg-[#080d1a] border-b border-emerald-500/60 p-2 md:px-4 shrink-0 select-none">
+    <div className="bg-[#080d1a] border-b border-emerald-500/60 px-2 py-1.5 md:px-4 shrink-0 select-none">
       <div className="max-w-7xl mx-auto space-y-1.5">
         {GRID_ROWS.map((row, rIdx) => (
-          <div key={rIdx} className="grid grid-cols-3 gap-2">
+          <div key={rIdx} className="grid grid-cols-3 gap-1.5 sm:gap-2">
             {row.map((item) => {
               const isOpen = isDomesticSessionOpen(istTime);
               const quote = item.symbolKey ? quotes[item.symbolKey] : null;
@@ -174,29 +174,31 @@ const IndicesGrid = () => {
               return (
                 <div
                   key={item.id}
-                  className="bg-[#0f172a] border border-gray-800/80 hover:border-emerald-500/50 rounded-lg px-2.5 py-1.5 flex flex-col justify-between transition-colors shadow-sm"
+                  className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg p-1.5 sm:p-2 flex flex-col justify-between transition-colors shadow-sm min-w-0"
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          isOpen ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'
-                        }`}
-                      />
-                      <span className="text-[10px] sm:text-xs font-bold uppercase text-gray-200 truncate tracking-wide">
-                        {item.name}
-                      </span>
-                    </div>
-                    <span className="font-mono text-[11px] sm:text-xs md:text-sm font-bold text-white shrink-0">
-                      {priceDisplay}
+                  {/* Top row: Status dot + Full Index Name */}
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        isOpen ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'
+                      }`}
+                    />
+                    <span className="text-[9.5px] sm:text-[11px] font-bold uppercase text-gray-300 tracking-tight whitespace-nowrap overflow-hidden">
+                      {item.name}
                     </span>
                   </div>
 
+                  {/* Middle row: Large LTP Price */}
+                  <div className="font-mono text-xs sm:text-sm font-bold text-white mt-1 leading-none tracking-tight">
+                    {priceDisplay}
+                  </div>
+
+                  {/* Bottom row: Points change and Percentage */}
                   <div
-                    className={`flex items-center justify-end gap-1.5 text-[10px] sm:text-[11px] font-mono font-medium mt-0.5 ${changeColor}`}
+                    className={`flex items-center gap-1 text-[9px] sm:text-[10px] font-mono font-semibold mt-1 leading-none ${changeColor}`}
                   >
                     <span>{changePtsDisplay}</span>
-                    <span>({changePctDisplay})</span>
+                    <span className="opacity-90">({changePctDisplay})</span>
                   </div>
                 </div>
               );

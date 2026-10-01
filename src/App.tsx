@@ -674,6 +674,44 @@ const MobileNav = () => {
     </nav>
   );
 };
+
+// -------------------------------------------------------------
+// WEBSOCKET (WS) STATUS INDICATOR
+// -------------------------------------------------------------
+const WebSocketStatusBadge = () => {
+  const connectionStatus = useMarketStore((state) => state.connectionStatus);
+  const isConnected = connectionStatus === "connected";
+
+  const handleReconnect = () => {
+    if (!isConnected) {
+      upstoxFeed.disconnect();
+      setTimeout(() => {
+        upstoxFeed.start();
+      }, 300);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleReconnect}
+      title={isConnected ? "WebSocket Connected" : "WebSocket Disconnected (Click to reconnect)"}
+      className={`relative flex items-center justify-center w-8 h-8 rounded-full text-[11px] font-black tracking-tight transition-all focus:outline-none cursor-pointer ${
+        isConnected
+          ? "bg-emerald-500/15 border border-emerald-500/50 text-emerald-400 hover:bg-emerald-500/25 shadow-sm shadow-emerald-500/20"
+          : "bg-red-500/15 border border-red-500/50 text-red-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20"
+      }`}
+    >
+      <span>WS</span>
+      <span
+        className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#0b0f19] ${
+          isConnected ? "bg-emerald-400 animate-pulse" : "bg-red-500"
+        }`}
+      />
+    </button>
+  );
+};
+
 // -------------------------------------------------------------
 // HEADER
 // -------------------------------------------------------------
@@ -693,7 +731,8 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
       {formattedTime}
     </div>
 
-    <div className="flex items-center shrink-0">
+    <div className="flex items-center gap-2 shrink-0">
+      <WebSocketStatusBadge />
       <AlertNotificationCenter />
     </div>
   </header>

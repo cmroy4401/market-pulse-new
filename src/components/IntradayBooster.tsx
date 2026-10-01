@@ -40,7 +40,7 @@ export const IntradayBooster: React.FC = () => {
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
 
-  // 1. Real quotes filter & sort (Exact 5 Slots)
+  // Real quotes filter & sort (Exact 5 Slots)
   const { topGainers, topLosers, maxGainerPct, maxLoserPct } = useMemo(() => {
     const activeList: { item: InstrumentInfo; quote: Quote }[] = [];
 
@@ -73,7 +73,7 @@ export const IntradayBooster: React.FC = () => {
     return { topGainers: gainers, topLosers: losers, maxGainerPct: maxG, maxLoserPct: maxL };
   }, [quotes]);
 
-  // Top Gainers Card
+  // Top Gainers Card (Left: Name | Right: Price & % | Bar: Right to Left)
   const renderGainersCard = () => (
     <div className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-lg p-3 md:p-4">
       {/* Header */}
@@ -101,9 +101,8 @@ export const IntradayBooster: React.FC = () => {
           const pct = hasData ? (entry.quote.changePct ?? 0) : 0;
           const ltp = hasData ? (entry.quote.ltp ?? 0) : 0;
           const prevClose = hasData ? (entry.quote.prevClose ?? 0) : 0;
-          // Calculate safe absolute change
           const chg = hasData ? (prevClose > 0 ? ltp - prevClose : (ltp * pct) / 100) : 0;
-          const barWidth = hasData ? Math.min(100, Math.max(8, (Math.abs(pct) / maxGainerPct) * 100)) : 0;
+          const barWidth = hasData ? Math.min(100, Math.max(10, (Math.abs(pct) / maxGainerPct) * 100)) : 0;
 
           return (
             <div
@@ -112,18 +111,18 @@ export const IntradayBooster: React.FC = () => {
               className={`relative overflow-hidden flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${
                 isFocused
                   ? 'bg-[#15233d] border-blue-500'
-                  : 'bg-[#091515] border-emerald-950 hover:border-emerald-800/50'
+                  : 'bg-[#0a141e] border-gray-800/80 hover:border-emerald-600/50'
               } ${hasData ? 'cursor-pointer' : ''}`}
             >
-              {/* Proportional Relative Green Bar in Background */}
+              {/* Green Bar (Center to Left: right edge se start hokar left ki taraf grow karegi) */}
               {hasData && (
                 <div
-                  className="absolute inset-y-0 left-0 bg-emerald-950/50 border-r-2 border-emerald-500/40 pointer-events-none transition-all duration-300"
+                  className="absolute inset-y-0 right-0 bg-[#064e3b]/75 border-l-2 border-emerald-400 pointer-events-none transition-all duration-300"
                   style={{ width: `${barWidth}%` }}
                 />
               )}
 
-              {/* Left */}
+              {/* Left: Slot + Logo + Name */}
               <div className="relative z-10 flex items-center gap-2 md:gap-3">
                 <span className="text-[11px] md:text-xs font-mono font-bold text-gray-400 w-4">
                   {index + 1}.
@@ -142,10 +141,10 @@ export const IntradayBooster: React.FC = () => {
 
               {/* Right: LTP on top, Change and % below */}
               <div className="relative z-10 text-right">
-                <div className="text-xs md:text-sm font-mono font-bold text-gray-300">
+                <div className="text-xs md:text-sm font-mono font-bold text-white">
                   {hasData ? `₹${ltp.toFixed(2)}` : '--'}
                 </div>
-                <div className="text-[10px] md:text-xs font-mono font-semibold text-emerald-400">
+                <div className="text-[10px] md:text-xs font-mono font-bold text-emerald-400">
                   {hasData ? `+${Math.abs(chg).toFixed(2)} (+${Math.abs(pct).toFixed(2)}%)` : '--'}
                 </div>
               </div>
@@ -156,20 +155,20 @@ export const IntradayBooster: React.FC = () => {
     </div>
   );
 
-  // Top Losers Card
+  // Top Losers Card (Left: Price & % | Right: Name | Bar: Left to Right)
   const renderLosersCard = () => (
     <div className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-lg p-3 md:p-4">
       {/* Header */}
       <div className="flex items-center justify-between pb-3 border-b border-gray-800/70 mb-3">
         <div className="flex items-center gap-2.5">
-          <span className="w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-black bg-teal-500/20 text-teal-400 border border-teal-500/30">
+          <span className="w-6 h-6 md:w-7 md:h-7 rounded-full flex items-center justify-center text-[10px] md:text-xs font-black bg-rose-500/20 text-rose-400 border border-rose-500/30">
             LO
           </span>
           <span className="text-xs md:text-sm font-black uppercase tracking-wider text-white">
             Top Losers
           </span>
         </div>
-        <span className="text-[11px] md:text-xs font-mono font-bold text-red-400">
+        <span className="text-[11px] md:text-xs font-mono font-bold text-rose-400">
           {topLosers.length > 0 ? `${topLosers.length} active` : '5 slots'}
         </span>
       </div>
@@ -184,9 +183,8 @@ export const IntradayBooster: React.FC = () => {
           const pct = hasData ? (entry.quote.changePct ?? 0) : 0;
           const ltp = hasData ? (entry.quote.ltp ?? 0) : 0;
           const prevClose = hasData ? (entry.quote.prevClose ?? 0) : 0;
-          // Calculate safe absolute change
           const chg = hasData ? (prevClose > 0 ? ltp - prevClose : (ltp * pct) / 100) : 0;
-          const barWidth = hasData ? Math.min(100, Math.max(8, (Math.abs(pct) / maxLoserPct) * 100)) : 0;
+          const barWidth = hasData ? Math.min(100, Math.max(10, (Math.abs(pct) / maxLoserPct) * 100)) : 0;
 
           return (
             <div
@@ -195,21 +193,31 @@ export const IntradayBooster: React.FC = () => {
               className={`relative overflow-hidden flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${
                 isFocused
                   ? 'bg-[#15233d] border-blue-500'
-                  : 'bg-[#170a0e] border-red-950 hover:border-red-800/50'
+                  : 'bg-[#180d12] border-gray-800/80 hover:border-rose-600/50'
               } ${hasData ? 'cursor-pointer' : ''}`}
             >
-              {/* Proportional Relative Red Bar in Background */}
+              {/* Red Bar (Center to Right: left edge se start hokar right ki taraf grow karegi) */}
               {hasData && (
                 <div
-                  className="absolute inset-y-0 left-0 bg-red-950/50 border-r-2 border-red-500/40 pointer-events-none transition-all duration-300"
+                  className="absolute inset-y-0 left-0 bg-[#881337]/75 border-r-2 border-rose-400 pointer-events-none transition-all duration-300"
                   style={{ width: `${barWidth}%` }}
                 />
               )}
 
-              {/* Left */}
+              {/* Left: LTP on top, Change and % below (Center side) */}
+              <div className="relative z-10 text-left">
+                <div className="text-xs md:text-sm font-mono font-bold text-white">
+                  {hasData ? `₹${ltp.toFixed(2)}` : '--'}
+                </div>
+                <div className="text-[10px] md:text-xs font-mono font-bold text-rose-400">
+                  {hasData ? `-${Math.abs(chg).toFixed(2)} (-${Math.abs(pct).toFixed(2)}%)` : '--'}
+                </div>
+              </div>
+
+              {/* Right: Name + Logo + Slot (Outer side) */}
               <div className="relative z-10 flex items-center gap-2 md:gap-3">
-                <span className="text-[11px] md:text-xs font-mono font-bold text-gray-400 w-4">
-                  {index + 1}.
+                <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
+                  {hasData ? entry.item.symbol : '--'}
                 </span>
                 {hasData ? (
                   <StockLogoBadge symbol={entry.item.symbol} isGainer={false} />
@@ -218,19 +226,9 @@ export const IntradayBooster: React.FC = () => {
                     --
                   </span>
                 )}
-                <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
-                  {hasData ? entry.item.symbol : '--'}
+                <span className="text-[11px] md:text-xs font-mono font-bold text-gray-400 w-4 text-right">
+                  {index + 1}.
                 </span>
-              </div>
-
-              {/* Right: LTP on top, Change and % below */}
-              <div className="relative z-10 text-right">
-                <div className="text-xs md:text-sm font-mono font-bold text-gray-300">
-                  {hasData ? `₹${ltp.toFixed(2)}` : '--'}
-                </div>
-                <div className="text-[10px] md:text-xs font-mono font-semibold text-red-400">
-                  {hasData ? `-${Math.abs(chg).toFixed(2)} (-${Math.abs(pct).toFixed(2)}%)` : '--'}
-                </div>
               </div>
             </div>
           );
@@ -269,7 +267,7 @@ export const IntradayBooster: React.FC = () => {
             onClick={() => setActiveMoverTab('LOSERS')}
             className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
               activeMoverTab === 'LOSERS'
-                ? 'bg-[#1e293b] text-red-400 shadow-md border border-red-500/30'
+                ? 'bg-[#1e293b] text-rose-400 shadow-md border border-rose-500/30'
                 : 'text-gray-400 hover:text-white'
             }`}
           >

@@ -677,7 +677,7 @@ const MobileNav = () => {
 
 
 // -------------------------------------------------------------
-// LIVE DELAY BADGE (Price: Xs)
+// LIVE TICK DELAY ICON (ROUND)
 // -------------------------------------------------------------
 interface LiveDelayBadgeProps {
   at?: number | null;
@@ -698,31 +698,45 @@ const LiveDelayBadge = ({ at }: LiveDelayBadgeProps) => {
 
   if (!tickTime) {
     return (
-      <div className="flex items-center px-2 py-1 rounded-md text-[10px] md:text-[11px] font-semibold bg-gray-800/70 border border-gray-700/60 text-gray-400 select-none whitespace-nowrap">
-        Price: —
+      <div
+        title="No tick received yet"
+        className="w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold bg-gray-800/70 border border-gray-700/60 text-gray-400 select-none"
+      >
+        —
       </div>
     );
   }
 
   const diffSec = Math.max(0, (now - tickTime) / 1000);
-  const formattedSec = diffSec >= 60 ? `${Math.floor(diffSec / 60)}m` : `${diffSec.toFixed(1)}s`;
+
+  // Compact display for circular icon (e.g. 1.2s, 9s, 45s, 5m, 1h)
+  let displayTime = "";
+  if (diffSec < 10) {
+    displayTime = `${diffSec.toFixed(1)}s`;
+  } else if (diffSec < 60) {
+    displayTime = `${Math.floor(diffSec)}s`;
+  } else if (diffSec < 3600) {
+    displayTime = `${Math.floor(diffSec / 60)}m`;
+  } else {
+    displayTime = `${Math.floor(diffSec / 3600)}h`;
+  }
 
   // colour: <2s green, 2–5s amber, >5s red
   let colorClasses = "";
   if (diffSec < 2) {
-    colorClasses = "bg-emerald-500/15 border-emerald-500/40 text-emerald-400";
+    colorClasses = "bg-emerald-500/15 border-emerald-500/50 text-emerald-400 shadow-sm shadow-emerald-500/20";
   } else if (diffSec <= 5) {
-    colorClasses = "bg-amber-500/15 border-amber-500/40 text-amber-400";
+    colorClasses = "bg-amber-500/15 border-amber-500/50 text-amber-400 shadow-sm shadow-amber-500/20";
   } else {
-    colorClasses = "bg-red-500/15 border-red-500/40 text-red-400";
+    colorClasses = "bg-red-500/15 border-red-500/50 text-red-400 shadow-sm shadow-red-500/20";
   }
 
   return (
     <div
-      title={`Last price tick: ${new Date(tickTime).toLocaleTimeString()}`}
-      className={`flex items-center px-2 py-1 rounded-md text-[10px] md:text-[11px] font-semibold tracking-tight border transition-colors select-none whitespace-nowrap ${colorClasses}`}
+      title={`Live feed latency: ${diffSec < 60 ? diffSec.toFixed(1) + "s" : Math.floor(diffSec) + "s"} (Last tick: ${new Date(tickTime).toLocaleTimeString()})`}
+      className={`w-8 h-8 rounded-full flex items-center justify-center text-[10px] font-black tracking-tight border transition-colors select-none ${colorClasses}`}
     >
-      Price: {formattedSec}
+      <span>{displayTime}</span>
     </div>
   );
 };

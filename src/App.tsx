@@ -174,28 +174,36 @@ const IndicesGrid = () => {
               return (
                 <div
                   key={item.id}
-                  className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg p-1.5 sm:p-2 flex flex-col justify-between transition-colors shadow-sm min-w-0"
+                  className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 flex flex-col items-center justify-center transition-colors shadow-sm min-w-0 text-center"
                 >
-                  {/* Top row: Status dot + Full Index Name */}
-                  <div className="flex items-center gap-1 min-w-0">
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        isOpen ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'
-                      }`}
-                    />
-                    <span className="text-[9.5px] sm:text-[11px] font-bold uppercase text-gray-300 tracking-tight whitespace-nowrap overflow-hidden">
+                  {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
+                  <div className="flex items-center justify-center gap-1.5 w-full">
+                    <div className="relative flex items-center justify-center h-2.5 w-2.5 shrink-0">
+                      <span
+                        className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
+                          isOpen ? 'bg-emerald-500' : 'bg-red-500'
+                        }`}
+                      ></span>
+                      <span
+                        className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
+                          isOpen ? 'bg-emerald-400' : 'bg-red-400'
+                        }`}
+                      ></span>
+                    </div>
+
+                    <span className="text-[10px] sm:text-[11px] font-bold uppercase text-gray-200 tracking-tight whitespace-nowrap">
                       {item.name}
                     </span>
                   </div>
 
-                  {/* Middle row: Large LTP Price */}
-                  <div className="font-mono text-xs sm:text-sm font-bold text-white mt-1 leading-none tracking-tight">
+                  {/* Line 2: Center Aligned Price */}
+                  <div className="font-mono text-xs sm:text-sm font-bold text-white mt-1 leading-tight tracking-tight">
                     {priceDisplay}
                   </div>
 
-                  {/* Bottom row: Points change and Percentage */}
+                  {/* Line 3: Center Aligned Change & Percentage */}
                   <div
-                    className={`flex items-center gap-1 text-[9px] sm:text-[10px] font-mono font-semibold mt-1 leading-none ${changeColor}`}
+                    className={`flex items-center justify-center gap-1 text-[9px] sm:text-[10px] font-mono font-semibold mt-0.5 leading-tight ${changeColor}`}
                   >
                     <span>{changePtsDisplay}</span>
                     <span className="opacity-90">({changePctDisplay})</span>

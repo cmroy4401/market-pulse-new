@@ -1,3 +1,4 @@
+import { StockChartDrawer } from './components/StockChartDrawer';
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
 import { 
@@ -111,6 +112,7 @@ const GRID_INDICES: TickerConfigItem[] = [
 const IndicesGrid = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
+  const openChart = useMarketStore((state) => state.openChart);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -219,6 +221,7 @@ const IndicesGrid = () => {
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
+  const openChart = useMarketStore((state) => state.openChart);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -338,6 +341,7 @@ const AlertNotificationCenter = () => {
 
   const settings = useMarketStore((state) => state.settings);
   const quotes = useMarketStore((state) => state.quotes);
+  const openChart = useMarketStore((state) => state.openChart);
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
   const connectionError = useMarketStore((state) => state.connectionError);
 
@@ -811,6 +815,8 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
 function AppContent({ formattedTime }: { formattedTime: string }) {
   const location = useLocation();
   const isIntradayTab = location.pathname === '/intraday' || location.pathname === '/';
+  const activeChart = useMarketStore((state) => state.activeChart);
+  const closeChart = useMarketStore((state) => state.closeChart);
 
   return (
     <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
@@ -862,6 +868,17 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       </main>
 
       <MobileNav />
+
+      {/* Global TradingView Chart Drawer */}
+      <StockChartDrawer
+        isOpen={!!activeChart}
+        onClose={closeChart}
+        symbol={activeChart?.symbol || ''}
+        title={activeChart?.title}
+        price={activeChart?.price}
+        change={activeChart?.change}
+        changePercent={activeChart?.changePercent}
+      />
     </div>
   );
 }

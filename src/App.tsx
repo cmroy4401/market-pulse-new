@@ -352,15 +352,7 @@ const IndicesTicker = () => {
           return (
             <div
               key={index}
-              onClick={() => {
-                openChart({
-                  name: item.name,
-                  symbol: item.symbolKey || item.name,
-                  instrumentKey: item.instrumentKey,
-                  isIndex: true,
-                });
-              }}
-              className="flex items-center text-xs font-bold px-3.5 whitespace-nowrap cursor-pointer hover:bg-gray-800/60 transition-colors py-0.5 rounded"
+              className="flex items-center text-xs font-bold px-3.5 whitespace-nowrap"
             >
               <span className="text-gray-600 mr-3">|</span>
 

@@ -1,3 +1,4 @@
+import { useMarketStore } from "../store/useMarketStore";
 import React, { useState, useMemo } from 'react';
 import { 
   ChevronDown, Search, X,
@@ -7,7 +8,6 @@ import {
 } from 'lucide-react';
 import { INITIAL_SECTORS_DATA, SectorItem, StockItem } from '../data/sectorsData';
 import { IndicesView } from './IndicesView';
-import { useMarketStore, useQuote } from '../store/useMarketStore';
 
 type StockSubTab = 'SECTOR' | 'INDICES';
 
@@ -177,7 +177,7 @@ export const LeftStockCard = React.memo(({
 
   return (
     <div
-      onClick={() => onSelect(stock.symbol)}
+      onClick={() => { onSelect(stock.symbol); useMarketStore.getState().openChart({ name: stock.name, symbol: stock.symbol }); }}
       className={`relative overflow-hidden flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer select-none ${
         isFocused
           ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'
@@ -241,7 +241,7 @@ export const RightStockCard = React.memo(({
 
   return (
     <div
-      onClick={() => onSelect(stock.symbol)}
+      onClick={() => { onSelect(stock.symbol); useMarketStore.getState().openChart({ name: stock.name, symbol: stock.symbol }); }}
       className={`relative overflow-hidden flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer select-none ${
         isFocused
           ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'

@@ -187,7 +187,7 @@ export const LeftStockCard = React.memo(({
       {/* Relative Green Bar for Gainers only (Flat stocks have no bar) */}
       {isGain && barWidth > 0 && (
         <div
-          className="absolute inset-y-0 left-0 bg-emerald-950/40 border-r-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
+          className="absolute inset-y-0 right-0 bg-emerald-950/40 border-l-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
           style={{ width: `${barWidth}%` }}
         />
       )}
@@ -417,6 +417,10 @@ export const StocksTab: React.FC = () => {
               const hasSectorLiveTicks = activeTickCount > 0;
 
               // Left side gets Gainers then Flat stocks, Right side gets Losers
+              // Butterfly Sorting: Gainers High -> Low, Losers High Drop -> Low Drop
+              gainers.sort((a, b) => (quotes[b.symbol]?.changePct ?? 0) - (quotes[a.symbol]?.changePct ?? 0));
+              losers.sort((a, b) => (quotes[a.symbol]?.changePct ?? 0) - (quotes[b.symbol]?.changePct ?? 0));
+
               const leftStocks = [...gainers, ...flatStocks];
               const rightStocks = losers;
 

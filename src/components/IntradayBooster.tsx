@@ -67,6 +67,7 @@ export const IntradayBooster: React.FC = () => {
   const quotes = useMarketStore((state) => state.quotes);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
+  const openChart = useMarketStore((state) => state.openChart);
 
   // Real quotes filter & sort (Exact 5 Slots)
   const { topGainers, topLosers, maxGainerPct, maxLoserPct } = useMemo(() => {
@@ -135,7 +136,14 @@ export const IntradayBooster: React.FC = () => {
           return (
             <div
               key={`gainer-${index}`}
-              onClick={() => hasData && setFocus(entry.item.symbol)}
+              onClick={() => {
+                setFocus(entry.item.symbol);
+                openChart({
+                  name: entry.item.name,
+                  symbol: entry.item.symbol,
+                  exchange: 'BSE'
+                });
+              }}
               className={`relative overflow-hidden flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${
                 isFocused
                   ? "bg-[#15233d] border-blue-500"
@@ -145,7 +153,7 @@ export const IntradayBooster: React.FC = () => {
               {/* Green Bar (Center to Left: right edge se start hokar left ki taraf grow karegi) */}
               {hasData && (
                 <div
-                  className="absolute inset-y-0 right-0 bg-[#064e3b]/75 border-l-2 border-emerald-400 pointer-events-none transition-all duration-300"
+                  className="absolute inset-y-0 right-0 bg-[#064e3b]/75 border-l-2 border-emerald-400 pointer-events-none transition-all cursor-pointer active:scale-[0.98] duration-300"
                   style={{ width: `${barWidth}%` }}
                 />
               )}
@@ -217,7 +225,14 @@ export const IntradayBooster: React.FC = () => {
           return (
             <div
               key={`loser-${index}`}
-              onClick={() => hasData && setFocus(entry.item.symbol)}
+              onClick={() => {
+                setFocus(entry.item.symbol);
+                openChart({
+                  name: entry.item.name,
+                  symbol: entry.item.symbol,
+                  exchange: 'BSE'
+                });
+              }}
               className={`relative overflow-hidden flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${
                 isFocused
                   ? "bg-[#15233d] border-blue-500"
@@ -227,7 +242,7 @@ export const IntradayBooster: React.FC = () => {
               {/* Red Bar (Center to Right: left edge se start hokar right ki taraf grow karegi) */}
               {hasData && (
                 <div
-                  className="absolute inset-y-0 left-0 bg-[#881337]/75 border-r-2 border-rose-400 pointer-events-none transition-all duration-300"
+                  className="absolute inset-y-0 left-0 bg-[#881337]/75 border-r-2 border-rose-400 pointer-events-none transition-all cursor-pointer active:scale-[0.98] duration-300"
                   style={{ width: `${barWidth}%` }}
                 />
               )}
@@ -282,7 +297,7 @@ export const IntradayBooster: React.FC = () => {
         <div className="w-full bg-[#131b2e] p-1 rounded-2xl border border-gray-800 grid grid-cols-2 gap-1">
           <button
             onClick={() => setActiveMoverTab("GAINERS")}
-            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all cursor-pointer active:scale-[0.98] duration-200 ${
               activeMoverTab === "GAINERS"
                 ? "bg-[#1e293b] text-emerald-400 shadow-md border border-emerald-500/30"
                 : "text-gray-400 hover:text-white"
@@ -293,7 +308,7 @@ export const IntradayBooster: React.FC = () => {
 
           <button
             onClick={() => setActiveMoverTab("LOSERS")}
-            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all duration-200 ${
+            className={`py-2 text-center text-xs font-bold uppercase tracking-wider rounded-xl transition-all cursor-pointer active:scale-[0.98] duration-200 ${
               activeMoverTab === "LOSERS"
                 ? "bg-[#1e293b] text-rose-400 shadow-md border border-rose-500/30"
                 : "text-gray-400 hover:text-white"

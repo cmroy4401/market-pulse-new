@@ -1,7 +1,7 @@
-import { useMarketStore, useQuote } from "../store/useMarketStore";
+import { useMarketStore } from "../store/useMarketStore";
 import React, { useState, useMemo } from 'react';
 import { 
-  ChevronDown, Search, X,
+  ChevronDown, BarChart2, Search, X,
   Car, Layers, Tv, ShoppingBag, Shield, Zap, PieChart, Landmark,
   Package, HeartPulse, Building2, Cpu, Factory, Film, Flame, Fuel,
   Pill, Building, Home, Truck, TrendingUp
@@ -187,7 +187,7 @@ export const LeftStockCard = React.memo(({
       {/* Relative Green Bar for Gainers only (Flat stocks have no bar) */}
       {isGain && barWidth > 0 && (
         <div
-          className="absolute inset-y-0 right-0 bg-emerald-950/40 border-l-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
+          className="absolute inset-y-0 left-0 bg-emerald-950/40 border-r-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
           style={{ width: `${barWidth}%` }}
         />
       )}
@@ -417,10 +417,6 @@ export const StocksTab: React.FC = () => {
               const hasSectorLiveTicks = activeTickCount > 0;
 
               // Left side gets Gainers then Flat stocks, Right side gets Losers
-              // Butterfly Sorting: Gainers high to low (+%), Losers high drop to low drop (-%)
-              gainers.sort((a, b) => (quotes[b.symbol]?.changePct ?? 0) - (quotes[a.symbol]?.changePct ?? 0));
-              losers.sort((a, b) => (quotes[a.symbol]?.changePct ?? 0) - (quotes[b.symbol]?.changePct ?? 0));
-
               const leftStocks = [...gainers, ...flatStocks];
               const rightStocks = losers;
 
@@ -469,6 +465,25 @@ export const StocksTab: React.FC = () => {
                           </>
                         )}
                       </div>
+
+                      {sector.indexSymbol && (
+                        <button
+                          type="button"
+                          title={`Open ${sector.name} Chart`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            useMarketStore.getState().openChart({
+                              name: sector.name,
+                              symbol: sector.indexSymbol || sector.name,
+                              isIndex: true,
+                            });
+                          }}
+                          className="p-1 px-1.5 rounded bg-emerald-950/60 hover:bg-emerald-900/80 text-emerald-400 border border-emerald-600/50 flex items-center gap-1 text-[10px] font-bold transition-all cursor-pointer"
+                        >
+                          <BarChart2 className="w-3 h-3" />
+                          <span className="hidden sm:inline">Chart</span>
+                        </button>
+                      )}
 
                       <ChevronDown
                         size={16}

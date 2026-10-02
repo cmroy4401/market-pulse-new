@@ -127,6 +127,7 @@ const IndicesGrid = () => {
   const quotes = useMarketStore((state) => state.quotes);
   const indexModal = useMarketStore((state) => state.indexModal);
   const openIndexModal = useMarketStore((state) => state.openIndexModal);
+  const openChart = useMarketStore((state) => state.openChart);
   const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
 
   useEffect(() => {
@@ -191,11 +192,11 @@ const IndicesGrid = () => {
                 key={item.id}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (isSelected) {
-                    closeIndexModal();
-                  } else {
-                    openIndexModal({ name: item.name, symbol: item.name, url: getIndexTvUrl(item.id, item.name) });
-                  }
+                  openChart({
+                    name: item.name,
+                    symbol: item.id,
+                    isIndex: true
+                  });
                 }} 
                 className={`relative ${isSelected ? 'z-50' : 'z-0'} bg-[#0c1322] border ${isSelected ? 'border-blue-500 ring-2 ring-blue-500/70' : 'border-gray-800/90 hover:border-blue-500/60'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
               >
@@ -206,7 +207,7 @@ const IndicesGrid = () => {
                     onClick={(e) => e.stopPropagation()}
                   >
                     <a
-                      href={indexModal.url}
+                      href={indexModal?.url || "#"}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={(e) => {
@@ -287,6 +288,7 @@ const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
   const openIndexModal = useMarketStore((state) => state.openIndexModal);
+  const openChart = useMarketStore((state) => state.openChart);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -407,6 +409,7 @@ const AlertNotificationCenter = () => {
   const settings = useMarketStore((state) => state.settings);
   const quotes = useMarketStore((state) => state.quotes);
   const openIndexModal = useMarketStore((state) => state.openIndexModal);
+  const openChart = useMarketStore((state) => state.openChart);
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
   const connectionError = useMarketStore((state) => state.connectionError);
 
@@ -970,7 +973,7 @@ export default function App() {
           >
             <span className="font-semibold text-gray-200">{indexModal.name}:</span>
             <a
-              href={indexModal.url}
+              href={indexModal?.url || "#"}
               target="_blank"
               rel="noopener noreferrer"
               onClick={() => closeIndexModal()}

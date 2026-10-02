@@ -82,7 +82,10 @@ export const StockChartDrawer: React.FC = () => {
         const fromDate = past.toISOString().split('T')[0];
 
         const encodedKey = encodeURIComponent(instrumentKey);
-        const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${resolution}/${toDate}/${fromDate}`;
+        // Upstox API accepts: 1minute, 30minute, day, week, month.
+        // For 5m and 15m, fetch 1minute candles and aggregate client-side.
+        const apiInterval = (resolution === '5minute' || resolution === '15minute') ? '1minute' : resolution;
+        const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${apiInterval}/${toDate}/${fromDate}`;
 
         const res = await fetch(url, { headers: { Accept: 'application/json' } });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -97,7 +100,7 @@ export const StockChartDrawer: React.FC = () => {
           return;
         }
 
-        const formatted: CandlestickData<Time>[] = rawCandles
+        let formatted: CandlestickData<Time>[] = rawCandles
           .slice()
           .reverse()
           .map((c: any) => {
@@ -110,6 +113,32 @@ export const StockChartDrawer: React.FC = () => {
               close: Number(c[4]),
             };
           });
+
+        if (resolution === '5minute' || resolution === '15minute') {
+          const bucketSeconds = resolution === '5minute' ? 300 : 900;
+          const aggregated: CandlestickData<Time>[] = [];
+          let currentBucket: CandlestickData<Time> | null = null;
+
+          for (const candle of formatted) {
+            const bucketTime = (Math.floor(Number(candle.time) / bucketSeconds) * bucketSeconds) as Time;
+            if (!currentBucket || currentBucket.time !== bucketTime) {
+              if (currentBucket) aggregated.push(currentBucket);
+              currentBucket = {
+                time: bucketTime,
+                open: candle.open,
+                high: candle.high,
+                low: candle.low,
+                close: candle.close,
+              };
+            } else {
+              currentBucket.high = Math.max(currentBucket.high, candle.high);
+              currentBucket.low = Math.min(currentBucket.low, candle.low);
+              currentBucket.close = candle.close;
+            }
+          }
+          if (currentBucket) aggregated.push(currentBucket);
+          formatted = aggregated;
+        }
 
         if (candleSeriesRef.current) {
           candleSeriesRef.current.setData(formatted);

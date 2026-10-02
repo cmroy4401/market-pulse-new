@@ -141,7 +141,7 @@ export const IntradayBooster: React.FC = () => {
                 openChart({
                   name: entry.item.name,
                   symbol: entry.item.symbol,
-                  exchange: 'BSE'
+                  exchange: 'NSE'
                 });
               }}
               className={`relative overflow-hidden flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${
@@ -230,7 +230,7 @@ export const IntradayBooster: React.FC = () => {
                 openChart({
                   name: entry.item.name,
                   symbol: entry.item.symbol,
-                  exchange: 'BSE'
+                  exchange: 'NSE'
                 });
               }}
               className={`relative overflow-hidden flex items-center justify-between px-3 py-2.5 rounded-xl border transition-colors select-none ${

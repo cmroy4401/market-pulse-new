@@ -1,23 +1,233 @@
-import React from 'react';
-import { X, ExternalLink } from 'lucide-react';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
+import { X, ExternalLink, RefreshCw, BarChart2 } from 'lucide-react';
+import { createChart, IChartApi, ISeriesApi, CandlestickData, Time, ColorType } from 'lightweight-charts';
 import { useMarketStore } from '../store/useMarketStore';
+import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../data/instruments';
+
+type Resolution = '1minute' | '5minute' | '15minute' | '30minute' | 'day';
+
+const RESOLUTION_OPTIONS: { label: string; value: Resolution }[] = [
+  { label: '1m', value: '1minute' },
+  { label: '5m', value: '5minute' },
+  { label: '15m', value: '15minute' },
+  { label: '30m', value: '30minute' },
+  { label: '1D', value: 'day' },
+];
 
 export const StockChartDrawer: React.FC = () => {
   const activeChart = useMarketStore((state) => state.activeChart);
   const closeChart = useMarketStore((state) => state.closeChart);
   const quotes = useMarketStore((state) => state.quotes);
 
-  if (!activeChart) return null;
+  const [resolution, setResolution] = useState<Resolution>('5minute');
+  const [loading, setLoading] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const rawSymbol = (activeChart.symbol || '').toUpperCase().trim();
+  const chartContainerRef = useRef<HTMLDivElement>(null);
+  const chartInstanceRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const lastBarRef = useRef<{ time: number; open: number; high: number; low: number; close: number } | null>(null);
+
+  // 1. Resolve Instrument Key & TradingView Link Symbol
+  const { instrumentKey, tvSymbol, displayName } = useMemo(() => {
+    if (!activeChart) return { instrumentKey: '', tvSymbol: '', displayName: '' };
+
+    const raw = (activeChart.symbol || '').toUpperCase().trim();
+    const clean = raw.replace(/^(NSE|BSE):/, '');
+
+    const all = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
+    const found = all.find(
+      (item) => item.symbol.toUpperCase() === clean || item.instrumentKey === activeChart.instrumentKey
+    );
+
+    const key = activeChart.instrumentKey || (found ? found.instrumentKey : `NSE_EQ|${clean}`);
+    let tv = clean;
+    if (found?.isIndex || activeChart.isIndex) {
+      if (clean === 'NIFTY' || clean.includes('NIFTY 50')) tv = 'NSE:NIFTY';
+      else if (clean === 'BANKNIFTY') tv = 'NSE:BANKNIFTY';
+      else if (clean === 'FINNIFTY') tv = 'NSE:CNXFINANCE';
+      else if (clean === 'MIDCPNIFTY') tv = 'NSE:NIFTY_MID_SELECT';
+      else if (clean === 'SENSEX') tv = 'BSE:SENSEX';
+      else if (clean === 'INDIAVIX') tv = 'NSE:INDIAVIX';
+      else tv = `NSE:${clean}`;
+    } else {
+      tv = `NSE:${clean}`;
+    }
+
+    return {
+      instrumentKey: key,
+      tvSymbol: tv,
+      displayName: activeChart.name || found?.name || clean,
+    };
+  }, [activeChart]);
+
+  const rawSymbol = (activeChart?.symbol || '').toUpperCase().trim();
   const cleanSymbol = rawSymbol.replace(/^(NSE|BSE):/, '');
-  const exchange = activeChart.exchange || 'NSE';
-  const tvSymbol = `${exchange}:${cleanSymbol}`;
   const liveQuote = quotes[rawSymbol] || quotes[cleanSymbol];
 
-  const embedUrl = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(
-    tvSymbol
-  )}&interval=5&hide_side_toolbar=0&hide_top_toolbar=0&symboledit=1&saveimage=1&toolbarbg=131722&studies=[]&theme=dark&style=1&timezone=Asia%2FKolkata&withdateranges=1&showpopupbutton=1&allow_symbol_change=1&locale=en`;
+  // 2. Fetch Historical Candles from Upstox
+  useEffect(() => {
+    if (!activeChart || !instrumentKey) return;
+
+    let isMounted = true;
+    setLoading(true);
+    setErrorMsg(null);
+
+    const fetchCandles = async () => {
+      try {
+        const today = new Date();
+        const toDate = today.toISOString().split('T')[0];
+        const past = new Date();
+        past.setDate(past.getDate() - (resolution === 'day' ? 180 : 7));
+        const fromDate = past.toISOString().split('T')[0];
+
+        const encodedKey = encodeURIComponent(instrumentKey);
+        const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${resolution}/${toDate}/${fromDate}`;
+
+        const res = await fetch(url, { headers: { Accept: 'application/json' } });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const rawCandles = json?.data?.candles || [];
+
+        if (!isMounted) return;
+
+        if (rawCandles.length === 0) {
+          setErrorMsg('No historical data available for this timeframe.');
+          setLoading(false);
+          return;
+        }
+
+        const formatted: CandlestickData<Time>[] = rawCandles
+          .slice()
+          .reverse()
+          .map((c: any) => {
+            const timeSec = Math.floor(new Date(c[0]).getTime() / 1000) as Time;
+            return {
+              time: timeSec,
+              open: Number(c[1]),
+              high: Number(c[2]),
+              low: Number(c[3]),
+              close: Number(c[4]),
+            };
+          });
+
+        if (candleSeriesRef.current) {
+          candleSeriesRef.current.setData(formatted);
+          chartInstanceRef.current?.timeScale().fitContent();
+          const last = formatted[formatted.length - 1];
+          if (last) {
+            lastBarRef.current = {
+              time: Number(last.time),
+              open: last.open,
+              high: last.high,
+              low: last.low,
+              close: last.close,
+            };
+          }
+        }
+        setLoading(false);
+      } catch (err: any) {
+        if (!isMounted) return;
+        console.warn('[StockChartDrawer] Fetch candle error:', err);
+        setErrorMsg('Unable to load in-app chart data. You can open full chart on TradingView.');
+        setLoading(false);
+      }
+    };
+
+    fetchCandles();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [activeChart, instrumentKey, resolution]);
+
+  // 3. Initialize Lightweight Chart Container
+  useEffect(() => {
+    if (!chartContainerRef.current) return;
+
+    const container = chartContainerRef.current;
+    container.innerHTML = '';
+
+    const chart = createChart(container, {
+      layout: {
+        background: { type: ColorType.Solid, color: '#0f172a' },
+        textColor: '#94a3b8',
+      },
+      grid: {
+        vertLines: { color: 'rgba(30, 41, 59, 0.5)' },
+        horzLines: { color: 'rgba(30, 41, 59, 0.5)' },
+      },
+      crosshair: {
+        vertLine: { color: '#38bdf8', width: 1, style: 3 },
+        horzLine: { color: '#38bdf8', width: 1, style: 3 },
+      },
+      timeScale: {
+        borderColor: '#1e293b',
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      rightPriceScale: {
+        borderColor: '#1e293b',
+      },
+      width: container.clientWidth,
+      height: container.clientHeight || 420,
+    });
+
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: '#10b981',
+      downColor: '#f43f5e',
+      borderVisible: false,
+      wickUpColor: '#10b981',
+      wickDownColor: '#f43f5e',
+    });
+
+    chartInstanceRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+
+    const handleResize = () => {
+      if (chartContainerRef.current && chartInstanceRef.current) {
+        chartInstanceRef.current.applyOptions({
+          width: chartContainerRef.current.clientWidth,
+          height: chartContainerRef.current.clientHeight,
+        });
+      }
+    };
+
+    window.addEventListener('resize', handleResize);
+
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      chart.remove();
+      chartInstanceRef.current = null;
+      candleSeriesRef.current = null;
+    };
+  }, [activeChart]);
+
+  // 4. Live Tick Update from WebSocket
+  useEffect(() => {
+    if (!liveQuote || !candleSeriesRef.current || !lastBarRef.current) return;
+    const ltp = liveQuote.ltp;
+    if (!ltp || ltp <= 0) return;
+
+    const last = lastBarRef.current;
+    const updated = {
+      time: last.time as Time,
+      open: last.open,
+      high: Math.max(last.high, ltp),
+      low: Math.min(last.low, ltp),
+      close: ltp,
+    };
+    lastBarRef.current = {
+      time: last.time,
+      open: updated.open,
+      high: updated.high,
+      low: updated.low,
+      close: updated.close,
+    };
+    candleSeriesRef.current.update(updated);
+  }, [liveQuote]);
+
+  if (!activeChart) return null;
 
   const officialTvUrl = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`;
 
@@ -25,16 +235,17 @@ export const StockChartDrawer: React.FC = () => {
     <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
       <div className="flex-1" onClick={closeChart} />
 
-      <div 
-        className="w-full bg-[#131722] border-t border-gray-800 rounded-t-2xl shadow-2xl flex flex-col overflow-hidden max-h-[85vh] h-[550px] transition-transform duration-300"
+      <div
+        className="w-full bg-[#0a0f1d] border-t border-gray-800 rounded-t-2xl shadow-2xl flex flex-col overflow-hidden max-h-[88vh] h-[580px] transition-transform duration-300"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-4 py-3 bg-[#1e222d] border-b border-gray-800 flex items-center justify-between flex-shrink-0">
+        {/* Header */}
+        <div className="px-4 py-3 bg-[#0f172a] border-b border-gray-800 flex items-center justify-between flex-shrink-0 flex-wrap gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <h3 className="text-sm font-bold text-white truncate">{activeChart.name || cleanSymbol}</h3>
+            <BarChart2 className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-sm font-bold text-white truncate">{displayName}</h3>
             <span className="text-xs px-2 py-0.5 rounded bg-blue-900/40 text-blue-300 border border-blue-500/30 font-mono">
-              {tvSymbol}
+              {cleanSymbol}
             </span>
             {liveQuote && liveQuote.ltp > 0 && (
               <span className="text-xs font-semibold text-gray-200 hidden sm:inline ml-2">
@@ -47,18 +258,38 @@ export const StockChartDrawer: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Timeframe selector */}
+            <div className="flex items-center bg-gray-900/80 rounded-lg p-0.5 border border-gray-800">
+              {RESOLUTION_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  onClick={() => setResolution(opt.value)}
+                  className={`px-2 py-1 text-xs font-semibold rounded-md transition-colors ${
+                    resolution === opt.value
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-gray-400 hover:text-white hover:bg-gray-800'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* TradingView Full Tab Link */}
             <a
               href={officialTvUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors shadow-sm"
+              title="TradingView full chart with tools"
             >
               <span>Full Tab</span>
-              <ExternalLink className="w-3 h-3" />
+              <ExternalLink className="w-3.5 h-3.5" />
             </a>
+
             <button
               onClick={closeChart}
-              className="p-1 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+              className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
               aria-label="Close chart"
             >
               <X className="w-5 h-5" />
@@ -66,13 +297,33 @@ export const StockChartDrawer: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex-1 w-full relative bg-[#131722]">
-          <iframe
-            title={`${tvSymbol} Chart`}
-            src={embedUrl}
-            className="w-full h-full border-0"
-            allowFullScreen
-          />
+        {/* Chart Canvas Area */}
+        <div className="flex-1 w-full relative bg-[#0f172a]">
+          {loading && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs">
+              <div className="flex items-center gap-2 text-xs text-gray-300 font-medium bg-slate-800/90 px-3 py-2 rounded-xl border border-gray-700">
+                <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
+                Loading {resolution} candles...
+              </div>
+            </div>
+          )}
+
+          {errorMsg && !loading && (
+            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-slate-900/80">
+              <p className="text-xs text-gray-300 mb-3">{errorMsg}</p>
+              <a
+                href={officialTvUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white"
+              >
+                <span>Open on TradingView</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          )}
+
+          <div ref={chartContainerRef} className="w-full h-full min-h-[380px]" />
         </div>
       </div>
     </div>

@@ -122,7 +122,7 @@ const LeftStockCard = React.memo(({
 
   return (
     <div
-      onClick={() => onSelect(stock.symbol)}
+      onClick={() => { onSelect(stock.symbol); useMarketStore.getState().openChart({ name: stock.name, symbol: stock.symbol }); }}
       className={`relative overflow-hidden flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer select-none ${
         isFocused
           ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'
@@ -185,7 +185,7 @@ const RightStockCard = React.memo(({
 
   return (
     <div
-      onClick={() => onSelect(stock.symbol)}
+      onClick={() => { onSelect(stock.symbol); useMarketStore.getState().openChart({ name: stock.name, symbol: stock.symbol }); }}
       className={`relative overflow-hidden flex items-center justify-between px-2.5 py-1.5 md:px-3 md:py-2 rounded-xl border transition-all cursor-pointer select-none ${
         isFocused
           ? 'bg-[#15233d] border-blue-500 shadow-md shadow-blue-950/40'
@@ -220,6 +220,7 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
   const [expandedIndices, setExpandedIndices] = useState<Record<string, boolean>>({});
 
   const quotes = useMarketStore((state) => state.quotes);
+  const openChart = useMarketStore((state) => state.openChart);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
 

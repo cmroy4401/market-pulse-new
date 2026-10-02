@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { X, ExternalLink, RefreshCw, BarChart2 } from 'lucide-react';
-import { createChart, IChartApi, ISeriesApi, CandlestickData, Time, ColorType } from 'lightweight-charts';
+import { X, ExternalLink, RefreshCw, Trash2, Eye, PenTool } from 'lucide-react';
+import { init, dispose, Chart, KLineData } from 'klinecharts';
 import { useMarketStore } from '../store/useMarketStore';
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../data/instruments';
 
@@ -14,6 +14,25 @@ const RESOLUTION_OPTIONS: { label: string; value: Resolution }[] = [
   { label: '1D', value: 'day' },
 ];
 
+const INDEX_CONFIG_MAP: Record<string, { instrumentKey: string; name: string; tvSymbol: string; quoteKey: string }> = {
+  NIFTY: { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
+  NIFTY_50: { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
+  'NIFTY 50': { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
+  BANKNIFTY: { instrumentKey: 'NSE_INDEX|Nifty Bank', name: 'Bank Nifty', tvSymbol: 'NSE:BANKNIFTY', quoteKey: 'BANKNIFTY' },
+  BANK_NIFTY: { instrumentKey: 'NSE_INDEX|Nifty Bank', name: 'Bank Nifty', tvSymbol: 'NSE:BANKNIFTY', quoteKey: 'BANKNIFTY' },
+  'BANK NIFTY': { instrumentKey: 'NSE_INDEX|Nifty Bank', name: 'Bank Nifty', tvSymbol: 'NSE:BANKNIFTY', quoteKey: 'BANKNIFTY' },
+  MIDCPNIFTY: { instrumentKey: 'NSE_INDEX|NIFTY MID SELECT', name: 'Nifty Midcap Select', tvSymbol: 'NSE:NIFTY_MID_SELECT', quoteKey: 'MIDCPNIFTY' },
+  MIDCAP_NIFTY: { instrumentKey: 'NSE_INDEX|NIFTY MID SELECT', name: 'Nifty Midcap Select', tvSymbol: 'NSE:NIFTY_MID_SELECT', quoteKey: 'MIDCPNIFTY' },
+  'MIDCAP NIFTY': { instrumentKey: 'NSE_INDEX|NIFTY MID SELECT', name: 'Nifty Midcap Select', tvSymbol: 'NSE:NIFTY_MID_SELECT', quoteKey: 'MIDCPNIFTY' },
+  FINNIFTY: { instrumentKey: 'NSE_INDEX|Nifty Fin Service', name: 'FinNifty', tvSymbol: 'NSE:CNXFINANCE', quoteKey: 'FINNIFTY' },
+  FIN_NIFTY: { instrumentKey: 'NSE_INDEX|Nifty Fin Service', name: 'FinNifty', tvSymbol: 'NSE:CNXFINANCE', quoteKey: 'FINNIFTY' },
+  'FIN NIFTY': { instrumentKey: 'NSE_INDEX|Nifty Fin Service', name: 'FinNifty', tvSymbol: 'NSE:CNXFINANCE', quoteKey: 'FINNIFTY' },
+  INDIAVIX: { instrumentKey: 'NSE_INDEX|India VIX', name: 'India VIX', tvSymbol: 'NSE:INDIAVIX', quoteKey: 'INDIAVIX' },
+  INDIA_VIX: { instrumentKey: 'NSE_INDEX|India VIX', name: 'India VIX', tvSymbol: 'NSE:INDIAVIX', quoteKey: 'INDIAVIX' },
+  'INDIA VIX': { instrumentKey: 'NSE_INDEX|India VIX', name: 'India VIX', tvSymbol: 'NSE:INDIAVIX', quoteKey: 'INDIAVIX' },
+  SENSEX: { instrumentKey: 'BSE_INDEX|SENSEX', name: 'Sensex', tvSymbol: 'BSE:SENSEX', quoteKey: 'SENSEX' },
+};
+
 export const StockChartDrawer: React.FC = () => {
   const activeChart = useMarketStore((state) => state.activeChart);
   const closeChart = useMarketStore((state) => state.closeChart);
@@ -23,17 +42,37 @@ export const StockChartDrawer: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Active Indicators state
+  const [activeIndicators, setActiveIndicators] = useState<{ [name: string]: boolean }>({
+    EMA: true,
+    VOL: true,
+    RSI: false,
+    MACD: false,
+    BOLL: false,
+  });
+
   const chartContainerRef = useRef<HTMLDivElement>(null);
-  const chartInstanceRef = useRef<IChartApi | null>(null);
-  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
-  const lastBarRef = useRef<{ time: number; open: number; high: number; low: number; close: number } | null>(null);
+  const chartInstanceRef = useRef<Chart | null>(null);
+  const lastBarRef = useRef<KLineData | null>(null);
 
   // 1. Resolve Instrument Key & TradingView Link Symbol
-  const { instrumentKey, tvSymbol, displayName } = useMemo(() => {
-    if (!activeChart) return { instrumentKey: '', tvSymbol: '', displayName: '' };
+  const { instrumentKey, tvSymbol, displayName, quoteKey } = useMemo(() => {
+    if (!activeChart) return { instrumentKey: '', tvSymbol: '', displayName: '', quoteKey: '' };
 
     const raw = (activeChart.symbol || '').toUpperCase().trim();
     const clean = raw.replace(/^(NSE|BSE):/, '');
+    const rawName = (activeChart.name || '').toUpperCase().trim();
+
+    // Check pre-configured indices map first
+    const indexMatch = INDEX_CONFIG_MAP[clean] || INDEX_CONFIG_MAP[raw] || INDEX_CONFIG_MAP[rawName];
+    if (indexMatch) {
+      return {
+        instrumentKey: activeChart.instrumentKey || indexMatch.instrumentKey,
+        tvSymbol: indexMatch.tvSymbol,
+        displayName: activeChart.name || indexMatch.name,
+        quoteKey: indexMatch.quoteKey,
+      };
+    }
 
     const all = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
     const found = all.find(
@@ -58,293 +97,427 @@ export const StockChartDrawer: React.FC = () => {
       instrumentKey: key,
       tvSymbol: tv,
       displayName: activeChart.name || found?.name || clean,
+      quoteKey: found?.symbol || clean,
     };
   }, [activeChart]);
 
   const rawSymbol = (activeChart?.symbol || '').toUpperCase().trim();
   const cleanSymbol = rawSymbol.replace(/^(NSE|BSE):/, '');
-  const liveQuote = quotes[rawSymbol] || quotes[cleanSymbol];
+  const liveQuote = quotes[quoteKey] || quotes[rawSymbol] || quotes[cleanSymbol];
 
-  // 2. Fetch Historical Candles from Upstox
+  // 2. Initialize KLineCharts Instance
   useEffect(() => {
-    if (!activeChart || !instrumentKey) return;
+    if (!activeChart || !chartContainerRef.current) return;
+
+    if (chartInstanceRef.current) {
+      dispose(chartInstanceRef.current);
+      chartInstanceRef.current = null;
+    }
+
+    const chart = init(chartContainerRef.current, {
+      styles: {
+        grid: {
+          show: true,
+          horizontal: { show: true, size: 1, color: '#1a2333', style: 'dash', dashedValue: [4, 4] },
+          vertical: { show: true, size: 1, color: '#1a2333', style: 'dash', dashedValue: [4, 4] },
+        },
+        candle: {
+          type: 'candle_solid',
+          bar: {
+            upColor: '#10b981',
+            downColor: '#f43f5e',
+            noChangeColor: '#888888',
+            upBorderColor: '#10b981',
+            downBorderColor: '#f43f5e',
+            noChangeBorderColor: '#888888',
+            upWickColor: '#10b981',
+            downWickColor: '#f43f5e',
+            noChangeWickColor: '#888888',
+          },
+          priceMark: {
+            show: true,
+            high: { show: true, color: '#94a3b8' },
+            low: { show: true, color: '#94a3b8' },
+            last: {
+              show: true,
+              upColor: '#10b981',
+              downColor: '#f43f5e',
+              noChangeColor: '#888888',
+              line: { show: true, style: 'dash', dashedValue: [4, 4] },
+              text: { show: true, color: '#ffffff' },
+            },
+          },
+          tooltip: {
+            showRule: 'always',
+            showType: 'rect',
+            labels: ['Time: ', 'Open: ', 'Close: ', 'High: ', 'Low: ', 'Vol: '],
+            text: { size: 11, color: '#94a3b8' },
+          },
+        },
+        indicator: {
+          tooltip: {
+            showRule: 'always',
+            showType: 'standard',
+            text: { size: 11 },
+          },
+        },
+        xAxis: {
+          show: true,
+          size: 1,
+          color: '#334155',
+          tickLine: { show: true, size: 1, length: 3, color: '#334155' },
+          tickText: { show: true, color: '#94a3b8', size: 11 },
+        },
+        yAxis: {
+          show: true,
+          size: 1,
+          color: '#334155',
+          tickLine: { show: true, size: 1, length: 3, color: '#334155' },
+          tickText: { show: true, color: '#94a3b8', size: 11 },
+        },
+      },
+    });
+
+    if (chart) {
+      chartInstanceRef.current = chart;
+      // Default indicators
+      chart.createIndicator('EMA', false, { id: 'candle_pane' });
+      chart.createIndicator('VOL', false);
+    }
+
+    const handleResize = () => {
+      chartInstanceRef.current?.resize();
+    };
+    window.addEventListener('resize', handleResize);
+
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      if (chartInstanceRef.current) {
+        dispose(chartInstanceRef.current);
+        chartInstanceRef.current = null;
+      }
+    };
+  }, [activeChart]);
+
+  // 3. Fetch Historical Candles from Upstox
+  useEffect(() => {
+    if (!activeChart || !instrumentKey || !chartInstanceRef.current) return;
 
     let isMounted = true;
     setLoading(true);
     setErrorMsg(null);
 
-    const fetchCandles = async () => {
-      try {
-        const today = new Date();
-        const toDate = today.toISOString().split('T')[0];
-        const past = new Date();
-        past.setDate(past.getDate() - (resolution === 'day' ? 180 : 7));
-        const fromDate = past.toISOString().split('T')[0];
+    const toDate = new Date().toISOString().split('T')[0];
+    const pastDate = new Date();
+    pastDate.setDate(pastDate.getDate() - 10);
+    const fromDate = pastDate.toISOString().split('T')[0];
 
-        const encodedKey = encodeURIComponent(instrumentKey);
-        // Upstox API accepts: 1minute, 30minute, day, week, month.
-        // For 5m and 15m, fetch 1minute candles and aggregate client-side.
-        const apiInterval = (resolution === '5minute' || resolution === '15minute') ? '1minute' : resolution;
-        const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${apiInterval}/${toDate}/${fromDate}`;
+    // For 5m and 15m, fetch 1minute candles and aggregate client-side
+    const apiInterval = resolution === '5minute' || resolution === '15minute' ? '1minute' : resolution;
+    const encodedKey = encodeURIComponent(instrumentKey);
+    const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${apiInterval}/${toDate}/${fromDate}`;
 
-        const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    fetch(url)
+      .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
-        const rawCandles = json?.data?.candles || [];
-
+        return res.json();
+      })
+      .then((json) => {
         if (!isMounted) return;
-
-        if (rawCandles.length === 0) {
-          setErrorMsg('No historical data available for this timeframe.');
+        const rawCandles = json?.data?.candles;
+        if (!rawCandles || !Array.isArray(rawCandles) || rawCandles.length === 0) {
+          setErrorMsg('Chart data not available for this instrument.');
           setLoading(false);
           return;
         }
 
-        let formatted: CandlestickData<Time>[] = rawCandles
-          .slice()
-          .reverse()
+        const parsed1m: KLineData[] = rawCandles
           .map((c: any) => {
-            const timeSec = Math.floor(new Date(c[0]).getTime() / 1000) as Time;
+            const timeMs = new Date(c[0]).getTime();
             return {
-              time: timeSec,
+              timestamp: timeMs,
               open: Number(c[1]),
               high: Number(c[2]),
               low: Number(c[3]),
               close: Number(c[4]),
+              volume: Number(c[5] || 0),
             };
-          });
+          })
+          .sort((a, b) => a.timestamp - b.timestamp);
 
+        let finalCandles: KLineData[] = parsed1m;
+
+        // Client-side aggregation for 5m and 15m
         if (resolution === '5minute' || resolution === '15minute') {
           const bucketSeconds = resolution === '5minute' ? 300 : 900;
-          const aggregated: CandlestickData<Time>[] = [];
-          let currentBucket: CandlestickData<Time> | null = null;
+          const bucketMs = bucketSeconds * 1000;
+          const aggregated: KLineData[] = [];
+          let currentBucket: KLineData | null = null;
+          let currentBucketStart = 0;
 
-          for (const candle of formatted) {
-            const bucketTime = (Math.floor(Number(candle.time) / bucketSeconds) * bucketSeconds) as Time;
-            if (!currentBucket || currentBucket.time !== bucketTime) {
+          for (const bar of parsed1m) {
+            const bucketStart = Math.floor(bar.timestamp / bucketMs) * bucketMs;
+            if (!currentBucket || bucketStart !== currentBucketStart) {
               if (currentBucket) aggregated.push(currentBucket);
+              currentBucketStart = bucketStart;
               currentBucket = {
-                time: bucketTime,
-                open: candle.open,
-                high: candle.high,
-                low: candle.low,
-                close: candle.close,
+                timestamp: bucketStart,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: bar.volume,
               };
             } else {
-              currentBucket.high = Math.max(currentBucket.high, candle.high);
-              currentBucket.low = Math.min(currentBucket.low, candle.low);
-              currentBucket.close = candle.close;
+              currentBucket.high = Math.max(currentBucket.high, bar.high);
+              currentBucket.low = Math.min(currentBucket.low, bar.low);
+              currentBucket.close = bar.close;
+              currentBucket.volume = (currentBucket.volume || 0) + (bar.volume || 0);
             }
           }
           if (currentBucket) aggregated.push(currentBucket);
-          formatted = aggregated;
+          finalCandles = aggregated;
         }
 
-        if (candleSeriesRef.current) {
-          candleSeriesRef.current.setData(formatted);
-          chartInstanceRef.current?.timeScale().fitContent();
-          const last = formatted[formatted.length - 1];
-          if (last) {
-            lastBarRef.current = {
-              time: Number(last.time),
-              open: last.open,
-              high: last.high,
-              low: last.low,
-              close: last.close,
-            };
-          }
+        if (chartInstanceRef.current && finalCandles.length > 0) {
+          chartInstanceRef.current.applyNewData(finalCandles);
+          lastBarRef.current = finalCandles[finalCandles.length - 1];
         }
         setLoading(false);
-      } catch (err: any) {
+      })
+      .catch((err) => {
         if (!isMounted) return;
-        console.warn('[StockChartDrawer] Fetch candle error:', err);
-        setErrorMsg('Unable to load in-app chart data. You can open full chart on TradingView.');
+        console.error('Upstox historical candle fetch error:', err);
+        setErrorMsg('In-app chart data could not load.');
         setLoading(false);
-      }
-    };
-
-    fetchCandles();
+      });
 
     return () => {
       isMounted = false;
     };
   }, [activeChart, instrumentKey, resolution]);
 
-  // 3. Initialize Lightweight Chart Container
+  // 4. Update Candle with Live Tick from WebSocket
   useEffect(() => {
-    if (!chartContainerRef.current) return;
+    if (!liveQuote || !liveQuote.ltp || !chartInstanceRef.current || !lastBarRef.current) return;
 
-    const container = chartContainerRef.current;
-    container.innerHTML = '';
-
-    const chart = createChart(container, {
-      layout: {
-        background: { type: ColorType.Solid, color: '#0f172a' },
-        textColor: '#94a3b8',
-      },
-      grid: {
-        vertLines: { color: 'rgba(30, 41, 59, 0.5)' },
-        horzLines: { color: 'rgba(30, 41, 59, 0.5)' },
-      },
-      crosshair: {
-        vertLine: { color: '#38bdf8', width: 1, style: 3 },
-        horzLine: { color: '#38bdf8', width: 1, style: 3 },
-      },
-      timeScale: {
-        borderColor: '#1e293b',
-        timeVisible: true,
-        secondsVisible: false,
-      },
-      rightPriceScale: {
-        borderColor: '#1e293b',
-      },
-      width: container.clientWidth,
-      height: container.clientHeight || 420,
-    });
-
-    const candleSeries = chart.addCandlestickSeries({
-      upColor: '#10b981',
-      downColor: '#f43f5e',
-      borderVisible: false,
-      wickUpColor: '#10b981',
-      wickDownColor: '#f43f5e',
-    });
-
-    chartInstanceRef.current = chart;
-    candleSeriesRef.current = candleSeries;
-
-    const handleResize = () => {
-      if (chartContainerRef.current && chartInstanceRef.current) {
-        chartInstanceRef.current.applyOptions({
-          width: chartContainerRef.current.clientWidth,
-          height: chartContainerRef.current.clientHeight,
-        });
-      }
-    };
-
-    window.addEventListener('resize', handleResize);
-
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      chart.remove();
-      chartInstanceRef.current = null;
-      candleSeriesRef.current = null;
-    };
-  }, [activeChart]);
-
-  // 4. Live Tick Update from WebSocket
-  useEffect(() => {
-    if (!liveQuote || !candleSeriesRef.current || !lastBarRef.current) return;
     const ltp = liveQuote.ltp;
-    if (!ltp || ltp <= 0) return;
-
-    const last = lastBarRef.current;
-    const updated = {
-      time: last.time as Time,
-      open: last.open,
-      high: Math.max(last.high, ltp),
-      low: Math.min(last.low, ltp),
+    const lastBar = lastBarRef.current;
+    const updatedBar: KLineData = {
+      timestamp: lastBar.timestamp,
+      open: lastBar.open,
+      high: Math.max(lastBar.high, ltp),
+      low: Math.min(lastBar.low, ltp),
       close: ltp,
+      volume: (lastBar.volume || 0) + (liveQuote.volume ? 1 : 0),
     };
-    lastBarRef.current = {
-      time: last.time,
-      open: updated.open,
-      high: updated.high,
-      low: updated.low,
-      close: updated.close,
-    };
-    candleSeriesRef.current.update(updated);
+
+    chartInstanceRef.current.updateData(updatedBar);
+    lastBarRef.current = updatedBar;
   }, [liveQuote]);
+
+  // 5. Drawing Tool Trigger Helper
+  const triggerOverlay = (overlayName: string) => {
+    if (!chartInstanceRef.current) return;
+    chartInstanceRef.current.createOverlay(overlayName);
+  };
+
+  // 6. Clear All Drawings
+  const clearDrawings = () => {
+    if (!chartInstanceRef.current) return;
+    chartInstanceRef.current.removeOverlay();
+  };
+
+  // 7. Toggle Indicators
+  const toggleIndicator = (indName: string) => {
+    if (!chartInstanceRef.current) return;
+    const isCurrentlyActive = !!activeIndicators[indName];
+
+    if (isCurrentlyActive) {
+      if (indName === 'EMA' || indName === 'BOLL') {
+        chartInstanceRef.current.removeIndicator('candle_pane', indName);
+      } else {
+        chartInstanceRef.current.removeIndicator(`pane_${indName}`, indName);
+      }
+      setActiveIndicators((prev) => ({ ...prev, [indName]: false }));
+    } else {
+      if (indName === 'EMA' || indName === 'BOLL') {
+        chartInstanceRef.current.createIndicator(indName, false, { id: 'candle_pane' });
+      } else {
+        chartInstanceRef.current.createIndicator(indName, false, { id: `pane_${indName}` });
+      }
+      setActiveIndicators((prev) => ({ ...prev, [indName]: true }));
+    }
+  };
 
   if (!activeChart) return null;
 
-  const officialTvUrl = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`;
+  const currentPrice = liveQuote?.ltp || lastBarRef.current?.close || '--';
+  const changePct = liveQuote?.changePct;
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="flex-1" onClick={closeChart} />
-
-      <div
-        className="w-full bg-[#0a0f1d] border-t border-gray-800 rounded-t-2xl shadow-2xl flex flex-col overflow-hidden max-h-[88vh] h-[580px] transition-transform duration-300"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="px-4 py-3 bg-[#0f172a] border-b border-gray-800 flex items-center justify-between flex-shrink-0 flex-wrap gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <BarChart2 className="w-4 h-4 text-emerald-400" />
-            <h3 className="text-sm font-bold text-white truncate">{displayName}</h3>
-            <span className="text-xs px-2 py-0.5 rounded bg-blue-900/40 text-blue-300 border border-blue-500/30 font-mono">
-              {cleanSymbol}
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4">
+      <div className="relative flex flex-col w-full max-w-6xl h-[92vh] bg-[#0c121e] border border-slate-800 rounded-xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+        
+        {/* Top Header Bar */}
+        <div className="flex flex-wrap items-center justify-between px-3 py-2.5 border-b border-slate-800/80 bg-[#080d1a] gap-2">
+          {/* Symbol Info */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="font-bold text-white text-base tracking-wide truncate">
+              {displayName}
             </span>
-            {liveQuote && liveQuote.ltp > 0 && (
-              <span className="text-xs font-semibold text-gray-200 hidden sm:inline ml-2">
-                ₹{liveQuote.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                <span className={`ml-1.5 ${liveQuote.changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  {liveQuote.changePct >= 0 ? '+' : ''}{liveQuote.changePct.toFixed(2)}%
-                </span>
+            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-500/10 text-blue-400 border border-blue-500/20">
+              KLine
+            </span>
+            {currentPrice !== '--' && (
+              <span className="text-sm font-semibold text-white ml-1">
+                ₹{Number(currentPrice).toFixed(2)}
+              </span>
+            )}
+            {typeof changePct === 'number' && (
+              <span
+                className={`text-xs font-bold ${
+                  changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {changePct >= 0 ? '+' : ''}
+                {changePct.toFixed(2)}%
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* Timeframe selector */}
-            <div className="flex items-center bg-gray-900/80 rounded-lg p-0.5 border border-gray-800">
-              {RESOLUTION_OPTIONS.map((opt) => (
-                <button
-                  key={opt.value}
-                  onClick={() => setResolution(opt.value)}
-                  className={`px-2 py-1 text-xs font-semibold rounded-md transition-colors ${
-                    resolution === opt.value
-                      ? 'bg-blue-600 text-white shadow-sm'
-                      : 'text-gray-400 hover:text-white hover:bg-gray-800'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+          {/* Timeframe Selector */}
+          <div className="flex items-center gap-1 bg-slate-900/80 p-0.5 rounded-lg border border-slate-800">
+            {RESOLUTION_OPTIONS.map((item) => (
+              <button
+                key={item.value}
+                onClick={() => setResolution(item.value)}
+                className={`px-2 py-1 text-xs font-semibold rounded transition-all cursor-pointer ${
+                  resolution === item.value
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
 
-            {/* TradingView Full Tab Link */}
+          {/* Top Actions: Full TradingView & Close */}
+          <div className="flex items-center gap-2">
             <a
-              href={officialTvUrl}
+              href={`https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors shadow-sm"
-              title="TradingView full chart with tools"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-300 bg-slate-800/80 hover:bg-slate-700 hover:text-white border border-slate-700/60 rounded-lg transition-colors cursor-pointer"
             >
-              <span>Full Tab</span>
-              <ExternalLink className="w-3.5 h-3.5" />
+              <span>TradingView</span>
+              <ExternalLink className="w-3 h-3 text-slate-400" />
             </a>
-
             <button
               onClick={closeChart}
-              className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
-              aria-label="Close chart"
+              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
+        {/* Tools Bar: Drawings & Indicators */}
+        <div className="flex flex-wrap items-center justify-between px-3 py-1.5 bg-[#090f1d] border-b border-slate-800/80 text-xs gap-2">
+          {/* Drawing Tools Buttons */}
+          <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
+            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1 mr-1">
+              <PenTool className="w-3 h-3" /> Tools:
+            </span>
+            <button
+              onClick={() => triggerOverlay('horizontalStraightLine')}
+              title="Horizontal Support/Resistance Line"
+              className="px-2 py-0.5 rounded bg-slate-800/70 hover:bg-slate-700 text-slate-200 border border-slate-700/60 transition cursor-pointer"
+            >
+              Horiz Line
+            </button>
+            <button
+              onClick={() => triggerOverlay('straightLine')}
+              title="Trendline (Click 2 points)"
+              className="px-2 py-0.5 rounded bg-slate-800/70 hover:bg-slate-700 text-slate-200 border border-slate-700/60 transition cursor-pointer"
+            >
+              Trendline
+            </button>
+            <button
+              onClick={() => triggerOverlay('rayLine')}
+              title="Ray Line"
+              className="px-2 py-0.5 rounded bg-slate-800/70 hover:bg-slate-700 text-slate-200 border border-slate-700/60 transition cursor-pointer"
+            >
+              Ray
+            </button>
+            <button
+              onClick={() => triggerOverlay('fibonacciLine')}
+              title="Fibonacci Retracement"
+              className="px-2 py-0.5 rounded bg-slate-800/70 hover:bg-slate-700 text-slate-200 border border-slate-700/60 transition cursor-pointer"
+            >
+              Fibonacci
+            </button>
+            <button
+              onClick={() => triggerOverlay('parallelStraightLine')}
+              title="Parallel Channel"
+              className="px-2 py-0.5 rounded bg-slate-800/70 hover:bg-slate-700 text-slate-200 border border-slate-700/60 transition cursor-pointer"
+            >
+              Channel
+            </button>
+            <button
+              onClick={clearDrawings}
+              title="Clear all drawings"
+              className="px-1.5 py-0.5 rounded bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 border border-rose-800/40 transition cursor-pointer flex items-center gap-1"
+            >
+              <Trash2 className="w-3 h-3" /> Clear
+            </button>
+          </div>
+
+          {/* Indicator Toggles */}
+          <div className="flex items-center gap-1.5 overflow-x-auto py-0.5">
+            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1 mr-1">
+              <Eye className="w-3 h-3" /> Indicators:
+            </span>
+            {['EMA', 'VOL', 'RSI', 'MACD', 'BOLL'].map((ind) => {
+              const active = !!activeIndicators[ind];
+              return (
+                <button
+                  key={ind}
+                  onClick={() => toggleIndicator(ind)}
+                  className={`px-2 py-0.5 rounded font-semibold transition cursor-pointer ${
+                    active
+                      ? 'bg-emerald-600/30 text-emerald-300 border border-emerald-500/50'
+                      : 'bg-slate-800/50 text-slate-400 border border-slate-700/40 hover:text-slate-200'
+                  }`}
+                >
+                  {ind}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         {/* Chart Canvas Area */}
-        <div className="flex-1 w-full relative bg-[#0f172a]">
+        <div className="relative flex-1 w-full bg-[#080d1a] overflow-hidden">
           {loading && (
-            <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs">
-              <div className="flex items-center gap-2 text-xs text-gray-300 font-medium bg-slate-800/90 px-3 py-2 rounded-xl border border-gray-700">
-                <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
-                Loading {resolution} candles...
-              </div>
+            <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#080d1a]/80 backdrop-blur-xs text-slate-300 gap-2">
+              <RefreshCw className="w-7 h-7 animate-spin text-blue-500" />
+              <span className="text-xs font-medium">Loading candles from Upstox...</span>
             </div>
           )}
 
-          {errorMsg && !loading && (
-            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-slate-900/80">
-              <p className="text-xs text-gray-300 mb-3">{errorMsg}</p>
+          {errorMsg && (
+            <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#080d1a]/95 text-slate-300 p-4 text-center gap-3">
+              <div className="text-rose-400 font-semibold text-sm">{errorMsg}</div>
+              <p className="text-xs text-slate-400 max-w-sm">
+                Upstox historical candle API data nahi bhej raha hai. Aap direct TradingView me chart dekh sakte hain:
+              </p>
               <a
-                href={officialTvUrl}
+                href={`https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white"
+                className="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
               >
                 <span>Open on TradingView</span>
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -352,7 +525,7 @@ export const StockChartDrawer: React.FC = () => {
             </div>
           )}
 
-          <div ref={chartContainerRef} className="w-full h-full min-h-[380px]" />
+          <div ref={chartContainerRef} className="w-full h-full" />
         </div>
       </div>
     </div>

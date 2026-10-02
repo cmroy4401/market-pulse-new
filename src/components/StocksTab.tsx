@@ -1,4 +1,4 @@
-import { useMarketStore } from "../store/useMarketStore";
+import { useMarketStore, useQuote } from "../store/useMarketStore";
 import React, { useState, useMemo } from 'react';
 import { 
   ChevronDown, Search, X,
@@ -417,7 +417,7 @@ export const StocksTab: React.FC = () => {
               const hasSectorLiveTicks = activeTickCount > 0;
 
               // Left side gets Gainers then Flat stocks, Right side gets Losers
-              // Butterfly Sorting: Gainers High -> Low, Losers High Drop -> Low Drop
+              // Butterfly Sorting: Gainers high to low (+%), Losers high drop to low drop (-%)
               gainers.sort((a, b) => (quotes[b.symbol]?.changePct ?? 0) - (quotes[a.symbol]?.changePct ?? 0));
               losers.sort((a, b) => (quotes[a.symbol]?.changePct ?? 0) - (quotes[b.symbol]?.changePct ?? 0));
 

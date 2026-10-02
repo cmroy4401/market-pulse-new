@@ -20,6 +20,7 @@ interface EvaluatedSector extends SectorItem {
 export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
   // Central Zustand Store se real quotes subscribe
   const quotes = useMarketStore((state) => state.quotes);
+  const openChart = useMarketStore((state) => state.openChart);
 
   // Check if live data is actively feeding
   const hasLiveData = useMemo(() => {
@@ -152,10 +153,21 @@ export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECT
       ? 'border-emerald-500/80'
       : 'border-rose-500/80';
 
+    const driverSymbol = sector.keyDriver ? sector.keyDriver.split(' ')[0] : null;
+
     return (
       <div
         key={sector.id}
-        className={`${responsiveClass} flex-col justify-between bg-[#0b1222] border ${borderClass} rounded-lg p-3 text-white transition-all`}
+        onClick={() => {
+          if (sector.indexSymbol || sector.name) {
+            openChart({
+              name: sector.name,
+              symbol: sector.indexSymbol || sector.name,
+              isIndex: true,
+            });
+          }
+        }}
+        className={`${responsiveClass} flex-col justify-between bg-[#0b1222] border ${borderClass} rounded-lg p-3 text-white transition-all cursor-pointer hover:brightness-110 active:scale-[0.99]`}
       >
         <div className="flex items-center justify-between pb-1.5 border-b border-gray-800/80">
           <span className="text-xs font-bold text-white uppercase tracking-wider truncate">
@@ -204,8 +216,17 @@ export const SectorAIHub: React.FC<SectorAIHubProps> = ({ sectors = INITIAL_SECT
             <span className="text-emerald-400">ADV: {sector.advCount}</span>
             <span className="text-rose-400">DEC: {sector.decCount}</span>
           </div>
-          <div className="truncate text-gray-200" title={sector.keyDriver ?? '--'}>
-            DRIVER: {sector.keyDriver}
+          <div
+            className="truncate text-gray-200 hover:text-emerald-300 transition-colors cursor-pointer"
+            title={sector.keyDriver ?? '--'}
+            onClick={(e) => {
+              if (driverSymbol && driverSymbol !== '--') {
+                e.stopPropagation();
+                openChart({ name: driverSymbol, symbol: driverSymbol });
+              }
+            }}
+          >
+            DRIVER: <span className="underline decoration-dotted underline-offset-2">{sector.keyDriver}</span>
           </div>
         </div>
 

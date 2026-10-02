@@ -131,7 +131,7 @@ const LeftStockCard = React.memo(({
     >
       {isGain && barWidth > 0 && (
         <div
-          className="absolute inset-y-0 left-0 bg-emerald-950/40 border-r-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
+          className="absolute inset-y-0 right-0 bg-emerald-950/40 border-l-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
           style={{ width: `${barWidth}%` }}
         />
       )}
@@ -220,7 +220,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
   const [expandedIndices, setExpandedIndices] = useState<Record<string, boolean>>({});
 
   const quotes = useMarketStore((state) => state.quotes);
-  const openChart = useMarketStore((state) => state.openChart);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
 
@@ -302,6 +301,10 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
         });
 
         const hasIndexLiveTicks = activeTickCount > 0;
+
+        // Butterfly Sorting: Gainers High -> Low, Losers High Drop -> Low Drop
+        gainers.sort((a, b) => (quotes[b.symbol]?.changePct ?? 0) - (quotes[a.symbol]?.changePct ?? 0));
+        losers.sort((a, b) => (quotes[a.symbol]?.changePct ?? 0) - (quotes[b.symbol]?.changePct ?? 0));
 
         const leftStocks = [...gainers, ...flatStocks];
         const rightStocks = losers;

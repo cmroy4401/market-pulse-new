@@ -23,8 +23,7 @@
     "recharts": "^2.15.4",
     "clsx": "^2.1.1",
     "tailwind-merge": "^3.5.0",
-    "protobufjs": "^7.4.0",
-    "klinecharts": "^9.8.12"
+    "protobufjs": "^7.4.0"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",

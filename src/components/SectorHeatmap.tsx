@@ -9,6 +9,7 @@ interface SectorHeatmapProps {
 export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_SECTORS_DATA }) => {
   // Central store se real quotes subscribe
   const quotes = useMarketStore((state) => state.quotes);
+  const openIndexModal = useMarketStore((state) => state.openIndexModal);
 
   // Har sector ka % directly uske OFFICIAL NSE index quote se — koi stock-average fallback NAHI
   const liveSectors = useMemo(() => {
@@ -94,9 +95,7 @@ export const SectorHeatmap: React.FC<SectorHeatmapProps> = ({ sectors = INITIAL_
       : 0;
 
     return (
-      <div
-        key={sector.id}
-        className="flex flex-col items-center w-[66px] md:w-[72px] shrink-0"
+      <div key={sector.id} onClick={() => openIndexModal({ name: sector.name, symbol: sector.indexSymbol || sector.name, url: `https://in.tradingview.com/chart/?symbol=NSE:${encodeURIComponent((sector.indexSymbol || sector.name).replace(/[^a-zA-Z0-9]/g, ""))}` })} className="flex flex-col items-center w-[66px] md:w-[72px] shrink-0 cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-transform"
       >
         {/* Upper Zone */}
         <div className="h-[75px] w-full flex flex-col justify-end items-center">

@@ -885,6 +885,8 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
 
 export default function App() {
   const [formattedTime, setFormattedTime] = useState(getISTDateTime);
+  const indexModal = useMarketStore((state) => state.indexModal);
+  const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
 
   useEffect(() => {
     const timer = setInterval(() => {

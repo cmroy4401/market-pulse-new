@@ -189,26 +189,37 @@ const IndicesGrid = () => {
             return (
               <div
                 key={item.id}
-                onClick={() => openIndexModal({ name: item.name, symbol: item.name, url: getIndexTvUrl(item.id, item.name) })} 
-                className={`relative bg-[#0c1322] border ${isSelected ? "border-blue-500 ring-1 ring-blue-500/50" : "border-gray-800/90 hover:border-blue-500/60"} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (isSelected) {
+                    closeIndexModal();
+                  } else {
+                    openIndexModal({ name: item.name, symbol: item.name, url: getIndexTvUrl(item.id, item.name) });
+                  }
+                }} 
+                className={`relative ${isSelected ? 'z-50' : 'z-0'} bg-[#0c1322] border ${isSelected ? 'border-blue-500 ring-2 ring-blue-500/70' : 'border-gray-800/90 hover:border-blue-500/60'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
               >
                 {/* Popover anchored directly to the clicked index card */}
                 {isSelected && (
                   <div 
-                    className="absolute top-full mt-1.5 left-1/2 -translate-x-1/2 z-50 whitespace-nowrap inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#1a1f2c] border border-blue-500 shadow-2xl shadow-black text-xs text-white animate-in fade-in zoom-in-95 duration-100"
+                    className="absolute top-full mt-2 left-1/2 -translate-x-1/2 z-50 whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#181c27] border border-blue-500 shadow-2xl shadow-black text-xs text-white"
                     onClick={(e) => e.stopPropagation()}
                   >
                     <a
                       href={indexModal.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      onClick={() => closeIndexModal()}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-600 hover:bg-blue-500 font-semibold text-white text-[11px] transition-colors"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTimeout(() => closeIndexModal(), 150);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-600 hover:bg-blue-500 active:bg-blue-700 font-semibold text-white text-[11px] transition-colors cursor-pointer"
                     >
                       <span>Full Chart</span>
                       <span className="text-[9px]">↗</span>
                     </a>
                     <button
+                      type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         closeIndexModal();
@@ -948,7 +959,7 @@ export default function App() {
       <AppContent formattedTime={formattedTime} />
     
       {/* Index & Sector Chart Modal (Popup with Full Chart and Cancel/X button) */}
-      {indexModal && (
+      {indexModal && !['NIFTY 50', 'SENSEX', 'BANK NIFTY', 'FINNIFTY', 'MIDCAP NIFTY', 'INDIA VIX'].includes(indexModal.name) && (
         <div 
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-transparent"
           onClick={() => closeIndexModal()}

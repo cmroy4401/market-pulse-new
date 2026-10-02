@@ -34,8 +34,8 @@ const getIndexTvUrl = (id: string, name: string): string => {
     case 'nifty_50': return 'https://in.tradingview.com/chart/?symbol=NSE:NIFTY';
     case 'sensex': return 'https://in.tradingview.com/chart/?symbol=BSE:SENSEX';
     case 'bank_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:BANKNIFTY';
-    case 'finnifty': return 'https://in.tradingview.com/chart/?symbol=NSE:FINNIFTY';
-    case 'midcap_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:MIDCPNIFTY';
+    case 'finnifty': return 'https://in.tradingview.com/chart/?symbol=NSE:CNXFINANCE';
+    case 'midcap_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:NIFTY_MID_SELECT';
     case 'india_vix': return 'https://in.tradingview.com/chart/?symbol=NSE:INDIAVIX';
     default: return `https://in.tradingview.com/chart/?symbol=NSE:${encodeURIComponent(name.replace(/\s+/g, ''))}`;
   }

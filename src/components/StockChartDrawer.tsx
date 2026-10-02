@@ -1,125 +1,75 @@
 import React from 'react';
-import { X, ExternalLink, Maximize2 } from 'lucide-react';
+import { X, ExternalLink } from 'lucide-react';
+import { useMarketStore } from '../store/useMarketStore';
 
-interface StockChartDrawerProps {
-  isOpen: boolean;
-  onClose: () => void;
-  symbol: string;
-  title?: string;
-  price?: string | number | null;
-  change?: string | number | null;
-  changePercent?: string | number | null;
-}
+export const StockChartDrawer: React.FC = () => {
+  const activeChart = useMarketStore((state) => state.activeChart);
+  const closeChart = useMarketStore((state) => state.closeChart);
+  const quotes = useMarketStore((state) => state.quotes);
 
-// Convert app symbols to TradingView Indian market symbols
-export const getTradingViewSymbol = (rawSymbol: string): string => {
-  if (!rawSymbol) return 'NSE:NIFTY';
-  const clean = rawSymbol.trim().toUpperCase().replace(/\s+/g, '');
+  if (!activeChart) return null;
 
-  if (clean === 'SENSEX' || clean === 'BSESENSEX') return 'BSE:SENSEX';
-  if (clean === 'NIFTY' || clean === 'NIFTY50' || clean === 'NIFTY_50') return 'NSE:NIFTY';
-  if (clean === 'BANKNIFTY' || clean === 'NIFTYBANK' || clean === 'BANK_NIFTY') return 'NSE:BANKNIFTY';
-  if (clean === 'FINNIFTY') return 'NSE:FINNIFTY';
-  if (clean === 'MIDCPNIFTY' || clean === 'MIDCAPNIFTY' || clean === 'MIDCAP_NIFTY') return 'NSE:MIDCPNIFTY';
-  if (clean === 'INDIAVIX' || clean === 'VIX' || clean === 'INDIA_VIX') return 'NSE:INDIAVIX';
+  const rawSymbol = (activeChart.symbol || '').toUpperCase().trim();
+  const cleanSymbol = rawSymbol.replace(/^(NSE|BSE):/, '');
+  const exchange = activeChart.exchange || 'BSE';
+  const tvSymbol = `${exchange}:${cleanSymbol}`;
+  const liveQuote = quotes[rawSymbol] || quotes[cleanSymbol];
 
-  if (clean.startsWith('NIFTY_') || clean.startsWith('NIFTY')) {
-    return `NSE:${clean}`;
-  }
-
-  return `NSE:${clean}`;
-};
-
-export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
-  isOpen,
-  onClose,
-  symbol,
-  title,
-  price,
-  change,
-  changePercent,
-}) => {
-  if (!isOpen) return null;
-
-  const tvSymbol = getTradingViewSymbol(symbol);
-  const tradingViewUrl = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`;
-  const iframeSrc = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(
+  const embedUrl = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(
     tvSymbol
-  )}&interval=5&theme=dark&style=1&timezone=Asia%2FKolkata&locale=in&withdateranges=1&hideideas=1`;
+  )}&interval=5&hidesidetoolbar=0&symboledit=1&saveimage=1&toolbarbg=131722&studies=[]&theme=dark&style=1&timezone=Asia%2FKolkata&withdateranges=1&showpopupbutton=1&lefttoolbar=1`;
 
-  const isPositive =
-    typeof changePercent === 'number'
-      ? changePercent >= 0
-      : typeof changePercent === 'string'
-      ? !changePercent.trim().startsWith('-')
-      : true;
+  const officialTvUrl = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`;
 
   return (
-    <div className="fixed inset-0 z-[100] flex flex-col justify-end bg-black/80 backdrop-blur-sm transition-opacity">
-      {/* Click outside backdrop to close */}
-      <div className="flex-1" onClick={onClose} />
+    <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
+      <div className="flex-1" onClick={closeChart} />
 
-      {/* Bottom Sheet Modal */}
-      <div
-        className="w-full bg-[#0b0f19] border-t border-slate-700/80 rounded-t-2xl shadow-2xl flex flex-col overflow-hidden max-h-[90vh] sm:max-h-[85vh]"
+      <div 
+        className="w-full bg-[#131722] border-t border-gray-800 rounded-t-2xl shadow-2xl flex flex-col overflow-hidden max-h-[85vh] h-[550px] transition-transform duration-300"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header Bar */}
-        <div className="flex items-center justify-between px-4 py-2.5 bg-[#111827] border-b border-slate-800 shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="flex flex-col">
-              <div className="flex items-center gap-2">
-                <span className="text-white font-bold text-sm sm:text-base tracking-wide">
-                  {title || symbol}
+        <div className="px-4 py-3 bg-[#1e222d] border-b border-gray-800 flex items-center justify-between flex-shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <h3 className="text-sm font-bold text-white truncate">{activeChart.name || cleanSymbol}</h3>
+            <span className="text-xs px-2 py-0.5 rounded bg-blue-900/40 text-blue-300 border border-blue-500/30 font-mono">
+              {tvSymbol}
+            </span>
+            {liveQuote && liveQuote.ltp > 0 && (
+              <span className="text-xs font-semibold text-gray-200 hidden sm:inline ml-2">
+                ₹{liveQuote.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                <span className={`ml-1.5 ${liveQuote.changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {liveQuote.changePct >= 0 ? '+' : ''}{liveQuote.changePct.toFixed(2)}%
                 </span>
-                <span className="text-[10px] sm:text-xs font-mono px-1.5 py-0.5 rounded bg-blue-950/80 text-blue-400 border border-blue-800/50">
-                  {tvSymbol}
-                </span>
-              </div>
-
-              {price !== undefined && price !== null && (
-                <div className="flex items-center gap-2 text-xs font-mono mt-0.5">
-                  <span className="text-slate-200 font-semibold">₹{price}</span>
-                  {changePercent !== undefined && changePercent !== null && (
-                    <span className={isPositive ? 'text-emerald-400' : 'text-rose-400'}>
-                      {isPositive ? '+' : ''}
-                      {changePercent}% {change ? `(${isPositive ? '+' : ''}${change})` : ''}
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
+              </span>
+            )}
           </div>
 
-          {/* Action buttons */}
           <div className="flex items-center gap-2">
             <a
-              href={tradingViewUrl}
+              href={officialTvUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-blue-600/20 text-blue-400 hover:bg-blue-600/30 border border-blue-500/30 transition-colors"
-              title="Open in official TradingView (New Tab)"
+              className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white transition-colors"
             >
-              <Maximize2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Full Tab</span>
+              <span>Full Tab</span>
               <ExternalLink className="w-3 h-3" />
             </a>
-
             <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-              aria-label="Close"
+              onClick={closeChart}
+              className="p-1 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+              aria-label="Close chart"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Embedded Live Chart */}
-        <div className="relative w-full h-[65vh] sm:h-[72vh] bg-[#0b0f19]">
+        <div className="flex-1 w-full relative bg-[#131722]">
           <iframe
-            title={`TradingView Chart - ${tvSymbol}`}
-            src={iframeSrc}
+            title={`${tvSymbol} Chart`}
+            src={embedUrl}
             className="w-full h-full border-0"
             allowFullScreen
           />

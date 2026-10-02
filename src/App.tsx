@@ -192,10 +192,14 @@ const IndicesGrid = () => {
                 key={item.id}
                 onClick={(e) => {
                   e.stopPropagation();
+                  const matched = TRACKED_INDICES.find(
+                    (idx) => idx.symbol === item.symbolKey || idx.name.toLowerCase() === item.name.toLowerCase()
+                  );
                   openChart({
                     name: item.name,
-                    symbol: item.id,
-                    isIndex: true
+                    symbol: item.symbolKey || item.name,
+                    instrumentKey: matched?.instrumentKey,
+                    isIndex: true,
                   });
                 }} 
                 className={`relative ${isSelected ? 'z-50' : 'z-0'} bg-[#0c1322] border ${isSelected ? 'border-blue-500 ring-2 ring-blue-500/70' : 'border-gray-800/90 hover:border-blue-500/60'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}

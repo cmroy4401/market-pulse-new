@@ -11,13 +11,13 @@ export const StockChartDrawer: React.FC = () => {
 
   const rawSymbol = (activeChart.symbol || '').toUpperCase().trim();
   const cleanSymbol = rawSymbol.replace(/^(NSE|BSE):/, '');
-  const exchange = activeChart.exchange || 'BSE';
+  const exchange = activeChart.exchange || 'NSE';
   const tvSymbol = `${exchange}:${cleanSymbol}`;
   const liveQuote = quotes[rawSymbol] || quotes[cleanSymbol];
 
   const embedUrl = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(
     tvSymbol
-  )}&interval=5&hidesidetoolbar=0&symboledit=1&saveimage=1&toolbarbg=131722&studies=[]&theme=dark&style=1&timezone=Asia%2FKolkata&withdateranges=1&showpopupbutton=1&lefttoolbar=1`;
+  )}&interval=5&hide_side_toolbar=0&hide_top_toolbar=0&symboledit=1&saveimage=1&toolbarbg=131722&studies=[]&theme=dark&style=1&timezone=Asia%2FKolkata&withdateranges=1&showpopupbutton=1&allow_symbol_change=1&locale=en`;
 
   const officialTvUrl = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`;
 

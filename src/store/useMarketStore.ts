@@ -1,7 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-// Types definition (Direct Upstox WebSocket Format)
 export interface UpstoxSettings {
   clientId: string;
   clientSecret: string;
@@ -21,33 +20,34 @@ export interface Quote {
   volume: number;
 }
 
-export interface ActiveChart {
-  symbol: string;
-  title?: string;
-  price?: string | number | null;
-  change?: string | number | null;
-  changePercent?: string | number | null;
-}
-
 export type MarketSource = 'real' | 'disconnected';
 export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'error' | 'no-token';
 
+export interface ActiveChartItem {
+  name: string;
+  symbol: string;
+  exchange?: string;
+}
+
+export interface IndexModalItem {
+  name: string;
+  symbol: string;
+  url: string;
+}
+
 interface MarketState {
-  // State
   settings: UpstoxSettings;
   quotes: Record<string, Quote>;
   focus: string;
   source: MarketSource;
 
-  // Diagnostics & Status
   connectionStatus: ConnectionStatus;
   connectionError: string | null;
   lastTickAt: number | null;
 
-  // Global Active TradingView Chart
-  activeChart: ActiveChart | null;
+  activeChart: ActiveChartItem | null;
+  indexModal: IndexModalItem | null;
 
-  // Actions
   setSettings: (newSettings: Partial<UpstoxSettings>) => void;
   clearSettings: () => void;
   setFocus: (symbol: string) => void;
@@ -55,16 +55,14 @@ interface MarketState {
   updateBatchQuotes: (quotes: Record<string, Quote>) => void;
   setConnectionStatus: (status: ConnectionStatus, error?: string | null) => void;
   setLastTickAt: (time: number) => void;
-
-  // Chart Actions
-  openChart: (chart: ActiveChart) => void;
+  openChart: (item: ActiveChartItem) => void;
   closeChart: () => void;
+  openIndexModal: (item: IndexModalItem) => void;
+  closeIndexModal: () => void;
 }
 
-// .env se token check
 const envToken = import.meta.env.VITE_UPSTOX_ACCESS_TOKEN || null;
 
-// Dynamic domain auto-detect
 const getRedirectUri = (): string => {
   if (typeof window !== 'undefined' && window.location?.origin) {
     return `${window.location.origin}/callback`;
@@ -91,7 +89,9 @@ export const useMarketStore = create<MarketState>()(
       connectionStatus: envToken ? 'connecting' : 'no-token',
       connectionError: envToken ? null : 'Access token missing in .env or settings',
       lastTickAt: null,
+
       activeChart: null,
+      indexModal: null,
 
       setSettings: (newSettings) =>
         set((state) => ({
@@ -143,19 +143,28 @@ export const useMarketStore = create<MarketState>()(
           lastTickAt: time,
         })),
 
-      openChart: (chart) =>
+      openChart: (item) =>
         set(() => ({
-          activeChart: chart,
+          activeChart: item,
         })),
 
       closeChart: () =>
         set(() => ({
           activeChart: null,
         })),
+
+      openIndexModal: (item) =>
+        set(() => ({
+          indexModal: item,
+        })),
+
+      closeIndexModal: () =>
+        set(() => ({
+          indexModal: null,
+        })),
     }),
     {
       name: 'stockpulse-market-settings',
-      // Settings + last known quotes persist (market close ke baad bhi last price dikhe)
       partialize: (state) => ({
         settings: state.settings,
         quotes: state.quotes,

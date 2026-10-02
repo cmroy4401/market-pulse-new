@@ -1,4 +1,3 @@
-import { StockChartDrawer } from './components/StockChartDrawer';
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
 import { 
@@ -14,6 +13,7 @@ import {
   RefreshCw 
 } from 'lucide-react';
 import { SectorHeatmap } from './components/SectorHeatmap';
+import { StockChartDrawer } from './components/StockChartDrawer';
 import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
@@ -27,6 +27,19 @@ interface TickerConfigItem {
   name: string;
   symbolKey?: string;
 }
+
+
+const getIndexTvUrl = (id: string, name: string): string => {
+  switch (id) {
+    case 'nifty_50': return 'https://in.tradingview.com/chart/?symbol=NSE:NIFTY';
+    case 'sensex': return 'https://in.tradingview.com/chart/?symbol=BSE:SENSEX';
+    case 'bank_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:BANKNIFTY';
+    case 'finnifty': return 'https://in.tradingview.com/chart/?symbol=NSE:FINNIFTY';
+    case 'midcap_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:MIDCPNIFTY';
+    case 'india_vix': return 'https://in.tradingview.com/chart/?symbol=NSE:INDIAVIX';
+    default: return `https://in.tradingview.com/chart/?symbol=NSE:${encodeURIComponent(name.replace(/\s+/g, ''))}`;
+  }
+};
 
 const INDICES_CONFIG: TickerConfigItem[] = [
   { id: 'gift_nifty', name: 'GIFT NIFTY' },
@@ -112,7 +125,7 @@ const GRID_INDICES: TickerConfigItem[] = [
 const IndicesGrid = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
-  const openChart = useMarketStore((state) => state.openChart);
+  const openIndexModal = useMarketStore((state) => state.openIndexModal);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -172,16 +185,7 @@ const IndicesGrid = () => {
             return (
               <div
                 key={item.id}
-                onClick={() => {
-                  openChart({
-                    symbol: item.symbolKey,
-                    title: item.name,
-                    price: hasData ? priceDisplay : null,
-                    changePercent: hasData ? changePctDisplay : null
-                  });
-                }}
-                className="bg-[#0c1322] border border-gray-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer hover:bg-[#111a30] active:scale-95"
-                title="Click to view TradingView Chart"
+                onClick={() => openIndexModal({ name: item.name, symbol: item.name, url: getIndexTvUrl(item.id, item.name) })} className="bg-[#0c1322] border border-gray-800/90 hover:border-blue-500/60 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95"
               >
                 {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
                 <div className="flex items-center justify-center gap-1.5 w-full">
@@ -230,7 +234,7 @@ const IndicesGrid = () => {
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
-  const openChart = useMarketStore((state) => state.openChart);
+  const openIndexModal = useMarketStore((state) => state.openIndexModal);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -350,7 +354,7 @@ const AlertNotificationCenter = () => {
 
   const settings = useMarketStore((state) => state.settings);
   const quotes = useMarketStore((state) => state.quotes);
-  const openChart = useMarketStore((state) => state.openChart);
+  const openIndexModal = useMarketStore((state) => state.openIndexModal);
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
   const connectionError = useMarketStore((state) => state.connectionError);
 
@@ -824,8 +828,6 @@ const Header = ({ formattedTime }: { formattedTime: string }) => (
 function AppContent({ formattedTime }: { formattedTime: string }) {
   const location = useLocation();
   const isIntradayTab = location.pathname === '/intraday' || location.pathname === '/';
-  const activeChart = useMarketStore((state) => state.activeChart);
-  const closeChart = useMarketStore((state) => state.closeChart);
 
   return (
     <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
@@ -877,17 +879,6 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       </main>
 
       <MobileNav />
-
-      {/* Global TradingView Chart Drawer */}
-      <StockChartDrawer
-        isOpen={!!activeChart}
-        onClose={closeChart}
-        symbol={activeChart?.symbol || ''}
-        title={activeChart?.title}
-        price={activeChart?.price}
-        change={activeChart?.change}
-        changePercent={activeChart?.changePercent}
-      />
     </div>
   );
 }
@@ -912,6 +903,59 @@ export default function App() {
   return (
     <Router>
       <AppContent formattedTime={formattedTime} />
+    
+      {/* Index & Sector Chart Modal (Popup with Full Chart and Cancel/X button) */}
+      {indexModal && (
+        <div 
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-in fade-in duration-150"
+          onClick={() => closeIndexModal()}
+        >
+          <div 
+            className="relative w-full max-w-xs rounded-2xl bg-[#131722] border border-gray-700/80 p-5 shadow-2xl text-center transform scale-100 transition-all"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button 
+              onClick={() => closeIndexModal()}
+              className="absolute top-3 right-3 p-1.5 rounded-full text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+              aria-label="Close"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-blue-500/10 border border-blue-500/30 flex items-center justify-center text-blue-400">
+              <Activity className="w-6 h-6" />
+            </div>
+
+            <h3 className="text-base font-bold text-white mb-1">{indexModal.name}</h3>
+            <p className="text-xs text-gray-400 mb-5">
+              Live Index Chart official TradingView page par available hai
+            </p>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                onClick={() => closeIndexModal()}
+                className="flex-1 py-2 px-3 rounded-xl border border-gray-700 text-xs font-medium text-gray-300 hover:bg-gray-800 transition-colors"
+              >
+                Cancel ✕
+              </button>
+              <a
+                href={indexModal.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => closeIndexModal()}
+                className="flex-1 py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white flex items-center justify-center gap-1 transition-colors shadow-lg shadow-blue-600/30"
+              >
+                <span>Full Chart</span>
+                <span className="text-[10px]">↗</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Stock Chart Drawer (BSE Stocks) */}
+      <StockChartDrawer />
+
     </Router>
   );
 }

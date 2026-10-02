@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { ChevronDown, BarChart2, TrendingUp, Landmark, Activity, Coins, PieChart, Forward } from 'lucide-react';
+import { ChevronDown, TrendingUp, Landmark, Activity, Coins, PieChart, Forward } from 'lucide-react';
 import { INITIAL_INDICES_DATA, IndexItem } from '../data/indicesData';
 import { StockItem } from '../data/sectorsData';
 import { useMarketStore, useQuote } from '../store/useMarketStore';
@@ -131,7 +131,7 @@ const LeftStockCard = React.memo(({
     >
       {isGain && barWidth > 0 && (
         <div
-          className="absolute inset-y-0 left-0 bg-emerald-950/40 border-r-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
+          className="absolute inset-y-0 right-0 bg-emerald-950/40 border-l-2 border-emerald-500/35 pointer-events-none transition-all duration-300"
           style={{ width: `${barWidth}%` }}
         />
       )}
@@ -303,6 +303,10 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
 
         const hasIndexLiveTicks = activeTickCount > 0;
 
+        // Butterfly Sorting: Gainers High -> Low, Losers High Drop -> Low Drop
+        gainers.sort((a, b) => (quotes[b.symbol]?.changePct ?? 0) - (quotes[a.symbol]?.changePct ?? 0));
+        losers.sort((a, b) => (quotes[a.symbol]?.changePct ?? 0) - (quotes[b.symbol]?.changePct ?? 0));
+
         const leftStocks = [...gainers, ...flatStocks];
         const rightStocks = losers;
 
@@ -351,23 +355,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
                     </>
                   )}
                 </div>
-
-                <button
-                  type="button"
-                  title={`Open ${idx.name} Chart`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    useMarketStore.getState().openChart({
-                      name: idx.name,
-                      symbol: idx.id,
-                      isIndex: true,
-                    });
-                  }}
-                  className="p-1 px-1.5 rounded bg-emerald-950/60 hover:bg-emerald-900/80 text-emerald-400 border border-emerald-600/50 flex items-center gap-1 text-[10px] font-bold transition-all cursor-pointer"
-                >
-                  <BarChart2 className="w-3 h-3" />
-                  <span className="hidden sm:inline">Chart</span>
-                </button>
 
                 <ChevronDown
                   size={16}

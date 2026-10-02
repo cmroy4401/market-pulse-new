@@ -14,6 +14,26 @@ const RESOLUTION_OPTIONS: { label: string; value: Resolution }[] = [
   { label: '1D', value: 'day' },
 ];
 
+// Comprehensive Index mapping for Upstox API instrument keys and TradingView symbols
+const INDEX_CONFIG_MAP: Record<string, { instrumentKey: string; name: string; tvSymbol: string; quoteKey: string }> = {
+  NIFTY: { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
+  NIFTY_50: { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
+  'NIFTY 50': { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
+  BANKNIFTY: { instrumentKey: 'NSE_INDEX|Nifty Bank', name: 'Bank Nifty', tvSymbol: 'NSE:BANKNIFTY', quoteKey: 'BANKNIFTY' },
+  BANK_NIFTY: { instrumentKey: 'NSE_INDEX|Nifty Bank', name: 'Bank Nifty', tvSymbol: 'NSE:BANKNIFTY', quoteKey: 'BANKNIFTY' },
+  'BANK NIFTY': { instrumentKey: 'NSE_INDEX|Nifty Bank', name: 'Bank Nifty', tvSymbol: 'NSE:BANKNIFTY', quoteKey: 'BANKNIFTY' },
+  MIDCPNIFTY: { instrumentKey: 'NSE_INDEX|NIFTY MID SELECT', name: 'Nifty Midcap Select', tvSymbol: 'NSE:NIFTY_MID_SELECT', quoteKey: 'MIDCPNIFTY' },
+  MIDCAP_NIFTY: { instrumentKey: 'NSE_INDEX|NIFTY MID SELECT', name: 'Nifty Midcap Select', tvSymbol: 'NSE:NIFTY_MID_SELECT', quoteKey: 'MIDCPNIFTY' },
+  'MIDCAP NIFTY': { instrumentKey: 'NSE_INDEX|NIFTY MID SELECT', name: 'Nifty Midcap Select', tvSymbol: 'NSE:NIFTY_MID_SELECT', quoteKey: 'MIDCPNIFTY' },
+  FINNIFTY: { instrumentKey: 'NSE_INDEX|Nifty Fin Service', name: 'FinNifty', tvSymbol: 'NSE:CNXFINANCE', quoteKey: 'FINNIFTY' },
+  FIN_NIFTY: { instrumentKey: 'NSE_INDEX|Nifty Fin Service', name: 'FinNifty', tvSymbol: 'NSE:CNXFINANCE', quoteKey: 'FINNIFTY' },
+  'FIN NIFTY': { instrumentKey: 'NSE_INDEX|Nifty Fin Service', name: 'FinNifty', tvSymbol: 'NSE:CNXFINANCE', quoteKey: 'FINNIFTY' },
+  INDIAVIX: { instrumentKey: 'NSE_INDEX|India VIX', name: 'India VIX', tvSymbol: 'NSE:INDIAVIX', quoteKey: 'INDIAVIX' },
+  INDIA_VIX: { instrumentKey: 'NSE_INDEX|India VIX', name: 'India VIX', tvSymbol: 'NSE:INDIAVIX', quoteKey: 'INDIAVIX' },
+  'INDIA VIX': { instrumentKey: 'NSE_INDEX|India VIX', name: 'India VIX', tvSymbol: 'NSE:INDIAVIX', quoteKey: 'INDIAVIX' },
+  SENSEX: { instrumentKey: 'BSE_INDEX|SENSEX', name: 'Sensex', tvSymbol: 'BSE:SENSEX', quoteKey: 'SENSEX' },
+};
+
 export const StockChartDrawer: React.FC = () => {
   const activeChart = useMarketStore((state) => state.activeChart);
   const closeChart = useMarketStore((state) => state.closeChart);
@@ -29,11 +49,23 @@ export const StockChartDrawer: React.FC = () => {
   const lastBarRef = useRef<{ time: number; open: number; high: number; low: number; close: number } | null>(null);
 
   // 1. Resolve Instrument Key & TradingView Link Symbol
-  const { instrumentKey, tvSymbol, displayName } = useMemo(() => {
-    if (!activeChart) return { instrumentKey: '', tvSymbol: '', displayName: '' };
+  const { instrumentKey, tvSymbol, displayName, quoteKey } = useMemo(() => {
+    if (!activeChart) return { instrumentKey: '', tvSymbol: '', displayName: '', quoteKey: '' };
 
     const raw = (activeChart.symbol || '').toUpperCase().trim();
     const clean = raw.replace(/^(NSE|BSE):/, '');
+    const rawName = (activeChart.name || '').toUpperCase().trim();
+
+    // Check pre-configured indices map first (supports NIFTY_50, nifty_50, BANK_NIFTY, MIDCAP_NIFTY, etc.)
+    const indexMatch = INDEX_CONFIG_MAP[clean] || INDEX_CONFIG_MAP[raw] || INDEX_CONFIG_MAP[rawName];
+    if (indexMatch) {
+      return {
+        instrumentKey: activeChart.instrumentKey || indexMatch.instrumentKey,
+        tvSymbol: indexMatch.tvSymbol,
+        displayName: activeChart.name || indexMatch.name,
+        quoteKey: indexMatch.quoteKey,
+      };
+    }
 
     const all = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
     const found = all.find(
@@ -58,12 +90,13 @@ export const StockChartDrawer: React.FC = () => {
       instrumentKey: key,
       tvSymbol: tv,
       displayName: activeChart.name || found?.name || clean,
+      quoteKey: found?.symbol || clean,
     };
   }, [activeChart]);
 
   const rawSymbol = (activeChart?.symbol || '').toUpperCase().trim();
   const cleanSymbol = rawSymbol.replace(/^(NSE|BSE):/, '');
-  const liveQuote = quotes[rawSymbol] || quotes[cleanSymbol];
+  const liveQuote = quotes[quoteKey] || quotes[rawSymbol] || quotes[cleanSymbol];
 
   // 2. Fetch Historical Candles from Upstox
   useEffect(() => {

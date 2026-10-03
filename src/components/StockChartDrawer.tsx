@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { X, ExternalLink, RefreshCw, BarChart2 } from 'lucide-react';
-import { createChart, IChartApi, ISeriesApi, CandlestickData, Time, ColorType } from 'lightweight-charts';
+import { createChart, IChartApi, ISeriesApi, CandlestickData, Time, ColorType, CrosshairMode, TrackingModeExitMode } from 'lightweight-charts';
 import { useMarketStore } from '../store/useMarketStore';
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../data/instruments';
 
@@ -42,6 +42,13 @@ export const StockChartDrawer: React.FC = () => {
   const [resolution, setResolution] = useState<Resolution>('5minute');
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [hoveredOhlc, setHoveredOhlc] = useState<{
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    time?: Time;
+  } | null>(null);
 
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartInstanceRef = useRef<IChartApi | null>(null);
@@ -220,16 +227,49 @@ export const StockChartDrawer: React.FC = () => {
         horzLines: { color: 'rgba(30, 41, 59, 0.5)' },
       },
       crosshair: {
-        vertLine: { color: '#38bdf8', width: 1, style: 3 },
-        horzLine: { color: '#38bdf8', width: 1, style: 3 },
+        mode: CrosshairMode.Normal,
+        vertLine: {
+          color: '#38bdf8',
+          width: 1,
+          style: 3,
+          labelBackgroundColor: '#0284c7',
+        },
+        horzLine: {
+          color: '#38bdf8',
+          width: 1,
+          style: 3,
+          labelBackgroundColor: '#0284c7',
+        },
+      },
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: true,
+      },
+      handleScale: {
+        axisPressedMouseMove: true,
+        mouseWheel: true,
+        pinch: true,
+      },
+      kineticScroll: {
+        touch: true,
+        mouse: true,
+      },
+      trackingMode: {
+        exitMode: TrackingModeExitMode.OnTouchEnd,
       },
       timeScale: {
         borderColor: '#1e293b',
         timeVisible: true,
         secondsVisible: false,
+        rightOffset: 5,
+        barSpacing: 8,
+        minBarSpacing: 3,
       },
       rightPriceScale: {
         borderColor: '#1e293b',
+        autoScale: true,
       },
       width: container.clientWidth,
       height: container.clientHeight || 420,
@@ -245,6 +285,25 @@ export const StockChartDrawer: React.FC = () => {
 
     chartInstanceRef.current = chart;
     candleSeriesRef.current = candleSeries;
+
+    chart.subscribeCrosshairMove((param) => {
+      if (!param.time || !param.point || !param.seriesData) {
+        setHoveredOhlc(null);
+        return;
+      }
+      const data = param.seriesData.get(candleSeries) as any;
+      if (data && typeof data.open === 'number') {
+        setHoveredOhlc({
+          open: data.open,
+          high: data.high,
+          low: data.low,
+          close: data.close,
+          time: param.time,
+        });
+      } else {
+        setHoveredOhlc(null);
+      }
+    });
 
     const handleResize = () => {
       if (chartContainerRef.current && chartInstanceRef.current) {
@@ -384,6 +443,39 @@ export const StockChartDrawer: React.FC = () => {
               </a>
             </div>
           )}
+
+          {/* OHLC floating overlay */}
+          {(() => {
+            const displayOhlc = hoveredOhlc || (lastBarRef.current ? {
+              open: lastBarRef.current.open,
+              high: lastBarRef.current.high,
+              low: lastBarRef.current.low,
+              close: lastBarRef.current.close,
+            } : null);
+
+            if (!displayOhlc) return null;
+
+            const diff = displayOhlc.close - displayOhlc.open;
+            const diffPct = displayOhlc.open > 0 ? (diff / displayOhlc.open) * 100 : 0;
+            const isBullish = diff >= 0;
+
+            return (
+              <div className="absolute top-2 left-3 z-10 flex items-center flex-wrap gap-x-3 gap-y-1 bg-slate-900/85 backdrop-blur-xs px-2.5 py-1 rounded-md border border-slate-700/60 text-[11px] font-mono shadow-md pointer-events-none">
+                <span className="text-gray-400">O: <strong className="text-white font-medium">{displayOhlc.open.toFixed(2)}</strong></span>
+                <span className="text-gray-400">H: <strong className="text-emerald-400 font-medium">{displayOhlc.high.toFixed(2)}</strong></span>
+                <span className="text-gray-400">L: <strong className="text-rose-400 font-medium">{displayOhlc.low.toFixed(2)}</strong></span>
+                <span className="text-gray-400">C: <strong className={isBullish ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>{displayOhlc.close.toFixed(2)}</strong></span>
+                <span className={}>
+                  {isBullish ? '+' : ''}{diff.toFixed(2)} ({isBullish ? '+' : ''}{diffPct.toFixed(2)}%)
+                </span>
+                {hoveredOhlc && (
+                  <span className="text-[9px] uppercase px-1 rounded bg-blue-500/20 text-blue-300 font-sans tracking-wide">
+                    Selected
+                  </span>
+                )}
+              </div>
+            );
+          })()}
 
           <div ref={chartContainerRef} className="w-full h-full min-h-[380px]" />
         </div>

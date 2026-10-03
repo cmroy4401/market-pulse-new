@@ -465,7 +465,7 @@ export const StockChartDrawer: React.FC = () => {
                 <span className="text-gray-400">H: <strong className="text-emerald-400 font-medium">{displayOhlc.high.toFixed(2)}</strong></span>
                 <span className="text-gray-400">L: <strong className="text-rose-400 font-medium">{displayOhlc.low.toFixed(2)}</strong></span>
                 <span className="text-gray-400">C: <strong className={isBullish ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>{displayOhlc.close.toFixed(2)}</strong></span>
-                <span className={}>
+                <span className={isBullish ? 'font-semibold text-emerald-400' : 'font-semibold text-rose-400'}>
                   {isBullish ? '+' : ''}{diff.toFixed(2)} ({isBullish ? '+' : ''}{diffPct.toFixed(2)}%)
                 </span>
                 {hoveredOhlc && (

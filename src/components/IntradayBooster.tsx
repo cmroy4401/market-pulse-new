@@ -51,242 +51,6 @@ const StockLogoBadge: React.FC<{ symbol: string }> = ({ symbol }) => {
     );
   }
 
-  // Render Inflow (Buy CE) Action Cards
-  const renderInflowCard = () => (
-    <div className="bg-[#0b1322] border border-emerald-500/30 rounded-2xl p-3 sm:p-4 shadow-xl space-y-3">
-            <div className="flex items-center justify-between border-b border-gray-800/80 pb-2">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 font-black text-xs flex items-center justify-center">
-                  CE
-                </span>
-                <span className="text-xs sm:text-sm font-black uppercase tracking-wide text-white">
-                  3 Inflow Setups (Buy CE)
-                </span>
-              </div>
-              <span className="text-[10px] font-mono text-emerald-400 font-bold">
-                Discount Zone Retest
-              </span>
-            </div>
-
-            <div className="space-y-2.5">
-              {institutionalSetups.inflow.map((card, idx) => {
-                const isWait = card.stage === 'WAITING_RETEST';
-                return (
-                  <div
-                    key={card.id || `inflow-${idx}`}
-                    className={`rounded-xl p-3 border transition-all ${
-                      isWait
-                        ? 'bg-[#09101d] border-gray-800/80'
-                        : 'bg-[#0e1a2e] border-emerald-500/30 shadow-md'
-                    }`}
-                  >
-                    {/* Top Row: Rank + Stock + Time + Badge */}
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-mono font-black text-gray-400 w-4">
-                          #{idx + 1}
-                        </span>
-                        <StockLogoBadge symbol={card.symbol} />
-                        <span className="text-sm font-black text-white font-mono tracking-wide">
-                          {card.symbol}
-                        </span>
-                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
-                          {card.timestamp}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        {isWait ? (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-gray-800 text-gray-400 border border-gray-700">
-                            WAIT (Retest)
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-black tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
-                            BUY CE
-                          </span>
-                        )}
-                        <button
-                          onClick={() => {
-                            setFocus(card.symbol);
-                            openChart({
-                              name: card.symbol,
-                              symbol: card.symbol,
-                              exchange: 'NSE',
-                            });
-                          }}
-                          className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-600/30 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40 transition-all"
-                        >
-                          Chart →
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Content */}
-                    {isWait ? (
-                      <div className="mt-2 text-[11px] text-gray-400 font-medium bg-[#060c16] p-2 rounded-lg border border-gray-800/60 flex items-center justify-between">
-                        <span>{card.setupTag} — Awaiting rejection wick to promote to #1/#2</span>
-                        <span className="text-gray-500 font-mono text-[10px]">Rank #3</span>
-                      </div>
-                    ) : (
-                      <div className="mt-2.5 space-y-2">
-                        {/* Entry / SL / Targets */}
-                        <div className="grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-[#070e1c] p-1.5 rounded-lg border border-gray-800/60">
-                          <div>
-                            <span className="text-gray-500 block text-[9px]">Entry</span>
-                            <span className="font-bold text-white">₹{card.entryPrice.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-rose-400 block text-[9px]">SL</span>
-                            <span className="font-bold text-rose-400">₹{card.stopLoss.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-emerald-400/80 block text-[9px]">1:1 T1</span>
-                            <span className="font-bold text-emerald-400">₹{card.target1.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-emerald-400/80 block text-[9px]">1:2 T2</span>
-                            <span className="font-bold text-emerald-400">₹{card.target2.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-emerald-300 block text-[9px]">1:3 T3</span>
-                            <span className="font-bold text-emerald-300">₹{card.target3.toFixed(1)}</span>
-                          </div>
-                        </div>
-
-                        {/* Live RR Bar */}
-                        <div className="flex items-center justify-between text-[10px] font-mono px-1">
-                          <span className="text-gray-400 font-medium">{card.setupTag}</span>
-                          <span className="text-emerald-400 font-black">
-                            Running RR: 1:{card.currentRR.toFixed(1)}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-  );
-
-  // Render Outflow (Buy PE) Action Cards
-  const renderOutflowCard = () => (
-    <div className="bg-[#150c14] border border-rose-500/30 rounded-2xl p-3 sm:p-4 shadow-xl space-y-3">
-            <div className="flex items-center justify-between border-b border-gray-800/80 pb-2">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-rose-500/20 text-rose-400 border border-rose-500/40 font-black text-xs flex items-center justify-center">
-                  PE
-                </span>
-                <span className="text-xs sm:text-sm font-black uppercase tracking-wide text-white">
-                  3 Outflow Setups (Buy PE)
-                </span>
-              </div>
-              <span className="text-[10px] font-mono text-rose-400 font-bold">
-                Premium Zone Retest
-              </span>
-            </div>
-
-            <div className="space-y-2.5">
-              {institutionalSetups.outflow.map((card, idx) => {
-                const isWait = card.stage === 'WAITING_RETEST';
-                return (
-                  <div
-                    key={card.id || `outflow-${idx}`}
-                    className={`rounded-xl p-3 border transition-all ${
-                      isWait
-                        ? 'bg-[#120a10] border-gray-800/80'
-                        : 'bg-[#1e0e18] border-rose-500/30 shadow-md'
-                    }`}
-                  >
-                    {/* Top Row: Rank + Stock + Time + Badge */}
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-mono font-black text-gray-400 w-4">
-                          #{idx + 1}
-                        </span>
-                        <StockLogoBadge symbol={card.symbol} />
-                        <span className="text-sm font-black text-white font-mono tracking-wide">
-                          {card.symbol}
-                        </span>
-                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
-                          {card.timestamp}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        {isWait ? (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-gray-800 text-gray-400 border border-gray-700">
-                            WAIT (Retest)
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-black tracking-wider bg-rose-500/20 text-rose-400 border border-rose-500/40">
-                            BUY PE
-                          </span>
-                        )}
-                        <button
-                          onClick={() => {
-                            setFocus(card.symbol);
-                            openChart({
-                              name: card.symbol,
-                              symbol: card.symbol,
-                              exchange: 'NSE',
-                            });
-                          }}
-                          className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-600/30 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40 transition-all"
-                        >
-                          Chart →
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Content */}
-                    {isWait ? (
-                      <div className="mt-2 text-[11px] text-gray-400 font-medium bg-[#10060d] p-2 rounded-lg border border-gray-800/60 flex items-center justify-between">
-                        <span>{card.setupTag} — Awaiting rejection wick to promote to #1/#2</span>
-                        <span className="text-gray-500 font-mono text-[10px]">Rank #3</span>
-                      </div>
-                    ) : (
-                      <div className="mt-2.5 space-y-2">
-                        {/* Entry / SL / Targets */}
-                        <div className="grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-[#10060d] p-1.5 rounded-lg border border-gray-800/60">
-                          <div>
-                            <span className="text-gray-500 block text-[9px]">Entry</span>
-                            <span className="font-bold text-white">₹{card.entryPrice.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-rose-400 block text-[9px]">SL</span>
-                            <span className="font-bold text-rose-400">₹{card.stopLoss.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-emerald-400/80 block text-[9px]">1:1 T1</span>
-                            <span className="font-bold text-emerald-400">₹{card.target1.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-emerald-400/80 block text-[9px]">1:2 T2</span>
-                            <span className="font-bold text-emerald-400">₹{card.target2.toFixed(1)}</span>
-                          </div>
-                          <div>
-                            <span className="text-emerald-300 block text-[9px]">1:3 T3</span>
-                            <span className="font-bold text-emerald-300">₹{card.target3.toFixed(1)}</span>
-                          </div>
-                        </div>
-
-                        {/* Live RR Bar */}
-                        <div className="flex items-center justify-between text-[10px] font-mono px-1">
-                          <span className="text-gray-400 font-medium">{card.setupTag}</span>
-                          <span className="text-rose-400 font-black">
-                            Running RR: 1:{card.currentRR.toFixed(1)}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-  );
-
   return (
     <span className="w-5 h-5 rounded-full bg-slate-900 border border-slate-700/60 overflow-hidden flex items-center justify-center shrink-0 p-0.5">
       <img
@@ -542,6 +306,243 @@ export const IntradayBooster: React.FC = () => {
         })}
       </div>
     </div>
+  );
+
+
+  // Render Inflow (Buy CE) Action Cards
+  const renderInflowCard = () => (
+    <div className="bg-[#0b1322] border border-emerald-500/30 rounded-2xl p-3 sm:p-4 shadow-xl space-y-3">
+            <div className="flex items-center justify-between border-b border-gray-800/80 pb-2">
+              <div className="flex items-center gap-2">
+                <span className="w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 font-black text-xs flex items-center justify-center">
+                  CE
+                </span>
+                <span className="text-xs sm:text-sm font-black uppercase tracking-wide text-white">
+                  3 Inflow Setups (Buy CE)
+                </span>
+              </div>
+              <span className="text-[10px] font-mono text-emerald-400 font-bold">
+                Discount Zone Retest
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              {institutionalSetups.inflow.map((card, idx) => {
+                const isWait = card.stage === 'WAITING_RETEST';
+                return (
+                  <div
+                    key={card.id || `inflow-${idx}`}
+                    className={`rounded-xl p-3 border transition-all ${
+                      isWait
+                        ? 'bg-[#09101d] border-gray-800/80'
+                        : 'bg-[#0e1a2e] border-emerald-500/30 shadow-md'
+                    }`}
+                  >
+                    {/* Top Row: Rank + Stock + Time + Badge */}
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono font-black text-gray-400 w-4">
+                          #{idx + 1}
+                        </span>
+                        <StockLogoBadge symbol={card.symbol} />
+                        <span className="text-sm font-black text-white font-mono tracking-wide">
+                          {card.symbol}
+                        </span>
+                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                          {card.timestamp}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {isWait ? (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-gray-800 text-gray-400 border border-gray-700">
+                            WAIT (Retest)
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-black tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                            BUY CE
+                          </span>
+                        )}
+                        <button
+                          onClick={() => {
+                            setFocus(card.symbol);
+                            openChart({
+                              name: card.symbol,
+                              symbol: card.symbol,
+                              exchange: 'NSE',
+                            });
+                          }}
+                          className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-600/30 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40 transition-all"
+                        >
+                          Chart →
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Content */}
+                    {isWait ? (
+                      <div className="mt-2 text-[11px] text-gray-400 font-medium bg-[#060c16] p-2 rounded-lg border border-gray-800/60 flex items-center justify-between">
+                        <span>{card.setupTag} — Awaiting rejection wick to promote to #1/#2</span>
+                        <span className="text-gray-500 font-mono text-[10px]">Rank #3</span>
+                      </div>
+                    ) : (
+                      <div className="mt-2.5 space-y-2">
+                        {/* Entry / SL / Targets */}
+                        <div className="grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-[#070e1c] p-1.5 rounded-lg border border-gray-800/60">
+                          <div>
+                            <span className="text-gray-500 block text-[9px]">Entry</span>
+                            <span className="font-bold text-white">₹{card.entryPrice.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-rose-400 block text-[9px]">SL</span>
+                            <span className="font-bold text-rose-400">₹{card.stopLoss.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-emerald-400/80 block text-[9px]">1:1 T1</span>
+                            <span className="font-bold text-emerald-400">₹{card.target1.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-emerald-400/80 block text-[9px]">1:2 T2</span>
+                            <span className="font-bold text-emerald-400">₹{card.target2.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-emerald-300 block text-[9px]">1:3 T3</span>
+                            <span className="font-bold text-emerald-300">₹{card.target3.toFixed(1)}</span>
+                          </div>
+                        </div>
+
+                        {/* Live RR Bar */}
+                        <div className="flex items-center justify-between text-[10px] font-mono px-1">
+                          <span className="text-gray-400 font-medium">{card.setupTag}</span>
+                          <span className="text-emerald-400 font-black">
+                            Running RR: 1:{card.currentRR.toFixed(1)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+  );
+
+  // Render Outflow (Buy PE) Action Cards
+  const renderOutflowCard = () => (
+    <div className="bg-[#150c14] border border-rose-500/30 rounded-2xl p-3 sm:p-4 shadow-xl space-y-3">
+            <div className="flex items-center justify-between border-b border-gray-800/80 pb-2">
+              <div className="flex items-center gap-2">
+                <span className="w-6 h-6 rounded-full bg-rose-500/20 text-rose-400 border border-rose-500/40 font-black text-xs flex items-center justify-center">
+                  PE
+                </span>
+                <span className="text-xs sm:text-sm font-black uppercase tracking-wide text-white">
+                  3 Outflow Setups (Buy PE)
+                </span>
+              </div>
+              <span className="text-[10px] font-mono text-rose-400 font-bold">
+                Premium Zone Retest
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              {institutionalSetups.outflow.map((card, idx) => {
+                const isWait = card.stage === 'WAITING_RETEST';
+                return (
+                  <div
+                    key={card.id || `outflow-${idx}`}
+                    className={`rounded-xl p-3 border transition-all ${
+                      isWait
+                        ? 'bg-[#120a10] border-gray-800/80'
+                        : 'bg-[#1e0e18] border-rose-500/30 shadow-md'
+                    }`}
+                  >
+                    {/* Top Row: Rank + Stock + Time + Badge */}
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono font-black text-gray-400 w-4">
+                          #{idx + 1}
+                        </span>
+                        <StockLogoBadge symbol={card.symbol} />
+                        <span className="text-sm font-black text-white font-mono tracking-wide">
+                          {card.symbol}
+                        </span>
+                        <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                          {card.timestamp}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {isWait ? (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-gray-800 text-gray-400 border border-gray-700">
+                            WAIT (Retest)
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-black tracking-wider bg-rose-500/20 text-rose-400 border border-rose-500/40">
+                            BUY PE
+                          </span>
+                        )}
+                        <button
+                          onClick={() => {
+                            setFocus(card.symbol);
+                            openChart({
+                              name: card.symbol,
+                              symbol: card.symbol,
+                              exchange: 'NSE',
+                            });
+                          }}
+                          className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-600/30 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40 transition-all"
+                        >
+                          Chart →
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Content */}
+                    {isWait ? (
+                      <div className="mt-2 text-[11px] text-gray-400 font-medium bg-[#10060d] p-2 rounded-lg border border-gray-800/60 flex items-center justify-between">
+                        <span>{card.setupTag} — Awaiting rejection wick to promote to #1/#2</span>
+                        <span className="text-gray-500 font-mono text-[10px]">Rank #3</span>
+                      </div>
+                    ) : (
+                      <div className="mt-2.5 space-y-2">
+                        {/* Entry / SL / Targets */}
+                        <div className="grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-[#10060d] p-1.5 rounded-lg border border-gray-800/60">
+                          <div>
+                            <span className="text-gray-500 block text-[9px]">Entry</span>
+                            <span className="font-bold text-white">₹{card.entryPrice.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-rose-400 block text-[9px]">SL</span>
+                            <span className="font-bold text-rose-400">₹{card.stopLoss.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-emerald-400/80 block text-[9px]">1:1 T1</span>
+                            <span className="font-bold text-emerald-400">₹{card.target1.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-emerald-400/80 block text-[9px]">1:2 T2</span>
+                            <span className="font-bold text-emerald-400">₹{card.target2.toFixed(1)}</span>
+                          </div>
+                          <div>
+                            <span className="text-emerald-300 block text-[9px]">1:3 T3</span>
+                            <span className="font-bold text-emerald-300">₹{card.target3.toFixed(1)}</span>
+                          </div>
+                        </div>
+
+                        {/* Live RR Bar */}
+                        <div className="flex items-center justify-between text-[10px] font-mono px-1">
+                          <span className="text-gray-400 font-medium">{card.setupTag}</span>
+                          <span className="text-rose-400 font-black">
+                            Running RR: 1:{card.currentRR.toFixed(1)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
   );
 
   return (

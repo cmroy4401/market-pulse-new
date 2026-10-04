@@ -671,9 +671,7 @@ const Stocks = () => (
 );
 
 const SignalEngine = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold uppercase">SIGNAL ENGINE</h2>
-  </div>
+  <SignalEngineTab />
 );
 
 const Profile = () => (

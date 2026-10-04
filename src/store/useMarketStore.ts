@@ -9,6 +9,8 @@ export interface UpstoxSettings {
   connectedAt: number | null;
 }
 
+export type BuildupType = 'Long Buildup' | 'Short Buildup' | 'Short Covering' | 'Long Unwinding' | 'Neutral';
+
 export interface Quote {
   symbol: string;
   ltp: number;
@@ -18,6 +20,12 @@ export interface Quote {
   prevClose: number;
   changePct: number;
   volume: number;
+  oi?: number;
+  prevOi?: number;
+  oiChangePct?: number;
+  avgVolume?: number;
+  volumeSurgeRatio?: number;
+  buildup?: BuildupType;
 }
 
 export type MarketSource = 'real' | 'disconnected';

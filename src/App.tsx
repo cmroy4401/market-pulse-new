@@ -17,6 +17,7 @@ import { StockChartDrawer } from './components/StockChartDrawer';
 import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
+import { SignalEngineTab } from './components/SignalEngineTab';
 import { useMarketStore } from './store/useMarketStore';
 import { upstoxFeed } from './services/upstoxFeed';
 import { TRACKED_STOCKS, TRACKED_INDICES } from './data/instruments';

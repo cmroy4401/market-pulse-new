@@ -1,48 +1,10 @@
-import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
-import {
-  X,
-  ExternalLink,
-  RefreshCw,
-  BarChart2,
-  MousePointer,
-  Minus,
-  TrendingUp,
-  Trash2,
-} from 'lucide-react';
-import {
-  createChart,
-  IChartApi,
-  ISeriesApi,
-  CandlestickData,
-  Time,
-  ColorType,
-  CrosshairMode,
-  TrackingModeExitMode,
-} from 'lightweight-charts';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
+import { X, ExternalLink, RefreshCw, BarChart2 } from 'lucide-react';
+import { createChart, IChartApi, ISeriesApi, CandlestickData, Time, ColorType, CrosshairMode, TrackingModeExitMode } from 'lightweight-charts';
 import { useMarketStore } from '../store/useMarketStore';
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../data/instruments';
 
 type Resolution = '1minute' | '5minute' | '15minute' | '30minute' | 'day';
-type DrawingTool = 'cursor' | 'trendline' | 'horizontal';
-
-interface HorizontalLineDrawing {
-  id: string;
-  type: 'horizontal';
-  price: number;
-  color: string;
-}
-
-interface TrendlineDrawing {
-  id: string;
-  type: 'trendline';
-  time1: number;
-  price1: number;
-  time2: number;
-  price2: number;
-  color: string;
-}
-
-type Drawing = HorizontalLineDrawing | TrendlineDrawing;
 
 const RESOLUTION_OPTIONS: { label: string; value: Resolution }[] = [
   { label: '1m', value: '1minute' },
@@ -52,6 +14,7 @@ const RESOLUTION_OPTIONS: { label: string; value: Resolution }[] = [
   { label: '1D', value: 'day' },
 ];
 
+// Comprehensive Index mapping for Upstox API instrument keys and TradingView symbols
 const INDEX_CONFIG_MAP: Record<string, { instrumentKey: string; name: string; tvSymbol: string; quoteKey: string }> = {
   NIFTY: { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
   NIFTY_50: { instrumentKey: 'NSE_INDEX|Nifty 50', name: 'Nifty 50', tvSymbol: 'NSE:NIFTY', quoteKey: 'NIFTY' },
@@ -79,14 +42,6 @@ export const StockChartDrawer: React.FC = () => {
   const [resolution, setResolution] = useState<Resolution>('5minute');
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  // Drawing Tools State
-  const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
-  const [drawings, setDrawings] = useState<Drawing[]>([]);
-  const [trendlinePending, setTrendlinePending] = useState<{ time: number; price: number } | null>(null);
-  const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
-
-  // Hovered OHLC for display
   const [hoveredOhlc, setHoveredOhlc] = useState<{
     open: number;
     high: number;
@@ -96,7 +51,6 @@ export const StockChartDrawer: React.FC = () => {
   } | null>(null);
 
   const chartContainerRef = useRef<HTMLDivElement>(null);
-  const drawingCanvasRef = useRef<HTMLCanvasElement>(null);
   const chartInstanceRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const lastBarRef = useRef<{ time: number; open: number; high: number; low: number; close: number } | null>(null);
@@ -109,10 +63,11 @@ export const StockChartDrawer: React.FC = () => {
     const clean = raw.replace(/^(NSE|BSE):/, '');
     const rawName = (activeChart.name || '').toUpperCase().trim();
 
+    // Check pre-configured indices map first (supports NIFTY_50, nifty_50, BANK_NIFTY, MIDCAP_NIFTY, etc.)
     const indexMatch = INDEX_CONFIG_MAP[clean] || INDEX_CONFIG_MAP[raw] || INDEX_CONFIG_MAP[rawName];
     if (indexMatch) {
       return {
-        instrumentKey: (activeChart as any).instrumentKey || indexMatch.instrumentKey,
+        instrumentKey: activeChart.instrumentKey || indexMatch.instrumentKey,
         tvSymbol: indexMatch.tvSymbol,
         displayName: activeChart.name || indexMatch.name,
         quoteKey: indexMatch.quoteKey,
@@ -121,12 +76,12 @@ export const StockChartDrawer: React.FC = () => {
 
     const all = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
     const found = all.find(
-      (item) => item.symbol.toUpperCase() === clean || item.instrumentKey === (activeChart as any).instrumentKey
+      (item) => item.symbol.toUpperCase() === clean || item.instrumentKey === activeChart.instrumentKey
     );
 
-    const key = (activeChart as any).instrumentKey || (found ? found.instrumentKey : `NSE_EQ|${clean}`);
+    const key = activeChart.instrumentKey || (found ? found.instrumentKey : `NSE_EQ|${clean}`);
     let tv = clean;
-    if (found?.isIndex || (activeChart as any).isIndex) {
+    if (found?.isIndex || activeChart.isIndex) {
       if (clean === 'NIFTY' || clean.includes('NIFTY 50')) tv = 'NSE:NIFTY';
       else if (clean === 'BANKNIFTY') tv = 'NSE:BANKNIFTY';
       else if (clean === 'FINNIFTY') tv = 'NSE:CNXFINANCE';
@@ -150,159 +105,6 @@ export const StockChartDrawer: React.FC = () => {
   const cleanSymbol = rawSymbol.replace(/^(NSE|BSE):/, '');
   const liveQuote = quotes[quoteKey] || quotes[rawSymbol] || quotes[cleanSymbol];
 
-  // Unique storage key for each stock / index
-  const storageKey = useMemo(() => {
-    const key = instrumentKey || cleanSymbol;
-    return key ? `stock_chart_drawings_${key}` : null;
-  }, [instrumentKey, cleanSymbol]);
-
-  // Load drawings from localStorage when stock changes
-  useEffect(() => {
-    if (!storageKey) {
-      setDrawings([]);
-      setTrendlinePending(null);
-      return;
-    }
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          setDrawings(parsed);
-          setTrendlinePending(null);
-          return;
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load saved drawings:', err);
-    }
-    setDrawings([]);
-    setTrendlinePending(null);
-  }, [storageKey]);
-
-  // Helper to persist drawings
-  const saveDrawings = useCallback((nextDrawings: Drawing[]) => {
-    setDrawings(nextDrawings);
-    if (storageKey) {
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(nextDrawings));
-      } catch (err) {
-        console.error('Failed to save drawings to localStorage:', err);
-      }
-    }
-  }, [storageKey]);
-
-  // Render Drawings on Canvas Overlay
-  const renderDrawings = useCallback(() => {
-    const canvas = drawingCanvasRef.current;
-    const chart = chartInstanceRef.current;
-    const series = candleSeriesRef.current;
-    if (!canvas || !chart || !series) return;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    // 1. Draw saved drawings
-    for (const d of drawings) {
-      if (d.type === 'horizontal') {
-        const y = series.priceToCoordinate(d.price);
-        if (y !== null && y >= 0 && y <= canvas.height) {
-          ctx.beginPath();
-          ctx.strokeStyle = d.color;
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.moveTo(0, y);
-          ctx.lineTo(canvas.width, y);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          // Price label tag on right side
-          const tagText = d.price.toFixed(2);
-          ctx.font = '10px monospace';
-          const textWidth = ctx.measureText(tagText).width;
-          ctx.fillStyle = d.color;
-          ctx.fillRect(canvas.width - textWidth - 14, y - 9, textWidth + 12, 18);
-          ctx.fillStyle = '#0f172a';
-          ctx.fillText(tagText, canvas.width - textWidth - 8, y + 4);
-        }
-      } else if (d.type === 'trendline') {
-        const x1 = chart.timeScale().timeToCoordinate(d.time1 as Time);
-        const y1 = series.priceToCoordinate(d.price1);
-        const x2 = chart.timeScale().timeToCoordinate(d.time2 as Time);
-        const y2 = series.priceToCoordinate(d.price2);
-
-        if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
-          ctx.beginPath();
-          ctx.strokeStyle = d.color;
-          ctx.lineWidth = 2;
-          ctx.setLineDash([]);
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
-
-          // Anchor points
-          ctx.fillStyle = d.color;
-          ctx.beginPath();
-          ctx.arc(x1, y1, 4, 0, Math.PI * 2);
-          ctx.arc(x2, y2, 4, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }
-
-    // 2. Live preview for pending trendline
-    if (activeTool === 'trendline' && trendlinePending && mousePos) {
-      const x1 = chart.timeScale().timeToCoordinate(trendlinePending.time as Time);
-      const y1 = series.priceToCoordinate(trendlinePending.price);
-
-      if (x1 !== null && y1 !== null) {
-        ctx.beginPath();
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([5, 5]);
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(mousePos.x, mousePos.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        ctx.fillStyle = '#38bdf8';
-        ctx.beginPath();
-        ctx.arc(x1, y1, 4, 0, Math.PI * 2);
-        ctx.arc(mousePos.x, mousePos.y, 4, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // 3. Live horizontal line preview under cursor
-    if (activeTool === 'horizontal' && mousePos) {
-      const price = series.coordinateToPrice(mousePos.y);
-      if (price !== null) {
-        ctx.beginPath();
-        ctx.strokeStyle = '#fbbf24';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([3, 3]);
-        ctx.moveTo(0, mousePos.y);
-        ctx.lineTo(canvas.width, mousePos.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        const previewText = price.toFixed(2);
-        ctx.font = '10px monospace';
-        const textWidth = ctx.measureText(previewText).width;
-        ctx.fillStyle = '#fbbf24';
-        ctx.fillRect(canvas.width - textWidth - 14, mousePos.y - 8, textWidth + 10, 16);
-        ctx.fillStyle = '#0f172a';
-        ctx.fillText(previewText, canvas.width - textWidth - 9, mousePos.y + 4);
-      }
-    }
-  }, [drawings, activeTool, trendlinePending, mousePos]);
-
-  useEffect(() => {
-    renderDrawings();
-  }, [renderDrawings]);
-
   // 2. Fetch Historical Candles from Upstox
   useEffect(() => {
     if (!activeChart || !instrumentKey) return;
@@ -320,7 +122,9 @@ export const StockChartDrawer: React.FC = () => {
         const fromDate = past.toISOString().split('T')[0];
 
         const encodedKey = encodeURIComponent(instrumentKey);
-        const apiInterval = resolution === '5minute' || resolution === '15minute' ? '1minute' : resolution;
+        // Upstox API accepts: 1minute, 30minute, day, week, month.
+        // For 5m and 15m, fetch 1minute candles and aggregate client-side.
+        const apiInterval = (resolution === '5minute' || resolution === '15minute') ? '1minute' : resolution;
         const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${apiInterval}/${toDate}/${fromDate}`;
 
         const res = await fetch(url, { headers: { Accept: 'application/json' } });
@@ -391,7 +195,6 @@ export const StockChartDrawer: React.FC = () => {
           }
         }
         setLoading(false);
-        renderDrawings();
       } catch (err: any) {
         if (!isMounted) return;
         console.warn('[StockChartDrawer] Fetch candle error:', err);
@@ -405,9 +208,9 @@ export const StockChartDrawer: React.FC = () => {
     return () => {
       isMounted = false;
     };
-  }, [activeChart, instrumentKey, resolution, renderDrawings]);
+  }, [activeChart, instrumentKey, resolution]);
 
-  // 3. Initialize Lightweight Chart Container with Free Movement & Smooth Dragging
+  // 3. Initialize Lightweight Chart Container
   useEffect(() => {
     if (!chartContainerRef.current) return;
 
@@ -483,20 +286,18 @@ export const StockChartDrawer: React.FC = () => {
     chartInstanceRef.current = chart;
     candleSeriesRef.current = candleSeries;
 
-    // Crosshair hover OHLC
     chart.subscribeCrosshairMove((param) => {
       if (!param.time || !param.point || !param.seriesData) {
         setHoveredOhlc(null);
         return;
       }
-      const data = param.seriesData.get(candleSeries);
-      if (data && typeof (data as any).open === 'number') {
-        const cd = data as any;
+      const data = param.seriesData.get(candleSeries) as any;
+      if (data && typeof data.open === 'number') {
         setHoveredOhlc({
-          open: cd.open,
-          high: cd.high,
-          low: cd.low,
-          close: cd.close,
+          open: data.open,
+          high: data.high,
+          low: data.low,
+          close: data.close,
           time: param.time,
         });
       } else {
@@ -504,29 +305,14 @@ export const StockChartDrawer: React.FC = () => {
       }
     });
 
-    // Re-render drawings on scroll/zoom
-    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
-      renderDrawings();
-    });
-
     const handleResize = () => {
       if (chartContainerRef.current && chartInstanceRef.current) {
-        const width = chartContainerRef.current.clientWidth;
-        const height = chartContainerRef.current.clientHeight;
-        chartInstanceRef.current.applyOptions({ width, height });
-
-        if (drawingCanvasRef.current) {
-          drawingCanvasRef.current.width = width;
-          drawingCanvasRef.current.height = height;
-        }
-        renderDrawings();
+        chartInstanceRef.current.applyOptions({
+          width: chartContainerRef.current.clientWidth,
+          height: chartContainerRef.current.clientHeight,
+        });
       }
     };
-
-    if (drawingCanvasRef.current) {
-      drawingCanvasRef.current.width = container.clientWidth;
-      drawingCanvasRef.current.height = container.clientHeight || 420;
-    }
 
     window.addEventListener('resize', handleResize);
 
@@ -536,7 +322,7 @@ export const StockChartDrawer: React.FC = () => {
       chartInstanceRef.current = null;
       candleSeriesRef.current = null;
     };
-  }, [activeChart, renderDrawings]);
+  }, [activeChart]);
 
   // 4. Live Tick Update from WebSocket
   useEffect(() => {
@@ -561,71 +347,6 @@ export const StockChartDrawer: React.FC = () => {
     };
     candleSeriesRef.current.update(updated);
   }, [liveQuote]);
-
-  // Canvas Mouse & Click Handlers for Drawing Tools
-  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    setMousePos({ x, y });
-    renderDrawings();
-  };
-
-  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const chart = chartInstanceRef.current;
-    const series = candleSeriesRef.current;
-    if (!chart || !series) return;
-
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-
-    const price = series.coordinateToPrice(y);
-    const time = chart.timeScale().coordinateToTime(x) as number | null;
-
-    if (activeTool === 'horizontal' && price !== null) {
-      const newLine: HorizontalLineDrawing = {
-        id: 'h_' + Date.now(),
-        type: 'horizontal',
-        price,
-        color: '#f59e0b',
-      };
-      saveDrawings([...drawings, newLine]);
-      setActiveTool('cursor');
-      setMousePos(null);
-    } else if (activeTool === 'trendline' && price !== null && time !== null) {
-      if (!trendlinePending) {
-        setTrendlinePending({ time, price });
-      } else {
-        const newTrend: TrendlineDrawing = {
-          id: 't_' + Date.now(),
-          type: 'trendline',
-          time1: trendlinePending.time,
-          price1: trendlinePending.price,
-          time2: time,
-          price2: price,
-          color: '#38bdf8',
-        };
-        saveDrawings([...drawings, newTrend]);
-        setTrendlinePending(null);
-        setActiveTool('cursor');
-        setMousePos(null);
-      }
-    }
-  };
-
-  // Keyboard shortcut: Esc to cancel drawing
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setActiveTool('cursor');
-        setTrendlinePending(null);
-        setMousePos(null);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
 
   if (!activeChart) return null;
 
@@ -697,191 +418,66 @@ export const StockChartDrawer: React.FC = () => {
           </div>
         </div>
 
-        {/* Main Chart Area with Left Tools Toolbar */}
-        <div className="flex-1 w-full flex relative overflow-hidden bg-[#0f172a]">
-          {/* Left Native Drawing Toolbar */}
-          <div className="w-11 bg-[#0b1329] border-r border-slate-800/80 flex flex-col items-center py-2.5 gap-2 z-20 flex-shrink-0 select-none">
-            {/* Pointer / Cursor */}
-            <button
-              onClick={() => {
-                setActiveTool('cursor');
-                setTrendlinePending(null);
-              }}
-              title="Pointer (Normal Pan/Zoom)"
-              className={`p-2 rounded-lg transition-colors ${
-                activeTool === 'cursor'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
-              }`}
-            >
-              <MousePointer className="w-4 h-4" />
-            </button>
-
-            {/* Trendline Tool */}
-            <button
-              onClick={() => {
-                setActiveTool('trendline');
-                setTrendlinePending(null);
-              }}
-              title="Trendline (Click 2 points)"
-              className={`p-2 rounded-lg transition-colors relative ${
-                activeTool === 'trendline'
-                  ? 'bg-blue-600 text-white shadow ring-1 ring-blue-400'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
-              }`}
-            >
-              <TrendingUp className="w-4 h-4" />
-            </button>
-
-            {/* Horizontal Line Tool */}
-            <button
-              onClick={() => {
-                setActiveTool('horizontal');
-                setTrendlinePending(null);
-              }}
-              title="Horizontal Line (Click any price level)"
-              className={`p-2 rounded-lg transition-colors ${
-                activeTool === 'horizontal'
-                  ? 'bg-amber-600 text-white shadow ring-1 ring-amber-400'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
-              }`}
-            >
-              <Minus className="w-4 h-4" />
-            </button>
-
-            {/* Clear All Drawings */}
-            {drawings.length > 0 && (
-              <div className="mt-auto flex flex-col items-center gap-1">
-                <button
-                  onClick={() => {
-                    setDrawings([]);
-                    setTrendlinePending(null);
-                    setActiveTool('cursor');
-                    if (storageKey) {
-                      try {
-                        localStorage.removeItem(storageKey);
-                      } catch (err) {
-                        console.error('Failed to clear drawings from localStorage:', err);
-                      }
-                    }
-                  }}
-                  title="Clear all drawings"
-                  className="p-2 rounded-lg text-rose-400 hover:text-rose-200 hover:bg-rose-950/40 transition-colors"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-                <span className="text-[10px] font-mono text-slate-500">{drawings.length}</span>
+        {/* Chart Canvas Area */}
+        <div className="flex-1 w-full relative bg-[#0f172a]">
+          {loading && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs">
+              <div className="flex items-center gap-2 text-xs text-gray-300 font-medium bg-slate-800/90 px-3 py-2 rounded-xl border border-gray-700">
+                <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
+                Loading {resolution} candles...
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
-          {/* Chart Canvas Area */}
-          <div className="flex-1 h-full relative overflow-hidden">
-            {/* Active tool hint badge */}
-            {activeTool !== 'cursor' && (
-              <div className="absolute top-2 right-4 z-20 flex items-center gap-2 bg-slate-900/90 text-amber-300 text-xs px-2.5 py-1 rounded-md border border-amber-500/30 shadow-lg pointer-events-none">
-                <span>
-                  {activeTool === 'horizontal'
-                    ? 'Click chart to place Horizontal Line'
-                    : trendlinePending
-                    ? 'Click 2nd point to finish Trendline'
-                    : 'Click 1st point to start Trendline'}
+          {errorMsg && !loading && (
+            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-slate-900/80">
+              <p className="text-xs text-gray-300 mb-3">{errorMsg}</p>
+              <a
+                href={officialTvUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white"
+              >
+                <span>Open on TradingView</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          )}
+
+          {/* OHLC floating overlay */}
+          {(() => {
+            const displayOhlc = hoveredOhlc || (lastBarRef.current ? {
+              open: lastBarRef.current.open,
+              high: lastBarRef.current.high,
+              low: lastBarRef.current.low,
+              close: lastBarRef.current.close,
+            } : null);
+
+            if (!displayOhlc) return null;
+
+            const diff = displayOhlc.close - displayOhlc.open;
+            const diffPct = displayOhlc.open > 0 ? (diff / displayOhlc.open) * 100 : 0;
+            const isBullish = diff >= 0;
+
+            return (
+              <div className="absolute top-2 left-3 z-10 flex items-center flex-wrap gap-x-3 gap-y-1 bg-slate-900/85 backdrop-blur-xs px-2.5 py-1 rounded-md border border-slate-700/60 text-[11px] font-mono shadow-md pointer-events-none">
+                <span className="text-gray-400">O: <strong className="text-white font-medium">{displayOhlc.open.toFixed(2)}</strong></span>
+                <span className="text-gray-400">H: <strong className="text-emerald-400 font-medium">{displayOhlc.high.toFixed(2)}</strong></span>
+                <span className="text-gray-400">L: <strong className="text-rose-400 font-medium">{displayOhlc.low.toFixed(2)}</strong></span>
+                <span className="text-gray-400">C: <strong className={isBullish ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>{displayOhlc.close.toFixed(2)}</strong></span>
+                <span className={isBullish ? 'font-semibold text-emerald-400' : 'font-semibold text-rose-400'}>
+                  {isBullish ? '+' : ''}{diff.toFixed(2)} ({isBullish ? '+' : ''}{diffPct.toFixed(2)}%)
                 </span>
-                <span className="text-[10px] text-slate-400">(Esc to cancel)</span>
+                {hoveredOhlc && (
+                  <span className="text-[9px] uppercase px-1 rounded bg-blue-500/20 text-blue-300 font-sans tracking-wide">
+                    Selected
+                  </span>
+                )}
               </div>
-            )}
+            );
+          })()}
 
-            {loading && (
-              <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs">
-                <div className="flex items-center gap-2 text-xs text-gray-300 font-medium bg-slate-800/90 px-3 py-2 rounded-xl border border-gray-700">
-                  <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
-                  Loading {resolution} candles...
-                </div>
-              </div>
-            )}
-
-            {errorMsg && !loading && (
-              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-4 text-center bg-slate-900/80">
-                <p className="text-xs text-gray-300 mb-3">{errorMsg}</p>
-                <a
-                  href={officialTvUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white"
-                >
-                  <span>Open on TradingView</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              </div>
-            )}
-
-            {/* OHLC floating overlay */}
-            {(() => {
-              const displayOhlc =
-                hoveredOhlc ||
-                (lastBarRef.current
-                  ? {
-                      open: lastBarRef.current.open,
-                      high: lastBarRef.current.high,
-                      low: lastBarRef.current.low,
-                      close: lastBarRef.current.close,
-                    }
-                  : null);
-
-              if (!displayOhlc) return null;
-
-              const diff = displayOhlc.close - displayOhlc.open;
-              const diffPct = displayOhlc.open > 0 ? (diff / displayOhlc.open) * 100 : 0;
-              const isBullish = diff >= 0;
-
-              return (
-                <div className="absolute top-2 left-3 z-10 flex items-center flex-wrap gap-x-3 gap-y-1 bg-slate-900/85 backdrop-blur-xs px-2.5 py-1 rounded-md border border-slate-700/60 text-[11px] font-mono shadow-md pointer-events-none">
-                  <span className="text-gray-400">
-                    O: <strong className="text-white font-medium">{displayOhlc.open.toFixed(2)}</strong>
-                  </span>
-                  <span className="text-gray-400">
-                    H: <strong className="text-emerald-400 font-medium">{displayOhlc.high.toFixed(2)}</strong>
-                  </span>
-                  <span className="text-gray-400">
-                    L: <strong className="text-rose-400 font-medium">{displayOhlc.low.toFixed(2)}</strong>
-                  </span>
-                  <span className="text-gray-400">
-                    C:{' '}
-                    <strong className={isBullish ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>
-                      {displayOhlc.close.toFixed(2)}
-                    </strong>
-                  </span>
-                  <span className={isBullish ? 'font-semibold text-emerald-400' : 'font-semibold text-rose-400'}>
-                    {isBullish ? '+' : ''}
-                    {diff.toFixed(2)} ({isBullish ? '+' : ''}
-                    {diffPct.toFixed(2)}%)
-                  </span>
-                  {hoveredOhlc && (
-                    <span className="text-[9px] uppercase px-1 rounded bg-blue-500/20 text-blue-300 font-sans tracking-wide">
-                      Selected
-                    </span>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* Lightweight Charts Container */}
-            <div ref={chartContainerRef} className="w-full h-full min-h-[380px]" />
-
-            {/* Synchronized Drawing Canvas Overlay */}
-            <canvas
-              ref={drawingCanvasRef}
-              onClick={handleCanvasClick}
-              onMouseMove={handleCanvasMouseMove}
-              onMouseLeave={() => {
-                setMousePos(null);
-                renderDrawings();
-              }}
-              className={`absolute inset-0 z-10 ${
-                activeTool === 'cursor' ? 'pointer-events-none' : 'pointer-events-auto cursor-crosshair'
-              }`}
-            />
-          </div>
+          <div ref={chartContainerRef} className="w-full h-full min-h-[380px]" />
         </div>
       </div>
     </div>

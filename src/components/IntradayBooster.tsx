@@ -167,8 +167,6 @@ const StockLogoBadge: React.FC<{ symbol: string }> = ({ symbol }) => {
               })}
             </div>
           </div>
-
-          {/* Outflow (PE) 3 Cards */}
   );
 
   // Render Outflow (Buy PE) Action Cards

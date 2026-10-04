@@ -502,40 +502,69 @@ export function computeActionableSetups(
       const q = item.quote;
       const ltp = q.ltp;
       const rank = index + 1;
-      const id = item.stock.symbol + '-' + todayStr + '-' + type;
-      const timeTag = item.analysis.confirmedAt || (isMarketHours ? '@ 09:25 AM' : '@ Closed');
+      const id = item.stock.symbol + "-" + todayStr + "-" + type;
+      const existing = journal.find((j) => j.id === id);
 
-      const riskUnit = Math.max(ltp * 0.006, 0.4);
-      let sl: number;
-      let t1: number;
-      let t2: number;
-      let t3: number;
+      const entryPrice = existing?.entryPrice ?? ltp;
+      const riskUnit = existing
+        ? Math.max(Math.abs(existing.entryPrice - existing.stopLoss), 0.4)
+        : Math.max(entryPrice * 0.006, 0.4);
+
+      let sl = existing?.stopLoss ?? (type === "CE" ? Number((entryPrice - riskUnit).toFixed(2)) : Number((entryPrice + riskUnit).toFixed(2)));
+      let t1 = existing?.target1 ?? (type === "CE" ? Number((entryPrice + riskUnit).toFixed(2)) : Number((entryPrice - riskUnit).toFixed(2)));
+      let t2 = existing?.target2 ?? (type === "CE" ? Number((entryPrice + riskUnit * 2).toFixed(2)) : Number((entryPrice - riskUnit * 2).toFixed(2)));
+      let t3 = existing?.target3 ?? (type === "CE" ? Number((entryPrice + riskUnit * 3).toFixed(2)) : Number((entryPrice - riskUnit * 3).toFixed(2)));
+
+      const timeTag = existing?.timestamp || item.analysis.confirmedAt || (isMarketHours ? "@ 09:25 AM" : "@ Closed");
+
+      // Live Dynamic RR and PnL calculation against initial entry price
       let currentRR = 0;
       let pnlPct = 0;
-
-      if (type === 'CE') {
-        sl = Number((ltp - riskUnit).toFixed(2));
-        t1 = Number((ltp + riskUnit).toFixed(2));
-        t2 = Number((ltp + riskUnit * 2).toFixed(2));
-        t3 = Number((ltp + riskUnit * 3).toFixed(2));
-        currentRR = 1.6;
-        pnlPct = 1.0;
-      } else {
-        sl = Number((ltp + riskUnit).toFixed(2));
-        t1 = Number((ltp - riskUnit).toFixed(2));
-        t2 = Number((ltp - riskUnit * 2).toFixed(2));
-        t3 = Number((ltp - riskUnit * 3).toFixed(2));
-        currentRR = 1.6;
-        pnlPct = 1.0;
+      if (riskUnit > 0) {
+        if (type === "CE") {
+          currentRR = Number(((ltp - entryPrice) / riskUnit).toFixed(1));
+          pnlPct = Number((((ltp - entryPrice) / entryPrice) * 100).toFixed(2));
+        } else {
+          currentRR = Number(((entryPrice - ltp) / riskUnit).toFixed(1));
+          pnlPct = Number((((entryPrice - ltp) / entryPrice) * 100).toFixed(2));
+        }
       }
 
-      const stage: SetupStage = rank <= 2 ? 'TRIGGERED' : 'WAITING_RETEST';
+      let stage: SetupStage = existing?.stage ?? (rank <= 2 ? "TRIGGERED" : "WAITING_RETEST");
+      let exitReason = existing?.exitReason;
+      let completedAt = existing?.completedAt;
+
+      if (stage === "TRIGGERED") {
+        if (type === "CE") {
+          if (ltp <= sl) {
+            stage = "SL_HIT";
+            exitReason = "Stop Loss Hit";
+            completedAt = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: true });
+          } else if (ltp >= t3) {
+            stage = "TARGET_HIT";
+            exitReason = "Target 3 (1:3) Achieved";
+            completedAt = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: true });
+          }
+        } else {
+          if (ltp >= sl) {
+            stage = "SL_HIT";
+            exitReason = "Stop Loss Hit";
+            completedAt = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: true });
+          } else if (ltp <= t3) {
+            stage = "TARGET_HIT";
+            exitReason = "Target 3 (1:3) Achieved";
+            completedAt = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: true });
+          }
+        }
+      }
+
+      const highestRR = Math.max(existing?.highestRR ?? (rank <= 2 ? currentRR : 0), currentRR);
       const setupTag =
         rank === 1
-          ? 'BOS + FVG Retest Rejection'
+          ? "BOS + FVG Retest Rejection"
           : rank === 2
-          ? 'VWAP + Liquidity Sweep'
-          : 'Retest in Progress (Discount / VWAP)';
+          ? "VWAP + Liquidity Sweep"
+          : "Retest in Progress (Discount / VWAP)";
 
       const trade: ActionableTradeSetup = {
         id,
@@ -545,18 +574,20 @@ export function computeActionableSetups(
         stage,
         rank,
         timestamp: timeTag,
-        entryPrice: ltp,
+        entryPrice,
         stopLoss: sl,
         target1: t1,
         target2: t2,
         target3: t3,
         currentLtp: ltp,
         currentRR: rank <= 2 ? currentRR : 0,
-        highestRR: rank <= 2 ? 1.8 : 0,
-        pnlPct,
+        highestRR: rank <= 2 ? highestRR : 0,
+        pnlPct: rank <= 2 ? pnlPct : 0,
         setupTag,
         buildup: item.analysis.buildup,
         volumeSurgeRatio: item.analysis.volumeSurgeRatio,
+        exitReason,
+        completedAt,
       };
 
       saveJournalRecord(trade);

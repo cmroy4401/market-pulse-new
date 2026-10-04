@@ -1,6 +1,8 @@
 import React, { useState, useMemo } from "react";
 import { TRACKED_STOCKS, InstrumentInfo } from "../data/instruments";
 import { useMarketStore, Quote } from "../store/useMarketStore";
+import { signalEngine } from "../services/signalEngine";
+
 
 type MoversTab = "GAINERS" | "LOSERS";
 
@@ -76,6 +78,7 @@ export const IntradayBooster: React.FC = () => {
     TRACKED_STOCKS.forEach((stock) => {
       const q = quotes[stock.symbol];
       if (q && q.ltp > 0) {
+        signalEngine.processQuote(q);
         activeList.push({ item: stock, quote: q });
       }
     });
@@ -158,7 +161,7 @@ export const IntradayBooster: React.FC = () => {
                 />
               )}
 
-              {/* Left: Slot + Logo + Name */}
+              {/* Left: Slot + Logo + Name & Time */}
               <div className="relative z-10 flex items-center gap-2 md:gap-3">
                 <span className="text-[11px] md:text-xs font-mono font-bold text-gray-400 w-4">
                   {index + 1}.
@@ -170,9 +173,18 @@ export const IntradayBooster: React.FC = () => {
                     --
                   </span>
                 )}
-                <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
-                  {hasData ? entry.item.symbol : "--"}
-                </span>
+                <div className="flex flex-col">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
+                      {hasData ? entry.item.symbol : "--"}
+                    </span>
+                    {hasData && signalEngine.getSignal(entry.item.symbol)?.confirmedAt && (
+                      <span className="text-[9px] md:text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold">
+                        {signalEngine.getSignal(entry.item.symbol)?.confirmedAt}
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
 
               {/* Right: LTP on top, Change and % below */}
@@ -257,11 +269,20 @@ export const IntradayBooster: React.FC = () => {
                 </div>
               </div>
 
-              {/* Right: Name + Logo + Slot (Outer side) */}
+              {/* Right: Name & Time + Logo + Slot (Outer side) */}
               <div className="relative z-10 flex items-center gap-2 md:gap-3">
-                <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
-                  {hasData ? entry.item.symbol : "--"}
-                </span>
+                <div className="flex flex-col items-end">
+                  <div className="flex items-center gap-1.5">
+                    {hasData && signalEngine.getSignal(entry.item.symbol)?.confirmedAt && (
+                      <span className="text-[9px] md:text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20 font-semibold">
+                        {signalEngine.getSignal(entry.item.symbol)?.confirmedAt}
+                      </span>
+                    )}
+                    <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
+                      {hasData ? entry.item.symbol : "--"}
+                    </span>
+                  </div>
+                </div>
                 {hasData ? (
                   <StockLogoBadge symbol={entry.item.symbol} />
                 ) : (

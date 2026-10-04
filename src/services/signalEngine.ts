@@ -85,15 +85,6 @@ class SignalEngineService {
     }
   }
 
-  public isWithinMarketHours(): boolean {
-    const now = new Date();
-    const utc = now.getTime() + now.getTimezoneOffset() * 60000;
-    const ist = new Date(utc + 3600000 * 5.5);
-    const day = ist.getDay();
-    const mins = ist.getHours() * 60 + ist.getMinutes();
-    return day >= 1 && day <= 5 && mins >= 555 && mins <= 930;
-  }
-
   public getConfirmedTime(symbol: string): string | undefined {
     return this.confirmedTimestamps.get(symbol);
   }
@@ -371,6 +362,16 @@ class SignalEngineService {
       ],
     };
   }
+
+  public isWithinMarketHours(): boolean {
+    const now = new Date();
+    const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+    const ist = new Date(utc + 3600000 * 5.5);
+    const dayOfWeek = ist.getDay(); // 0 = Sunday, 6 = Saturday
+    const currentMins = ist.getHours() * 60 + ist.getMinutes();
+    return dayOfWeek >= 1 && dayOfWeek <= 5 && currentMins >= 555 && currentMins <= 930;
+  }
+
 }
 
 export const signalEngine = new SignalEngineService();
@@ -450,7 +451,7 @@ export function computeActionableSetups(
   inflow: ActionableTradeSetup[];
   outflow: ActionableTradeSetup[];
 } {
-  const isMarketHours = signalEngine.isWithinMarketHours();
+  const isMarketHours = typeof signalEngine?.isWithinMarketHours === 'function' ? signalEngine.isWithinMarketHours() : false;
   const todayStr = new Date().toISOString().slice(0, 10);
 
   const candidates: Array<{

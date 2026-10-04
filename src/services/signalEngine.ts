@@ -61,7 +61,23 @@ class SignalEngineService {
         const raw = localStorage.getItem(getTodayKey());
         if (raw) {
           const parsed = JSON.parse(raw);
-          Object.entries(parsed).forEach(([k, v]) => this.confirmedTimestamps.set(k, v as string));
+          // Only keep valid timestamps confirmed during market hours (09:15 AM - 03:30 PM)
+          Object.entries(parsed).forEach(([k, v]) => {
+            const timeStr = String(v);
+            const match = timeStr.match(/@?\s*(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+            if (match) {
+              let h = parseInt(match[1], 10);
+              const m = parseInt(match[2], 10);
+              const ampm = match[3].toUpperCase();
+              if (ampm === 'PM' && h < 12) h += 12;
+              if (ampm === 'AM' && h === 12) h = 0;
+              const mins = h * 60 + m;
+              // Market hours in IST: 9:15 AM (555 mins) to 3:30 PM (930 mins)
+              if (mins >= 555 && mins <= 930) {
+                this.confirmedTimestamps.set(k, timeStr);
+              }
+            }
+          });
         }
       }
     } catch {
@@ -306,12 +322,21 @@ class SignalEngineService {
       else if (buyPeCount >= 4) overall = 'BUY PE';
     }
 
-    if (overall !== 'WAIT') {
+    // Strict Market Hours check (IST: 09:15 AM to 03:30 PM, Monday to Friday)
+    const now = new Date();
+    const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+    const ist = new Date(utc + 3600000 * 5.5);
+    const dayOfWeek = ist.getDay(); // 0 = Sunday, 6 = Saturday
+    const currentMins = ist.getHours() * 60 + ist.getMinutes();
+    const isLiveMarket = dayOfWeek >= 1 && dayOfWeek <= 5 && currentMins >= 555 && currentMins <= 930;
+
+    // Strict Institutional Confirmation: Only lock timestamp during live market hours
+    // when true confluence (Structure + Volume Surge >= 1.5x + Buildup) is triggered
+    if (isLiveMarket && (isBullishConfluence || isBearishConfluence)) {
       const existing = this.getConfirmedTime(symbol);
       if (!existing) {
-        const d = new Date();
-        let hours = d.getHours();
-        const mins = d.getMinutes();
+        let hours = ist.getHours();
+        const mins = ist.getMinutes();
         const ampm = hours >= 12 ? 'PM' : 'AM';
         hours = hours % 12 || 12;
         const timeLabel = `@ ${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${ampm}`;

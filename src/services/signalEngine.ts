@@ -85,6 +85,15 @@ class SignalEngineService {
     }
   }
 
+  public isWithinMarketHours(): boolean {
+    const now = new Date();
+    const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+    const ist = new Date(utc + 3600000 * 5.5);
+    const day = ist.getDay();
+    const mins = ist.getHours() * 60 + ist.getMinutes();
+    return day >= 1 && day <= 5 && mins >= 555 && mins <= 930;
+  }
+
   public getConfirmedTime(symbol: string): string | undefined {
     return this.confirmedTimestamps.get(symbol);
   }

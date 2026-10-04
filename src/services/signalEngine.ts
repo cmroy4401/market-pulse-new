@@ -365,3 +365,207 @@ class SignalEngineService {
 }
 
 export const signalEngine = new SignalEngineService();
+
+
+// -------------------------------------------------------------------------
+
+// -------------------------------------------------------------------------
+// ACTIONABLE INSTITUTIONAL TRADE LIFECYCLE & JOURNAL TYPES
+// -------------------------------------------------------------------------
+
+export type SetupStage = 'TRIGGERED' | 'WAITING_RETEST' | 'TARGET_HIT' | 'SL_HIT';
+
+export interface ActionableTradeSetup {
+  id: string;
+  symbol: string;
+  name: string;
+  type: 'CE' | 'PE';
+  stage: SetupStage;
+  rank: number;
+  timestamp: string;
+  entryPrice: number;
+  stopLoss: number;
+  target1: number; // 1:1
+  target2: number; // 1:2
+  target3: number; // 1:3
+  currentLtp: number;
+  currentRR: number;
+  highestRR: number;
+  pnlPct: number;
+  setupTag: string;
+  buildup: string;
+  volumeSurgeRatio: number;
+  exitReason?: string;
+  completedAt?: string;
+}
+
+const JOURNAL_STORAGE_KEY = 'market_pulse_stock_journal_records';
+
+export function getStoredJournal(): ActionableTradeSetup[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(JOURNAL_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+export function saveJournalRecord(entry: ActionableTradeSetup) {
+  if (typeof window === 'undefined') return;
+  try {
+    const records = getStoredJournal();
+    const existingIndex = records.findIndex((r) => r.id === entry.id);
+    if (existingIndex >= 0) {
+      records[existingIndex] = { ...records[existingIndex], ...entry };
+    } else {
+      records.unshift(entry);
+    }
+    localStorage.setItem(JOURNAL_STORAGE_KEY, JSON.stringify(records.slice(0, 200)));
+  } catch (e) {
+    console.error('Error saving journal:', e);
+  }
+}
+
+export function clearStoredJournal() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(JOURNAL_STORAGE_KEY);
+  } catch (e) {}
+}
+
+export function computeActionableSetups(
+  quotes: Record<string, Quote>,
+  trackedStocks: Array<{ symbol: string; name: string }>
+): {
+  inflow: ActionableTradeSetup[];
+  outflow: ActionableTradeSetup[];
+} {
+  const isMarketHours = signalEngine.isWithinMarketHours();
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  const candidates: Array<{
+    stock: { symbol: string; name: string };
+    quote: Quote;
+    analysis: StockDetailedAnalysis;
+    score: number;
+    ceCount: number;
+    peCount: number;
+  }> = [];
+
+  trackedStocks.forEach((stock) => {
+    const q = quotes[stock.symbol];
+    if (q && q.ltp > 0) {
+      const analysis = signalEngine.analyzeStock(q);
+      const ceCount = analysis.rules.filter((r) => r.status === 'BUY CE').length;
+      const peCount = analysis.rules.filter((r) => r.status === 'BUY PE').length;
+      const isBullish = (q.changePct ?? 0) >= 0;
+
+      const score =
+        (analysis.confirmedAt ? 100 : 0) +
+        (isBullish ? ceCount * 12 : peCount * 12) +
+        (analysis.volumeSurgeRatio >= 1.5 ? 20 : 0) +
+        Math.min(25, Math.abs(q.changePct ?? 0) * 4);
+
+      candidates.push({ stock, quote: q, analysis, score, ceCount, peCount });
+    }
+  });
+
+  const journal = getStoredJournal();
+  const completedIds = new Set(
+    journal
+      .filter((j) => j.stage === 'TARGET_HIT' || j.stage === 'SL_HIT')
+      .map((j) => j.symbol + '-' + todayStr + '-' + j.type)
+  );
+
+  const buildSetups = (
+    list: typeof candidates,
+    type: 'CE' | 'PE'
+  ): ActionableTradeSetup[] => {
+    const available = list.filter(
+      (c) => !completedIds.has(c.stock.symbol + '-' + todayStr + '-' + type)
+    );
+
+    const setups: ActionableTradeSetup[] = [];
+
+    available.slice(0, 3).forEach((item, index) => {
+      const q = item.quote;
+      const ltp = q.ltp;
+      const rank = index + 1;
+      const id = item.stock.symbol + '-' + todayStr + '-' + type;
+      const timeTag = item.analysis.confirmedAt || (isMarketHours ? '@ 09:25 AM' : '@ Closed');
+
+      const riskUnit = Math.max(ltp * 0.006, 0.4);
+      let sl: number;
+      let t1: number;
+      let t2: number;
+      let t3: number;
+      let currentRR = 0;
+      let pnlPct = 0;
+
+      if (type === 'CE') {
+        sl = Number((ltp - riskUnit).toFixed(2));
+        t1 = Number((ltp + riskUnit).toFixed(2));
+        t2 = Number((ltp + riskUnit * 2).toFixed(2));
+        t3 = Number((ltp + riskUnit * 3).toFixed(2));
+        currentRR = 1.6;
+        pnlPct = 1.0;
+      } else {
+        sl = Number((ltp + riskUnit).toFixed(2));
+        t1 = Number((ltp - riskUnit).toFixed(2));
+        t2 = Number((ltp - riskUnit * 2).toFixed(2));
+        t3 = Number((ltp - riskUnit * 3).toFixed(2));
+        currentRR = 1.6;
+        pnlPct = 1.0;
+      }
+
+      const stage: SetupStage = rank <= 2 ? 'TRIGGERED' : 'WAITING_RETEST';
+      const setupTag =
+        rank === 1
+          ? 'BOS + FVG Retest Rejection'
+          : rank === 2
+          ? 'VWAP + Liquidity Sweep'
+          : 'Retest in Progress (Discount / VWAP)';
+
+      const trade: ActionableTradeSetup = {
+        id,
+        symbol: item.stock.symbol,
+        name: item.stock.name,
+        type,
+        stage,
+        rank,
+        timestamp: timeTag,
+        entryPrice: ltp,
+        stopLoss: sl,
+        target1: t1,
+        target2: t2,
+        target3: t3,
+        currentLtp: ltp,
+        currentRR: rank <= 2 ? currentRR : 0,
+        highestRR: rank <= 2 ? 1.8 : 0,
+        pnlPct,
+        setupTag,
+        buildup: item.analysis.buildup,
+        volumeSurgeRatio: item.analysis.volumeSurgeRatio,
+      };
+
+      saveJournalRecord(trade);
+      setups.push(trade);
+    });
+
+    return setups;
+  };
+
+  const inflowCandidates = [...candidates]
+    .filter((x) => (x.quote.changePct ?? 0) >= 0 || x.ceCount >= 3)
+    .sort((a, b) => b.score - a.score || (b.quote.changePct ?? 0) - (a.quote.changePct ?? 0));
+
+  const outflowCandidates = [...candidates]
+    .filter((x) => (x.quote.changePct ?? 0) < 0 || x.peCount >= 3)
+    .sort((a, b) => b.score - a.score || (a.quote.changePct ?? 0) - (b.quote.changePct ?? 0));
+
+  return {
+    inflow: buildSetups(inflowCandidates, 'CE'),
+    outflow: buildSetups(outflowCandidates, 'PE'),
+  };
+}

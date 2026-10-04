@@ -9,7 +9,12 @@ export interface UpstoxSettings {
   connectedAt: number | null;
 }
 
-export type BuildupType = 'Long Buildup' | 'Short Buildup' | 'Short Covering' | 'Long Unwinding' | 'Neutral';
+export type BuildupType =
+  | 'Long Buildup'
+  | 'Short Buildup'
+  | 'Short Covering'
+  | 'Long Unwinding'
+  | 'Neutral';
 
 export interface Quote {
   symbol: string;
@@ -20,6 +25,7 @@ export interface Quote {
   prevClose: number;
   changePct: number;
   volume: number;
+  vwap?: number;
   oi?: number;
   prevOi?: number;
   oiChangePct?: number;
@@ -29,7 +35,12 @@ export interface Quote {
 }
 
 export type MarketSource = 'real' | 'disconnected';
-export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'error' | 'no-token';
+export type ConnectionStatus =
+  | 'connected'
+  | 'connecting'
+  | 'disconnected'
+  | 'error'
+  | 'no-token';
 
 export interface ActiveChartItem {
   name: string;

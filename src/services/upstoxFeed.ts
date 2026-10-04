@@ -6,6 +6,10 @@ if (typeof window !== 'undefined') {
   (window as any).useMarketStore = useMarketStore;
 }
 
+/**
+ * Proto aligned with Upstox Market Data Feed V3 full mode.
+ * OI / ATP / VTT live on WebSocket — field numbers from official MarketDataFeedV3.proto
+ */
 const UPSTOX_PROTO_SCHEMA = `
 syntax = "proto3";
 package com.upstox.marketdatafeeder.rpc.proto;
@@ -17,23 +21,65 @@ message LTPC {
   double cp = 4;
 }
 
+message Quote {
+  int64 bidQ = 1;
+  double bidP = 2;
+  int64 askQ = 3;
+  double askP = 4;
+}
+
+message MarketLevel {
+  repeated Quote bidAskQuote = 1;
+}
+
+message OptionGreeks {
+  double delta = 1;
+  double theta = 2;
+  double gamma = 3;
+  double vega = 4;
+  double rho = 5;
+}
+
 message OHLC {
   string interval = 1;
   double open = 2;
   double high = 3;
   double low = 4;
   double close = 5;
-  int32 volume = 6;
+  int64 vol = 6;
   int64 ts = 7;
+  int32 volume = 8;
 }
 
 message MarketOHLC {
   repeated OHLC ohlc = 1;
 }
 
+// Legacy extended block (older feed builds)
+message ExtendedFeedDetails {
+  double atp = 1;
+  double cp = 2;
+  int64 vtt = 3;
+  double oi = 4;
+  double changeOi = 5;
+  double lastClose = 6;
+  double tbq = 7;
+  double tsq = 8;
+  double poi = 22;
+}
+
 message MarketFullFeed {
   LTPC ltpc = 1;
-  MarketOHLC marketOHLC = 2;
+  MarketLevel marketLevel = 2;
+  OptionGreeks optionGreeks = 3;
+  MarketOHLC marketOHLC = 4;
+  double atp = 5;
+  int64 vtt = 6;
+  double oi = 7;
+  double iv = 8;
+  double tbq = 9;
+  double tsq = 10;
+  ExtendedFeedDetails eFeedDetails = 20;
 }
 
 message IndexFullFeed {
@@ -135,6 +181,20 @@ class UpstoxLiveFeedEngine {
   private reconnectTimeout: number | null = null;
   private subTimers: number[] = [];
   private isDestroyed: boolean = false;
+  /** Periodic REST refresh for OI / VWAP / volume during market hours */
+  private oiRefreshTimer: number | null = null;
+
+  /**
+   * Equity symbol -> nearest stock futures instrument_key (NSE_FO|...)
+   * Built once/day from Upstox NSE instruments JSON.
+   */
+  private futKeyBySymbol: Map<string, string> = new Map();
+  private futMapLoadedAt = 0;
+  private futMapLoading: Promise<void> | null = null;
+  private static readonly FUT_MAP_TTL_MS = 12 * 60 * 60 * 1000; // 12h
+  private static readonly FUT_CACHE_KEY = 'stockpulse_fut_keys_v1';
+  private static readonly NSE_INSTRUMENTS_URL =
+    'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz';
 
   private async getAuthorizedWebSocketUrl(accessToken: string): Promise<string> {
     const response = await fetch('https://api.upstox.com/v3/feed/market-data-feed/authorize', {
@@ -227,12 +287,13 @@ class UpstoxLiveFeedEngine {
         });
       }
 
+      // Stocks: use full mode for better OHLC/volume (OI still mainly from REST)
       const stockKeys = TRACKED_STOCKS
         .filter((s) => s.instrumentKey && s.instrumentKey.includes('|'))
         .map((s) => s.instrumentKey);
 
       if (stockKeys.length > 0) {
-        const CHUNK_SIZE = 75;
+        const CHUNK_SIZE = 50;
         for (let i = 0; i < stockKeys.length; i += CHUNK_SIZE) {
           const chunk = stockKeys.slice(i, i + CHUNK_SIZE);
           const chunkIndex = i / CHUNK_SIZE;
@@ -242,15 +303,19 @@ class UpstoxLiveFeedEngine {
               guid: `stockpulse_stocks_${chunkIndex}`,
               method: 'sub',
               data: {
-                mode: 'ltpc',
+                mode: 'full',
                 instrumentKeys: chunk,
               },
             });
-          }, (chunkIndex + 1) * 300);
+          }, (chunkIndex + 1) * 400);
 
           this.subTimers.push(timerId);
         }
       }
+
+      // Live FUT OI via WebSocket + REST backup
+      void this.subscribeStockFutures();
+      this.startOiRefreshLoop();
     };
 
     this.ws.onmessage = async (event: MessageEvent) => {
@@ -277,11 +342,26 @@ class UpstoxLiveFeedEngine {
     this.ws.onclose = (event: CloseEvent) => {
       console.warn(`[UpstoxFeed] WebSocket Closed (Code: ${event.code}, Reason: ${event.reason || 'None'})`);
       this.clearSubTimers();
+      this.stopOiRefreshLoop();
       if (!this.isDestroyed) {
         useMarketStore.getState().setConnectionStatus('disconnected', event.reason || 'Connection closed');
         this.scheduleReconnect();
       }
     };
+  }
+
+  /** Resolve equity symbol for a feed key (EQ key or FUT key mapped via futKeyBySymbol) */
+  private resolveFeedSymbols(instrumentKey: string): string[] {
+    // Direct FO key → equity symbol (from futures map)
+    for (const [sym, futKey] of this.futKeyBySymbol.entries()) {
+      if (
+        futKey === instrumentKey ||
+        futKey.toUpperCase() === instrumentKey.toUpperCase()
+      ) {
+        return [sym];
+      }
+    }
+    return resolveAliases(instrumentKey);
   }
 
   private processBinaryTick(arrayBuffer: ArrayBuffer) {
@@ -304,8 +384,10 @@ class UpstoxLiveFeedEngine {
       for (const [instrumentKey, feedData] of Object.entries<any>(incomingFeeds)) {
         if (!feedData) continue;
 
-        const targetAliases = resolveAliases(instrumentKey);
+        const targetAliases = this.resolveFeedSymbols(instrumentKey);
         if (!targetAliases || targetAliases.length === 0) continue;
+
+        const isFutTick = instrumentKey.includes('NSE_FO') || instrumentKey.includes('BSE_FO');
 
         let ltp = 0;
         let prevClose = 0;
@@ -313,20 +395,41 @@ class UpstoxLiveFeedEngine {
         let high = 0;
         let low = 0;
         let volume = 0;
+        let oi = 0;
+        let atp = 0;
+        let prevOiFromFeed = 0;
 
-        const mff = feedData.fullFeed?.marketFF;
-        const iff = feedData.fullFeed?.indexFF;
+        const mff = feedData.fullFeed?.marketFF || feedData.ff?.marketFF;
+        const iff = feedData.fullFeed?.indexFF || feedData.ff?.indexFF;
         const directLtpc = feedData.ltpc;
 
         if (mff) {
           ltp = Number(mff.ltpc?.ltp) || 0;
           prevClose = Number(mff.ltpc?.cp) || 0;
-          const ohlc = mff.marketOHLC?.ohlc?.[0];
+
+          // V3 flat fields
+          oi = Number(mff.oi) || 0;
+          atp = Number(mff.atp) || 0;
+          const vtt = Number(mff.vtt) || 0;
+          if (vtt > 0) volume = vtt;
+
+          // Legacy eFeedDetails fallback
+          const ext = mff.eFeedDetails;
+          if (ext) {
+            if (!oi) oi = Number(ext.oi) || 0;
+            if (!atp) atp = Number(ext.atp) || 0;
+            if (!volume && ext.vtt) volume = Number(ext.vtt) || 0;
+            prevOiFromFeed = Number(ext.poi) || Number(ext.changeOi) || 0;
+          }
+
+          const ohlcList = mff.marketOHLC?.ohlc;
+          const ohlc = Array.isArray(ohlcList) ? ohlcList[0] : null;
           if (ohlc) {
             open = Number(ohlc.open) || 0;
             high = Number(ohlc.high) || 0;
             low = Number(ohlc.low) || 0;
-            volume = Number(ohlc.volume) || 0;
+            const ohlcVol = Number(ohlc.vol) || Number(ohlc.volume) || 0;
+            if (ohlcVol > 0 && !volume) volume = ohlcVol;
           }
         } else if (iff) {
           ltp = Number(iff.ltpc?.ltp) || 0;
@@ -342,27 +445,74 @@ class UpstoxLiveFeedEngine {
           prevClose = Number(directLtpc.cp) || 0;
         }
 
-        if (ltp <= 0) continue;
+        // FUT ticks: even without ltp we may get OI-only updates — still apply OI
+        if (ltp <= 0 && !(isFutTick && oi > 0)) continue;
 
         const primaryKey = targetAliases[0];
         const oldQuote = currentQuotes[primaryKey];
-        const effectivePrevClose = prevClose > 0 ? prevClose : (oldQuote?.prevClose || ltp);
+        const effectivePrevClose =
+          prevClose > 0 ? prevClose : oldQuote?.prevClose || ltp || oldQuote?.ltp || 0;
+        const effectiveLtp = ltp > 0 ? ltp : oldQuote?.ltp || 0;
         const changePct =
-          effectivePrevClose > 0
-            ? Number((((ltp - effectivePrevClose) / effectivePrevClose) * 100).toFixed(2))
-            : 0;
+          effectivePrevClose > 0 && effectiveLtp > 0
+            ? Number((((effectiveLtp - effectivePrevClose) / effectivePrevClose) * 100).toFixed(2))
+            : oldQuote?.changePct || 0;
+
+        // Live OI from FUT (or equity if present)
+        let nextOi = oldQuote?.oi;
+        let nextPrevOi = oldQuote?.prevOi;
+        let nextOiChangePct = oldQuote?.oiChangePct;
+
+        if (oi > 0) {
+          nextPrevOi =
+            oldQuote?.oi && oldQuote.oi > 0
+              ? oldQuote.oi
+              : prevOiFromFeed > 0
+              ? prevOiFromFeed
+              : oi;
+          nextOi = oi;
+          if (nextPrevOi && nextPrevOi > 0) {
+            nextOiChangePct = Number((((oi - nextPrevOi) / nextPrevOi) * 100).toFixed(2));
+          }
+        }
 
         for (const alias of targetAliases) {
-          this.buffer[alias] = {
-            symbol: primaryKey,
-            ltp,
-            open: open || oldQuote?.open || ltp,
-            high: high || oldQuote?.high || ltp,
-            low: low || oldQuote?.low || ltp,
-            prevClose: effectivePrevClose,
-            changePct,
-            volume: volume || oldQuote?.volume || 0,
-          };
+          // FUT tick: only overlay OI/VWAP on equity quote — don't overwrite equity LTP with FUT price
+          if (isFutTick) {
+            const base = this.buffer[alias] || oldQuote;
+            if (!base && effectiveLtp <= 0) continue;
+            this.buffer[alias] = {
+              symbol: primaryKey,
+              ltp: base?.ltp || effectiveLtp,
+              open: base?.open || open || effectiveLtp,
+              high: base?.high || high || effectiveLtp,
+              low: base?.low || low || effectiveLtp,
+              prevClose: base?.prevClose || effectivePrevClose,
+              changePct: base?.changePct ?? changePct,
+              volume: base?.volume || volume || 0,
+              oi: nextOi,
+              prevOi: nextPrevOi,
+              oiChangePct: nextOiChangePct,
+              vwap: atp > 0 ? atp : base?.vwap || oldQuote?.vwap,
+              avgVolume: base?.avgVolume || oldQuote?.avgVolume,
+            };
+          } else {
+            this.buffer[alias] = {
+              symbol: primaryKey,
+              ltp: effectiveLtp,
+              open: open || oldQuote?.open || effectiveLtp,
+              high: high || oldQuote?.high || effectiveLtp,
+              low: low || oldQuote?.low || effectiveLtp,
+              prevClose: effectivePrevClose,
+              changePct,
+              volume: volume || oldQuote?.volume || 0,
+              oi: nextOi,
+              prevOi: nextPrevOi,
+              oiChangePct: nextOiChangePct,
+              vwap: atp > 0 ? atp : oldQuote?.vwap,
+              avgVolume: oldQuote?.avgVolume,
+            };
+          }
         }
       }
 
@@ -410,7 +560,290 @@ class UpstoxLiveFeedEngine {
   }
 
   /**
-   * REST snapshot — market close / empty store backup.
+   * Subscribe stock futures keys in full mode so live OI streams on WebSocket.
+   */
+  private async subscribeStockFutures() {
+    await this.ensureFutKeyMap();
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.futKeyBySymbol.size === 0) return;
+
+    const futKeys = Array.from(this.futKeyBySymbol.values()).filter(Boolean);
+    const CHUNK = 50;
+    for (let i = 0; i < futKeys.length; i += CHUNK) {
+      const chunk = futKeys.slice(i, i + CHUNK);
+      const idx = i / CHUNK;
+      const timerId = window.setTimeout(() => {
+        this.sendBinarySubscription({
+          guid: `stockpulse_fut_${idx}`,
+          method: 'sub',
+          data: {
+            mode: 'full',
+            instrumentKeys: chunk,
+          },
+        });
+        console.log('[UpstoxFeed] Subscribed FUT keys chunk', idx, 'size', chunk.length);
+      }, (idx + 1) * 500);
+      this.subTimers.push(timerId);
+    }
+  }
+
+  /**
+   * REST backup only (VWAP seed + OI if WS miss). Live OI comes from FUT WebSocket.
+   */
+  private startOiRefreshLoop() {
+    this.stopOiRefreshLoop();
+    if (!this.isDomesticMarketOpen()) return;
+
+    const firstId = window.setTimeout(() => {
+      void this.fetchSnapshotQuotes();
+    }, 10000);
+    this.subTimers.push(firstId);
+
+    // Backup every 90s — primary OI is now WebSocket full feed on FUT keys
+    this.oiRefreshTimer = window.setInterval(() => {
+      if (this.isDestroyed || !this.isDomesticMarketOpen()) {
+        this.stopOiRefreshLoop();
+        return;
+      }
+      void this.fetchSnapshotQuotes();
+    }, 90000);
+  }
+
+  private stopOiRefreshLoop() {
+    if (this.oiRefreshTimer !== null) {
+      clearInterval(this.oiRefreshTimer);
+      this.oiRefreshTimer = null;
+    }
+  }
+
+  /**
+   * Load equity symbol -> nearest NSE stock futures instrument_key.
+   * Source: public BOD NSE.json.gz (no auth). Cached 12h in memory + localStorage.
+   */
+  private async ensureFutKeyMap(): Promise<void> {
+    if (this.futMapLoading) return this.futMapLoading;
+    if (
+      this.futKeyBySymbol.size > 0 &&
+      Date.now() - this.futMapLoadedAt < UpstoxLiveFeedEngine.FUT_MAP_TTL_MS
+    ) {
+      return;
+    }
+
+    this.futMapLoading = (async () => {
+      try {
+        // Try localStorage first
+        if (typeof window !== 'undefined') {
+          try {
+            const raw = localStorage.getItem(UpstoxLiveFeedEngine.FUT_CACHE_KEY);
+            if (raw) {
+              const parsed = JSON.parse(raw) as { at: number; map: Record<string, string> };
+              if (
+                parsed?.at &&
+                Date.now() - parsed.at < UpstoxLiveFeedEngine.FUT_MAP_TTL_MS &&
+                parsed.map &&
+                Object.keys(parsed.map).length > 0
+              ) {
+                this.futKeyBySymbol = new Map(Object.entries(parsed.map));
+                this.futMapLoadedAt = parsed.at;
+                console.log(
+                  '[UpstoxFeed] Futures key map from cache:',
+                  this.futKeyBySymbol.size,
+                  'symbols'
+                );
+                return;
+              }
+            }
+          } catch {
+            // ignore cache errors
+          }
+        }
+
+        const res = await fetch(UpstoxLiveFeedEngine.NSE_INSTRUMENTS_URL);
+        if (!res.ok) throw new Error(`Instruments HTTP ${res.status}`);
+        const buf = await res.arrayBuffer();
+
+        // Decompress gzip in browser
+        let jsonText: string;
+        if (typeof DecompressionStream !== 'undefined') {
+          const ds = new DecompressionStream('gzip');
+          const stream = new Response(buf).body!.pipeThrough(ds);
+          jsonText = await new Response(stream).text();
+        } else {
+          // Fallback: assume some environments serve plain JSON (unlikely)
+          jsonText = new TextDecoder().decode(buf);
+        }
+
+        const data = JSON.parse(jsonText) as Array<Record<string, any>>;
+        const trackedSet = new Set(TRACKED_STOCKS.map((s) => s.symbol.toUpperCase()));
+        const now = Date.now();
+
+        // Group FUT by underlying symbol, pick nearest future expiry >= today
+        const byUnderlying = new Map<string, Array<{ key: string; expiry: number }>>();
+
+        for (const row of data) {
+          if (row.segment !== 'NSE_FO') continue;
+          if (row.instrument_type !== 'FUT' && row.instrument_type !== 'FUTSTK') continue;
+          if (row.asset_type && row.asset_type !== 'EQUITY') continue;
+
+          const sym = String(row.underlying_symbol || row.asset_symbol || '')
+            .toUpperCase()
+            .trim();
+          if (!sym || !trackedSet.has(sym)) continue;
+
+          const expiry = Number(row.expiry) || 0;
+          const ik = String(row.instrument_key || '');
+          if (!ik || expiry <= 0) continue;
+
+          if (!byUnderlying.has(sym)) byUnderlying.set(sym, []);
+          byUnderlying.get(sym)!.push({ key: ik, expiry });
+        }
+
+        const map = new Map<string, string>();
+        byUnderlying.forEach((contracts, sym) => {
+          // Prefer nearest expiry that is still active (expiry end-of-day >= now)
+          const sorted = contracts.sort((a, b) => a.expiry - b.expiry);
+          const active = sorted.find((c) => c.expiry >= now - 24 * 60 * 60 * 1000) || sorted[0];
+          if (active) map.set(sym, active.key);
+        });
+
+        this.futKeyBySymbol = map;
+        this.futMapLoadedAt = Date.now();
+
+        if (typeof window !== 'undefined') {
+          try {
+            const obj: Record<string, string> = {};
+            map.forEach((v, k) => (obj[k] = v));
+            localStorage.setItem(
+              UpstoxLiveFeedEngine.FUT_CACHE_KEY,
+              JSON.stringify({ at: this.futMapLoadedAt, map: obj })
+            );
+          } catch {
+            // ignore
+          }
+        }
+
+        console.log(
+          '[UpstoxFeed] Futures key map built:',
+          map.size,
+          '/',
+          trackedSet.size,
+          'tracked stocks'
+        );
+      } catch (e) {
+        console.warn('[UpstoxFeed] Futures instrument map failed:', e);
+      } finally {
+        this.futMapLoading = null;
+      }
+    })();
+
+    return this.futMapLoading;
+  }
+
+  /**
+   * Fetch OI from stock futures contracts and return map equitySymbol -> { oi, prevOi, oiChangePct }
+   */
+  private async fetchFuturesOi(token: string): Promise<
+    Record<string, { oi: number; prevOi: number; oiChangePct?: number }>
+  > {
+    await this.ensureFutKeyMap();
+    const result: Record<string, { oi: number; prevOi: number; oiChangePct?: number }> = {};
+    if (this.futKeyBySymbol.size === 0) return result;
+
+    const pairs: Array<{ symbol: string; futKey: string }> = [];
+    this.futKeyBySymbol.forEach((futKey, symbol) => {
+      pairs.push({ symbol, futKey });
+    });
+
+    const CHUNK = 80;
+    for (let i = 0; i < pairs.length; i += CHUNK) {
+      const chunk = pairs.slice(i, i + CHUNK);
+      const qs = chunk.map((p) => encodeURIComponent(p.futKey)).join(',');
+      const keyByFut = new Map(chunk.map((p) => [p.futKey, p.symbol]));
+      // Also index without encoding variants
+      chunk.forEach((p) => keyByFut.set(p.futKey, p.symbol));
+
+      try {
+        const res = await fetch(
+          `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${qs}`,
+          {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
+        if (!res.ok) {
+          console.warn('[UpstoxFeed] FUT OI quote status:', res.status);
+          continue;
+        }
+        const json = await res.json();
+        const data = json?.data || {};
+
+        for (const [dataKey, row] of Object.entries<any>(data)) {
+          if (!row) continue;
+          const rawOi = Number(row.oi) || 0;
+          if (rawOi <= 0) continue;
+
+          const ik =
+            row.instrument_token ||
+            row.instrumentKey ||
+            row.instrument_key ||
+            '';
+          // Match by instrument key or by trading symbol in dataKey
+          let symbol =
+            (ik && keyByFut.get(ik)) ||
+            chunk.find((p) => dataKey.includes(p.symbol) || dataKey.includes(p.futKey.replace('|', ':')))
+              ?.symbol;
+
+          if (!symbol && ik) {
+            // Reverse lookup from map
+            this.futKeyBySymbol.forEach((fk, sym) => {
+              if (fk === ik || fk.replace('|', ':') === String(ik).replace('|', ':')) {
+                symbol = sym;
+              }
+            });
+          }
+
+          if (!symbol) {
+            // Last resort: match dataKey like NSE_FO:RELIANCE...
+            const upper = String(dataKey).toUpperCase();
+            for (const p of chunk) {
+              if (upper.includes(p.symbol)) {
+                symbol = p.symbol;
+                break;
+              }
+            }
+          }
+
+          if (!symbol) continue;
+
+          const oldQuote = useMarketStore.getState().quotes?.[symbol];
+          const prevOi =
+            oldQuote?.oi && oldQuote.oi > 0
+              ? oldQuote.oi
+              : Number(row.prev_oi) || Number(row.previous_oi) || rawOi;
+          const oiChangePct =
+            prevOi > 0 && rawOi > 0
+              ? Number((((rawOi - prevOi) / prevOi) * 100).toFixed(2))
+              : undefined;
+
+          result[symbol] = {
+            oi: rawOi,
+            prevOi: prevOi > 0 ? prevOi : rawOi,
+            oiChangePct,
+          };
+        }
+      } catch (e) {
+        console.warn('[UpstoxFeed] FUT OI fetch failed:', e);
+      }
+    }
+
+    console.log('[UpstoxFeed] Futures OI merged for', Object.keys(result).length, 'stocks');
+    return result;
+  }
+
+  /**
+   * REST snapshot — equity OHLC/volume/VWAP + stock futures OI.
    * Does NOT block WebSocket. Safe to call in parallel.
    */
   public async fetchSnapshotQuotes(): Promise<number> {
@@ -418,6 +851,9 @@ class UpstoxLiveFeedEngine {
       useMarketStore.getState().settings?.accessToken ||
       import.meta.env.VITE_UPSTOX_ACCESS_TOKEN;
     if (!token) return 0;
+
+    // Resolve futures keys in parallel with equity snapshot prep
+    const futOiPromise = this.fetchFuturesOi(token);
 
     const allKeys = [
       ...TRACKED_INDICES.map((i) => i.instrumentKey),
@@ -473,18 +909,30 @@ class UpstoxLiveFeedEngine {
               : 0;
           const volume = Number(row.volume) || 0;
 
+          // Equity cash OI is usually 0 / meaningless — prefer FUT OI below
+          const rawOi = Number(row.oi) || 0;
+          const rawVwap = Number(row.average_price) || 0;
+          const rawAvgVol = Number(row.average_volume) || Number(row.avg_volume) || 0;
+
           const aliases = resolveAliases(instrumentKey);
           const primary = aliases[0] || instrumentKey;
+          const oldQuote = useMarketStore.getState().quotes?.[primary];
+
           for (const alias of aliases) {
             merged[alias] = {
               symbol: primary,
               ltp,
-              open: open || ltp,
-              high: high || ltp,
-              low: low || ltp,
+              open: open || oldQuote?.open || ltp,
+              high: high || oldQuote?.high || ltp,
+              low: low || oldQuote?.low || ltp,
               prevClose,
               changePct,
-              volume,
+              volume: volume || oldQuote?.volume || 0,
+              oi: rawOi > 0 ? rawOi : oldQuote?.oi,
+              prevOi: oldQuote?.prevOi,
+              oiChangePct: oldQuote?.oiChangePct,
+              vwap: rawVwap > 0 ? rawVwap : oldQuote?.vwap,
+              avgVolume: rawAvgVol > 0 ? rawAvgVol : oldQuote?.avgVolume,
             };
           }
         }
@@ -493,10 +941,41 @@ class UpstoxLiveFeedEngine {
       }
     }
 
+    // Overlay real stock futures OI onto equity symbols
+    try {
+      const futOi = await futOiPromise;
+      for (const [symbol, oiData] of Object.entries(futOi)) {
+        const aliases = [symbol, ...Object.keys(merged).filter((k) => merged[k]?.symbol === symbol)];
+        const uniq = Array.from(new Set(aliases));
+        for (const alias of uniq) {
+          if (merged[alias]) {
+            merged[alias] = {
+              ...merged[alias],
+              oi: oiData.oi,
+              prevOi: oiData.prevOi,
+              oiChangePct: oiData.oiChangePct,
+            };
+          } else {
+            const oldQuote = useMarketStore.getState().quotes?.[symbol];
+            if (oldQuote) {
+              merged[alias] = {
+                ...oldQuote,
+                oi: oiData.oi,
+                prevOi: oiData.prevOi,
+                oiChangePct: oiData.oiChangePct,
+              };
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[UpstoxFeed] FUT OI overlay failed:', e);
+    }
+
     const count = Object.keys(merged).length;
     if (count > 0) {
       useMarketStore.getState().updateBatchQuotes(merged);
-      console.log('[UpstoxFeed] REST snapshot loaded:', count, 'symbols');
+      console.log('[UpstoxFeed] REST snapshot loaded:', count, 'symbols (equity + FUT OI)');
     }
     return count;
   }
@@ -504,31 +983,24 @@ class UpstoxLiveFeedEngine {
   /**
    * Smart start:
    * 1) WebSocket turant connect
-   * 2) Persist quotes already UI me hain
-   * 3) API sirf market close / empty store (parallel, non-blocking)
+   * 2) REST snapshot parallel (OI + VWAP)
    */
   public start() {
-    // 1. Live feed first — never wait on API
     void this.connect();
 
-    const quotes = useMarketStore.getState().quotes || {};
-    const quoteCount = Object.keys(quotes).length;
-    const marketOpen = this.isDomesticMarketOpen();
+    // Preload futures map, then subscribe FUT on WS for live OI
+    void this.ensureFutKeyMap().then(() => {
+      void this.subscribeStockFutures();
+    });
 
-    // 2. Market closed → always refresh last prices via API
-    if (!marketOpen) {
-      void this.fetchSnapshotQuotes();
-      return;
-    }
-
-    // 3. Always fetch fresh REST snapshot in parallel on start
-    // taaki yesterday's localStorage cache turant aaj ke latest prices se replace ho jaye
+    // REST seed (equity + FUT OI backup)
     void this.fetchSnapshotQuotes();
   }
 
   public disconnect() {
     this.isDestroyed = true;
     this.clearSubTimers();
+    this.stopOiRefreshLoop();
 
     if (this.reconnectTimeout !== null) {
       clearTimeout(this.reconnectTimeout);

@@ -18,6 +18,8 @@ import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 import { SignalEngineTab } from './components/SignalEngineTab';
+import { StockJournal } from './components/StockJournal';
+import { getStoredJournal } from './services/signalEngine';
 import { useMarketStore } from './store/useMarketStore';
 import { upstoxFeed } from './services/upstoxFeed';
 import { TRACKED_STOCKS, TRACKED_INDICES } from './data/instruments';
@@ -675,11 +677,78 @@ const SignalEngine = () => (
   <SignalEngineTab />
 );
 
-const Profile = () => (
-  <div className="p-4 text-white">
-    <h2 className="text-xl font-bold uppercase">PROFILE</h2>
-  </div>
-);
+const Profile = () => {
+  const [showJournal, setShowJournal] = useState(false);
+  const journalEntries = getStoredJournal();
+
+  return (
+    <div className="p-4 md:p-6 text-white max-w-4xl mx-auto space-y-5 pb-24">
+      {/* Profile Header */}
+      <div className="bg-[#0e1628] border border-gray-800 rounded-3xl p-5 shadow-xl flex items-center justify-between">
+        <div className="flex items-center gap-3.5">
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center font-black text-lg text-white shadow-lg">
+            RK
+          </div>
+          <div>
+            <h2 className="text-base sm:text-lg font-black tracking-wide text-white">
+              Rinki Kumari
+            </h2>
+            <p className="text-xs text-gray-400 font-medium">
+              F&O Intraday Trader · Algorithmic Desk
+            </p>
+          </div>
+        </div>
+        <span className="text-xs font-mono font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 px-3 py-1 rounded-full">
+          Active
+        </span>
+      </div>
+
+      {/* 1. STOCK JOURNAL CARD */}
+      <div className="space-y-3">
+        <h3 className="text-xs font-bold uppercase text-gray-400 tracking-wider">
+          Account & Trading Tools
+        </h3>
+
+        <div
+          onClick={() => setShowJournal(true)}
+          className="bg-[#0e1628] hover:bg-[#131e36] border border-gray-800 hover:border-blue-500/60 rounded-2xl p-4 transition-all cursor-pointer shadow-lg flex items-center justify-between group select-none active:scale-[0.99]"
+        >
+          <div className="flex items-center gap-3.5">
+            <div className="w-10 h-10 rounded-xl bg-blue-500/20 border border-blue-500/40 flex items-center justify-center text-blue-400 group-hover:scale-105 transition-all">
+              <Crosshair size={20} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h4 className="text-sm font-bold text-white group-hover:text-blue-300 transition-colors">
+                  1. Stock Journal
+                </h4>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-600/30 text-blue-300 border border-blue-500/40 font-bold">
+                  {journalEntries.length} Today
+                </span>
+              </div>
+              <p className="text-xs text-gray-400 font-medium mt-0.5">
+                Automated daily records of all triggered setups, RR outcomes & completed targets.
+              </p>
+            </div>
+          </div>
+
+          <span className="text-xs font-bold text-blue-400 flex items-center gap-1 group-hover:translate-x-1 transition-transform">
+            Open Journal →
+          </span>
+        </div>
+      </div>
+
+      {/* Stock Journal Modal */}
+      {showJournal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-200">
+          <div className="w-full max-w-4xl">
+            <StockJournal onClose={() => setShowJournal(false)} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 // -------------------------------------------------------------
 // NAVIGATION

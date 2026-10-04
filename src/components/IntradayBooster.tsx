@@ -64,17 +64,17 @@ const StockLogoBadge: React.FC<{ symbol: string }> = ({ symbol }) => {
 };
 
 export const IntradayBooster: React.FC = () => {
-  // Compute Institutional Actionable Setups (3 Inflow CE, 3 Outflow PE)
-  const institutionalSetups = useMemo(() => {
-    return computeActionableSetups(quotes, TRACKED_STOCKS);
-  }, [quotes]);
-
-  const [activeMoverTab, setActiveMoverTab] = useState<MoversTab>("GAINERS");
-
   const quotes = useMarketStore((state) => state.quotes);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
   const openChart = useMarketStore((state) => state.openChart);
+
+  const [activeMoverTab, setActiveMoverTab] = useState<MoversTab>("GAINERS");
+
+  // Compute Institutional Actionable Setups (3 Inflow CE, 3 Outflow PE)
+  const institutionalSetups = useMemo(() => {
+    return computeActionableSetups(quotes, TRACKED_STOCKS);
+  }, [quotes]);
 
   // Real quotes filter & sort (Exact 5 Slots)
   const { topGainers, topLosers, maxGainerPct, maxLoserPct } = useMemo(() => {

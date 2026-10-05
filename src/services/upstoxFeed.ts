@@ -196,6 +196,34 @@ class UpstoxLiveFeedEngine {
   private static readonly NSE_INSTRUMENTS_URL =
     'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz';
 
+  /**
+   * Nearest-expiry option chain per equity symbol (strikes → CE/PE keys).
+   * Built with futures map from same NSE.json.gz.
+   */
+  private optionChainBySymbol: Map<
+    string,
+    { expiry: number; strikes: Map<number, { ceKey?: string; peKey?: string }> }
+  > = new Map();
+
+  /** Live ATM CE/PE premium per equity symbol (for institutional cards) */
+  private atmPremiumBySymbol: Map<
+    string,
+    {
+      strike: number;
+      expiry: number;
+      ceKey: string;
+      peKey: string;
+      ceLtp: number;
+      peLtp: number;
+      updatedAt: number;
+    }
+  > = new Map();
+
+  /** Public: ATM option premium for a stock (used by signalEngine SL/targets) */
+  public getAtmPremium(symbol: string) {
+    return this.atmPremiumBySymbol.get(symbol.toUpperCase()) || null;
+  }
+
   private async getAuthorizedWebSocketUrl(accessToken: string): Promise<string> {
     const response = await fetch('https://api.upstox.com/v3/feed/market-data-feed/authorize', {
       method: 'GET',
@@ -679,10 +707,14 @@ class UpstoxLiveFeedEngine {
 
         // Group FUT by underlying symbol, pick nearest future expiry >= today
         const byUnderlying = new Map<string, Array<{ key: string; expiry: number }>>();
+        // Options: collect CE/PE by symbol → expiry → strike
+        const optRaw = new Map<
+          string,
+          Map<number, Map<number, { ceKey?: string; peKey?: string }>>
+        >();
 
         for (const row of data) {
           if (row.segment !== 'NSE_FO') continue;
-          if (row.instrument_type !== 'FUT' && row.instrument_type !== 'FUTSTK') continue;
           if (row.asset_type && row.asset_type !== 'EQUITY') continue;
 
           const sym = String(row.underlying_symbol || row.asset_symbol || '')
@@ -694,19 +726,50 @@ class UpstoxLiveFeedEngine {
           const ik = String(row.instrument_key || '');
           if (!ik || expiry <= 0) continue;
 
-          if (!byUnderlying.has(sym)) byUnderlying.set(sym, []);
-          byUnderlying.get(sym)!.push({ key: ik, expiry });
+          const itype = String(row.instrument_type || '').toUpperCase();
+
+          if (itype === 'FUT' || itype === 'FUTSTK') {
+            if (!byUnderlying.has(sym)) byUnderlying.set(sym, []);
+            byUnderlying.get(sym)!.push({ key: ik, expiry });
+            continue;
+          }
+
+          if (itype === 'CE' || itype === 'PE') {
+            const strike = Number(row.strike_price) || 0;
+            if (strike <= 0) continue;
+            if (!optRaw.has(sym)) optRaw.set(sym, new Map());
+            const byExp = optRaw.get(sym)!;
+            if (!byExp.has(expiry)) byExp.set(expiry, new Map());
+            const byStrike = byExp.get(expiry)!;
+            if (!byStrike.has(strike)) byStrike.set(strike, {});
+            const cell = byStrike.get(strike)!;
+            if (itype === 'CE') cell.ceKey = ik;
+            else cell.peKey = ik;
+          }
         }
 
         const map = new Map<string, string>();
         byUnderlying.forEach((contracts, sym) => {
-          // Prefer nearest expiry that is still active (expiry end-of-day >= now)
           const sorted = contracts.sort((a, b) => a.expiry - b.expiry);
           const active = sorted.find((c) => c.expiry >= now - 24 * 60 * 60 * 1000) || sorted[0];
           if (active) map.set(sym, active.key);
         });
 
+        // Nearest option expiry chain per symbol
+        const optChain = new Map<
+          string,
+          { expiry: number; strikes: Map<number, { ceKey?: string; peKey?: string }> }
+        >();
+        optRaw.forEach((byExp, sym) => {
+          const expiries = Array.from(byExp.keys()).sort((a, b) => a - b);
+          const nearest =
+            expiries.find((e) => e >= now - 24 * 60 * 60 * 1000) || expiries[0];
+          if (nearest == null) return;
+          optChain.set(sym, { expiry: nearest, strikes: byExp.get(nearest)! });
+        });
+
         this.futKeyBySymbol = map;
+        this.optionChainBySymbol = optChain;
         this.futMapLoadedAt = Date.now();
 
         if (typeof window !== 'undefined') {
@@ -727,7 +790,8 @@ class UpstoxLiveFeedEngine {
           map.size,
           '/',
           trackedSet.size,
-          'tracked stocks'
+          'tracked | option chains:',
+          optChain.size
         );
       } catch (e) {
         console.warn('[UpstoxFeed] Futures instrument map failed:', e);
@@ -977,7 +1041,207 @@ class UpstoxLiveFeedEngine {
       useMarketStore.getState().updateBatchQuotes(merged);
       console.log('[UpstoxFeed] REST snapshot loaded:', count, 'symbols (equity + FUT OI)');
     }
+
+    // ATM CE/PE premiums for premium-based SL/targets on institutional cards
+    void this.refreshAtmOptionPremiums(token);
+
     return count;
+  }
+
+  /**
+   * Resolve ATM CE + PE for F&O stocks (nearest strike to spot) and fetch live premiums.
+   * Used by signalEngine for option Entry / SL / Targets (not stock price).
+   */
+  public async refreshAtmOptionPremiums(token?: string): Promise<number> {
+    const access =
+      token ||
+      useMarketStore.getState().settings?.accessToken ||
+      import.meta.env.VITE_UPSTOX_ACCESS_TOKEN;
+    if (!access) return 0;
+
+    await this.ensureFutKeyMap();
+    if (this.optionChainBySymbol.size === 0) return 0;
+
+    const quotes = useMarketStore.getState().quotes || {};
+    const keyToMeta: Array<{
+      symbol: string;
+      side: 'CE' | 'PE';
+      key: string;
+      strike: number;
+      expiry: number;
+    }> = [];
+
+    this.optionChainBySymbol.forEach((chain, symbol) => {
+      const spot = quotes[symbol]?.ltp || 0;
+      if (spot <= 0) return;
+
+      const strikes = Array.from(chain.strikes.keys()).sort((a, b) => a - b);
+      if (strikes.length === 0) return;
+
+      // Nearest strike to spot (ATM)
+      let atm = strikes[0];
+      let best = Math.abs(strikes[0] - spot);
+      for (const s of strikes) {
+        const d = Math.abs(s - spot);
+        if (d < best) {
+          best = d;
+          atm = s;
+        }
+      }
+
+      const cell = chain.strikes.get(atm);
+      if (!cell) return;
+      if (cell.ceKey) {
+        keyToMeta.push({
+          symbol,
+          side: 'CE',
+          key: cell.ceKey,
+          strike: atm,
+          expiry: chain.expiry,
+        });
+      }
+      if (cell.peKey) {
+        keyToMeta.push({
+          symbol,
+          side: 'PE',
+          key: cell.peKey,
+          strike: atm,
+          expiry: chain.expiry,
+        });
+      }
+    });
+
+    if (keyToMeta.length === 0) return 0;
+
+    const byKey = new Map(keyToMeta.map((m) => [m.key, m]));
+    const allKeys = keyToMeta.map((m) => m.key);
+    const premiumAcc = new Map<
+      string,
+      {
+        strike: number;
+        expiry: number;
+        ceKey: string;
+        peKey: string;
+        ceLtp: number;
+        peLtp: number;
+      }
+    >();
+
+    const CHUNK = 80;
+    for (let i = 0; i < allKeys.length; i += CHUNK) {
+      const chunk = allKeys.slice(i, i + CHUNK);
+      const qs = chunk.map(encodeURIComponent).join(',');
+      try {
+        const res = await fetch(
+          `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${qs}`,
+          {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${access}`,
+            },
+          }
+        );
+        if (!res.ok) continue;
+        const json = await res.json();
+        const data = json?.data || {};
+
+        for (const [dataKey, row] of Object.entries<any>(data)) {
+          if (!row) continue;
+          const ltp = Number(row.last_price) || 0;
+          if (ltp <= 0) continue;
+
+          const ik =
+            row.instrument_token ||
+            row.instrumentKey ||
+            row.instrument_key ||
+            '';
+
+          let meta = ik ? byKey.get(ik) : undefined;
+          if (!meta) {
+            for (const m of keyToMeta) {
+              if (
+                dataKey.includes(m.key.replace('|', ':')) ||
+                dataKey.toUpperCase().includes(m.symbol)
+              ) {
+                // disambiguate CE vs PE via trading symbol if present
+                const ts = String(row.instrument_token || dataKey || '').toUpperCase();
+                if (m.side === 'CE' && (ts.includes('CE') || String(row.option_type || '').toUpperCase() === 'CE')) {
+                  meta = m;
+                  break;
+                }
+                if (m.side === 'PE' && (ts.includes('PE') || String(row.option_type || '').toUpperCase() === 'PE')) {
+                  meta = m;
+                  break;
+                }
+              }
+            }
+          }
+          // Fallback: match by key list order in chunk response is unreliable — try exact key map by iterating
+          if (!meta) {
+            for (const m of keyToMeta) {
+              if (m.key === ik || m.key.replace('|', ':') === String(ik).replace('|', ':')) {
+                meta = m;
+                break;
+              }
+            }
+          }
+          if (!meta) continue;
+
+          let acc = premiumAcc.get(meta.symbol);
+          if (!acc) {
+            acc = {
+              strike: meta.strike,
+              expiry: meta.expiry,
+              ceKey: '',
+              peKey: '',
+              ceLtp: 0,
+              peLtp: 0,
+            };
+            premiumAcc.set(meta.symbol, acc);
+          }
+          acc.strike = meta.strike;
+          acc.expiry = meta.expiry;
+          if (meta.side === 'CE') {
+            acc.ceKey = meta.key;
+            acc.ceLtp = ltp;
+          } else {
+            acc.peKey = meta.key;
+            acc.peLtp = ltp;
+          }
+        }
+      } catch (e) {
+        console.warn('[UpstoxFeed] ATM option premium fetch failed:', e);
+      }
+    }
+
+    // Second pass: direct key match if response keys differ — fetch already done; map from byKey using instrument in row
+    // Rebuild by querying each meta if still missing - skip for speed
+
+    const now = Date.now();
+    let filled = 0;
+    premiumAcc.forEach((acc, symbol) => {
+      if (acc.ceLtp > 0 || acc.peLtp > 0) {
+        this.atmPremiumBySymbol.set(symbol, {
+          ...acc,
+          ceKey: acc.ceKey,
+          peKey: acc.peKey,
+          updatedAt: now,
+        });
+        filled++;
+      }
+    });
+
+    // Fill keys from chain even if only one side quoted
+    this.optionChainBySymbol.forEach((chain, symbol) => {
+      const existing = this.atmPremiumBySymbol.get(symbol);
+      if (!existing) return;
+      const cell = chain.strikes.get(existing.strike);
+      if (cell?.ceKey && !existing.ceKey) existing.ceKey = cell.ceKey;
+      if (cell?.peKey && !existing.peKey) existing.peKey = cell.peKey;
+    });
+
+    console.log('[UpstoxFeed] ATM option premiums ready:', filled, 'symbols');
+    return filled;
   }
 
   /**

@@ -178,11 +178,11 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
                   </div>
 
                   <div className="text-xs text-gray-400 flex flex-wrap items-center gap-3 font-mono pt-1">
-                    <span>Entry: <strong className="text-white">₹{trade.entryPrice.toFixed(2)}</strong></span>
-                    <span>SL: <strong className="text-rose-400">₹{trade.stopLoss.toFixed(2)}</strong></span>
-                    <span>T1 (1:1): <strong className="text-emerald-300">₹{trade.target1.toFixed(2)}</strong></span>
-                    <span>T2 (1:2): <strong className="text-emerald-400">₹{trade.target2.toFixed(2)}</strong></span>
-                    <span>T3 (1:3): <strong className="text-emerald-500">₹{trade.target3.toFixed(2)}</strong></span>
+                    <span>Entry: <strong className="text-white">{trade.entryPrice.toFixed(2)}</strong></span>
+                    <span>SL: <strong className="text-rose-400">{trade.stopLoss.toFixed(2)}</strong></span>
+                    <span>T1 (1:1): <strong className="text-emerald-300">{trade.target1.toFixed(2)}</strong></span>
+                    <span>T2 (1:2): <strong className="text-emerald-400">{trade.target2.toFixed(2)}</strong></span>
+                    <span>T3 (1:3): <strong className="text-emerald-500">{trade.target3.toFixed(2)}</strong></span>
                   </div>
                 </div>
 

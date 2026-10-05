@@ -1,9 +1,11 @@
 /**
  * Intraday Signal Engine (SMC / ICT / VOLUME SURGE / SMART MONEY FLOW / EMA / VWAP / ORB)
  * Real math where data allows. Strict policy: missing candles / OI / volume → WAIT (never fake).
+ * Institutional cards use ATM option PREMIUM for entry/SL/targets when available.
  */
 
 import { Quote, BuildupType } from '../store/useMarketStore';
+import { upstoxFeed } from './upstoxFeed';
 
 export type SignalAction = 'BUY CE' | 'BUY PE' | 'WAIT';
 
@@ -1028,31 +1030,83 @@ export function computeActionableSetups(
         stage = existing.stage;
       }
 
-      const entryPrice = existing?.entryPrice ?? ltp;
-      const riskUnit = existing
+      // --- Option PREMIUM levels (not stock price) ---
+      // ATM CE/PE LTP from upstoxFeed; fallback only if premium missing
+      const atm = upstoxFeed.getAtmPremium(item.stock.symbol);
+      const livePremium =
+        type === 'CE' ? atm?.ceLtp || 0 : atm?.peLtp || 0;
+      const strikeLabel = atm?.strike ? ` ATM ${atm.strike}` : '';
+
+      // Lock entry on first premium seen; refresh currentLtp from live premium
+      const premiumEntry =
+        existing?.entryPrice && existing.entryPrice > 0.5
+          ? existing.entryPrice
+          : livePremium > 0.5
+          ? livePremium
+          : 0;
+
+      const usingPremium = premiumEntry > 0.5;
+
+      // Premium risk model: SL ~32% of premium, T1 +50%, T2 +100%, T3 +150%
+      const PREMIUM_SL_PCT = 0.32;
+      const entryPrice = usingPremium
+        ? Number(premiumEntry.toFixed(2))
+        : existing?.entryPrice ?? ltp;
+
+      const riskUnit = usingPremium
+        ? existing
+          ? Math.max(Math.abs(existing.entryPrice - existing.stopLoss), 0.05)
+          : Math.max(entryPrice * PREMIUM_SL_PCT, 0.05)
+        : existing
         ? Math.max(Math.abs(existing.entryPrice - existing.stopLoss), 0.4)
         : Math.max(entryPrice * 0.006, 0.4);
 
-      const sl =
-        existing?.stopLoss ??
-        (type === 'CE'
-          ? Number((entryPrice - riskUnit).toFixed(2))
-          : Number((entryPrice + riskUnit).toFixed(2)));
-      const t1 =
-        existing?.target1 ??
-        (type === 'CE'
-          ? Number((entryPrice + riskUnit).toFixed(2))
-          : Number((entryPrice - riskUnit).toFixed(2)));
-      const t2 =
-        existing?.target2 ??
-        (type === 'CE'
-          ? Number((entryPrice + riskUnit * 2).toFixed(2))
-          : Number((entryPrice - riskUnit * 2).toFixed(2)));
-      const t3 =
-        existing?.target3 ??
-        (type === 'CE'
-          ? Number((entryPrice + riskUnit * 3).toFixed(2))
-          : Number((entryPrice - riskUnit * 3).toFixed(2)));
+      let sl: number;
+      let t1: number;
+      let t2: number;
+      let t3: number;
+
+      if (usingPremium) {
+        // Same for CE and PE: risk is on premium paid (long options)
+        sl =
+          existing?.stopLoss ??
+          Number((entryPrice - riskUnit).toFixed(2));
+        t1 =
+          existing?.target1 ??
+          Number((entryPrice + entryPrice * 0.5).toFixed(2));
+        t2 =
+          existing?.target2 ??
+          Number((entryPrice + entryPrice * 1.0).toFixed(2));
+        t3 =
+          existing?.target3 ??
+          Number((entryPrice + entryPrice * 1.5).toFixed(2));
+      } else {
+        // Fallback stock levels only if option premium not available yet
+        sl =
+          existing?.stopLoss ??
+          (type === 'CE'
+            ? Number((entryPrice - riskUnit).toFixed(2))
+            : Number((entryPrice + riskUnit).toFixed(2)));
+        t1 =
+          existing?.target1 ??
+          (type === 'CE'
+            ? Number((entryPrice + riskUnit).toFixed(2))
+            : Number((entryPrice - riskUnit).toFixed(2)));
+        t2 =
+          existing?.target2 ??
+          (type === 'CE'
+            ? Number((entryPrice + riskUnit * 2).toFixed(2))
+            : Number((entryPrice - riskUnit * 2).toFixed(2)));
+        t3 =
+          existing?.target3 ??
+          (type === 'CE'
+            ? Number((entryPrice + riskUnit * 3).toFixed(2))
+            : Number((entryPrice - riskUnit * 3).toFixed(2)));
+      }
+
+      // Live premium for PnL (prefer live option LTP)
+      const markPrice =
+        usingPremium && livePremium > 0 ? livePremium : ltp;
 
       const timeTag =
         existing?.timestamp ||
@@ -1065,13 +1119,17 @@ export function computeActionableSetups(
 
       let currentRR = 0;
       let pnlPct = 0;
-      if (riskUnit > 0) {
-        if (type === 'CE') {
-          currentRR = Number(((ltp - entryPrice) / riskUnit).toFixed(1));
-          pnlPct = Number((((ltp - entryPrice) / entryPrice) * 100).toFixed(2));
+      if (riskUnit > 0 && entryPrice > 0) {
+        if (usingPremium) {
+          // Long premium (CE or PE buy): profit when premium rises
+          currentRR = Number(((markPrice - entryPrice) / riskUnit).toFixed(1));
+          pnlPct = Number((((markPrice - entryPrice) / entryPrice) * 100).toFixed(2));
+        } else if (type === 'CE') {
+          currentRR = Number(((markPrice - entryPrice) / riskUnit).toFixed(1));
+          pnlPct = Number((((markPrice - entryPrice) / entryPrice) * 100).toFixed(2));
         } else {
-          currentRR = Number(((entryPrice - ltp) / riskUnit).toFixed(1));
-          pnlPct = Number((((entryPrice - ltp) / entryPrice) * 100).toFixed(2));
+          currentRR = Number(((entryPrice - markPrice) / riskUnit).toFixed(1));
+          pnlPct = Number((((entryPrice - markPrice) / entryPrice) * 100).toFixed(2));
         }
       }
 
@@ -1079,8 +1137,27 @@ export function computeActionableSetups(
       let completedAt = existing?.completedAt;
 
       if (stage === 'TRIGGERED') {
-        if (type === 'CE') {
-          if (ltp <= sl) {
+        if (usingPremium) {
+          // Long option: SL below entry premium, target above
+          if (markPrice <= sl) {
+            stage = 'SL_HIT';
+            exitReason = 'Premium SL Hit';
+            completedAt = new Date().toLocaleTimeString('en-US', {
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: true,
+            });
+          } else if (markPrice >= t3) {
+            stage = 'TARGET_HIT';
+            exitReason = 'Premium T3 (+150%) Hit';
+            completedAt = new Date().toLocaleTimeString('en-US', {
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: true,
+            });
+          }
+        } else if (type === 'CE') {
+          if (markPrice <= sl) {
             stage = 'SL_HIT';
             exitReason = 'Stop Loss Hit';
             completedAt = new Date().toLocaleTimeString('en-US', {
@@ -1088,9 +1165,9 @@ export function computeActionableSetups(
               minute: '2-digit',
               hour12: true,
             });
-          } else if (ltp >= t3) {
+          } else if (markPrice >= t3) {
             stage = 'TARGET_HIT';
-            exitReason = 'Target 3 (1:3) Achieved';
+            exitReason = 'Target 3 Achieved';
             completedAt = new Date().toLocaleTimeString('en-US', {
               hour: '2-digit',
               minute: '2-digit',
@@ -1098,7 +1175,7 @@ export function computeActionableSetups(
             });
           }
         } else {
-          if (ltp >= sl) {
+          if (markPrice >= sl) {
             stage = 'SL_HIT';
             exitReason = 'Stop Loss Hit';
             completedAt = new Date().toLocaleTimeString('en-US', {
@@ -1106,9 +1183,9 @@ export function computeActionableSetups(
               minute: '2-digit',
               hour12: true,
             });
-          } else if (ltp <= t3) {
+          } else if (markPrice <= t3) {
             stage = 'TARGET_HIT';
-            exitReason = 'Target 3 (1:3) Achieved';
+            exitReason = 'Target 3 Achieved';
             completedAt = new Date().toLocaleTimeString('en-US', {
               hour: '2-digit',
               minute: '2-digit',
@@ -1126,7 +1203,9 @@ export function computeActionableSetups(
 
       const setupTag =
         stage === 'WAITING_RETEST'
-          ? 'Retest / waiting confirmation'
+          ? `Retest watch${strikeLabel}`
+          : usingPremium
+          ? `Premium ${type}${strikeLabel}`
           : rank === 1
           ? 'Institutional confirm #1'
           : rank === 2
@@ -1146,7 +1225,7 @@ export function computeActionableSetups(
         target1: t1,
         target2: t2,
         target3: t3,
-        currentLtp: ltp,
+        currentLtp: usingPremium ? markPrice : ltp,
         currentRR: isLiveTrade ? currentRR : 0,
         highestRR: isLiveTrade ? highestRR : 0,
         pnlPct: isLiveTrade ? pnlPct : 0,

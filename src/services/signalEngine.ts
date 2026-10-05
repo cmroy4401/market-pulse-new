@@ -896,8 +896,15 @@ export function computeActionableSetups(
       const peCount = analysis.rules.filter((r) => r.status === 'BUY PE').length;
       const isBullish = (q.changePct ?? 0) >= 0;
 
+      // Full institutional confirm (confluence locked timestamp / overall BUY)
+      const isFullConfirm =
+        Boolean(analysis.confirmedAt) ||
+        analysis.overallStatus === 'BUY CE' ||
+        analysis.overallStatus === 'BUY PE';
+
       const score =
-        (analysis.confirmedAt ? 100 : 0) +
+        (isFullConfirm ? 100 : 0) +
+        (analysis.confirmedAt ? 50 : 0) +
         (isBullish ? ceCount * 15 : peCount * 15) +
         (analysis.volumeSurgeRatio >= 1.5 ? 25 : 0) +
         Math.min(25, Math.abs(q.changePct ?? 0) * 4);
@@ -913,6 +920,13 @@ export function computeActionableSetups(
       .map((j) => j.symbol + '-' + todayStr + '-' + j.type)
   );
 
+  /**
+   * Slot logic (Intraday Booster 2+1 cards):
+   * Rank 1–2 → ONLY full-confirm institutional setups (TRIGGERED)
+   * Rank 3   → best WAITING_RETEST candidate (almost there)
+   * Agar retest wala baad mein full confirm ho jaye + score 1–2 se better
+   * → wo confirmed pool mein enter karke rank 1–2 le sakta hai
+   */
   const buildSetups = (
     list: typeof candidates,
     type: 'CE' | 'PE'
@@ -920,14 +934,99 @@ export function computeActionableSetups(
     const available = list.filter(
       (c) => !completedIds.has(c.stock.symbol + '-' + todayStr + '-' + type)
     );
+
+    const matchesSide = (c: (typeof candidates)[0]) => {
+      if (type === 'CE') {
+        return (
+          c.analysis.overallStatus === 'BUY CE' ||
+          Boolean(c.analysis.confirmedAt && (c.quote.changePct ?? 0) >= 0) ||
+          c.ceCount >= 3
+        );
+      }
+      return (
+        c.analysis.overallStatus === 'BUY PE' ||
+        Boolean(c.analysis.confirmedAt && (c.quote.changePct ?? 0) < 0) ||
+        c.peCount >= 3
+      );
+    };
+
+    const isConfirmed = (c: (typeof candidates)[0]) => {
+      if (type === 'CE') {
+        return (
+          c.analysis.overallStatus === 'BUY CE' ||
+          (Boolean(c.analysis.confirmedAt) && (c.quote.changePct ?? 0) >= 0)
+        );
+      }
+      return (
+        c.analysis.overallStatus === 'BUY PE' ||
+        (Boolean(c.analysis.confirmedAt) && (c.quote.changePct ?? 0) < 0)
+      );
+    };
+
+    const isRetestWatch = (c: (typeof candidates)[0]) => {
+      if (isConfirmed(c)) return false;
+      if (type === 'CE') {
+        return (
+          c.ceCount >= 2 ||
+          c.analysis.volumeSurgeRatio >= 1.5 ||
+          (c.quote.changePct ?? 0) >= 0.4
+        );
+      }
+      return (
+        c.peCount >= 2 ||
+        c.analysis.volumeSurgeRatio >= 1.5 ||
+        (c.quote.changePct ?? 0) <= -0.4
+      );
+    };
+
+    const sortFn = (a: (typeof candidates)[0], b: (typeof candidates)[0]) =>
+      b.score - a.score ||
+      Math.abs(b.quote.changePct ?? 0) - Math.abs(a.quote.changePct ?? 0);
+
+    // Rank 1–2: full confirm only
+    const confirmed = available.filter((c) => isConfirmed(c) && matchesSide(c)).sort(sortFn);
+
+    // Rank 3: best retest / almost-confirm (not already in top confirm)
+    const confirmedSyms = new Set(confirmed.map((c) => c.stock.symbol));
+    const retestPool = available
+      .filter((c) => isRetestWatch(c) && !confirmedSyms.has(c.stock.symbol))
+      .sort(sortFn);
+
+    const ordered: Array<{ item: (typeof candidates)[0]; rank: number; stage: SetupStage }> =
+      [];
+
+    confirmed.slice(0, 2).forEach((item, i) => {
+      ordered.push({ item, rank: i + 1, stage: 'TRIGGERED' });
+    });
+
+    // Slot 3 = waiting retest (only if we want a watch card)
+    if (retestPool.length > 0) {
+      ordered.push({ item: retestPool[0], rank: 3, stage: 'WAITING_RETEST' });
+    } else if (confirmed.length >= 3) {
+      // Extra confirm can fill slot 3 as TRIGGERED if no retest watch
+      ordered.push({ item: confirmed[2], rank: 3, stage: 'TRIGGERED' });
+    }
+
     const setups: ActionableTradeSetup[] = [];
 
-    available.slice(0, 3).forEach((item, index) => {
+    ordered.forEach(({ item, rank, stage: initialStage }) => {
       const q = item.quote;
       const ltp = q.ltp;
-      const rank = index + 1;
       const id = item.stock.symbol + '-' + todayStr + '-' + type;
       const existing = journal.find((j) => j.id === id);
+
+      // Promote: was retest in journal, now full confirm → TRIGGERED + can sit rank 1–2
+      let stage: SetupStage = initialStage;
+      if (
+        existing?.stage === 'WAITING_RETEST' &&
+        isConfirmed(item) &&
+        rank <= 2
+      ) {
+        stage = 'TRIGGERED';
+      }
+      if (existing?.stage === 'TRIGGERED' || existing?.stage === 'TARGET_HIT' || existing?.stage === 'SL_HIT') {
+        stage = existing.stage;
+      }
 
       const entryPrice = existing?.entryPrice ?? ltp;
       const riskUnit = existing
@@ -958,7 +1057,11 @@ export function computeActionableSetups(
       const timeTag =
         existing?.timestamp ||
         item.analysis.confirmedAt ||
-        (isMarketHours ? '@ Live' : '@ Closed');
+        (stage === 'WAITING_RETEST'
+          ? '@ Watching'
+          : isMarketHours
+          ? '@ Live'
+          : '@ Closed');
 
       let currentRR = 0;
       let pnlPct = 0;
@@ -972,7 +1075,6 @@ export function computeActionableSetups(
         }
       }
 
-      let stage: SetupStage = existing?.stage ?? (rank <= 2 ? 'TRIGGERED' : 'WAITING_RETEST');
       let exitReason = existing?.exitReason;
       let completedAt = existing?.completedAt;
 
@@ -1016,16 +1118,20 @@ export function computeActionableSetups(
         }
       }
 
+      const isLiveTrade = stage === 'TRIGGERED' || stage === 'TARGET_HIT' || stage === 'SL_HIT';
       const highestRR = Math.max(
-        existing?.highestRR ?? (rank <= 2 ? currentRR : 0),
-        currentRR
+        existing?.highestRR ?? (isLiveTrade ? currentRR : 0),
+        isLiveTrade ? currentRR : 0
       );
+
       const setupTag =
-        rank === 1
-          ? 'BOS + FVG Retest'
+        stage === 'WAITING_RETEST'
+          ? 'Retest / waiting confirmation'
+          : rank === 1
+          ? 'Institutional confirm #1'
           : rank === 2
-          ? 'VWAP + Liquidity Sweep'
-          : 'Retest in Progress';
+          ? 'Institutional confirm #2'
+          : 'Institutional confirm';
 
       const trade: ActionableTradeSetup = {
         id,
@@ -1041,9 +1147,9 @@ export function computeActionableSetups(
         target2: t2,
         target3: t3,
         currentLtp: ltp,
-        currentRR: rank <= 2 ? currentRR : 0,
-        highestRR: rank <= 2 ? highestRR : 0,
-        pnlPct: rank <= 2 ? pnlPct : 0,
+        currentRR: isLiveTrade ? currentRR : 0,
+        highestRR: isLiveTrade ? highestRR : 0,
+        pnlPct: isLiveTrade ? pnlPct : 0,
         setupTag,
         buildup: item.analysis.buildup,
         volumeSurgeRatio: item.analysis.volumeSurgeRatio,
@@ -1058,15 +1164,26 @@ export function computeActionableSetups(
     return setups;
   };
 
+  // Side pools — final gate is inside buildSetups (confirm vs retest)
   const inflowCandidates = [...candidates]
-    .filter((x) => (x.quote.changePct ?? 0) >= 0 || x.ceCount >= 2)
+    .filter(
+      (x) =>
+        (x.quote.changePct ?? 0) >= 0 ||
+        x.ceCount >= 2 ||
+        x.analysis.overallStatus === 'BUY CE'
+    )
     .sort(
       (a, b) =>
         b.score - a.score || (b.quote.changePct ?? 0) - (a.quote.changePct ?? 0)
     );
 
   const outflowCandidates = [...candidates]
-    .filter((x) => (x.quote.changePct ?? 0) < 0 || x.peCount >= 2)
+    .filter(
+      (x) =>
+        (x.quote.changePct ?? 0) < 0 ||
+        x.peCount >= 2 ||
+        x.analysis.overallStatus === 'BUY PE'
+    )
     .sort(
       (a, b) =>
         b.score - a.score || (a.quote.changePct ?? 0) - (b.quote.changePct ?? 0)

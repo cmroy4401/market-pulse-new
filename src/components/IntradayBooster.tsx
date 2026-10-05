@@ -185,11 +185,7 @@ export const IntradayBooster: React.FC = () => {
                     <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
                       {hasData ? entry.item.symbol : "--"}
                     </span>
-                    {hasData && signalEngine.getSignal(entry.item.symbol)?.confirmedAt && (
-                      <span className="text-[9px] md:text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold">
-                        {signalEngine.getSignal(entry.item.symbol)?.confirmedAt}
-                      </span>
-                    )}
+                    
                   </div>
                 </div>
               </div>
@@ -197,7 +193,7 @@ export const IntradayBooster: React.FC = () => {
               {/* Right: LTP on top, Change and % below */}
               <div className="relative z-10 text-right">
                 <div className="text-xs md:text-sm font-mono font-bold text-white">
-                  {hasData ? `₹${ltp.toFixed(2)}` : "--"}
+                  {hasData ? `${ltp.toFixed(2)}` : "--"}
                 </div>
                 <div className="text-[10px] md:text-xs font-mono font-bold text-emerald-400">
                   {hasData ? `+${Math.abs(chg).toFixed(2)} (+${Math.abs(pct).toFixed(2)}%)` : "--"}
@@ -269,7 +265,7 @@ export const IntradayBooster: React.FC = () => {
               {/* Left: LTP on top, Change and % below (Center side) */}
               <div className="relative z-10 text-left">
                 <div className="text-xs md:text-sm font-mono font-bold text-white">
-                  {hasData ? `₹${ltp.toFixed(2)}` : "--"}
+                  {hasData ? `${ltp.toFixed(2)}` : "--"}
                 </div>
                 <div className="text-[10px] md:text-xs font-mono font-bold text-rose-400">
                   {hasData ? `-${Math.abs(chg).toFixed(2)} (-${Math.abs(pct).toFixed(2)}%)` : "--"}
@@ -280,11 +276,7 @@ export const IntradayBooster: React.FC = () => {
               <div className="relative z-10 flex items-center gap-2 md:gap-3">
                 <div className="flex flex-col items-end">
                   <div className="flex items-center gap-1.5">
-                    {hasData && signalEngine.getSignal(entry.item.symbol)?.confirmedAt && (
-                      <span className="text-[9px] md:text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20 font-semibold">
-                        {signalEngine.getSignal(entry.item.symbol)?.confirmedAt}
-                      </span>
-                    )}
+                    
                     <span className="text-xs md:text-sm font-bold tracking-wide text-gray-200">
                       {hasData ? entry.item.symbol : "--"}
                     </span>
@@ -391,23 +383,23 @@ export const IntradayBooster: React.FC = () => {
                         <div className="grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-[#070e1c] p-1.5 rounded-lg border border-gray-800/60">
                           <div>
                             <span className="text-gray-500 block text-[9px]">Entry</span>
-                            <span className="font-bold text-white">₹{card.entryPrice.toFixed(1)}</span>
+                            <span className="font-bold text-white">{card.entryPrice.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-rose-400 block text-[9px]">SL</span>
-                            <span className="font-bold text-rose-400">₹{card.stopLoss.toFixed(1)}</span>
+                            <span className="font-bold text-rose-400">{card.stopLoss.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-emerald-400/80 block text-[9px]">1:1 T1</span>
-                            <span className="font-bold text-emerald-400">₹{card.target1.toFixed(1)}</span>
+                            <span className="font-bold text-emerald-400">{card.target1.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-emerald-400/80 block text-[9px]">1:2 T2</span>
-                            <span className="font-bold text-emerald-400">₹{card.target2.toFixed(1)}</span>
+                            <span className="font-bold text-emerald-400">{card.target2.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-emerald-300 block text-[9px]">1:3 T3</span>
-                            <span className="font-bold text-emerald-300">₹{card.target3.toFixed(1)}</span>
+                            <span className="font-bold text-emerald-300">{card.target3.toFixed(1)}</span>
                           </div>
                         </div>
 
@@ -509,23 +501,23 @@ export const IntradayBooster: React.FC = () => {
                         <div className="grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-[#10060d] p-1.5 rounded-lg border border-gray-800/60">
                           <div>
                             <span className="text-gray-500 block text-[9px]">Entry</span>
-                            <span className="font-bold text-white">₹{card.entryPrice.toFixed(1)}</span>
+                            <span className="font-bold text-white">{card.entryPrice.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-rose-400 block text-[9px]">SL</span>
-                            <span className="font-bold text-rose-400">₹{card.stopLoss.toFixed(1)}</span>
+                            <span className="font-bold text-rose-400">{card.stopLoss.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-emerald-400/80 block text-[9px]">1:1 T1</span>
-                            <span className="font-bold text-emerald-400">₹{card.target1.toFixed(1)}</span>
+                            <span className="font-bold text-emerald-400">{card.target1.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-emerald-400/80 block text-[9px]">1:2 T2</span>
-                            <span className="font-bold text-emerald-400">₹{card.target2.toFixed(1)}</span>
+                            <span className="font-bold text-emerald-400">{card.target2.toFixed(1)}</span>
                           </div>
                           <div>
                             <span className="text-emerald-300 block text-[9px]">1:3 T3</span>
-                            <span className="font-bold text-emerald-300">₹{card.target3.toFixed(1)}</span>
+                            <span className="font-bold text-emerald-300">{card.target3.toFixed(1)}</span>
                           </div>
                         </div>
 

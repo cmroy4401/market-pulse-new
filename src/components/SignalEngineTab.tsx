@@ -246,7 +246,7 @@ export const SignalEngineTab: React.FC = () => {
         {/* Right: LTP & % */}
         <div className="relative z-10 text-right">
           <div className="text-xs md:text-sm font-mono font-bold text-white">
-            {hasData ? `₹${ltp.toFixed(2)}` : '--'}
+            {hasData ? `${ltp.toFixed(2)}` : '--'}
           </div>
           <div
             className={`text-[10px] md:text-xs font-mono font-bold ${
@@ -416,7 +416,7 @@ export const SignalEngineTab: React.FC = () => {
                   {/* LTP, Buildup, Volume Pace & Confirmation Time */}
                   <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-gray-300">
                     <span className="font-bold">
-                      LTP: ₹{activeInspectorQuote?.ltp ? activeInspectorQuote.ltp.toFixed(2) : '--'}
+                      LTP: {activeInspectorQuote?.ltp ? activeInspectorQuote.ltp.toFixed(2) : '--'}
                     </span>
                     <span
                       className={`font-bold ${

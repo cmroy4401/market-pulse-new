@@ -241,19 +241,19 @@ class SignalEngineService {
     if (lastSwingHigh && ltp > lastSwingHigh) {
       return {
         status: 'BUY CE',
-        description: `Bullish BOS: LTP ₹${ltp.toFixed(1)} broke Swing High ₹${lastSwingHigh.toFixed(1)}`,
+        description: `Bullish BOS: LTP ${ltp.toFixed(1)} broke Swing High ${lastSwingHigh.toFixed(1)}`,
       };
     }
     if (lastSwingLow && ltp < lastSwingLow) {
       return {
         status: 'BUY PE',
-        description: `Bearish BOS/CHoCH: LTP ₹${ltp.toFixed(1)} broke Swing Low ₹${lastSwingLow.toFixed(1)}`,
+        description: `Bearish BOS/CHoCH: LTP ${ltp.toFixed(1)} broke Swing Low ${lastSwingLow.toFixed(1)}`,
       };
     }
 
     return {
       status: 'WAIT',
-      description: `Between Swing Low ₹${lastSwingLow?.toFixed(1) ?? '--'} and Swing High ₹${lastSwingHigh?.toFixed(1) ?? '--'}`,
+      description: `Between Swing Low ${lastSwingLow?.toFixed(1) ?? '--'} and Swing High ${lastSwingHigh?.toFixed(1) ?? '--'}`,
     };
   }
 
@@ -301,25 +301,25 @@ class SignalEngineService {
     if (bullishFVG && isBullishSweep) {
       return {
         status: 'BUY CE',
-        description: `SSL-style reclaim + Bullish FVG ~₹${fvgLevel.toFixed(1)}`,
+        description: `SSL-style reclaim + Bullish FVG ~${fvgLevel.toFixed(1)}`,
       };
     }
     if (bearishFVG && isBearishSweep) {
       return {
         status: 'BUY PE',
-        description: `BSL-style reject + Bearish FVG ~₹${fvgLevel.toFixed(1)}`,
+        description: `BSL-style reject + Bearish FVG ~${fvgLevel.toFixed(1)}`,
       };
     }
     if (bullishFVG) {
       return {
         status: 'BUY CE',
-        description: `Bullish FVG imbalance ~₹${fvgLevel.toFixed(1)} · Awaiting retest`,
+        description: `Bullish FVG imbalance ~${fvgLevel.toFixed(1)} · Awaiting retest`,
       };
     }
     if (bearishFVG) {
       return {
         status: 'BUY PE',
-        description: `Bearish FVG imbalance ~₹${fvgLevel.toFixed(1)} · Awaiting retest`,
+        description: `Bearish FVG imbalance ~${fvgLevel.toFixed(1)} · Awaiting retest`,
       };
     }
 
@@ -539,18 +539,18 @@ class SignalEngineService {
     if (bullish) {
       return {
         status: 'BUY CE',
-        description: `Bullish EMA: Price > 9EMA ₹${latest9.toFixed(1)} > 21EMA ₹${latest21.toFixed(1)}`,
+        description: `Bullish EMA: Price > 9EMA ${latest9.toFixed(1)} > 21EMA ${latest21.toFixed(1)}`,
       };
     }
     if (bearish) {
       return {
         status: 'BUY PE',
-        description: `Bearish EMA: Price < 9EMA ₹${latest9.toFixed(1)} < 21EMA ₹${latest21.toFixed(1)}`,
+        description: `Bearish EMA: Price < 9EMA ${latest9.toFixed(1)} < 21EMA ${latest21.toFixed(1)}`,
       };
     }
     return {
       status: 'WAIT',
-      description: `EMA flat: 9EMA ₹${latest9.toFixed(1)} · 21EMA ₹${latest21.toFixed(1)}`,
+      description: `EMA flat: 9EMA ${latest9.toFixed(1)} · 21EMA ${latest21.toFixed(1)}`,
     };
   }
 
@@ -588,18 +588,18 @@ class SignalEngineService {
     if (diffPct >= 0.15) {
       return {
         status: 'BUY CE',
-        description: `Above VWAP +${diffPct}% (VWAP ₹${sessionVwap.toFixed(1)})`,
+        description: `Above VWAP +${diffPct}% (VWAP ${sessionVwap.toFixed(1)})`,
       };
     }
     if (diffPct <= -0.15) {
       return {
         status: 'BUY PE',
-        description: `Below VWAP ${diffPct}% (VWAP ₹${sessionVwap.toFixed(1)})`,
+        description: `Below VWAP ${diffPct}% (VWAP ${sessionVwap.toFixed(1)})`,
       };
     }
     return {
       status: 'WAIT',
-      description: `Near VWAP ₹${sessionVwap.toFixed(1)} (±0.15%)`,
+      description: `Near VWAP ${sessionVwap.toFixed(1)} (±0.15%)`,
     };
   }
 
@@ -638,18 +638,18 @@ class SignalEngineService {
       if (ltp > high) {
         return {
           status: 'BUY CE',
-          description: `ORB breakout above ₹${high.toFixed(1)} · LTP ₹${ltp.toFixed(1)}`,
+          description: `ORB breakout above ${high.toFixed(1)} · LTP ${ltp.toFixed(1)}`,
         };
       }
       if (ltp < low) {
         return {
           status: 'BUY PE',
-          description: `ORB breakdown below ₹${low.toFixed(1)} · LTP ₹${ltp.toFixed(1)}`,
+          description: `ORB breakdown below ${low.toFixed(1)} · LTP ${ltp.toFixed(1)}`,
         };
       }
       return {
         status: 'WAIT',
-        description: `Inside ORB [₹${low.toFixed(1)} – ₹${high.toFixed(1)}]`,
+        description: `Inside ORB [${low.toFixed(1)} – ${high.toFixed(1)}]`,
       };
     }
 
@@ -735,7 +735,7 @@ class SignalEngineService {
     const orb = this.evaluateORB(quote.symbol, quote);
 
     const nearestStrike = Math.round(quote.ltp);
-    const strikeStr = `Strike ~₹${nearestStrike} · Spot ₹${quote.ltp.toFixed(1)}`;
+    const strikeStr = `Strike ~${nearestStrike} · Spot ${quote.ltp.toFixed(1)}`;
 
     const hasStructureCE =
       smc.status === 'BUY CE' ||
@@ -1037,9 +1037,18 @@ export function computeActionableSetups(
         type === 'CE' ? atm?.ceLtp || 0 : atm?.peLtp || 0;
       const strikeLabel = atm?.strike ? ` ATM ${atm.strike}` : '';
 
-      // Lock entry on first premium seen; refresh currentLtp from live premium
+      // Lock entry on first *premium* seen.
+      // If journal has old stock-level entry (e.g. 550) but live option premium exists (e.g. 40),
+      // ignore stock entry and use premium (clear wrong morning lock).
+      const existingLooksLikeStock =
+        existing?.entryPrice != null &&
+        livePremium > 0.5 &&
+        existing.entryPrice > livePremium * 2.5;
+
       const premiumEntry =
-        existing?.entryPrice && existing.entryPrice > 0.5
+        existing?.entryPrice &&
+        existing.entryPrice > 0.5 &&
+        !existingLooksLikeStock
           ? existing.entryPrice
           : livePremium > 0.5
           ? livePremium
@@ -1047,18 +1056,21 @@ export function computeActionableSetups(
 
       const usingPremium = premiumEntry > 0.5;
 
+      // Ignore bad journal row when it was stock LTP locked as "entry"
+      const journalOk = existing && !existingLooksLikeStock ? existing : undefined;
+
       // Premium risk model: SL ~32% of premium, T1 +50%, T2 +100%, T3 +150%
       const PREMIUM_SL_PCT = 0.32;
       const entryPrice = usingPremium
         ? Number(premiumEntry.toFixed(2))
-        : existing?.entryPrice ?? ltp;
+        : journalOk?.entryPrice ?? ltp;
 
       const riskUnit = usingPremium
-        ? existing
-          ? Math.max(Math.abs(existing.entryPrice - existing.stopLoss), 0.05)
+        ? journalOk
+          ? Math.max(Math.abs(journalOk.entryPrice - journalOk.stopLoss), 0.05)
           : Math.max(entryPrice * PREMIUM_SL_PCT, 0.05)
-        : existing
-        ? Math.max(Math.abs(existing.entryPrice - existing.stopLoss), 0.4)
+        : journalOk
+        ? Math.max(Math.abs(journalOk.entryPrice - journalOk.stopLoss), 0.4)
         : Math.max(entryPrice * 0.006, 0.4);
 
       let sl: number;
@@ -1069,36 +1081,36 @@ export function computeActionableSetups(
       if (usingPremium) {
         // Same for CE and PE: risk is on premium paid (long options)
         sl =
-          existing?.stopLoss ??
+          journalOk?.stopLoss ??
           Number((entryPrice - riskUnit).toFixed(2));
         t1 =
-          existing?.target1 ??
+          journalOk?.target1 ??
           Number((entryPrice + entryPrice * 0.5).toFixed(2));
         t2 =
-          existing?.target2 ??
+          journalOk?.target2 ??
           Number((entryPrice + entryPrice * 1.0).toFixed(2));
         t3 =
-          existing?.target3 ??
+          journalOk?.target3 ??
           Number((entryPrice + entryPrice * 1.5).toFixed(2));
       } else {
         // Fallback stock levels only if option premium not available yet
         sl =
-          existing?.stopLoss ??
+          journalOk?.stopLoss ??
           (type === 'CE'
             ? Number((entryPrice - riskUnit).toFixed(2))
             : Number((entryPrice + riskUnit).toFixed(2)));
         t1 =
-          existing?.target1 ??
+          journalOk?.target1 ??
           (type === 'CE'
             ? Number((entryPrice + riskUnit).toFixed(2))
             : Number((entryPrice - riskUnit).toFixed(2)));
         t2 =
-          existing?.target2 ??
+          journalOk?.target2 ??
           (type === 'CE'
             ? Number((entryPrice + riskUnit * 2).toFixed(2))
             : Number((entryPrice - riskUnit * 2).toFixed(2)));
         t3 =
-          existing?.target3 ??
+          journalOk?.target3 ??
           (type === 'CE'
             ? Number((entryPrice + riskUnit * 3).toFixed(2))
             : Number((entryPrice - riskUnit * 3).toFixed(2)));

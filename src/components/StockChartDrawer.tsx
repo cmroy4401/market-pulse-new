@@ -1,10 +1,129 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { X, ExternalLink, RefreshCw, BarChart2 } from 'lucide-react';
-import { createChart, IChartApi, ISeriesApi, CandlestickData, Time, ColorType, CrosshairMode, TrackingModeExitMode } from 'lightweight-charts';
+import {
+  createChart,
+  IChartApi,
+  ISeriesApi,
+  IPriceLine,
+  CandlestickData,
+  Time,
+  ColorType,
+  CrosshairMode,
+  TrackingModeExitMode,
+} from 'lightweight-charts';
 import { useMarketStore } from '../store/useMarketStore';
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../data/instruments';
 
 type Resolution = '1minute' | '5minute' | '15minute' | '30minute' | 'day';
+
+type CandleBar = CandlestickData<Time> & { open: number; high: number; low: number; close: number };
+
+/** Fair Value Gaps — last few 3-candle imbalances */
+function detectFvgs(candles: CandleBar[]) {
+  const zones: Array<{ kind: 'bull' | 'bear'; top: number; bottom: number; time: Time }> = [];
+  for (let i = 2; i < candles.length; i++) {
+    const c0 = candles[i - 2];
+    const c2 = candles[i];
+    if (c2.low > c0.high) {
+      zones.push({ kind: 'bull', top: c2.low, bottom: c0.high, time: c2.time });
+    }
+    if (c2.high < c0.low) {
+      zones.push({ kind: 'bear', top: c0.low, bottom: c2.high, time: c2.time });
+    }
+  }
+  return zones.slice(-4);
+}
+
+/** Order Blocks — last opposite candle before strong impulse */
+function detectOrderBlocks(candles: CandleBar[]) {
+  const blocks: Array<{ kind: 'bull' | 'bear'; top: number; bottom: number; time: Time }> = [];
+  if (candles.length < 8) return blocks;
+  for (let i = 3; i < candles.length - 2; i++) {
+    const c = candles[i];
+    const isRed = c.close < c.open;
+    const isGreen = c.close > c.open;
+    const body = Math.abs(c.close - c.open);
+    if (body <= 0) continue;
+    const next1 = candles[i + 1];
+    const next2 = candles[i + 2];
+    const range = Math.max(c.high - c.low, 0.01);
+    const moveUp = next2.high - c.low;
+    const moveDown = c.high - next2.low;
+    if (isRed && moveUp > range * 2.2 && next1.close > c.open) {
+      blocks.push({
+        kind: 'bull',
+        top: Math.max(c.open, c.close),
+        bottom: Math.min(c.open, c.close),
+        time: c.time,
+      });
+    }
+    if (isGreen && moveDown > range * 2.2 && next1.close < c.open) {
+      blocks.push({
+        kind: 'bear',
+        top: Math.max(c.open, c.close),
+        bottom: Math.min(c.open, c.close),
+        time: c.time,
+      });
+    }
+  }
+  return blocks.slice(-3);
+}
+
+function drawObFvgZones(
+  series: ISeriesApi<'Candlestick'>,
+  candles: CandleBar[],
+  priceLinesRef: { current: IPriceLine[] }
+) {
+  priceLinesRef.current.forEach((pl) => {
+    try { series.removePriceLine(pl); } catch { /* */ }
+  });
+  priceLinesRef.current = [];
+
+  const fvgs = detectFvgs(candles);
+  const obs = detectOrderBlocks(candles);
+
+  fvgs.forEach((z) => {
+    const color = z.kind === 'bull' ? 'rgba(16, 185, 129, 0.85)' : 'rgba(244, 63, 94, 0.85)';
+    const label = z.kind === 'bull' ? 'FVG▲' : 'FVG▼';
+    priceLinesRef.current.push(
+      series.createPriceLine({
+        price: z.top, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${label} top`,
+      })
+    );
+    priceLinesRef.current.push(
+      series.createPriceLine({
+        price: z.bottom, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${label} bot`,
+      })
+    );
+  });
+
+  obs.forEach((z) => {
+    const color = z.kind === 'bull' ? 'rgba(59, 130, 246, 0.9)' : 'rgba(249, 115, 22, 0.9)';
+    const label = z.kind === 'bull' ? 'OB▲' : 'OB▼';
+    priceLinesRef.current.push(
+      series.createPriceLine({
+        price: z.top, color, lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: label,
+      })
+    );
+    priceLinesRef.current.push(
+      series.createPriceLine({
+        price: z.bottom, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: '',
+      })
+    );
+  });
+
+  try {
+    series.setMarkers(
+      obs.map((z) => ({
+        time: z.time,
+        position: (z.kind === 'bull' ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
+        color: z.kind === 'bull' ? '#3b82f6' : '#f97316',
+        shape: (z.kind === 'bull' ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
+        text: 'OB',
+      }))
+    );
+  } catch { /* */ }
+}
 
 const RESOLUTION_OPTIONS: { label: string; value: Resolution }[] = [
   { label: '1m', value: '1minute' },
@@ -54,6 +173,7 @@ export const StockChartDrawer: React.FC = () => {
   const chartInstanceRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const lastBarRef = useRef<{ time: number; open: number; high: number; low: number; close: number } | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
 
   // 1. Resolve Instrument Key & TradingView Link Symbol
   const { instrumentKey, tvSymbol, displayName, quoteKey } = useMemo(() => {
@@ -193,6 +313,12 @@ export const StockChartDrawer: React.FC = () => {
               close: last.close,
             };
           }
+          // OB + FVG lines on chart (from candle structure)
+          drawObFvgZones(
+            candleSeriesRef.current,
+            formatted as CandleBar[],
+            priceLinesRef
+          );
         }
         setLoading(false);
       } catch (err: any) {
@@ -478,6 +604,12 @@ export const StockChartDrawer: React.FC = () => {
           })()}
 
           <div ref={chartContainerRef} className="w-full h-full min-h-[380px]" />
+          <div className="absolute bottom-2 left-2 z-10 flex flex-wrap gap-1.5 text-[10px] font-semibold pointer-events-none">
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">FVG▲</span>
+            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">FVG▼</span>
+            <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30">OB▲</span>
+            <span className="px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/30">OB▼</span>
+          </div>
         </div>
       </div>
     </div>

@@ -4,7 +4,6 @@ import {
   createChart,
   IChartApi,
   ISeriesApi,
-  IPriceLine,
   CandlestickData,
   Time,
   ColorType,
@@ -18,111 +17,170 @@ type Resolution = '1minute' | '5minute' | '15minute' | '30minute' | 'day';
 
 type CandleBar = CandlestickData<Time> & { open: number; high: number; low: number; close: number };
 
-/** Fair Value Gaps — last few 3-candle imbalances */
-function detectFvgs(candles: CandleBar[]) {
-  const zones: Array<{ kind: 'bull' | 'bear'; top: number; bottom: number; time: Time }> = [];
+type ZoneLine = {
+  kind: 'bull' | 'bear';
+  price: number;
+  fromTime: Time;
+  toTime: Time;
+  label: 'OB' | 'FVG';
+};
+
+/** 3-candle FVG zones with start index */
+function detectFvgsIndexed(candles: CandleBar[]) {
+  const zones: Array<{ kind: 'bull' | 'bear'; top: number; bottom: number; startIdx: number; endIdx: number }> = [];
   for (let i = 2; i < candles.length; i++) {
     const c0 = candles[i - 2];
     const c2 = candles[i];
     if (c2.low > c0.high) {
-      zones.push({ kind: 'bull', top: c2.low, bottom: c0.high, time: c2.time });
+      zones.push({ kind: 'bull', top: c2.low, bottom: c0.high, startIdx: i - 2, endIdx: i });
     }
     if (c2.high < c0.low) {
-      zones.push({ kind: 'bear', top: c0.low, bottom: c2.high, time: c2.time });
+      zones.push({ kind: 'bear', top: c0.low, bottom: c2.high, startIdx: i - 2, endIdx: i });
     }
   }
-  return zones.slice(-4);
+  return zones;
 }
 
-/** Order Blocks — last opposite candle before strong impulse */
-function detectOrderBlocks(candles: CandleBar[]) {
-  const blocks: Array<{ kind: 'bull' | 'bear'; top: number; bottom: number; time: Time }> = [];
+function detectOrderBlocksIndexed(candles: CandleBar[]) {
+  const blocks: Array<{ kind: 'bull' | 'bear'; top: number; bottom: number; idx: number }> = [];
   if (candles.length < 8) return blocks;
   for (let i = 3; i < candles.length - 2; i++) {
     const c = candles[i];
     const isRed = c.close < c.open;
     const isGreen = c.close > c.open;
-    const body = Math.abs(c.close - c.open);
-    if (body <= 0) continue;
+    if (Math.abs(c.close - c.open) <= 0) continue;
     const next1 = candles[i + 1];
     const next2 = candles[i + 2];
     const range = Math.max(c.high - c.low, 0.01);
-    const moveUp = next2.high - c.low;
-    const moveDown = c.high - next2.low;
-    if (isRed && moveUp > range * 2.2 && next1.close > c.open) {
+    if (isRed && next2.high - c.low > range * 2.2 && next1.close > c.open) {
       blocks.push({
         kind: 'bull',
         top: Math.max(c.open, c.close),
         bottom: Math.min(c.open, c.close),
-        time: c.time,
+        idx: i,
       });
     }
-    if (isGreen && moveDown > range * 2.2 && next1.close < c.open) {
+    if (isGreen && c.high - next2.low > range * 2.2 && next1.close < c.open) {
       blocks.push({
         kind: 'bear',
         top: Math.max(c.open, c.close),
         bottom: Math.min(c.open, c.close),
-        time: c.time,
+        idx: i,
       });
     }
   }
-  return blocks.slice(-3);
+  return blocks;
 }
 
-function drawObFvgZones(
-  series: ISeriesApi<'Candlestick'>,
+/**
+ * Only zones where OB + FVG sit together (same direction, nearby bars, overlapping price).
+ * Draw short segment lines — NOT full-width price lines.
+ * Bull: small line at OB top + small line at FVG top
+ * Bear: small line at OB bottom + small line at FVG bottom
+ */
+function findObFvgConfluence(candles: CandleBar[]): ZoneLine[] {
+  const lines: ZoneLine[] = [];
+  const fvgs = detectFvgsIndexed(candles);
+  const obs = detectOrderBlocksIndexed(candles);
+  if (!fvgs.length || !obs.length) return lines;
+
+  const usedFvg = new Set<number>();
+
+  for (const ob of obs) {
+    for (let fi = 0; fi < fvgs.length; fi++) {
+      if (usedFvg.has(fi)) continue;
+      const fvg = fvgs[fi];
+      if (fvg.kind !== ob.kind) continue;
+
+      // Nearby in time (FVG forms around / just after OB)
+      const barDist = Math.abs(fvg.startIdx - ob.idx);
+      if (barDist > 8) continue;
+
+      // Price overlap / touch between OB body and FVG gap
+      const obTop = ob.top;
+      const obBot = ob.bottom;
+      const gapTop = Math.max(fvg.top, fvg.bottom);
+      const gapBot = Math.min(fvg.top, fvg.bottom);
+      const overlaps = !(obBot > gapTop || obTop < gapBot);
+      const nearPrice =
+        Math.abs(obTop - gapBot) / Math.max(obTop, 1) < 0.012 ||
+        Math.abs(obBot - gapTop) / Math.max(obBot, 1) < 0.012 ||
+        overlaps;
+      if (!nearPrice && !overlaps) continue;
+
+      usedFvg.add(fi);
+
+      const fromIdx = Math.max(0, Math.min(ob.idx, fvg.startIdx) - 1);
+      // Short segment: only ~6–10 bars wide (not full chart)
+      const toIdx = Math.min(candles.length - 1, Math.max(ob.idx, fvg.endIdx) + 6);
+
+      const fromTime = candles[fromIdx].time;
+      const toTime = candles[toIdx].time;
+
+      if (ob.kind === 'bull') {
+        lines.push({ kind: 'bull', price: ob.top, fromTime, toTime, label: 'OB' });
+        lines.push({ kind: 'bull', price: gapTop, fromTime, toTime, label: 'FVG' });
+      } else {
+        lines.push({ kind: 'bear', price: ob.bottom, fromTime, toTime, label: 'OB' });
+        lines.push({ kind: 'bear', price: gapBot, fromTime, toTime, label: 'FVG' });
+      }
+    }
+  }
+
+  // Max 2 confluence pairs (4 lines) to keep chart clean
+  return lines.slice(0, 4);
+}
+
+type LineSeriesRef = ISeriesApi<'Line'>;
+
+function clearZoneSeries(refs: { current: LineSeriesRef[] }, chart: IChartApi | null) {
+  refs.current.forEach((s) => {
+    try {
+      if (chart) chart.removeSeries(s);
+    } catch { /* */ }
+  });
+  refs.current = [];
+}
+
+function drawObFvgConfluence(
+  chart: IChartApi,
   candles: CandleBar[],
-  priceLinesRef: { current: IPriceLine[] }
+  lineSeriesRef: { current: LineSeriesRef[] }
 ) {
-  priceLinesRef.current.forEach((pl) => {
-    try { series.removePriceLine(pl); } catch { /* */ }
+  clearZoneSeries(lineSeriesRef, chart);
+
+  const lines = findObFvgConfluence(candles);
+  if (lines.length === 0) return;
+
+  lines.forEach((z) => {
+    const isOb = z.label === 'OB';
+    const color =
+      z.kind === 'bull'
+        ? isOb
+          ? '#3b82f6'
+          : '#10b981'
+        : isOb
+        ? '#f97316'
+        : '#f43f5e';
+
+    const series = chart.addLineSeries({
+      color,
+      lineWidth: isOb ? 2 : 1,
+      lineStyle: isOb ? 0 : 2,
+      crosshairMarkerVisible: false,
+      lastValueVisible: false,
+      priceLineVisible: false,
+      title: z.label,
+    });
+
+    // Only 2 points → short horizontal segment (not full-width)
+    series.setData([
+      { time: z.fromTime, value: z.price },
+      { time: z.toTime, value: z.price },
+    ]);
+
+    lineSeriesRef.current.push(series);
   });
-  priceLinesRef.current = [];
-
-  const fvgs = detectFvgs(candles);
-  const obs = detectOrderBlocks(candles);
-
-  fvgs.forEach((z) => {
-    const color = z.kind === 'bull' ? 'rgba(16, 185, 129, 0.85)' : 'rgba(244, 63, 94, 0.85)';
-    const label = z.kind === 'bull' ? 'FVG▲' : 'FVG▼';
-    priceLinesRef.current.push(
-      series.createPriceLine({
-        price: z.top, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${label} top`,
-      })
-    );
-    priceLinesRef.current.push(
-      series.createPriceLine({
-        price: z.bottom, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${label} bot`,
-      })
-    );
-  });
-
-  obs.forEach((z) => {
-    const color = z.kind === 'bull' ? 'rgba(59, 130, 246, 0.9)' : 'rgba(249, 115, 22, 0.9)';
-    const label = z.kind === 'bull' ? 'OB▲' : 'OB▼';
-    priceLinesRef.current.push(
-      series.createPriceLine({
-        price: z.top, color, lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: label,
-      })
-    );
-    priceLinesRef.current.push(
-      series.createPriceLine({
-        price: z.bottom, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: '',
-      })
-    );
-  });
-
-  try {
-    series.setMarkers(
-      obs.map((z) => ({
-        time: z.time,
-        position: (z.kind === 'bull' ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
-        color: z.kind === 'bull' ? '#3b82f6' : '#f97316',
-        shape: (z.kind === 'bull' ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
-        text: 'OB',
-      }))
-    );
-  } catch { /* */ }
 }
 
 const RESOLUTION_OPTIONS: { label: string; value: Resolution }[] = [
@@ -173,7 +231,7 @@ export const StockChartDrawer: React.FC = () => {
   const chartInstanceRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const lastBarRef = useRef<{ time: number; open: number; high: number; low: number; close: number } | null>(null);
-  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const zoneLineSeriesRef = useRef<ISeriesApi<'Line'>[]>([]);
 
   // 1. Resolve Instrument Key & TradingView Link Symbol
   const { instrumentKey, tvSymbol, displayName, quoteKey } = useMemo(() => {
@@ -313,12 +371,14 @@ export const StockChartDrawer: React.FC = () => {
               close: last.close,
             };
           }
-          // OB + FVG lines on chart (from candle structure)
-          drawObFvgZones(
-            candleSeriesRef.current,
-            formatted as CandleBar[],
-            priceLinesRef
-          );
+          // Only OB+FVG confluence — short segment lines (not full-width)
+          if (chartInstanceRef.current) {
+            drawObFvgConfluence(
+              chartInstanceRef.current,
+              formatted as CandleBar[],
+              zoneLineSeriesRef
+            );
+          }
         }
         setLoading(false);
       } catch (err: any) {
@@ -444,9 +504,11 @@ export const StockChartDrawer: React.FC = () => {
 
     return () => {
       window.removeEventListener('resize', handleResize);
+      clearZoneSeries(zoneLineSeriesRef, chartInstanceRef.current);
       chart.remove();
       chartInstanceRef.current = null;
       candleSeriesRef.current = null;
+      zoneLineSeriesRef.current = [];
     };
   }, [activeChart]);
 
@@ -605,10 +667,8 @@ export const StockChartDrawer: React.FC = () => {
 
           <div ref={chartContainerRef} className="w-full h-full min-h-[380px]" />
           <div className="absolute bottom-2 left-2 z-10 flex flex-wrap gap-1.5 text-[10px] font-semibold pointer-events-none">
-            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">FVG▲</span>
-            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">FVG▼</span>
-            <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30">OB▲</span>
-            <span className="px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/30">OB▼</span>
+            <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30">OB+FVG only</span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-700/50 text-slate-300 border border-slate-600/40">short lines</span>
           </div>
         </div>
       </div>

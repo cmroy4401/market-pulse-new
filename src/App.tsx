@@ -32,17 +32,6 @@ interface TickerConfigItem {
 }
 
 
-const getIndexTvUrl = (id: string, name: string): string => {
-  switch (id) {
-    case 'nifty_50': return 'https://in.tradingview.com/chart/?symbol=NSE:NIFTY';
-    case 'sensex': return 'https://in.tradingview.com/chart/?symbol=BSE:SENSEX';
-    case 'bank_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:BANKNIFTY';
-    case 'finnifty': return 'https://in.tradingview.com/chart/?symbol=NSE:CNXFINANCE';
-    case 'midcap_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:NIFTY_MID_SELECT';
-    case 'india_vix': return 'https://in.tradingview.com/chart/?symbol=NSE:INDIAVIX';
-    default: return `https://in.tradingview.com/chart/?symbol=NSE:${encodeURIComponent(name.replace(/\s+/g, ''))}`;
-  }
-};
 
 const INDICES_CONFIG: TickerConfigItem[] = [
   { id: 'gift_nifty', name: 'GIFT NIFTY' },
@@ -128,10 +117,7 @@ const GRID_INDICES: TickerConfigItem[] = [
 const IndicesGrid = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
-  const indexModal = useMarketStore((state) => state.indexModal);
-  const openIndexModal = useMarketStore((state) => state.openIndexModal);
   const openChart = useMarketStore((state) => state.openChart);
-  const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -188,7 +174,6 @@ const IndicesGrid = () => {
               ? 'text-rose-400'
               : 'text-slate-300';
 
-            const isSelected = Boolean(indexModal && indexModal.name === item.name);
 
             return (
               <div
@@ -205,39 +190,8 @@ const IndicesGrid = () => {
                     isIndex: true,
                   });
                 }} 
-                className={`relative ${isSelected ? 'z-50' : 'z-0'} bg-[#080d16] border ${isSelected ? 'border-emerald-500/50 ring-2 ring-emerald-500/40' : 'border-slate-800/90 hover:border-emerald-500/50'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
+                className="relative z-0 bg-[#080d16] border border-slate-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95"
               >
-                {/* Popover anchored directly to the clicked index card */}
-                {isSelected && (
-                  <div 
-                    className="absolute top-full mt-2 left-1/2 -translate-x-1/2 z-50 whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#181c27] border border-emerald-500/50 shadow-2xl shadow-black text-xs text-white"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <a
-                      href={indexModal?.url || "#"}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setTimeout(() => closeIndexModal(), 150);
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600 hover:bg-blue-500 active:bg-blue-700 font-semibold text-white text-[11px] transition-colors cursor-pointer"
-                    >
-                      <span>Full Chart</span>
-                      <span className="text-[9px]">↗</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        closeIndexModal();
-                      }}
-                      className="p-0.5 rounded-full text-slate-400 hover:text-white hover:bg-gray-700/60 transition-colors"
-                      aria-label="Close"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
                 )}
                 {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
                 <div className="flex items-center justify-center gap-1.5 w-full">
@@ -277,13 +231,7 @@ const IndicesGrid = () => {
         </div>
       </div>
 
-      {/* Transparent backdrop for outside-click dismiss without blacking out screen */}
-      {indexModal && (
-        <div 
-          className="fixed inset-0 z-40 bg-transparent"
-          onClick={() => closeIndexModal()}
-        />
-      )}
+
     </div>
   );
 };
@@ -294,7 +242,6 @@ const IndicesGrid = () => {
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
-  const openIndexModal = useMarketStore((state) => state.openIndexModal);
   const openChart = useMarketStore((state) => state.openChart);
 
   useEffect(() => {
@@ -415,7 +362,6 @@ const AlertNotificationCenter = () => {
 
   const settings = useMarketStore((state) => state.settings);
   const quotes = useMarketStore((state) => state.quotes);
-  const openIndexModal = useMarketStore((state) => state.openIndexModal);
   const openChart = useMarketStore((state) => state.openChart);
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
   const connectionError = useMarketStore((state) => state.connectionError);
@@ -1012,8 +958,6 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
 
 export default function App() {
   const [formattedTime, setFormattedTime] = useState(getISTDateTime);
-  const indexModal = useMarketStore((state) => state.indexModal);
-  const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -1033,37 +977,7 @@ export default function App() {
     <Router>
       <AppContent formattedTime={formattedTime} />
     
-      {/* Index & Sector Chart Modal (Popup with Full Chart and Cancel/X button) */}
-      {indexModal && !['NIFTY 50', 'SENSEX', 'BANK NIFTY', 'FINNIFTY', 'MIDCAP NIFTY', 'INDIA VIX'].includes(indexModal.name) && (
-        <div 
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-transparent"
-          onClick={() => closeIndexModal()}
-        >
-          <div 
-            className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#181c27] border border-emerald-500/40 shadow-2xl text-xs text-white"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <span className="font-semibold text-slate-100">{indexModal.name}:</span>
-            <a
-              href={indexModal?.url || "#"}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={() => closeIndexModal()}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-600 hover:bg-blue-500 font-semibold text-white transition-colors"
-            >
-              <span>Full Chart</span>
-              <span className="text-[10px]">↗</span>
-            </a>
-            <button
-              onClick={() => closeIndexModal()}
-              className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-gray-800 transition-colors"
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
+
 
       {/* In-App Stock Chart Drawer (BSE Stocks) */}
       <StockChartDrawer />

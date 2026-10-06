@@ -14,12 +14,29 @@ type IndexTab = "CE" | "PE";
 
 const SLOTS = [0, 1, 2, 3, 4];
 
-const StockLogoBadge: React.FC<{ symbol: string }> = ({ symbol }) => {
-  const [imgErr, setImgErr] = useState(false);
-  const clean = symbol ? symbol.toUpperCase().trim() : "";
-  const url = `https://assets.upstox.com/market-quote/images/one-symbol/${clean}.svg`;
+/** Failed logo URLs cached so WS re-renders don't retry = no blink */
+const LOGO_FAIL = new Set<string>();
+const NO_LOGO_SYMBOLS = new Set([
+  "NIFTY",
+  "BANKNIFTY",
+  "FINNIFTY",
+  "MIDCPNIFTY",
+  "SENSEX",
+  "INDIAVIX",
+]);
 
-  if (imgErr || !clean) {
+const StockLogoBadge: React.FC<{ symbol: string }> = React.memo(({ symbol }) => {
+  const clean = symbol ? symbol.toUpperCase().trim() : "";
+  const url = clean
+    ? `https://assets.upstox.com/market-quote/images/one-symbol/${clean}.svg`
+    : "";
+  const skipImg =
+    !clean || NO_LOGO_SYMBOLS.has(clean) || LOGO_FAIL.has(clean);
+
+  const [imgErr, setImgErr] = useState(skipImg);
+
+  // Keep fallback stable across quote ticks
+  if (imgErr || skipImg) {
     return (
       <span className="w-5 h-5 rounded-md bg-slate-800 border border-slate-600/50 text-[9px] font-extrabold text-slate-300 flex items-center justify-center shrink-0">
         {clean ? clean.slice(0, 2) : "--"}
@@ -34,11 +51,17 @@ const StockLogoBadge: React.FC<{ symbol: string }> = ({ symbol }) => {
         alt={clean}
         className="w-full h-full object-contain"
         loading="lazy"
-        onError={() => setImgErr(true)}
+        decoding="async"
+        draggable={false}
+        onError={() => {
+          LOGO_FAIL.add(clean);
+          setImgErr(true);
+        }}
       />
     </span>
   );
-};
+});
+StockLogoBadge.displayName = "StockLogoBadge";
 
 export const IntradayBooster: React.FC = () => {
   const quotes = useMarketStore((s) => s.quotes);

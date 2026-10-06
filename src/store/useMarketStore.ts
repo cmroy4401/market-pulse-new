@@ -165,10 +165,16 @@ export const useMarketStore = create<MarketState>()(
           lastTickAt: time,
         })),
 
-      openChart: (item) =>
+      openChart: (item) => {
+        if (typeof window !== 'undefined') {
+          const sym = encodeURIComponent(item.symbol);
+          const nm = encodeURIComponent(item.name || item.symbol);
+          window.open(`?chart=${sym}&name=${nm}`, '_blank');
+        }
         set(() => ({
           activeChart: item,
-        })),
+        }));
+      },
 
       closeChart: () =>
         set(() => ({

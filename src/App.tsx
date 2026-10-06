@@ -181,12 +181,12 @@ const IndicesGrid = () => {
             }
 
             const changeColor = !hasData
-              ? 'text-gray-400'
+              ? 'text-slate-400'
               : isPositive
               ? 'text-emerald-400'
               : isNegative
               ? 'text-rose-400'
-              : 'text-gray-300';
+              : 'text-slate-300';
 
             const isSelected = Boolean(indexModal && indexModal.name === item.name);
 
@@ -205,12 +205,12 @@ const IndicesGrid = () => {
                     isIndex: true,
                   });
                 }} 
-                className={`relative ${isSelected ? 'z-50' : 'z-0'} bg-[#0c1322] border ${isSelected ? 'border-blue-500 ring-2 ring-blue-500/70' : 'border-gray-800/90 hover:border-blue-500/60'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
+                className={`relative ${isSelected ? 'z-50' : 'z-0'} bg-[#080d16] border ${isSelected ? 'border-emerald-500/50 ring-2 ring-emerald-500/40' : 'border-slate-800/90 hover:border-emerald-500/50'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
               >
                 {/* Popover anchored directly to the clicked index card */}
                 {isSelected && (
                   <div 
-                    className="absolute top-full mt-2 left-1/2 -translate-x-1/2 z-50 whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#181c27] border border-blue-500 shadow-2xl shadow-black text-xs text-white"
+                    className="absolute top-full mt-2 left-1/2 -translate-x-1/2 z-50 whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#181c27] border border-emerald-500/50 shadow-2xl shadow-black text-xs text-white"
                     onClick={(e) => e.stopPropagation()}
                   >
                     <a
@@ -221,7 +221,7 @@ const IndicesGrid = () => {
                         e.stopPropagation();
                         setTimeout(() => closeIndexModal(), 150);
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-600 hover:bg-blue-500 active:bg-blue-700 font-semibold text-white text-[11px] transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600 hover:bg-blue-500 active:bg-blue-700 font-semibold text-white text-[11px] transition-colors cursor-pointer"
                     >
                       <span>Full Chart</span>
                       <span className="text-[9px]">↗</span>
@@ -232,7 +232,7 @@ const IndicesGrid = () => {
                         e.stopPropagation();
                         closeIndexModal();
                       }}
-                      className="p-0.5 rounded-full text-gray-400 hover:text-white hover:bg-gray-700/60 transition-colors"
+                      className="p-0.5 rounded-full text-slate-400 hover:text-white hover:bg-gray-700/60 transition-colors"
                       aria-label="Close"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -254,7 +254,7 @@ const IndicesGrid = () => {
                     ></span>
                   </div>
 
-                  <span className="text-[10px] sm:text-[11px] md:text-xs font-bold uppercase text-gray-200 tracking-tight whitespace-nowrap">
+                  <span className="text-[10px] sm:text-[11px] md:text-xs font-bold uppercase text-slate-100 tracking-tight whitespace-nowrap">
                     {item.name}
                   </span>
                 </div>
@@ -349,12 +349,12 @@ const IndicesTicker = () => {
           }
 
           const changeColor = !hasData
-            ? 'text-gray-500'
+            ? 'text-slate-500'
             : isPositive
             ? 'text-emerald-400'
             : isNegative
             ? 'text-rose-400'
-            : 'text-gray-400';
+            : 'text-slate-400';
 
           return (
             <div
@@ -380,7 +380,7 @@ const IndicesTicker = () => {
                 {item.name}
               </span>
 
-              <span className="text-gray-200 font-mono mr-2">
+              <span className="text-slate-100 font-mono mr-2">
                 {priceDisplay}
               </span>
 
@@ -538,7 +538,7 @@ const AlertNotificationCenter = () => {
   const iconBtnClass = isHealthy
     ? 'bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/25'
     : hasErrors
-    ? 'bg-red-500/15 border border-red-500/50 text-red-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20'
+    ? 'bg-red-500/15 border border-red-500/50 text-rose-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20'
     : 'bg-amber-500/15 border border-amber-500/50 text-amber-400 hover:bg-amber-500/25 shadow-sm shadow-amber-500/20';
 
   const badgeClass = hasErrors ? 'bg-red-600' : 'bg-amber-500';
@@ -583,8 +583,8 @@ const AlertNotificationCenter = () => {
             onClick={() => setIsOpen(false)}
           />
 
-          <div className="absolute right-0 top-10 z-50 w-[290px] sm:w-[330px] bg-[#0c1322] border border-emerald-500/40 rounded-xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#0f172a] border-b border-gray-800">
+          <div className="absolute right-0 top-10 z-50 w-[290px] sm:w-[330px] bg-[#080d16] border border-emerald-500/40 rounded-xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#0a0f1a] border-b border-slate-800">
               <div className="flex items-center gap-2">
                 <span className={`w-2 h-2 rounded-full ${dotClass}`} />
                 <span className="text-xs font-bold uppercase tracking-wider text-white">
@@ -594,7 +594,7 @@ const AlertNotificationCenter = () => {
               <button
                 type="button"
                 onClick={() => setIsOpen(false)}
-                className="text-gray-400 hover:text-white p-1 rounded-md"
+                className="text-slate-400 hover:text-white p-1 rounded-md"
               >
                 <X size={15} />
               </button>
@@ -604,7 +604,7 @@ const AlertNotificationCenter = () => {
               {isHealthy ? (
                 <div className="p-3 bg-emerald-950/20 border border-emerald-500/30 rounded-lg text-emerald-300">
                   <p className="font-bold">Heatmap OK</p>
-                  <p className="text-[11px] text-gray-400 mt-0.5">
+                  <p className="text-[11px] text-slate-400 mt-0.5">
                     Sabhi {totalSectors} sectors ka live index data aa raha hai. Token valid hai, WebSocket open hai aur live feed active hai.
                   </p>
                 </div>
@@ -622,7 +622,7 @@ const AlertNotificationCenter = () => {
                       <span className="text-[10px] opacity-75">#{idx + 1}</span>
                       <span>{alert.title}</span>
                     </div>
-                    <p className="text-[11px] text-gray-300 mt-1 leading-relaxed">
+                    <p className="text-[11px] text-slate-300 mt-1 leading-relaxed">
                       {alert.detail}
                     </p>
                   </div>
@@ -630,8 +630,8 @@ const AlertNotificationCenter = () => {
               )}
             </div>
 
-            <div className="px-3.5 py-2.5 bg-[#0a0f1d] border-t border-gray-800 flex items-center justify-between text-[11px]">
-              <span className="text-gray-400 font-mono">
+            <div className="px-3.5 py-2.5 bg-[#0a0f1d] border-t border-slate-800 flex items-center justify-between text-[11px]">
+              <span className="text-slate-400 font-mono">
                 Quotes: <b className="text-emerald-400">{quotesCount}</b>
               </span>
               <button
@@ -684,7 +684,7 @@ const Profile = () => {
   return (
     <div className="p-4 md:p-6 text-white max-w-4xl mx-auto space-y-5 pb-24">
       {/* Profile Header */}
-      <div className="bg-[#0e1628] border border-gray-800 rounded-3xl p-5 shadow-xl flex items-center justify-between">
+      <div className="bg-[#0a0f1a] border border-slate-800 rounded-3xl p-5 shadow-xl flex items-center justify-between">
         <div className="flex items-center gap-3.5">
           <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center font-black text-lg text-white shadow-lg">
             RK
@@ -693,7 +693,7 @@ const Profile = () => {
             <h2 className="text-base sm:text-lg font-black tracking-wide text-white">
               Rinki Kumari
             </h2>
-            <p className="text-xs text-gray-400 font-medium">
+            <p className="text-xs text-slate-400 font-medium">
               F&O Intraday Trader · Algorithmic Desk
             </p>
           </div>
@@ -705,34 +705,34 @@ const Profile = () => {
 
       {/* 1. STOCK JOURNAL CARD */}
       <div className="space-y-3">
-        <h3 className="text-xs font-bold uppercase text-gray-400 tracking-wider">
+        <h3 className="text-xs font-bold uppercase text-slate-400 tracking-wider">
           Account & Trading Tools
         </h3>
 
         <div
           onClick={() => setShowJournal(true)}
-          className="bg-[#0e1628] hover:bg-[#131e36] border border-gray-800 hover:border-blue-500/60 rounded-2xl p-4 transition-all cursor-pointer shadow-lg flex items-center justify-between group select-none active:scale-[0.99]"
+          className="bg-[#0a0f1a] hover:bg-[#131e36] border border-slate-800 hover:border-emerald-500/50 rounded-2xl p-4 transition-all cursor-pointer shadow-lg flex items-center justify-between group select-none active:scale-[0.99]"
         >
           <div className="flex items-center gap-3.5">
-            <div className="w-10 h-10 rounded-xl bg-blue-500/20 border border-blue-500/40 flex items-center justify-center text-blue-400 group-hover:scale-105 transition-all">
+            <div className="w-10 h-10 rounded-xl bg-blue-500/20 border border-slate-600/50 flex items-center justify-center text-emerald-400 group-hover:scale-105 transition-all">
               <Crosshair size={20} />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h4 className="text-sm font-bold text-white group-hover:text-blue-300 transition-colors">
+                <h4 className="text-sm font-bold text-white group-hover:text-slate-300 transition-colors">
                   1. Stock Journal
                 </h4>
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-blue-600/30 text-blue-300 border border-blue-500/40 font-bold">
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 border border-slate-600/50 font-bold">
                   {journalEntries.length} Today
                 </span>
               </div>
-              <p className="text-xs text-gray-400 font-medium mt-0.5">
+              <p className="text-xs text-slate-400 font-medium mt-0.5">
                 Automated daily records of all triggered setups, RR outcomes & completed targets.
               </p>
             </div>
           </div>
 
-          <span className="text-xs font-bold text-blue-400 flex items-center gap-1 group-hover:translate-x-1 transition-transform">
+          <span className="text-xs font-bold text-emerald-400 flex items-center gap-1 group-hover:translate-x-1 transition-transform">
             Open Journal →
           </span>
         </div>
@@ -755,14 +755,14 @@ const Profile = () => {
 // -------------------------------------------------------------
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold uppercase tracking-wider transition-all ${
+    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.12em] transition-all ${
       isActive
-        ? 'bg-[#1e293b] text-emerald-400 border border-emerald-500/50 shadow-sm'
-        : 'text-white hover:text-emerald-400 hover:bg-[#1e293b]/40'
+        ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/40 shadow-[0_0_20px_-6px_rgba(16,185,129,0.45)]'
+        : 'text-slate-500 hover:text-emerald-300 hover:bg-slate-900/50 border border-transparent'
     }`;
 
   return (
-    <div className="hidden md:flex items-center gap-2 px-4 py-2 border-b border-emerald-500 bg-[#0c1322] shrink-0">
+    <div className="hidden md:flex items-center gap-1.5 px-4 py-2 border-b border-slate-800/90 bg-[#05080f]/90 shrink-0">
       <NavLink to="/intraday" className={navClass}>
         <Zap size={15} />
         <span>INTRADAY BOOSTER</span>
@@ -794,7 +794,7 @@ const MobileNav = () => {
     }`;
 
   return (
-    <nav className="md:hidden flex bg-[#0f172a] border-t border-emerald-500 shrink-0 justify-between px-0.5 pb-1">
+    <nav className="md:hidden flex bg-[#0a0f1a] border-t border-slate-800 shrink-0 justify-between px-0.5 pb-1">
       <NavLink to="/intraday" className={mobileNavClass}>
         <Zap size={16} />
         INTRADAY BOOSTER
@@ -844,7 +844,7 @@ const LiveDelayBadge = ({ at }: LiveDelayBadgeProps) => {
     return (
       <div
         title="No tick received yet"
-        className="w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold bg-gray-800/70 border border-gray-700/60 text-gray-400 select-none"
+        className="w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold bg-gray-800/70 border border-slate-700/60 text-slate-400 select-none"
       >
         —
       </div>
@@ -872,7 +872,7 @@ const LiveDelayBadge = ({ at }: LiveDelayBadgeProps) => {
   } else if (diffSec <= 5) {
     colorClasses = "bg-amber-500/15 border-amber-500/50 text-amber-400 shadow-sm shadow-amber-500/20";
   } else {
-    colorClasses = "bg-red-500/15 border-red-500/50 text-red-400 shadow-sm shadow-red-500/20";
+    colorClasses = "bg-red-500/15 border-red-500/50 text-rose-400 shadow-sm shadow-red-500/20";
   }
 
   return (
@@ -909,7 +909,7 @@ const WebSocketStatusBadge = () => {
       className={`relative flex items-center justify-center w-8 h-8 rounded-full text-[11px] font-black tracking-tight transition-all focus:outline-none cursor-pointer ${
         isConnected
           ? "bg-emerald-500/15 border border-emerald-500/50 text-emerald-400 hover:bg-emerald-500/25 shadow-sm shadow-emerald-500/20"
-          : "bg-red-500/15 border border-red-500/50 text-red-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20"
+          : "bg-red-500/15 border border-red-500/50 text-rose-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20"
       }`}
     >
       <span>WS</span>
@@ -926,14 +926,14 @@ const WebSocketStatusBadge = () => {
 // HEADER
 // -------------------------------------------------------------
 const Header = ({ formattedTime }: { formattedTime: string }) => (
-  <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#0f172a] border-b border-emerald-500 shrink-0">
-    <div className="flex items-center gap-2 overflow-hidden">
-      <div className="bg-[#1e293b] p-1.5 rounded-full text-emerald-400 shrink-0 border border-emerald-500/30">
+  <header className="flex items-center justify-between px-3 md:px-6 py-2.5 bg-[#03060c]/90 border-b border-emerald-500/20 shrink-0">
+    <div className="flex items-center gap-2.5 overflow-hidden">
+      <div className="bg-emerald-500/10 p-1.5 rounded-lg text-emerald-400 shrink-0 border border-emerald-500/25 shadow-[0_0_16px_-4px_rgba(16,185,129,0.4)]">
         <Activity size={16} strokeWidth={2.5} />
       </div>
-      <h1 className="text-base md:text-lg font-bold tracking-wider uppercase select-none flex items-center leading-none">
-        <span className="text-white font-bold">STOCK</span>
-        <span className="text-emerald-400 ml-1.5 font-bold">PULSE</span>
+      <h1 className="text-base md:text-lg font-extrabold tracking-[0.14em] uppercase select-none flex items-center leading-none">
+        <span className="text-slate-100">STOCK</span>
+        <span className="text-emerald-400 ml-1.5">PULSE</span>
       </h1>
     </div>
 
@@ -957,7 +957,7 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
   const isIntradayTab = location.pathname === '/intraday' || location.pathname === '/';
 
   return (
-    <div className="fixed inset-0 flex flex-col bg-[#0b0f19] overflow-hidden text-white font-sans">
+    <div className="fixed inset-0 flex flex-col bg-[#03060c]/55 overflow-hidden text-slate-100 font-sans">
       <style>{`
         @keyframes custom-sonar {
           0% {
@@ -994,7 +994,7 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       {/* Intraday Booster tab me 2x3 Grid boxes, baaki tabs me continuous ticker */}
       {isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
 
-      <main className="flex-1 overflow-y-auto">
+      <main className="flex-1 overflow-y-auto sp-scroll">
         <Routes>
           <Route path="/" element={<Navigate to="/intraday" replace />} />
           <Route path="/intraday" element={<IntradayBooster />} />
@@ -1040,23 +1040,23 @@ export default function App() {
           onClick={() => closeIndexModal()}
         >
           <div 
-            className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#181c27] border border-blue-500/50 shadow-2xl text-xs text-white"
+            className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#181c27] border border-emerald-500/40 shadow-2xl text-xs text-white"
             onClick={(e) => e.stopPropagation()}
           >
-            <span className="font-semibold text-gray-200">{indexModal.name}:</span>
+            <span className="font-semibold text-slate-100">{indexModal.name}:</span>
             <a
               href={indexModal?.url || "#"}
               target="_blank"
               rel="noopener noreferrer"
               onClick={() => closeIndexModal()}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-blue-600 hover:bg-blue-500 font-semibold text-white transition-colors"
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-600 hover:bg-blue-500 font-semibold text-white transition-colors"
             >
               <span>Full Chart</span>
               <span className="text-[10px]">↗</span>
             </a>
             <button
               onClick={() => closeIndexModal()}
-              className="p-1 rounded-full text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+              className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-gray-800 transition-colors"
               aria-label="Close"
             >
               <X className="w-4 h-4" />

@@ -46,6 +46,9 @@ export interface ActiveChartItem {
   name: string;
   symbol: string;
   exchange?: string;
+  instrumentKey?: string;
+  isIndex?: boolean;
+
 }
 
 export interface IndexModalItem {

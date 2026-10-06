@@ -1016,6 +1016,13 @@ export default function App() {
   const chartSymbol = searchParams?.get('chart');
   const chartName = searchParams?.get('name');
 
+  useEffect(() => {
+    upstoxFeed.start();
+    return () => {
+      upstoxFeed.disconnect();
+    };
+  }, []);
+
   if (chartSymbol) {
     return (
       <div className="w-screen h-screen bg-[#07090e] overflow-hidden">

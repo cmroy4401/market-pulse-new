@@ -1,3 +1,4 @@
+import { useMarketStore } from '../store/useMarketStore';
 import React, { useEffect, useRef, useState, useMemo } from "react";
 
 export interface Candle {
@@ -109,22 +110,48 @@ export interface InstitutionalChartProps {
 export function InstitutionalChart({
   symbol = "NIFTY 50",
   name,
-  ltp = 25120.45,
-  prevClose = 25010.00,
+  ltp: propLtp,
+  prevClose: propPrevClose,
   candles: inputCandles,
   onClose,
 }: InstitutionalChartProps) {
+  const quotes = useMarketStore((s) => s.quotes);
+
+  const cleanSymbol = useMemo(() => {
+    return (symbol || "").toUpperCase().trim().replace(/^(NSE|BSE):/, "");
+  }, [symbol]);
+
+  const liveQuote = quotes[cleanSymbol] || quotes[symbol || ""] || null;
+
+  const urlParams = useMemo(() => {
+    if (typeof window === "undefined") return { ltp: null, prevClose: null, chg: null };
+    const p = new URLSearchParams(window.location.search);
+    const l = p.get("ltp");
+    const pc = p.get("prevClose");
+    const c = p.get("chg");
+    return {
+      ltp: l ? parseFloat(l) : null,
+      prevClose: pc ? parseFloat(pc) : null,
+      chg: c ? parseFloat(c) : null,
+    };
+  }, []);
+
+  const ltp = liveQuote?.ltp ?? urlParams.ltp ?? propLtp ?? 25120.45;
+  const prevClose = liveQuote?.prevClose ?? urlParams.prevClose ?? propPrevClose ?? ltp;
+  const chg = liveQuote?.changePct ?? urlParams.chg ?? (prevClose > 0 ? ((ltp - prevClose) / prevClose) * 100 : 0);
+
   const baseCandles: Candle[] = useMemo(() => {
     if (inputCandles && inputCandles.length > 0) return inputCandles;
-    let p = prevClose;
+    let p = prevClose > 0 ? prevClose : ltp;
     const res: Candle[] = [];
     const count = 139;
+    const stepVolatility = Math.max(p * 0.0018, 0.05);
     for (let i = 0; i < count; i++) {
-      const delta = (Math.random() - 0.48) * 15;
+      const delta = (Math.random() - 0.48) * stepVolatility;
       const o = p;
       const c = p + delta;
-      const h = Math.max(o, c) + Math.random() * 8;
-      const l = Math.min(o, c) - Math.random() * 8;
+      const h = Math.max(o, c) + Math.random() * (stepVolatility * 0.6);
+      const l = Math.min(o, c) - Math.random() * (stepVolatility * 0.6);
       p = c;
       res.push({
         t: i,
@@ -135,13 +162,13 @@ export function InstitutionalChart({
         v: Math.floor(25000 + Math.random() * 80000),
       });
     }
-    // Final candle connected to LTP
+    // Final candle connected to live LTP
     const lastOpen = p;
     res.push({
       t: count,
       o: Math.round(lastOpen * 100) / 100,
-      h: Math.round(Math.max(lastOpen, ltp, lastOpen + 6) * 100) / 100,
-      l: Math.round(Math.min(lastOpen, ltp, lastOpen - 6) * 100) / 100,
+      h: Math.round(Math.max(lastOpen, ltp, lastOpen + stepVolatility * 0.4) * 100) / 100,
+      l: Math.round(Math.min(lastOpen, ltp, lastOpen - stepVolatility * 0.4) * 100) / 100,
       c: Math.round(ltp * 100) / 100,
       v: Math.floor(45000 + Math.random() * 50000),
     });
@@ -418,7 +445,6 @@ export function InstitutionalChart({
     }
   };
 
-  const chg = ((ltp - prevClose) / prevClose) * 100;
 
   return (
     <div

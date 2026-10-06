@@ -1285,3 +1285,19 @@ export function computeActionableSetups(
     outflow: buildSetups(outflowCandidates, 'PE'),
   };
 }
+
+
+/** Index option CE/PE setups (NIFTY, BANKNIFTY, …) — premium-based when ATM LTP available */
+export function computeIndexOptionSetups(
+  quotes: Record<string, Quote>
+): { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] } {
+  const INDEX_LIST = [
+    { symbol: 'NIFTY', name: 'Nifty 50' },
+    { symbol: 'BANKNIFTY', name: 'Bank Nifty' },
+    { symbol: 'FINNIFTY', name: 'FinNifty' },
+    { symbol: 'MIDCPNIFTY', name: 'Nifty Midcap Select' },
+    { symbol: 'SENSEX', name: 'Sensex' },
+  ];
+  // Reuse stock pipeline but without stock-only blocklist for these symbols
+  return computeActionableSetups(quotes, INDEX_LIST);
+}

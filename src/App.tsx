@@ -192,7 +192,6 @@ const IndicesGrid = () => {
                 }} 
                 className="relative z-0 bg-[#080d16] border border-slate-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95"
               >
-                )}
                 {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
                 <div className="flex items-center justify-center gap-1.5 w-full">
                   <div className="relative flex items-center justify-center h-2.5 w-2.5 md:h-3 md:w-3 shrink-0">

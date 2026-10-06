@@ -54,7 +54,7 @@ export function findFVGs(c: Candle[]) {
   const out: { i: number; lo: number; hi: number; dir: 1 | -1 }[] = [];
   for (let i = 2; i < c.length; i++) {
     if (c[i - 2].h < c[i].l) out.push({ i, lo: c[i - 2].h, hi: c[i].l, dir: 1 });
-    if (c[i - 2].l > c[i].h) out.push({ i, lo: c[i - 2].h, hi: c[i - 2].l, dir: -1 });
+    if (c[i - 2].l > c[i].h) out.push({ i, lo: c[i - 2].l, hi: c[i].h, dir: -1 });
   }
   return out.slice(-6);
 }
@@ -84,8 +84,9 @@ export function minuteLabel(t: number): string {
 
 const THEME = {
   bg: "#07090e",
+  axisBg: "#0a0e17",
   grid: "#161c28",
-  text: "#64748b",
+  text: "#94a3b8",
   bull: "#00f0a8",
   bear: "#ff2e63",
   ema9: "#f59e0b",
@@ -117,7 +118,8 @@ export function InstitutionalChart({
     if (inputCandles && inputCandles.length > 0) return inputCandles;
     let p = prevClose;
     const res: Candle[] = [];
-    for (let i = 0; i < 140; i++) {
+    const count = 139;
+    for (let i = 0; i < count; i++) {
       const delta = (Math.random() - 0.48) * 15;
       const o = p;
       const c = p + delta;
@@ -133,8 +135,18 @@ export function InstitutionalChart({
         v: Math.floor(25000 + Math.random() * 80000),
       });
     }
+    // Final candle connected to LTP
+    const lastOpen = p;
+    res.push({
+      t: count,
+      o: Math.round(lastOpen * 100) / 100,
+      h: Math.round(Math.max(lastOpen, ltp, lastOpen + 6) * 100) / 100,
+      l: Math.round(Math.min(lastOpen, ltp, lastOpen - 6) * 100) / 100,
+      c: Math.round(ltp * 100) / 100,
+      v: Math.floor(45000 + Math.random() * 50000),
+    });
     return res;
-  }, [inputCandles, prevClose]);
+  }, [inputCandles, prevClose, ltp]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -160,31 +172,36 @@ export function InstitutionalChart({
     if (!ctx) return;
     ctx.scale(dpr, dpr);
 
+    // 1. Clear background
     ctx.fillStyle = THEME.bg;
     ctx.fillRect(0, 0, W, H);
 
+    const rightGutter = W < 500 ? 75 : 85;
+    const pw = W - rightGutter;
+
     const aggregated = tf === 0 ? baseCandles : aggregate(baseCandles, tf);
-    const maxBars = Math.floor((W - 65) / 6.5);
+    const maxBars = Math.floor(pw / 6.5);
     const visible = aggregated.slice(-maxBars);
     if (!visible.length) return;
 
-    const volH = Math.min(100, H * 0.16);
-    const ph = H - volH - 24;
-    let minPrice = Math.min(...visible.map((k) => k.l));
-    let maxPrice = Math.max(...visible.map((k) => k.h));
+    const volH = Math.min(90, H * 0.15);
+    const ph = H - volH - 26;
+
+    const currentPrice = ltp || visible[visible.length - 1].c;
+    let minPrice = Math.min(...visible.map((k) => k.l), currentPrice);
+    let maxPrice = Math.max(...visible.map((k) => k.h), currentPrice);
     const pad = (maxPrice - minPrice) * 0.08 || 1;
     minPrice -= pad;
     maxPrice += pad;
-    const pw = W - 65;
+
     const bw = pw / visible.length;
     geo.current = { min: minPrice, max: maxPrice, n: visible.length, w: pw, h: ph };
     const Y = (p: number) => ((maxPrice - p) / (maxPrice - minPrice)) * ph;
     const X = (i: number) => i * bw + bw / 2;
 
+    // 2. Horizontal Grid lines
     ctx.strokeStyle = THEME.grid;
     ctx.lineWidth = 1;
-    ctx.font = "10px monospace";
-    ctx.fillStyle = THEME.text;
     for (let i = 0; i <= 6; i++) {
       const p = minPrice + ((maxPrice - minPrice) * i) / 6;
       const y = Y(p);
@@ -192,10 +209,10 @@ export function InstitutionalChart({
       ctx.moveTo(0, y);
       ctx.lineTo(pw, y);
       ctx.stroke();
-      ctx.fillText(p.toFixed(2), pw + 6, y + 3);
     }
     const offset = aggregated.length - visible.length;
 
+    // 3. Order Blocks (OB)
     if (indicators.ob) {
       for (const ob of findOrderBlocks(aggregated)) {
         const i = ob.i - offset;
@@ -205,10 +222,12 @@ export function InstitutionalChart({
         const startX = Math.max(0, X(i) - bw / 2);
         ctx.fillRect(startX, Y(ob.hi), pw - startX, Y(ob.lo) - Y(ob.hi));
         ctx.globalAlpha = 0.8;
+        ctx.font = "10px monospace";
         ctx.fillText(ob.dir > 0 ? "OB+ (Bull)" : "OB- (Bear)", Math.max(4, X(i)), Y(ob.hi) - 3);
       }
     }
 
+    // 4. Fair Value Gaps (FVG)
     if (indicators.fvg) {
       for (const f of findFVGs(aggregated)) {
         const i = f.i - offset;
@@ -222,6 +241,7 @@ export function InstitutionalChart({
     }
     ctx.globalAlpha = 1;
 
+    // 5. Candlesticks & Volume Histogram
     const vmax = Math.max(...visible.map((k) => k.v)) || 1;
     visible.forEach((k, i) => {
       const up = k.c >= k.o;
@@ -237,10 +257,11 @@ export function InstitutionalChart({
 
       ctx.globalAlpha = 0.35;
       const vHeight = (k.v / vmax) * volH;
-      ctx.fillRect(X(i) - bw * 0.35, H - 22 - vHeight, bw * 0.7, vHeight);
+      ctx.fillRect(X(i) - bw * 0.35, H - 24 - vHeight, bw * 0.7, vHeight);
       ctx.globalAlpha = 1;
     });
 
+    // 6. Indicators Lines (EMA / VWAP)
     const drawLine = (vals: number[], color: string, w = 1, dash: number[] = []) => {
       ctx.strokeStyle = color;
       ctx.lineWidth = w;
@@ -271,6 +292,7 @@ export function InstitutionalChart({
       }
     }
 
+    // 7. Opening Range Breakout (ORB 15m)
     if (tf !== 0 && baseCandles.length >= 15) {
       const or = baseCandles.slice(0, 15);
       ctx.strokeStyle = THEME.orb;
@@ -283,9 +305,12 @@ export function InstitutionalChart({
       }
       ctx.setLineDash([]);
       ctx.fillStyle = THEME.orb;
+      ctx.font = "10px monospace";
+      ctx.textAlign = "left";
       ctx.fillText("ORB", 4, Y(Math.max(...or.map((k) => k.h))) - 3);
     }
 
+    // 8. User Freehand Drawings
     ctx.strokeStyle = THEME.ema21;
     ctx.lineWidth = 1.2;
     for (const d of draws) {
@@ -300,37 +325,78 @@ export function InstitutionalChart({
       ctx.stroke();
     }
 
-    const currentPrice = ltp || visible[visible.length - 1].c;
-    const ly = Y(currentPrice);
-    ctx.fillStyle = currentPrice >= prevClose ? THEME.bull : THEME.bear;
-    ctx.fillRect(pw, ly - 8, 65, 16);
-    ctx.fillStyle = "#000000";
-    ctx.font = "bold 10px monospace";
-    ctx.fillText(currentPrice.toFixed(2), pw + 5, ly + 4);
+    // 9. Right-Side Dedicated Price Scale Axis (TradingView style background)
+    ctx.fillStyle = THEME.axisBg;
+    ctx.fillRect(pw, 0, rightGutter, H);
+    ctx.strokeStyle = THEME.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pw, 0);
+    ctx.lineTo(pw, H);
+    ctx.stroke();
 
+    // 10. Right-Side Price Axis Labels (Right-aligned, never cut off)
+    ctx.font = "11px monospace";
     ctx.fillStyle = THEME.text;
+    ctx.textAlign = "right";
+    for (let i = 0; i <= 6; i++) {
+      const p = minPrice + ((maxPrice - minPrice) * i) / 6;
+      const y = Y(p);
+      ctx.fillText(p.toFixed(2), W - 6, y + 3);
+    }
+
+    // 11. Live LTP Dashed Trackline Across Chart
+    const ly = Math.max(10, Math.min(ph, Y(currentPrice)));
+    const isBull = currentPrice >= prevClose;
+    ctx.strokeStyle = isBull ? THEME.bull : THEME.bear;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, ly);
+    ctx.lineTo(pw, ly);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 12. Live LTP Badge on the Right Axis (Bold, High-Contrast Pill)
+    const badgeH = 20;
+    const badgeW = rightGutter - 6;
+    ctx.fillStyle = isBull ? THEME.bull : THEME.bear;
+    ctx.fillRect(pw + 3, ly - badgeH / 2, badgeW, badgeH);
+    ctx.fillStyle = "#000000";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(currentPrice.toFixed(2), pw + 3 + badgeW / 2, ly + 4);
+
+    // 13. Time Scale (Bottom X-Axis)
+    ctx.fillStyle = THEME.text;
+    ctx.textAlign = "center";
+    ctx.font = "10px monospace";
     if (tf !== 0 && visible.length > 0) {
       [0, Math.floor(visible.length / 2), visible.length - 1].forEach((i) => {
-        ctx.fillText(minuteLabel(visible[i].t), Math.min(pw - 35, X(i) - 14), H - 6);
+        ctx.fillText(minuteLabel(visible[i].t), Math.min(pw - 30, Math.max(30, X(i))), H - 8);
       });
     }
 
-    if (hover) {
+    // 14. Interactive Crosshair & Cursor Tag
+    if (hover && hover.x < pw) {
       ctx.strokeStyle = "#94a3b8";
       ctx.lineWidth = 0.8;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(hover.x, 0);
-      ctx.lineTo(hover.x, H - 20);
+      ctx.lineTo(hover.x, H - 24);
       ctx.moveTo(0, hover.y);
       ctx.lineTo(pw, hover.y);
       ctx.stroke();
       ctx.setLineDash([]);
+
       const hp = maxPrice - (hover.y / ph) * (maxPrice - minPrice);
       ctx.fillStyle = "#1e293b";
-      ctx.fillRect(pw, hover.y - 7, 65, 14);
+      ctx.fillRect(pw + 3, hover.y - 8, badgeW, 16);
       ctx.fillStyle = "#f8fafc";
-      ctx.fillText(hp.toFixed(2), pw + 6, hover.y + 4);
+      ctx.font = "bold 10px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(hp.toFixed(2), pw + 3 + badgeW / 2, hover.y + 3);
     }
   }, [baseCandles, tf, indicators, draws, hover, ltp, prevClose]);
 

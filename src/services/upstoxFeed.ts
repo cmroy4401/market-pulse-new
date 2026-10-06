@@ -703,6 +703,11 @@ class UpstoxLiveFeedEngine {
 
         const data = JSON.parse(jsonText) as Array<Record<string, any>>;
         const trackedSet = new Set(TRACKED_STOCKS.map((s) => s.symbol.toUpperCase()));
+        // Index option underlyings (ATM CE/PE premium for Nifty family)
+        const INDEX_OPTION_UNDERLYINGS = [
+          'NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX',
+        ];
+        INDEX_OPTION_UNDERLYINGS.forEach((s) => trackedSet.add(s));
         const now = Date.now();
 
         // Group FUT by underlying symbol, pick nearest future expiry >= today

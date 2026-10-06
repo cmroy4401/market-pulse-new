@@ -351,19 +351,34 @@ export const IntradayBooster: React.FC = () => {
 
   return (
     <div className="px-2 sm:px-3 md:px-4 py-3 md:py-5 space-y-5 md:space-y-6 select-none max-w-[1400px] mx-auto">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg md:text-xl font-black uppercase tracking-[0.12em] text-slate-100">
-            Market Movers
-          </h1>
-          <p className="text-[11px] text-slate-500 mt-0.5">
-            F&amp;O stocks · option premium on institutional cards · index options included
-          </p>
+      {/* Header — high-visibility redesign banner */}
+      <div
+        className="relative overflow-hidden rounded-2xl border border-emerald-500/30 px-4 py-3 md:px-5 md:py-4"
+        style={{
+          background:
+            "linear-gradient(135deg, rgba(16,185,129,0.15) 0%, rgba(8,12,22,0.95) 45%, rgba(244,63,94,0.08) 100%)",
+          boxShadow: "0 0 40px -12px rgba(16,185,129,0.35)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-3 relative z-10">
+          <div>
+            <div className="flex items-center gap-2 mb-1">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_10px_#10b981]" />
+              <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-300/90">
+                Live terminal
+              </span>
+            </div>
+            <h1 className="text-lg md:text-2xl font-black uppercase tracking-[0.14em] text-white">
+              Market Movers
+            </h1>
+            <p className="text-[11px] text-slate-400 mt-1">
+              F&amp;O stocks · option premium · index options
+            </p>
+          </div>
+          <span className="text-[10px] md:text-xs font-mono font-bold text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-3 py-1.5 rounded-full shrink-0">
+            {TRACKED_STOCKS.length} stocks
+          </span>
         </div>
-        <span className="text-[10px] md:text-xs font-mono text-slate-500 font-semibold shrink-0">
-          {TRACKED_STOCKS.length} stocks
-        </span>
       </div>
 
       {/* ===== 1. TOP GAINERS / LOSERS ===== */}
@@ -444,7 +459,7 @@ export const IntradayBooster: React.FC = () => {
           <div>
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <h2 className="text-base md:text-lg font-black uppercase tracking-[0.1em] text-white">
+              <h2 className="sp-section-title text-base md:text-lg font-black uppercase tracking-[0.1em] text-white">
                 Institutional Inflow &amp; Outflow
               </h2>
             </div>
@@ -503,7 +518,7 @@ export const IntradayBooster: React.FC = () => {
           <div>
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-              <h2 className="text-base md:text-lg font-black uppercase tracking-[0.1em] text-white">
+              <h2 className="sp-section-title text-base md:text-lg font-black uppercase tracking-[0.1em] text-cyan-100">
                 Index Options
               </h2>
             </div>

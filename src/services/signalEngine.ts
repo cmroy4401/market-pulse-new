@@ -969,15 +969,16 @@ export function computeActionableSetups(
       if (isConfirmed(c)) return false;
       if (type === 'CE') {
         return (
-          c.ceCount >= 2 ||
-          c.analysis.volumeSurgeRatio >= 1.5 ||
-          (c.quote.changePct ?? 0) >= 0.4
+          c.ceCount >= 1 ||
+          c.analysis.volumeSurgeRatio >= 1.3 ||
+          (c.quote.changePct ?? 0) >= 0.25
         );
       }
+      // PE: looser so outflow can fill 2–3 cards on mixed/bullish days
       return (
-        c.peCount >= 2 ||
-        c.analysis.volumeSurgeRatio >= 1.5 ||
-        (c.quote.changePct ?? 0) <= -0.4
+        c.peCount >= 1 ||
+        c.analysis.volumeSurgeRatio >= 1.3 ||
+        (c.quote.changePct ?? 0) <= -0.2
       );
     };
 
@@ -988,25 +989,50 @@ export function computeActionableSetups(
     // Rank 1–2: full confirm only
     const confirmed = available.filter((c) => isConfirmed(c) && matchesSide(c)).sort(sortFn);
 
-    // Rank 3: best retest / almost-confirm (not already in top confirm)
+    // Retest / watch pool (not already confirmed)
     const confirmedSyms = new Set(confirmed.map((c) => c.stock.symbol));
     const retestPool = available
       .filter((c) => isRetestWatch(c) && !confirmedSyms.has(c.stock.symbol))
       .sort(sortFn);
 
+    // Fallback: best remaining on this side by score (so slots 2–3 are not empty)
+    const usedSyms = new Set<string>(confirmedSyms);
+    const fillerPool = available
+      .filter((c) => matchesSide(c) && !usedSyms.has(c.stock.symbol))
+      .sort(sortFn);
+
     const ordered: Array<{ item: (typeof candidates)[0]; rank: number; stage: SetupStage }> =
       [];
 
+    // Always try to fill up to 3 cards:
+    // 1–2 from confirmed (TRIGGERED), rest from retest then filler (WAITING_RETEST)
     confirmed.slice(0, 2).forEach((item, i) => {
       ordered.push({ item, rank: i + 1, stage: 'TRIGGERED' });
+      usedSyms.add(item.stock.symbol);
     });
 
-    // Slot 3 = waiting retest (only if we want a watch card)
-    if (retestPool.length > 0) {
-      ordered.push({ item: retestPool[0], rank: 3, stage: 'WAITING_RETEST' });
-    } else if (confirmed.length >= 3) {
-      // Extra confirm can fill slot 3 as TRIGGERED if no retest watch
-      ordered.push({ item: confirmed[2], rank: 3, stage: 'TRIGGERED' });
+    const need = 3 - ordered.length;
+    const watchSources = [
+      ...retestPool.filter((c) => !usedSyms.has(c.stock.symbol)),
+      ...fillerPool.filter((c) => !usedSyms.has(c.stock.symbol)),
+    ];
+
+    for (let i = 0; i < need && i < watchSources.length; i++) {
+      const item = watchSources[i];
+      usedSyms.add(item.stock.symbol);
+      // If somehow fully confirmed and we still have extra confirms beyond top-2
+      const stage: SetupStage = isConfirmed(item) ? 'TRIGGERED' : 'WAITING_RETEST';
+      ordered.push({ item, rank: ordered.length + 1, stage });
+    }
+
+    // If we still have <3 and more pure confirms exist (rank 3 confirm)
+    if (ordered.length < 3 && confirmed.length > ordered.length) {
+      for (const item of confirmed) {
+        if (ordered.length >= 3) break;
+        if (usedSyms.has(item.stock.symbol)) continue;
+        usedSyms.add(item.stock.symbol);
+        ordered.push({ item, rank: ordered.length + 1, stage: 'TRIGGERED' });
+      }
     }
 
     const setups: ActionableTradeSetup[] = [];
@@ -1272,7 +1298,7 @@ export function computeActionableSetups(
     .filter(
       (x) =>
         (x.quote.changePct ?? 0) < 0 ||
-        x.peCount >= 2 ||
+        x.peCount >= 1 ||
         x.analysis.overallStatus === 'BUY PE'
     )
     .sort(

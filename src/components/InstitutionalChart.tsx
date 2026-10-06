@@ -1,8 +1,5 @@
 import React, { useEffect, useRef, useState, useMemo } from "react";
 
-// ==========================================
-// 1. DATA TYPES
-// ==========================================
 export interface Candle {
   t: number;      // Minute offset or timestamp
   o: number;      // Open
@@ -18,9 +15,6 @@ export type DrawItem =
   | { kind: "h"; p: number }
   | { kind: "t"; a: [number, number]; b: [number, number] };
 
-// ==========================================
-// 2. MATH & TECHNICAL INDICATOR ALGORITHMS
-// ==========================================
 export function ema(values: number[], period: number): number[] {
   const k = 2 / (period + 1);
   const out: number[] = [];
@@ -60,7 +54,7 @@ export function findFVGs(c: Candle[]) {
   const out: { i: number; lo: number; hi: number; dir: 1 | -1 }[] = [];
   for (let i = 2; i < c.length; i++) {
     if (c[i - 2].h < c[i].l) out.push({ i, lo: c[i - 2].h, hi: c[i].l, dir: 1 });
-    if (c[i - 2].l > c[i].h) out.push({ i, lo: c[i].h, hi: c[i - 2].l, dir: -1 });
+    if (c[i - 2].l > c[i].h) out.push({ i, lo: c[i - 2].h, hi: c[i - 2].l, dir: -1 });
   }
   return out.slice(-6);
 }
@@ -88,28 +82,23 @@ export function minuteLabel(t: number): string {
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
-// ==========================================
-// 3. COLOR PALETTE DEFINITION
-// ==========================================
 const THEME = {
   bg: "#07090e",
   grid: "#161c28",
   text: "#64748b",
-  bull: "#00f0a8",       // Cyber neon mint green
-  bear: "#ff2e63",       // Cyber neon crimson
-  ema9: "#f59e0b",       // Orange
-  ema21: "#0ea5e9",      // Blue
-  ema50: "#a855f7",      // Purple
-  ema200: "#475569",     // Slate
+  bull: "#00f0a8",
+  bear: "#ff2e63",
+  ema9: "#f59e0b",
+  ema21: "#0ea5e9",
+  ema50: "#a855f7",
+  ema200: "#475569",
   vwap: "#ffffff",
   orb: "#eab308",
 };
 
-// ==========================================
-// 4. MAIN STANDALONE CHART COMPONENT
-// ==========================================
 export interface InstitutionalChartProps {
   symbol?: string;
+  name?: string;
   ltp?: number;
   prevClose?: number;
   candles?: Candle[];
@@ -118,17 +107,17 @@ export interface InstitutionalChartProps {
 
 export function InstitutionalChart({
   symbol = "NIFTY 50",
+  name,
   ltp = 25120.45,
   prevClose = 25010.00,
   candles: inputCandles,
   onClose,
 }: InstitutionalChartProps) {
-  // Generate sample candles if none provided
   const baseCandles: Candle[] = useMemo(() => {
     if (inputCandles && inputCandles.length > 0) return inputCandles;
     let p = prevClose;
     const res: Candle[] = [];
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 140; i++) {
       const delta = (Math.random() - 0.48) * 15;
       const o = p;
       const c = p + delta;
@@ -148,6 +137,7 @@ export function InstitutionalChart({
   }, [inputCandles, prevClose]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const [tf, setTf] = useState<number>(1);
   const [indicators, setIndicators] = useState({ ema: true, vwap: true, ob: true, fvg: true });
   const [tool, setTool] = useState<DrawTool>("none");
@@ -156,10 +146,8 @@ export function InstitutionalChart({
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
   const geo = useRef({ min: 0, max: 1, n: 1, w: 1, h: 1 });
 
-  // Clear drawings on symbol change
   useEffect(() => setDraws([]), [symbol]);
 
-  // Main Canvas Render Loop
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
@@ -172,17 +160,15 @@ export function InstitutionalChart({
     if (!ctx) return;
     ctx.scale(dpr, dpr);
 
-    // 1. Clear Canvas
     ctx.fillStyle = THEME.bg;
     ctx.fillRect(0, 0, W, H);
 
-    // 2. Aggregate timeframe & calculate geometry
     const aggregated = tf === 0 ? baseCandles : aggregate(baseCandles, tf);
     const maxBars = Math.floor((W - 65) / 6.5);
     const visible = aggregated.slice(-maxBars);
     if (!visible.length) return;
 
-    const volH = H * 0.16;
+    const volH = Math.min(100, H * 0.16);
     const ph = H - volH - 24;
     let minPrice = Math.min(...visible.map((k) => k.l));
     let maxPrice = Math.max(...visible.map((k) => k.h));
@@ -191,13 +177,10 @@ export function InstitutionalChart({
     maxPrice += pad;
     const pw = W - 65;
     const bw = pw / visible.length;
-
     geo.current = { min: minPrice, max: maxPrice, n: visible.length, w: pw, h: ph };
-
     const Y = (p: number) => ((maxPrice - p) / (maxPrice - minPrice)) * ph;
     const X = (i: number) => i * bw + bw / 2;
 
-    // 3. Grid Lines & Price Labels
     ctx.strokeStyle = THEME.grid;
     ctx.lineWidth = 1;
     ctx.font = "10px monospace";
@@ -211,10 +194,8 @@ export function InstitutionalChart({
       ctx.stroke();
       ctx.fillText(p.toFixed(2), pw + 6, y + 3);
     }
-
     const offset = aggregated.length - visible.length;
 
-    // 4. Order Blocks (OB)
     if (indicators.ob) {
       for (const ob of findOrderBlocks(aggregated)) {
         const i = ob.i - offset;
@@ -228,7 +209,6 @@ export function InstitutionalChart({
       }
     }
 
-    // 5. Fair Value Gaps (FVG)
     if (indicators.fvg) {
       for (const f of findFVGs(aggregated)) {
         const i = f.i - offset;
@@ -242,31 +222,25 @@ export function InstitutionalChart({
     }
     ctx.globalAlpha = 1;
 
-    // 6. Candlesticks & Volume Histogram
     const vmax = Math.max(...visible.map((k) => k.v)) || 1;
     visible.forEach((k, i) => {
       const up = k.c >= k.o;
       ctx.strokeStyle = ctx.fillStyle = up ? THEME.bull : THEME.bear;
-
-      // Wick
       ctx.beginPath();
       ctx.moveTo(X(i), Y(k.h));
       ctx.lineTo(X(i), Y(k.l));
       ctx.stroke();
 
-      // Body
       const top = Y(Math.max(k.o, k.c));
       const hh = Math.max(1, Math.abs(Y(k.o) - Y(k.c)));
       ctx.fillRect(X(i) - bw * 0.35, top, bw * 0.7, hh);
 
-      // Volume bar
       ctx.globalAlpha = 0.35;
       const vHeight = (k.v / vmax) * volH;
       ctx.fillRect(X(i) - bw * 0.35, H - 22 - vHeight, bw * 0.7, vHeight);
       ctx.globalAlpha = 1;
     });
 
-    // 7. Indicators Lines (EMA / VWAP)
     const drawLine = (vals: number[], color: string, w = 1, dash: number[] = []) => {
       ctx.strokeStyle = color;
       ctx.lineWidth = w;
@@ -288,7 +262,6 @@ export function InstitutionalChart({
       drawLine(ema(closes, 50), THEME.ema50);
       drawLine(ema(closes, 200), THEME.ema200, 1.5);
     }
-
     if (indicators.vwap && tf !== 0) {
       const v = vwapSeries(aggregated);
       drawLine(v.map((x) => x.vwap), THEME.vwap, 1.5);
@@ -298,7 +271,6 @@ export function InstitutionalChart({
       }
     }
 
-    // 8. Opening Range Breakout (ORB 15m)
     if (tf !== 0 && baseCandles.length >= 15) {
       const or = baseCandles.slice(0, 15);
       ctx.strokeStyle = THEME.orb;
@@ -314,7 +286,6 @@ export function InstitutionalChart({
       ctx.fillText("ORB", 4, Y(Math.max(...or.map((k) => k.h))) - 3);
     }
 
-    // 9. User Freehand Drawings (H-Line & Trendline)
     ctx.strokeStyle = THEME.ema21;
     ctx.lineWidth = 1.2;
     for (const d of draws) {
@@ -329,7 +300,6 @@ export function InstitutionalChart({
       ctx.stroke();
     }
 
-    // 10. Live LTP Right-Side Badge
     const currentPrice = ltp || visible[visible.length - 1].c;
     const ly = Y(currentPrice);
     ctx.fillStyle = currentPrice >= prevClose ? THEME.bull : THEME.bear;
@@ -338,7 +308,6 @@ export function InstitutionalChart({
     ctx.font = "bold 10px monospace";
     ctx.fillText(currentPrice.toFixed(2), pw + 5, ly + 4);
 
-    // 11. Time Scale (Bottom X-Axis)
     ctx.fillStyle = THEME.text;
     if (tf !== 0 && visible.length > 0) {
       [0, Math.floor(visible.length / 2), visible.length - 1].forEach((i) => {
@@ -346,7 +315,6 @@ export function InstitutionalChart({
       });
     }
 
-    // 12. Interactive Crosshair
     if (hover) {
       ctx.strokeStyle = "#94a3b8";
       ctx.lineWidth = 0.8;
@@ -358,8 +326,6 @@ export function InstitutionalChart({
       ctx.lineTo(pw, hover.y);
       ctx.stroke();
       ctx.setLineDash([]);
-
-      // Crosshair price tag
       const hp = maxPrice - (hover.y / ph) * (maxPrice - minPrice);
       ctx.fillStyle = "#1e293b";
       ctx.fillRect(pw, hover.y - 7, 65, 14);
@@ -368,13 +334,11 @@ export function InstitutionalChart({
     }
   }, [baseCandles, tf, indicators, draws, hover, ltp, prevClose]);
 
-  // Click handler for drawing tools
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - r.left;
     const y = e.clientY - r.top;
     const price = geo.current.max - (y / geo.current.h) * (geo.current.max - geo.current.min);
-
     if (tool === "h") {
       setDraws((d) => [...d, { kind: "h", p: price }]);
     } else if (tool === "t") {
@@ -388,132 +352,136 @@ export function InstitutionalChart({
     }
   };
 
-  const chg = prevClose ? ((ltp - prevClose) / prevClose) * 100 : 0;
+  const chg = ((ltp - prevClose) / prevClose) * 100;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", width: "100%", background: THEME.bg, color: "#fff", fontFamily: "monospace", padding: "12px", boxSizing: "border-box" }}>
-      {/* Top Header */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <span style={{ fontSize: 18, fontWeight: "bold" }}>{symbol}</span>
-          <span style={{ fontSize: 16 }}>₹{ltp.toFixed(2)}</span>
-          <span style={{ color: chg >= 0 ? THEME.bull : THEME.bear }}>
-            {chg >= 0 ? "+" : ""}{chg.toFixed(2)}%
-          </span>
+    <div
+      ref={containerRef}
+      className="flex flex-col h-screen w-screen bg-[#07090e] text-white font-mono p-2 sm:p-4 select-none box-border overflow-hidden"
+    >
+      {/* Top Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#161c28] pb-2 mb-2 shrink-0">
+        <div className="flex items-center gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-base sm:text-xl font-bold tracking-tight text-white">{symbol}</span>
+              <span className="text-[10px] sm:text-xs px-2 py-0.5 rounded bg-[#161c28] text-emerald-400 font-semibold border border-emerald-500/20">
+                NSE · SMC Institutional
+              </span>
+            </div>
+            {name && name !== symbol && (
+              <span className="text-[11px] text-slate-400 block">{name}</span>
+            )}
+          </div>
+          <div className="flex items-baseline gap-2 pl-3 border-l border-[#161c28]">
+            <span className="text-base sm:text-2xl font-bold font-mono">₹{ltp.toFixed(2)}</span>
+            <span
+              className="text-xs sm:text-sm font-semibold"
+              style={{ color: chg >= 0 ? THEME.bull : THEME.bear }}
+            >
+              {chg >= 0 ? "+" : ""}{chg.toFixed(2)}%
+            </span>
+          </div>
         </div>
+
         {onClose && (
-          <button onClick={onClose} style={{ background: "transparent", border: "none", color: "#64748b", cursor: "pointer", fontSize: 18 }}>
-            ✕
+          <button
+            onClick={onClose}
+            className="px-3 py-1 rounded bg-[#161c28] hover:bg-[#1e293b] text-slate-300 hover:text-white text-xs transition-colors border border-[#1e293b]"
+          >
+            ✕ Close Tab
           </button>
         )}
       </div>
 
       {/* Toolbar Controls */}
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8, fontSize: 11 }}>
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs shrink-0">
         {/* Timeframes */}
-        {(["1m", "3m", "5m", "15m", "1h", "D"] as const).map((t, idx) => {
-          const val = [1, 3, 5, 15, 60, 0][idx];
-          return (
+        <div className="flex items-center gap-1 overflow-x-auto pb-1 sm:pb-0">
+          {(["1m", "3m", "5m", "15m", "1h", "D"] as const).map((t, idx) => {
+            const val = [1, 3, 5, 15, 60, 0][idx];
+            return (
+              <button
+                key={t}
+                onClick={() => setTf(val)}
+                className={`px-2.5 py-1 rounded border text-[11px] font-semibold transition-colors ${
+                  tf === val
+                    ? "bg-[#1e293b] border-emerald-500 text-[#00f0a8]"
+                    : "border-[#1e293b] text-slate-400 hover:text-white hover:bg-[#161c28]"
+                }`}
+              >
+                {t}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Indicators & Tools */}
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {(["ema", "vwap", "ob", "fvg"] as const).map((k) => (
             <button
-              key={t}
-              onClick={() => setTf(val)}
-              style={{
-                background: tf === val ? "#1e293b" : "transparent",
-                color: tf === val ? THEME.bull : "#64748b",
-                border: "1px solid #1e293b",
-                padding: "2px 8px",
-                borderRadius: 4,
-                cursor: "pointer",
-              }}
+              key={k}
+              onClick={() => setIndicators((s) => ({ ...s, [k]: !s[k] }))}
+              className={`px-2 py-1 rounded border text-[11px] font-semibold transition-colors ${
+                indicators[k]
+                  ? "bg-[#1e293b] border-sky-500 text-sky-400"
+                  : "border-[#1e293b] text-slate-500 hover:text-slate-300"
+              }`}
             >
-              {t}
+              {k.toUpperCase()}
             </button>
-          );
-        })}
+          ))}
 
-        <div style={{ width: 1, height: 16, background: "#1e293b", margin: "2px 4px" }} />
+          <div className="h-4 w-[1px] bg-[#1e293b] mx-1 hidden sm:block" />
 
-        {/* Indicators */}
-        {(["ema", "vwap", "ob", "fvg"] as const).map((k) => (
           <button
-            key={k}
-            onClick={() => setIndicators((s) => ({ ...s, [k]: !s[k] }))}
-            style={{
-              background: indicators[k] ? "#1e293b" : "transparent",
-              color: indicators[k] ? "#38bdf8" : "#64748b",
-              border: "1px solid #1e293b",
-              padding: "2px 8px",
-              borderRadius: 4,
-              cursor: "pointer",
-            }}
+            onClick={() => setTool(tool === "h" ? "none" : "h")}
+            className={`px-2 py-1 rounded border text-[11px] font-semibold transition-colors ${
+              tool === "h"
+                ? "bg-amber-500/20 border-amber-500 text-amber-400"
+                : "border-[#1e293b] text-slate-400 hover:text-white"
+            }`}
           >
-            {k.toUpperCase()}
+            H-Line
           </button>
-        ))}
 
-        <div style={{ width: 1, height: 16, background: "#1e293b", margin: "2px 4px" }} />
+          <button
+            onClick={() => {
+              setTool(tool === "t" ? "none" : "t");
+              setPendingPoint(null);
+            }}
+            className={`px-2 py-1 rounded border text-[11px] font-semibold transition-colors ${
+              tool === "t"
+                ? "bg-amber-500/20 border-amber-500 text-amber-400"
+                : "border-[#1e293b] text-slate-400 hover:text-white"
+            }`}
+          >
+            Trend
+          </button>
 
-        {/* Drawing Tools */}
-        <button
-          onClick={() => setTool(tool === "h" ? "none" : "h")}
-          style={{
-            background: tool === "h" ? "#1e293b" : "transparent",
-            color: tool === "h" ? "#f59e0b" : "#64748b",
-            border: "1px solid #1e293b",
-            padding: "2px 8px",
-            borderRadius: 4,
-            cursor: "pointer",
-          }}
-        >
-          H-LINE
-        </button>
-        <button
-          onClick={() => { setTool(tool === "t" ? "none" : "t"); setPendingPoint(null); }}
-          style={{
-            background: tool === "t" ? "#1e293b" : "transparent",
-            color: tool === "t" ? "#f59e0b" : "#64748b",
-            border: "1px solid #1e293b",
-            padding: "2px 8px",
-            borderRadius: 4,
-            cursor: "pointer",
-          }}
-        >
-          TREND
-        </button>
-        <button
-          onClick={() => setDraws([])}
-          style={{
-            background: "transparent",
-            color: "#ef4444",
-            border: "1px solid #1e293b",
-            padding: "2px 8px",
-            borderRadius: 4,
-            cursor: "pointer",
-          }}
-        >
-          CLEAR
-        </button>
+          <button
+            onClick={() => setDraws([])}
+            className="px-2 py-1 rounded border border-rose-900/50 text-rose-400 hover:bg-rose-950/30 text-[11px]"
+          >
+            Clear
+          </button>
+        </div>
       </div>
 
-      {/* Main HTML5 Canvas */}
-      <canvas
-        ref={canvasRef}
-        onClick={handleCanvasClick}
-        onMouseMove={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setHover({ x: e.clientX - r.left, y: e.clientY - r.top });
-        }}
-        onMouseLeave={() => setHover(null)}
-        style={{
-          flex: 1,
-          width: "100%",
-          minHeight: 380,
-          borderRadius: 6,
-          background: THEME.bg,
-          border: "1px solid #161c28",
-          cursor: tool !== "none" ? "crosshair" : "default",
-        }}
-      />
+      {/* Main Canvas Area */}
+      <div className="flex-1 w-full min-h-0 rounded border border-[#161c28] overflow-hidden relative">
+        <canvas
+          ref={canvasRef}
+          onClick={handleCanvasClick}
+          onMouseMove={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setHover({ x: e.clientX - r.left, y: e.clientY - r.top });
+          }}
+          onMouseLeave={() => setHover(null)}
+          className="w-full h-full block"
+          style={{ cursor: tool !== "none" ? "crosshair" : "default" }}
+        />
+      </div>
     </div>
   );
 }

@@ -102,7 +102,7 @@ const DEFAULT_SETTINGS: UpstoxSettings = {
 
 export const useMarketStore = create<MarketState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       settings: DEFAULT_SETTINGS,
       quotes: {},
       focus: 'NIFTY',
@@ -169,7 +169,14 @@ export const useMarketStore = create<MarketState>()(
         if (typeof window !== 'undefined') {
           const sym = encodeURIComponent(item.symbol);
           const nm = encodeURIComponent(item.name || item.symbol);
-          window.open(`?chart=${sym}&name=${nm}`, '_blank');
+          const raw = (item.symbol || '').toUpperCase().trim();
+          const clean = raw.replace(/^(NSE|BSE):/, '');
+          const quotes = get().quotes;
+          const q = quotes[clean] || quotes[raw] || quotes[item.symbol];
+          const ltpParam = q?.ltp ? `&ltp=${encodeURIComponent(q.ltp)}` : '';
+          const pcParam = q?.prevClose ? `&prevClose=${encodeURIComponent(q.prevClose)}` : '';
+          const chgParam = q?.changePct != null ? `&chg=${encodeURIComponent(q.changePct)}` : '';
+          window.open(`?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`, '_blank');
         }
         set(() => ({
           activeChart: item,

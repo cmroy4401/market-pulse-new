@@ -176,7 +176,10 @@ export const useMarketStore = create<MarketState>()(
           const ltpParam = q?.ltp ? `&ltp=${encodeURIComponent(q.ltp)}` : '';
           const pcParam = q?.prevClose ? `&prevClose=${encodeURIComponent(q.prevClose)}` : '';
           const chgParam = q?.changePct != null ? `&chg=${encodeURIComponent(q.changePct)}` : '';
-          window.open(`?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`, '_blank');
+          const now = Date.now();
+          if ((window as any).__lastChartOpen && now - (window as any).__lastChartOpen < 400) return;
+          (window as any).__lastChartOpen = now;
+          window.open(`?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`, 'market_pulse_chart');
         }
         set(() => ({
           activeChart: item,

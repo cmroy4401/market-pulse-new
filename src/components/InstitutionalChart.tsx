@@ -63,7 +63,6 @@ export function findFVGs(c: Candle[]) {
   return out.slice(-6);
 }
 
-
 export function aggregate(c: Candle[], n: number): Candle[] {
   if (n <= 1) return c;
   const out: Candle[] = [];
@@ -158,41 +157,60 @@ export function InstitutionalChart({
 
   useEffect(() => setDraws([]), [symbol]);
 
-  // Realistic Candle Generator anchored to live LTP with smooth waves and realistic timeframes
+  // Deterministic, realistic candlestick generator tailored to each timeframe
   const activeCandles: Candle[] = useMemo(() => {
     if (inputCandles && inputCandles.length > 0) return inputCandles;
 
-    const tfConfigs: Record<Timeframe, { count: number; stepVol: number; stepMinutes?: number }> = {
-      "1m": { count: 120, stepVol: 0.0009, stepMinutes: 1 },
-      "3m": { count: 90,  stepVol: 0.0016, stepMinutes: 3 },
-      "5m": { count: 75,  stepVol: 0.0024, stepMinutes: 5 },
-      "15m": { count: 70, stepVol: 0.0045, stepMinutes: 15 },
-      "1h": { count: 65,  stepVol: 0.0085, stepMinutes: 60 },
-      "D":  { count: 65,  stepVol: 0.0180 },
+    // Timeframe configurations with realistic volatility and bar counts
+    // 1m: 0.04% volatility per bar (realistic 1-min move), 80 bars
+    // 3m: 0.07% volatility per bar, 70 bars
+    // 5m: 0.10% volatility per bar, 65 bars
+    // 15m: 0.20% volatility per bar, 60 bars
+    // 1h: 0.45% volatility per bar, 55 bars
+    // D: 0.90% volatility per bar, 50 bars
+    const tfConfigs: Record<Timeframe, { count: number; barVolPct: number; stepMinutes?: number }> = {
+      "1m": { count: 85, barVolPct: 0.00045, stepMinutes: 1 },
+      "3m": { count: 75, barVolPct: 0.00080, stepMinutes: 3 },
+      "5m": { count: 68, barVolPct: 0.00110, stepMinutes: 5 },
+      "15m": { count: 60, barVolPct: 0.00220, stepMinutes: 15 },
+      "1h": { count: 55, barVolPct: 0.00450, stepMinutes: 60 },
+      "D":  { count: 50, barVolPct: 0.00900 },
     };
 
     const cfg = tfConfigs[tf] || tfConfigs["1m"];
     const count = cfg.count;
-    const barVol = Math.max(ltp * cfg.stepVol, 0.1);
-    const chgPct = prevClose > 0 ? (ltp - prevClose) / prevClose : 0;
+    const barVol = Math.max(ltp * cfg.barVolPct, 0.15);
 
-    // Anchor the starting price according to timeframe context
-    let startPrice: number;
+    // Seeded pseudo-random generator so candle patterns remain stable across price ticks
+    let seed = 0;
+    for (let c = 0; c < cleanSymbol.length; c++) {
+      seed = (seed * 31 + cleanSymbol.charCodeAt(c)) & 0xffffffff;
+    }
+    const tfCode = tf.charCodeAt(0) + (tf.charCodeAt(1) || 0) * 13;
+    seed = (seed ^ (tfCode * 1009)) >>> 0;
+
+    const pseudoRandom = () => {
+      seed = (seed * 1664525 + 1013904223) & 0xffffffff;
+      return (seed >>> 0) / 4294967296;
+    };
+
+    // Construct smooth trend and realistic intraday price action ending at ltp
+    let sessionDelta: number;
     if (tf === "1m" || tf === "3m" || tf === "5m") {
-      // Intraday opens around previous close with realistic opening gap
-      startPrice = prevClose > 0 ? prevClose * (1 + chgPct * 0.12) : ltp * 0.99;
+      // Intraday moves from opening range to current LTP
+      const rawChg = (ltp - prevClose);
+      sessionDelta = Math.abs(rawChg) > 0.01 ? rawChg * 0.75 : ltp * 0.004;
     } else if (tf === "15m") {
-      // Multi-day chart starting a few days ago
-      startPrice = prevClose > 0 ? prevClose * (1 - chgPct * 0.45) : ltp * 0.98;
+      sessionDelta = (ltp - prevClose) * 1.5 || ltp * 0.01;
     } else if (tf === "1h") {
-      // Multi-week chart
-      startPrice = chgPct >= 0 ? ltp * 0.94 : ltp * 1.06;
+      sessionDelta = (ltp - prevClose) * 2.5 || ltp * 0.025;
     } else {
-      // Daily chart across several months
-      startPrice = chgPct >= 0 ? ltp * 0.88 : ltp * 1.12;
+      sessionDelta = (ltp - prevClose) * 4.0 || ltp * 0.05;
     }
 
-    // Generate smooth trend + harmonic waves anchored at startPrice and ending exactly at ltp
+    const startPrice = ltp - sessionDelta;
+
+    // Generate closes with harmonic price waves
     const rawCloses: number[] = [];
     for (let i = 0; i < count; i++) {
       if (i === count - 1) {
@@ -200,26 +218,25 @@ export function InstitutionalChart({
         continue;
       }
       const progress = i / (count - 1);
-      const trend = startPrice + (ltp - startPrice) * progress;
-      // Multi-frequency wave for organic market structure (higher highs, higher lows, consolidation)
-      const wave =
-        Math.sin(progress * Math.PI * 3.2) * (barVol * 3.2) +
-        Math.sin(progress * Math.PI * 6.8) * (barVol * 1.6);
-      // Damping factor smoothly brings wave & noise to 0 at the final candle
-      const damping = 1 - Math.pow(progress, 3.5);
-      const noise = (Math.random() - 0.5) * barVol * 1.8 * damping;
-      rawCloses.push(trend + wave * damping + noise);
+      const baseTrend = startPrice + sessionDelta * progress;
+      const wave1 = Math.sin(progress * Math.PI * 3.5) * (barVol * 2.5);
+      const wave2 = Math.cos(progress * Math.PI * 7.0) * (barVol * 1.2);
+      // Damping smoothly merges price action into exact LTP at the right edge
+      const damping = 1 - Math.pow(progress, 3);
+      const noise = (pseudoRandom() - 0.5) * barVol * 1.5 * damping;
+      rawCloses.push(baseTrend + (wave1 + wave2) * damping + noise);
     }
 
-    // Format time/date label per bar
     const now = new Date();
     const candlesList: Candle[] = [];
 
     for (let i = 0; i < count; i++) {
       const o = i === 0 ? startPrice : candlesList[i - 1].c;
       const c = rawCloses[i];
-      const wickHigh = (Math.random() * 0.65 + 0.15) * barVol;
-      const wickLow = (Math.random() * 0.65 + 0.15) * barVol;
+      const r1 = pseudoRandom();
+      const r2 = pseudoRandom();
+      const wickHigh = (r1 * 0.5 + 0.1) * barVol;
+      const wickLow = (r2 * 0.5 + 0.1) * barVol;
       let h = Math.max(o, c) + wickHigh;
       let l = Math.min(o, c) - wickLow;
 
@@ -228,7 +245,7 @@ export function InstitutionalChart({
         l = Math.min(l, ltp);
       }
 
-      // Generate realistic readable label
+      // Format realistic readable time label
       let timeLabel = "";
       if (tf === "1m" || tf === "3m" || tf === "5m") {
         const step = cfg.stepMinutes || 1;
@@ -253,13 +270,13 @@ export function InstitutionalChart({
         h: Math.round(h * 100) / 100,
         l: Math.round(l * 100) / 100,
         c: Math.round(c * 100) / 100,
-        v: Math.floor(25000 + Math.random() * 85000),
+        v: Math.floor(30000 + pseudoRandom() * 70000),
         timeLabel,
       });
     }
 
     return candlesList;
-  }, [inputCandles, tf, prevClose, ltp]);
+  }, [inputCandles, tf, cleanSymbol, prevClose, ltp]);
 
   useEffect(() => {
     const cv = canvasRef.current;
@@ -280,7 +297,7 @@ export function InstitutionalChart({
     const rightGutter = W < 500 ? 75 : 85;
     const pw = W - rightGutter;
 
-    const maxBars = Math.floor(pw / 6.5);
+    const maxBars = Math.floor(pw / 7.5);
     const visible = activeCandles.slice(-maxBars);
     if (!visible.length) return;
 
@@ -457,30 +474,43 @@ export function InstitutionalChart({
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = THEME.orb;
-      ctx.font = "9px monospace";
-      ctx.fillText("ORB HIGH", 4, orH - 3);
-      ctx.fillText("ORB LOW", 4, orL + 10);
+      ctx.font = "9px sans-serif";
+      ctx.fillText("ORB H", 6, orH - 3);
+      ctx.fillText("ORB L", 6, orL + 11);
     }
 
-    // 9. User Drawn Lines
-    draws.forEach((d) => {
+    // 9. User Drawings (Horizontal lines and Trend lines)
+    for (const d of draws) {
       ctx.strokeStyle = "#e2e8f0";
-      ctx.lineWidth = 1.4;
+      ctx.lineWidth = 1.2;
       if (d.kind === "h") {
         const y = Y(d.p);
+        ctx.setLineDash([3, 3]);
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(pw, y);
         ctx.stroke();
-      } else {
+        ctx.setLineDash([]);
+      } else if (d.kind === "t") {
         ctx.beginPath();
-        ctx.moveTo(d.a[0] * pw, Y(d.a[1]));
-        ctx.lineTo(d.b[0] * pw, Y(d.b[1]));
+        ctx.moveTo(d.a[0], d.a[1]);
+        ctx.lineTo(d.b[0], d.b[1]);
         ctx.stroke();
       }
-    });
+    }
 
-    // 10. Right Price Axis Panel
+    // 10. Live LTP dashed tracking line
+    const ltpY = Y(currentPrice);
+    ctx.strokeStyle = chg >= 0 ? THEME.bull : THEME.bear;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, ltpY);
+    ctx.lineTo(pw, ltpY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 11. Right-side Price Axis & Scales
     ctx.fillStyle = THEME.axisBg;
     ctx.fillRect(pw, 0, rightGutter, H);
     ctx.strokeStyle = THEME.grid;
@@ -490,137 +520,127 @@ export function InstitutionalChart({
     ctx.lineTo(pw, H);
     ctx.stroke();
 
-    ctx.font = "11px monospace";
     ctx.fillStyle = THEME.text;
-    ctx.textAlign = "right";
-    for (let i = 0; i <= 6; i++) {
-      const p = minPrice + ((maxPrice - minPrice) * i) / 6;
-      const y = Y(p);
-      ctx.fillText(p.toFixed(2), W - 6, y + 3);
-    }
-
-    // 11. Live LTP Dashed Trackline Across Chart
-    const ly = Math.max(10, Math.min(ph, Y(currentPrice)));
-    const isBull = currentPrice >= prevClose;
-    ctx.strokeStyle = isBull ? THEME.bull : THEME.bear;
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(0, ly);
-    ctx.lineTo(pw, ly);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // 12. Live LTP Badge on the Right Axis
-    const badgeH = 20;
-    const badgeW = rightGutter - 6;
-    ctx.fillStyle = isBull ? THEME.bull : THEME.bear;
-    ctx.fillRect(pw + 3, ly - badgeH / 2, badgeW, badgeH);
-    ctx.fillStyle = "#000000";
-    ctx.font = "bold 11px monospace";
-    ctx.textAlign = "center";
-    ctx.fillText(currentPrice.toFixed(2), pw + 3 + badgeW / 2, ly + 4);
-
-    // 13. Time Scale (Bottom X-Axis)
-    ctx.fillStyle = THEME.text;
-    ctx.textAlign = "center";
     ctx.font = "10px monospace";
-    if (visible.length > 0) {
-      const numMarkers = W < 500 ? 3 : 5;
-      for (let step = 0; step < numMarkers; step++) {
-        const idx = Math.min(visible.length - 1, Math.floor((step / (numMarkers - 1)) * (visible.length - 1)));
-        const item = visible[idx];
-        const x = X(idx);
-        ctx.fillText(item.timeLabel || minuteLabel(item.t), Math.min(pw - 35, Math.max(35, x)), H - 8);
+    ctx.textAlign = "left";
+
+    // Dynamic price scale labels
+    const priceSteps = 6;
+    for (let i = 0; i <= priceSteps; i++) {
+      const p = minPrice + ((maxPrice - minPrice) / priceSteps) * i;
+      const y = Y(p);
+      if (y >= 10 && y <= ph + 10) {
+        ctx.fillText(p.toFixed(2), pw + 8, y + 3);
       }
     }
 
-    // 14. Interactive Crosshair & Cursor Tag
-    if (hover && hover.x < pw) {
-      ctx.strokeStyle = "#94a3b8";
+    // Prominent live LTP badge on the right price scale
+    const badgeH = 20;
+    const badgeW = rightGutter - 8;
+    const badgeY = Math.max(12, Math.min(ph - 10, ltpY));
+
+    ctx.fillStyle = chg >= 0 ? THEME.bull : THEME.bear;
+    ctx.beginPath();
+    ctx.roundRect(pw + 4, badgeY - badgeH / 2, badgeW, badgeH, 3);
+    ctx.fill();
+
+    ctx.fillStyle = "#000000";
+    ctx.font = "bold 11px monospace";
+    ctx.fillText(currentPrice.toFixed(2), pw + 7, badgeY + 4);
+
+    // 12. Bottom Time / Date Axis
+    ctx.fillStyle = THEME.axisBg;
+    ctx.fillRect(0, H - 24, W, 24);
+    ctx.strokeStyle = THEME.grid;
+    ctx.beginPath();
+    ctx.moveTo(0, H - 24);
+    ctx.lineTo(W, H - 24);
+    ctx.stroke();
+
+    ctx.fillStyle = THEME.text;
+    ctx.font = "10px sans-serif";
+    ctx.textAlign = "center";
+
+    const labelInterval = Math.max(1, Math.floor(visible.length / 5));
+    for (let i = 0; i < visible.length; i += labelInterval) {
+      const label = visible[i].timeLabel || minuteLabel(visible[i].t);
+      ctx.fillText(label, X(i), H - 8);
+    }
+
+    // 13. Interactive Crosshair & Cursor HUD
+    if (hover && hover.x < pw && hover.y < ph) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.4)";
       ctx.lineWidth = 0.8;
       ctx.setLineDash([3, 3]);
+
+      // Vertical line
       ctx.beginPath();
       ctx.moveTo(hover.x, 0);
-      ctx.lineTo(hover.x, H - 24);
+      ctx.lineTo(hover.x, ph);
+      ctx.stroke();
+
+      // Horizontal line
+      ctx.beginPath();
       ctx.moveTo(0, hover.y);
       ctx.lineTo(pw, hover.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      const hp = maxPrice - (hover.y / ph) * (maxPrice - minPrice);
+      const idx = Math.min(
+        visible.length - 1,
+        Math.max(0, Math.floor((hover.x / pw) * visible.length))
+      );
+      const k = visible[idx];
+      const hoverPrice = maxPrice - (hover.y / ph) * (maxPrice - minPrice);
+
+      // Hover Price badge on right axis
       ctx.fillStyle = "#1e293b";
-      ctx.fillRect(pw + 3, hover.y - 8, badgeW, 16);
-      ctx.fillStyle = "#f8fafc";
-      ctx.font = "bold 10px monospace";
-      ctx.textAlign = "center";
-      ctx.fillText(hp.toFixed(2), pw + 3 + badgeW / 2, hover.y + 3);
+      ctx.fillRect(pw + 2, hover.y - 9, rightGutter - 4, 18);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "10px monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(hoverPrice.toFixed(2), pw + 6, hover.y + 4);
 
-      // Hover candle inspection box
-      const hoverIdx = Math.floor(hover.x / (pw / visible.length));
-      if (hoverIdx >= 0 && hoverIdx < visible.length) {
-        const hk = visible[hoverIdx];
-        const isUp = hk.c >= hk.o;
-        ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
-        ctx.fillRect(8, 8, 220, 36);
-        ctx.strokeStyle = "#334155";
-        ctx.lineWidth = 0.8;
-        ctx.strokeRect(8, 8, 220, 36);
-
-        ctx.font = "9px monospace";
-        ctx.fillStyle = "#94a3b8";
-        ctx.textAlign = "left";
-        ctx.fillText(`${hk.timeLabel} | Vol ${(hk.v / 1000).toFixed(0)}k`, 14, 21);
-
-        ctx.fillText("O:", 14, 34);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(hk.o.toFixed(1), 26, 34);
-
-        ctx.fillStyle = "#94a3b8";
-        ctx.fillText("H:", 68, 34);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(hk.h.toFixed(1), 80, 34);
-
-        ctx.fillStyle = "#94a3b8";
-        ctx.fillText("L:", 120, 34);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(hk.l.toFixed(1), 132, 34);
-
-        ctx.fillStyle = "#94a3b8";
-        ctx.fillText("C:", 170, 34);
-        ctx.fillStyle = isUp ? THEME.bull : THEME.bear;
-        ctx.fillText(hk.c.toFixed(1), 182, 34);
-      }
+      // OHLCV inspection text on top-left of canvas
+      ctx.fillStyle = "rgba(7, 9, 14, 0.85)";
+      ctx.fillRect(8, 8, 330, 20);
+      ctx.fillStyle = THEME.text;
+      ctx.font = "10px monospace";
+      ctx.textAlign = "left";
+      const ohlcText = `O:${k.o.toFixed(2)} H:${k.h.toFixed(2)} L:${k.l.toFixed(2)} C:${k.c.toFixed(2)} V:${(k.v / 1000).toFixed(0)}k`;
+      ctx.fillText(ohlcText, 12, 22);
     }
-  }, [activeCandles, tf, indicators, draws, hover, ltp, prevClose]);
+  }, [activeCandles, indicators, draws, hover, ltp, chg, tf]);
 
   const handlePointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const cv = canvasRef.current;
     if (!cv) return;
-    const rect = cv.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const r = cv.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
     setHover({ x, y });
   };
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const cv = canvasRef.current;
     if (!cv) return;
-    const rect = cv.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const r = cv.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+
     const { min, max, h } = geo.current;
-    const price = max - (y / h) * (max - min);
+    const p = max - (y / h) * (max - min);
 
     if (tool === "h") {
-      setDraws((d) => [...d, { kind: "h", p: price }]);
+      setDraws((d) => [...d, { kind: "h", p }]);
+      setTool("none");
     } else if (tool === "t") {
-      const pt: [number, number] = [x / geo.current.w, price];
       if (!pendingPoint) {
-        setPendingPoint(pt);
+        setPendingPoint([x, y]);
       } else {
-        setDraws((d) => [...d, { kind: "t", a: pendingPoint, b: pt }]);
+        setDraws((d) => [...d, { kind: "t", a: pendingPoint, b: [x, y] }]);
         setPendingPoint(null);
+        setTool("none");
       }
     }
   };
@@ -628,7 +648,7 @@ export function InstitutionalChart({
   return (
     <div
       ref={containerRef}
-      className="flex flex-col h-screen w-screen bg-[#07090e] text-white font-mono p-2 sm:p-4 select-none box-border overflow-hidden"
+      className="flex flex-col w-full h-full bg-[#07090e] text-slate-100 p-2 sm:p-4 select-none font-sans overflow-hidden"
     >
       {/* Top Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#161c28] pb-2 mb-2 shrink-0">
@@ -748,3 +768,5 @@ export function InstitutionalChart({
     </div>
   );
 }
+
+export default InstitutionalChart;

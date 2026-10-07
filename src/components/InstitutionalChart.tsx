@@ -11,7 +11,7 @@ export interface Candle {
   c: number;          // Close
   v: number;          // Total Volume
   bv?: number;        // Buyer Volume
-  timeLabel: string;  // Formatted date or time label
+  timeLabel?: string;  // Formatted date or time label
 }
 
 export type DrawTool = "none" | "h" | "t";
@@ -61,6 +61,31 @@ export function findFVGs(c: Candle[]) {
     if (c[i - 2].l > c[i].h) out.push({ i, lo: c[i].h, hi: c[i - 2].l, dir: -1 });
   }
   return out.slice(-6);
+}
+
+
+export function aggregate(c: Candle[], n: number): Candle[] {
+  if (n <= 1) return c;
+  const out: Candle[] = [];
+  for (let i = 0; i < c.length; i += n) {
+    const g = c.slice(i, i + n);
+    out.push({
+      t: g[0].t,
+      o: g[0].o,
+      c: g[g.length - 1].c,
+      h: Math.max(...g.map((k) => k.h)),
+      l: Math.min(...g.map((k) => k.l)),
+      v: g.reduce((a, k) => a + k.v, 0),
+      bv: g.reduce((a, k) => a + (k.bv || 0), 0),
+      timeLabel: g[0].timeLabel,
+    });
+  }
+  return out;
+}
+
+export function minuteLabel(t: number): string {
+  const m = 555 + t; // 9:15 AM offset
+  return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
 const THEME = {
@@ -506,7 +531,7 @@ export function InstitutionalChart({
         const idx = Math.min(visible.length - 1, Math.floor((step / (numMarkers - 1)) * (visible.length - 1)));
         const item = visible[idx];
         const x = X(idx);
-        ctx.fillText(item.timeLabel, Math.min(pw - 35, Math.max(35, x)), H - 8);
+        ctx.fillText(item.timeLabel || minuteLabel(item.t), Math.min(pw - 35, Math.max(35, x)), H - 8);
       }
     }
 

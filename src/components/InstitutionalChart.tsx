@@ -51,7 +51,7 @@ export function findOrderBlocks(c: Candle[]) {
     const move = c[i + 3].c - c[i].c;
     const range = Math.abs(c[i].h - c[i].l) || 1e-9;
     if (c[i].c < c[i].o && move > range * 1.8) obs.push({ i, lo: c[i].l, hi: c[i].h, dir: 1 });
-    if (c[i].c > c[i].o && -move > range * 1.8) obs.push({ i, lo: c[i].h, hi: c[i].l, dir: -1 });
+    if (c[i].c > c[i].o && -move > range * 1.8) obs.push({ i, lo: c[i].l, hi: c[i].h, dir: -1 });
   }
   return obs.slice(-6);
 }
@@ -89,7 +89,7 @@ export function minuteLabel(t: number): string {
     const d = new Date(t * 1000);
     return d.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false });
   }
-  const m = 555 + t; // 9:15 AM offset
+  const m = 555 + t;
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
@@ -153,16 +153,26 @@ export function InstitutionalChart({
   const [pendingPoint, setPendingPoint] = useState<[number, number] | null>(null);
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
 
+  // Zoom & Pan state
+  const [zoomBars, setZoomBars] = useState<number>(120); // Number of candles visible
+  const [panOffset, setPanOffset] = useState<number>(0);   // Bars scrolled back in time
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStartRef = useRef<{ x: number; pan: number }>({ x: 0, pan: 0 });
+  const touchDistRef = useRef<number | null>(null);
+
   const [fetchedCandles, setFetchedCandles] = useState<Candle[]>([]);
   const [loading, setLoading] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const geo = useRef({ min: 0, max: 1, n: 1, w: 1, h: 1 });
+  const geo = useRef({ min: 0, max: 1, n: 1, w: 1, h: 1, visibleStart: 0, visibleEnd: 0 });
 
-  useEffect(() => setDraws([]), [symbol]);
+  useEffect(() => {
+    setDraws([]);
+    setPanOffset(0);
+  }, [symbol, tf]);
 
-  // Resolve instrument key for real Upstox API fetch
+  // Match instrumentKey for Upstox API
   const instrumentKey = useMemo(() => {
     const all = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
     const found = all.find(
@@ -177,7 +187,7 @@ export function InstitutionalChart({
     return `NSE_EQ|${cleanSymbol}`;
   }, [cleanSymbol, name, symbol]);
 
-  // Fetch real market candles from Upstox
+  // Fetch real market candles from Upstox (extended back dates)
   useEffect(() => {
     if (inputCandles && inputCandles.length > 0) return;
 
@@ -189,10 +199,14 @@ export function InstitutionalChart({
         const today = new Date();
         const toDate = today.toISOString().split("T")[0];
         const past = new Date();
-        past.setDate(past.getDate() - (tf === "D" ? 365 : 7));
-        const fromDate = past.toISOString().split("T")[0];
+        // Extended lookback window so users have plenty of back dates
+        if (tf === "D") past.setDate(past.getDate() - 1100); // ~3 years of daily bars
+        else if (tf === "1h") past.setDate(past.getDate() - 90);
+        else past.setDate(past.getDate() - 30); // 30 days of intraday
 
+        const fromDate = past.toISOString().split("T")[0];
         const encodedKey = encodeURIComponent(instrumentKey);
+
         let apiInterval = "1minute";
         if (tf === "D") apiInterval = "day";
         else if (tf === "1h") apiInterval = "30minute";
@@ -215,7 +229,7 @@ export function InstitutionalChart({
               if (tf === "D") {
                 timeLabel = `${dt.getDate()} ${dt.toLocaleString("en-US", { month: "short" })}`;
               } else {
-                timeLabel = dt.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false });
+                timeLabel = `${dt.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false })}`;
               }
               return {
                 t: Math.floor(dt.getTime() / 1000) || idx,
@@ -231,7 +245,7 @@ export function InstitutionalChart({
           if (tf === "3m") list = aggregate(list, 3);
           else if (tf === "5m") list = aggregate(list, 5);
           else if (tf === "15m") list = aggregate(list, 15);
-          else if (tf === "1h") list = aggregate(list, 2); // 30min * 2 = 1h
+          else if (tf === "1h") list = aggregate(list, 2);
 
           setFetchedCandles(list);
           setLoading(false);
@@ -274,24 +288,15 @@ export function InstitutionalChart({
     return liveQuote?.changePct ?? urlParams.chg ?? (prevClose > 0 ? ((ltp - prevClose) / prevClose) * 100 : 0);
   }, [liveQuote, urlParams, prevClose, ltp]);
 
-  // Real candles or robust high-density synthetic fallback (150+ bars)
-  const activeCandles: Candle[] = useMemo(() => {
+  // Keep historical candles intact - NO VERTICAL SPIKE
+  const allCandles: Candle[] = useMemo(() => {
     if (inputCandles && inputCandles.length > 0) return inputCandles;
     if (fetchedCandles && fetchedCandles.length > 0) {
-      // Connect live LTP smoothly to the last forming candle
-      const copy = [...fetchedCandles];
-      const last = copy[copy.length - 1];
-      copy[copy.length - 1] = {
-        ...last,
-        c: ltp,
-        h: Math.max(last.h, ltp),
-        l: Math.min(last.l, ltp),
-      };
-      return copy;
+      return fetchedCandles;
     }
 
-    // High density fallback (160 candles) so the chart is packed and detailed
-    const count = 160;
+    // High density realistic fallback if offline (240 bars)
+    const count = 240;
     const barVol = Math.max(ltp * 0.0006, 0.15);
     const startPrice = prevClose > 0 ? prevClose : ltp * 0.99;
 
@@ -307,12 +312,12 @@ export function InstitutionalChart({
     for (let i = 0; i < count; i++) {
       const prog = i / (count - 1);
       const target = startPrice + (ltp - startPrice) * prog;
-      const drift = (target - curPrice) * 0.12;
+      const drift = (target - curPrice) * 0.1;
       const o = curPrice;
       const change = drift + (rand() - 0.49) * barVol;
       const c = i === count - 1 ? ltp : o + change;
-      const h = Math.max(o, c) + rand() * barVol * 0.6;
-      const l = Math.min(o, c) - rand() * barVol * 0.6;
+      const h = Math.max(o, c) + rand() * barVol * 0.5;
+      const l = Math.min(o, c) - rand() * barVol * 0.5;
       curPrice = c;
 
       const totalMins = 555 + i;
@@ -333,6 +338,24 @@ export function InstitutionalChart({
     return out;
   }, [inputCandles, fetchedCandles, ltp, prevClose, cleanSymbol]);
 
+  // Handle zoom bounds and visible slice
+  const { visibleCandles, startIndex, endIndex } = useMemo(() => {
+    const total = allCandles.length;
+    if (total === 0) return { visibleCandles: [], startIndex: 0, endIndex: 0 };
+
+    const bars = Math.min(total, Math.max(25, zoomBars));
+    const maxPan = Math.max(0, total - bars);
+    const clampedPan = Math.max(0, Math.min(maxPan, panOffset));
+
+    const end = total - clampedPan;
+    const start = Math.max(0, end - bars);
+    return {
+      visibleCandles: allCandles.slice(start, end),
+      startIndex: start,
+      endIndex: end,
+    };
+  }, [allCandles, zoomBars, panOffset]);
+
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
@@ -351,26 +374,34 @@ export function InstitutionalChart({
     const rightGutter = W < 500 ? 75 : 85;
     const pw = W - rightGutter;
 
-    // Show high density candles (~4px per bar) so the chart has plenty of candles
-    const maxBars = Math.max(40, Math.floor(pw / 4.8));
-    const visible = activeCandles.slice(-maxBars);
-    if (!visible.length) return;
+    if (!visibleCandles.length) return;
 
     const volH = Math.min(85, H * 0.14);
     const ph = H - volH - 26;
 
-    const currentPrice = ltp || visible[visible.length - 1].c;
-    let minPrice = Math.min(...visible.map((k) => k.l), currentPrice);
-    let maxPrice = Math.max(...visible.map((k) => k.h), currentPrice);
+    let minPrice = Math.min(...visibleCandles.map((k) => k.l));
+    let maxPrice = Math.max(...visibleCandles.map((k) => k.h));
+    if (panOffset === 0 && ltp > 0) {
+      minPrice = Math.min(minPrice, ltp);
+      maxPrice = Math.max(maxPrice, ltp);
+    }
     const pad = (maxPrice - minPrice) * 0.08 || 1;
     minPrice -= pad;
     maxPrice += pad;
 
-    geo.current = { min: minPrice, max: maxPrice, n: visible.length, w: pw, h: ph };
+    geo.current = {
+      min: minPrice,
+      max: maxPrice,
+      n: visibleCandles.length,
+      w: pw,
+      h: ph,
+      visibleStart: startIndex,
+      visibleEnd: endIndex,
+    };
 
-    const X = (i: number) => (i + 0.5) * (pw / visible.length);
+    const X = (i: number) => (i + 0.5) * (pw / visibleCandles.length);
     const Y = (p: number) => ph - ((p - minPrice) / (maxPrice - minPrice)) * ph;
-    const barW = Math.max(2, (pw / visible.length) * 0.72);
+    const barW = Math.max(2, (pw / visibleCandles.length) * 0.72);
 
     // Grid lines
     ctx.strokeStyle = THEME.grid;
@@ -390,13 +421,11 @@ export function InstitutionalChart({
       ctx.stroke();
     }
 
-    const offset = activeCandles.length - visible.length;
-
     // SMC Order Blocks
     if (indicators.ob) {
-      for (const ob of findOrderBlocks(activeCandles)) {
-        const vi = ob.i - offset;
-        if (vi < -20 || vi >= visible.length) continue;
+      for (const ob of findOrderBlocks(allCandles)) {
+        const vi = ob.i - startIndex;
+        if (vi < -20 || vi >= visibleCandles.length) continue;
         const x = Math.max(0, X(vi));
         const yTop = Y(ob.hi);
         const yBot = Y(ob.lo);
@@ -407,15 +436,15 @@ export function InstitutionalChart({
         ctx.strokeRect(x, yTop, pw - x, yBot - yTop);
         ctx.fillStyle = ob.dir > 0 ? THEME.bull : THEME.bear;
         ctx.font = "9px monospace";
-        ctx.fillText(ob.dir > 0 ? "OB+ (Bull)" : "OB- (Bear)", Math.max(4, X(vi)), Y(ob.hi) - 3);
+        ctx.fillText(ob.dir > 0 ? "OB+" : "OB-", Math.max(4, X(vi)), Y(ob.hi) - 3);
       }
     }
 
     // SMC FVGs
     if (indicators.fvg) {
-      for (const f of findFVGs(activeCandles)) {
-        const vi = f.i - offset;
-        if (vi < -20 || vi >= visible.length) continue;
+      for (const f of findFVGs(allCandles)) {
+        const vi = f.i - startIndex;
+        if (vi < -20 || vi >= visibleCandles.length) continue;
         const x = Math.max(0, X(vi));
         const yTop = Y(f.hi);
         const yBot = Y(f.lo);
@@ -425,8 +454,8 @@ export function InstitutionalChart({
     }
 
     // Candlesticks & Volume Histogram
-    const maxVol = Math.max(...visible.map((k) => k.v), 1);
-    visible.forEach((k, i) => {
+    const maxVol = Math.max(...visibleCandles.map((k) => k.v), 1);
+    visibleCandles.forEach((k, i) => {
       const isUp = k.c >= k.o;
       const x = X(i);
       const color = isUp ? THEME.bull : THEME.bear;
@@ -454,13 +483,15 @@ export function InstitutionalChart({
     });
 
     // Indicators: EMA
-    const closes = activeCandles.map((k) => k.c);
+    const closes = allCandles.map((k) => k.c);
     const drawEmaLine = (period: number, col: string) => {
-      const vals = ema(closes, period).slice(-visible.length);
+      const full = ema(closes, period);
+      const vals = full.slice(startIndex, endIndex);
       ctx.strokeStyle = col;
       ctx.lineWidth = 1.2;
       ctx.beginPath();
       vals.forEach((val, i) => {
+        if (val == null || Number.isNaN(val)) return;
         const x = X(i);
         const y = Y(val);
         if (i === 0) ctx.moveTo(x, y);
@@ -478,7 +509,7 @@ export function InstitutionalChart({
 
     // Indicators: VWAP
     if (indicators.vwap && (tf === "1m" || tf === "3m" || tf === "5m" || tf === "15m")) {
-      const v = vwapSeries(activeCandles).slice(-visible.length);
+      const v = vwapSeries(allCandles).slice(startIndex, endIndex);
       ctx.strokeStyle = THEME.vwap;
       ctx.lineWidth = 1.4;
       ctx.beginPath();
@@ -511,16 +542,18 @@ export function InstitutionalChart({
       }
     }
 
-    // Live LTP dashed line
-    const ltpY = Y(currentPrice);
-    ctx.strokeStyle = chg >= 0 ? THEME.bull : THEME.bear;
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(0, ltpY);
-    ctx.lineTo(pw, ltpY);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    // Live LTP dashed tracker line
+    if (ltp > 0 && panOffset === 0) {
+      const ltpY = Y(ltp);
+      ctx.strokeStyle = chg >= 0 ? THEME.bull : THEME.bear;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, ltpY);
+      ctx.lineTo(pw, ltpY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // Right-side Price Axis & Scales
     ctx.fillStyle = THEME.axisBg;
@@ -546,18 +579,21 @@ export function InstitutionalChart({
     }
 
     // Live LTP badge
-    const badgeH = 20;
-    const badgeW = rightGutter - 8;
-    const badgeY = Math.max(12, Math.min(ph - 10, ltpY));
+    if (ltp > 0 && panOffset === 0) {
+      const ltpY = Y(ltp);
+      const badgeH = 20;
+      const badgeW = rightGutter - 8;
+      const badgeY = Math.max(12, Math.min(ph - 10, ltpY));
 
-    ctx.fillStyle = chg >= 0 ? THEME.bull : THEME.bear;
-    ctx.beginPath();
-    ctx.roundRect(pw + 4, badgeY - badgeH / 2, badgeW, badgeH, 3);
-    ctx.fill();
+      ctx.fillStyle = chg >= 0 ? THEME.bull : THEME.bear;
+      ctx.beginPath();
+      ctx.roundRect(pw + 4, badgeY - badgeH / 2, badgeW, badgeH, 3);
+      ctx.fill();
 
-    ctx.fillStyle = "#000000";
-    ctx.font = "bold 11px monospace";
-    ctx.fillText(currentPrice.toFixed(2), pw + 7, badgeY + 4);
+      ctx.fillStyle = "#000000";
+      ctx.font = "bold 11px monospace";
+      ctx.fillText(ltp.toFixed(2), pw + 7, badgeY + 4);
+    }
 
     // Bottom Time Axis
     ctx.fillStyle = THEME.axisBg;
@@ -572,9 +608,9 @@ export function InstitutionalChart({
     ctx.font = "10px sans-serif";
     ctx.textAlign = "center";
 
-    const labelInterval = Math.max(1, Math.floor(visible.length / 6));
-    for (let i = 0; i < visible.length; i += labelInterval) {
-      const label = visible[i].timeLabel || minuteLabel(visible[i].t);
+    const labelInterval = Math.max(1, Math.floor(visibleCandles.length / 6));
+    for (let i = 0; i < visibleCandles.length; i += labelInterval) {
+      const label = visibleCandles[i].timeLabel || minuteLabel(visibleCandles[i].t);
       ctx.fillText(label, X(i), H - 8);
     }
 
@@ -596,10 +632,10 @@ export function InstitutionalChart({
       ctx.setLineDash([]);
 
       const idx = Math.min(
-        visible.length - 1,
-        Math.max(0, Math.floor((hover.x / pw) * visible.length))
+        visibleCandles.length - 1,
+        Math.max(0, Math.floor((hover.x / pw) * visibleCandles.length))
       );
-      const k = visible[idx];
+      const k = visibleCandles[idx];
       const hoverPrice = maxPrice - (hover.y / ph) * (maxPrice - minPrice);
 
       ctx.fillStyle = "#1e293b";
@@ -617,18 +653,56 @@ export function InstitutionalChart({
       const ohlcText = `O:${k.o.toFixed(2)} H:${k.h.toFixed(2)} L:${k.l.toFixed(2)} C:${k.c.toFixed(2)} V:${(k.v / 1000).toFixed(0)}k`;
       ctx.fillText(ohlcText, 12, 22);
     }
-  }, [activeCandles, indicators, draws, hover, ltp, chg, tf]);
+  }, [visibleCandles, startIndex, endIndex, indicators, draws, hover, ltp, chg, tf, panOffset]);
 
-  const handlePointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  // Pointer & Drag Pan
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (tool !== "none") return;
+    setIsDragging(true);
+    dragStartRef.current = { x: e.clientX, pan: panOffset };
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const cv = canvasRef.current;
     if (!cv) return;
     const r = cv.getBoundingClientRect();
     const x = e.clientX - r.left;
     const y = e.clientY - r.top;
     setHover({ x, y });
+
+    if (isDragging && tool === "none") {
+      const dx = e.clientX - dragStartRef.current.x;
+      const pw = geo.current.w || 300;
+      const barWidth = pw / (visibleCandles.length || 100);
+      const barsShift = Math.round(dx / barWidth);
+      setPanOffset(Math.max(0, dragStartRef.current.pan + barsShift));
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    setIsDragging(false);
+    try {
+      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch (_) {}
+  };
+
+  // Wheel to Zoom / Pan
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    if (e.ctrlKey || Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      // Zoom
+      const factor = e.deltaY > 0 ? 1.15 : 0.85;
+      setZoomBars((prev) => Math.min(300, Math.max(30, Math.round(prev * factor))));
+    } else {
+      // Pan
+      const shift = e.deltaX > 0 ? 4 : -4;
+      setPanOffset((prev) => Math.max(0, prev + shift));
+    }
   };
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (tool === "none") return;
     const cv = canvasRef.current;
     if (!cv) return;
     const r = cv.getBoundingClientRect();
@@ -712,8 +786,38 @@ export function InstitutionalChart({
           ))}
         </div>
 
-        {/* Indicators & Tools */}
+        {/* Zoom & Pan Controls + Indicators */}
         <div className="flex items-center gap-1.5 flex-wrap">
+          {/* Zoom In & Out */}
+          <div className="flex items-center border border-[#1e293b] rounded bg-[#0d131f] overflow-hidden">
+            <button
+              onClick={() => setZoomBars((z) => Math.max(30, z - 25))}
+              className="px-2 py-0.5 text-xs text-slate-300 hover:text-white hover:bg-[#1e293b] font-bold"
+              title="Zoom In (Bada Karein)"
+            >
+              +
+            </button>
+            <span className="px-1.5 text-[10px] text-slate-500 border-x border-[#1e293b]">Zoom</span>
+            <button
+              onClick={() => setZoomBars((z) => Math.min(300, z + 25))}
+              className="px-2 py-0.5 text-xs text-slate-300 hover:text-white hover:bg-[#1e293b] font-bold"
+              title="Zoom Out (Chota Karein)"
+            >
+              -
+            </button>
+          </div>
+
+          {panOffset > 0 && (
+            <button
+              onClick={() => setPanOffset(0)}
+              className="px-2 py-0.5 rounded border border-cyan-800 text-cyan-400 hover:bg-cyan-950/40 text-[10px] font-semibold"
+            >
+              Live
+            </button>
+          )}
+
+          <span className="text-slate-700">|</span>
+
           {(["ema", "vwap", "ob", "fvg"] as const).map((k) => (
             <button
               key={k}
@@ -763,14 +867,23 @@ export function InstitutionalChart({
         </div>
       </div>
 
-      {/* Main Responsive Canvas View */}
+      {/* Main Responsive Canvas View with Drag Pan & Wheel Zoom */}
       <div className="relative flex-1 w-full min-h-0 bg-[#07090e] rounded border border-[#161c28] overflow-hidden">
         <canvas
           ref={canvasRef}
-          onPointerMove={handlePointer}
-          onPointerLeave={() => setHover(null)}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onPointerLeave={() => {
+            setHover(null);
+            setIsDragging(false);
+          }}
+          onWheel={handleWheel}
           onClick={handleClick}
-          className="absolute inset-0 w-full h-full cursor-crosshair touch-none"
+          className={`absolute inset-0 w-full h-full touch-none ${
+            tool !== "none" ? "cursor-crosshair" : isDragging ? "cursor-grabbing" : "cursor-grab"
+          }`}
         />
       </div>
     </div>

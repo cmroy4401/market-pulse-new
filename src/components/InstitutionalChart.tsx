@@ -1,10 +1,11 @@
-import { useMarketStore } from '../store/useMarketStore';
-import React, { useEffect, useRef, useState, useMemo } from "react";
+import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
+import { useMarketStore } from "../store/useMarketStore";
+import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from "../data/instruments";
 
 export type Timeframe = "1m" | "3m" | "5m" | "15m" | "1h" | "D";
 
 export interface Candle {
-  t: number;          // Index / sequence
+  t: number;          // Timestamp or index
   o: number;          // Open
   h: number;          // High
   l: number;          // Low
@@ -45,11 +46,12 @@ export function vwapSeries(candles: Candle[]) {
 
 export function findOrderBlocks(c: Candle[]) {
   const obs: { i: number; lo: number; hi: number; dir: 1 | -1 }[] = [];
+  if (c.length < 8) return obs;
   for (let i = 1; i < c.length - 3; i++) {
     const move = c[i + 3].c - c[i].c;
     const range = Math.abs(c[i].h - c[i].l) || 1e-9;
-    if (c[i].c < c[i].o && move > range * 2.0) obs.push({ i, lo: c[i].l, hi: c[i].h, dir: 1 });
-    if (c[i].c > c[i].o && -move > range * 2.0) obs.push({ i, lo: c[i].l, hi: c[i].h, dir: -1 });
+    if (c[i].c < c[i].o && move > range * 1.8) obs.push({ i, lo: c[i].l, hi: c[i].h, dir: 1 });
+    if (c[i].c > c[i].o && -move > range * 1.8) obs.push({ i, lo: c[i].h, hi: c[i].l, dir: -1 });
   }
   return obs.slice(-6);
 }
@@ -64,7 +66,7 @@ export function findFVGs(c: Candle[]) {
 }
 
 export function aggregate(c: Candle[], n: number): Candle[] {
-  if (n <= 1) return c;
+  if (n <= 1 || c.length === 0) return c;
   const out: Candle[] = [];
   for (let i = 0; i < c.length; i += n) {
     const g = c.slice(i, i + n);
@@ -83,6 +85,10 @@ export function aggregate(c: Candle[], n: number): Candle[] {
 }
 
 export function minuteLabel(t: number): string {
+  if (t > 1000000000) {
+    const d = new Date(t * 1000);
+    return d.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
   const m = 555 + t; // 9:15 AM offset
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
@@ -140,10 +146,6 @@ export function InstitutionalChart({
     };
   }, []);
 
-  const ltp = liveQuote?.ltp ?? urlParams.ltp ?? propLtp ?? 25120.45;
-  const prevClose = liveQuote?.prevClose ?? urlParams.prevClose ?? propPrevClose ?? ltp;
-  const chg = liveQuote?.changePct ?? urlParams.chg ?? (prevClose > 0 ? ((ltp - prevClose) / prevClose) * 100 : 0);
-
   const [tf, setTf] = useState<Timeframe>("1m");
   const [indicators, setIndicators] = useState({ ema: true, vwap: true, ob: true, fvg: true });
   const [tool, setTool] = useState<DrawTool>("none");
@@ -151,132 +153,185 @@ export function InstitutionalChart({
   const [pendingPoint, setPendingPoint] = useState<[number, number] | null>(null);
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
 
+  const [fetchedCandles, setFetchedCandles] = useState<Candle[]>([]);
+  const [loading, setLoading] = useState(false);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const geo = useRef({ min: 0, max: 1, n: 1, w: 1, h: 1 });
 
   useEffect(() => setDraws([]), [symbol]);
 
-  // Deterministic, realistic candlestick generator tailored to each timeframe
+  // Resolve instrument key for real Upstox API fetch
+  const instrumentKey = useMemo(() => {
+    const all = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
+    const found = all.find(
+      (item) =>
+        item.symbol.toUpperCase() === cleanSymbol ||
+        item.name.toUpperCase() === (name || symbol || "").toUpperCase()
+    );
+    if (found?.instrumentKey) return found.instrumentKey;
+    if (cleanSymbol.includes("NIFTY") || cleanSymbol.includes("SENSEX")) {
+      return `NSE_INDEX|${cleanSymbol === "NIFTY" ? "Nifty 50" : cleanSymbol}`;
+    }
+    return `NSE_EQ|${cleanSymbol}`;
+  }, [cleanSymbol, name, symbol]);
+
+  // Fetch real market candles from Upstox
+  useEffect(() => {
+    if (inputCandles && inputCandles.length > 0) return;
+
+    let cancelled = false;
+    setLoading(true);
+
+    const fetchRealData = async () => {
+      try {
+        const today = new Date();
+        const toDate = today.toISOString().split("T")[0];
+        const past = new Date();
+        past.setDate(past.getDate() - (tf === "D" ? 365 : 7));
+        const fromDate = past.toISOString().split("T")[0];
+
+        const encodedKey = encodeURIComponent(instrumentKey);
+        let apiInterval = "1minute";
+        if (tf === "D") apiInterval = "day";
+        else if (tf === "1h") apiInterval = "30minute";
+
+        const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${apiInterval}/${toDate}/${fromDate}`;
+        const res = await fetch(url, { headers: { Accept: "application/json" } });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const raw = json?.data?.candles || [];
+
+        if (cancelled) return;
+
+        if (raw.length > 0) {
+          let list: Candle[] = raw
+            .slice()
+            .reverse()
+            .map((c: any, idx: number) => {
+              const dt = new Date(c[0]);
+              let timeLabel = "";
+              if (tf === "D") {
+                timeLabel = `${dt.getDate()} ${dt.toLocaleString("en-US", { month: "short" })}`;
+              } else {
+                timeLabel = dt.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false });
+              }
+              return {
+                t: Math.floor(dt.getTime() / 1000) || idx,
+                o: Number(c[1]),
+                h: Number(c[2]),
+                l: Number(c[3]),
+                c: Number(c[4]),
+                v: Number(c[5] || 0),
+                timeLabel,
+              };
+            });
+
+          if (tf === "3m") list = aggregate(list, 3);
+          else if (tf === "5m") list = aggregate(list, 5);
+          else if (tf === "15m") list = aggregate(list, 15);
+          else if (tf === "1h") list = aggregate(list, 2); // 30min * 2 = 1h
+
+          setFetchedCandles(list);
+          setLoading(false);
+          return;
+        }
+      } catch (e) {
+        console.warn("Upstox candle fetch fallback", e);
+      }
+      if (!cancelled) {
+        setFetchedCandles([]);
+        setLoading(false);
+      }
+    };
+
+    fetchRealData();
+    return () => {
+      cancelled = true;
+    };
+  }, [inputCandles, instrumentKey, tf]);
+
+  const ltp = useMemo(() => {
+    return (
+      liveQuote?.ltp ??
+      urlParams.ltp ??
+      propLtp ??
+      (fetchedCandles.length ? fetchedCandles[fetchedCandles.length - 1].c : 25120.45)
+    );
+  }, [liveQuote, urlParams, propLtp, fetchedCandles]);
+
+  const prevClose = useMemo(() => {
+    return (
+      liveQuote?.prevClose ??
+      urlParams.prevClose ??
+      propPrevClose ??
+      (fetchedCandles.length ? fetchedCandles[0].o : ltp)
+    );
+  }, [liveQuote, urlParams, propPrevClose, fetchedCandles, ltp]);
+
+  const chg = useMemo(() => {
+    return liveQuote?.changePct ?? urlParams.chg ?? (prevClose > 0 ? ((ltp - prevClose) / prevClose) * 100 : 0);
+  }, [liveQuote, urlParams, prevClose, ltp]);
+
+  // Real candles or robust high-density synthetic fallback (150+ bars)
   const activeCandles: Candle[] = useMemo(() => {
     if (inputCandles && inputCandles.length > 0) return inputCandles;
+    if (fetchedCandles && fetchedCandles.length > 0) {
+      // Connect live LTP smoothly to the last forming candle
+      const copy = [...fetchedCandles];
+      const last = copy[copy.length - 1];
+      copy[copy.length - 1] = {
+        ...last,
+        c: ltp,
+        h: Math.max(last.h, ltp),
+        l: Math.min(last.l, ltp),
+      };
+      return copy;
+    }
 
-    // Timeframe configurations with realistic volatility and bar counts
-    // 1m: 0.04% volatility per bar (realistic 1-min move), 80 bars
-    // 3m: 0.07% volatility per bar, 70 bars
-    // 5m: 0.10% volatility per bar, 65 bars
-    // 15m: 0.20% volatility per bar, 60 bars
-    // 1h: 0.45% volatility per bar, 55 bars
-    // D: 0.90% volatility per bar, 50 bars
-    const tfConfigs: Record<Timeframe, { count: number; barVolPct: number; stepMinutes?: number }> = {
-      "1m": { count: 85, barVolPct: 0.00045, stepMinutes: 1 },
-      "3m": { count: 75, barVolPct: 0.00080, stepMinutes: 3 },
-      "5m": { count: 68, barVolPct: 0.00110, stepMinutes: 5 },
-      "15m": { count: 60, barVolPct: 0.00220, stepMinutes: 15 },
-      "1h": { count: 55, barVolPct: 0.00450, stepMinutes: 60 },
-      "D":  { count: 50, barVolPct: 0.00900 },
+    // High density fallback (160 candles) so the chart is packed and detailed
+    const count = 160;
+    const barVol = Math.max(ltp * 0.0006, 0.15);
+    const startPrice = prevClose > 0 ? prevClose : ltp * 0.99;
+
+    let seed = 12345;
+    for (let c = 0; c < cleanSymbol.length; c++) seed = (seed * 31 + cleanSymbol.charCodeAt(c)) >>> 0;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
     };
 
-    const cfg = tfConfigs[tf] || tfConfigs["1m"];
-    const count = cfg.count;
-    const barVol = Math.max(ltp * cfg.barVolPct, 0.15);
-
-    // Seeded pseudo-random generator so candle patterns remain stable across price ticks
-    let seed = 0;
-    for (let c = 0; c < cleanSymbol.length; c++) {
-      seed = (seed * 31 + cleanSymbol.charCodeAt(c)) & 0xffffffff;
-    }
-    const tfCode = tf.charCodeAt(0) + (tf.charCodeAt(1) || 0) * 13;
-    seed = (seed ^ (tfCode * 1009)) >>> 0;
-
-    const pseudoRandom = () => {
-      seed = (seed * 1664525 + 1013904223) & 0xffffffff;
-      return (seed >>> 0) / 4294967296;
-    };
-
-    // Construct smooth trend and realistic intraday price action ending at ltp
-    let sessionDelta: number;
-    if (tf === "1m" || tf === "3m" || tf === "5m") {
-      // Intraday moves from opening range to current LTP
-      const rawChg = (ltp - prevClose);
-      sessionDelta = Math.abs(rawChg) > 0.01 ? rawChg * 0.75 : ltp * 0.004;
-    } else if (tf === "15m") {
-      sessionDelta = (ltp - prevClose) * 1.5 || ltp * 0.01;
-    } else if (tf === "1h") {
-      sessionDelta = (ltp - prevClose) * 2.5 || ltp * 0.025;
-    } else {
-      sessionDelta = (ltp - prevClose) * 4.0 || ltp * 0.05;
-    }
-
-    const startPrice = ltp - sessionDelta;
-
-    // Generate closes with harmonic price waves
-    const rawCloses: number[] = [];
+    const out: Candle[] = [];
+    let curPrice = startPrice;
     for (let i = 0; i < count; i++) {
-      if (i === count - 1) {
-        rawCloses.push(ltp);
-        continue;
-      }
-      const progress = i / (count - 1);
-      const baseTrend = startPrice + sessionDelta * progress;
-      const wave1 = Math.sin(progress * Math.PI * 3.5) * (barVol * 2.5);
-      const wave2 = Math.cos(progress * Math.PI * 7.0) * (barVol * 1.2);
-      // Damping smoothly merges price action into exact LTP at the right edge
-      const damping = 1 - Math.pow(progress, 3);
-      const noise = (pseudoRandom() - 0.5) * barVol * 1.5 * damping;
-      rawCloses.push(baseTrend + (wave1 + wave2) * damping + noise);
-    }
+      const prog = i / (count - 1);
+      const target = startPrice + (ltp - startPrice) * prog;
+      const drift = (target - curPrice) * 0.12;
+      const o = curPrice;
+      const change = drift + (rand() - 0.49) * barVol;
+      const c = i === count - 1 ? ltp : o + change;
+      const h = Math.max(o, c) + rand() * barVol * 0.6;
+      const l = Math.min(o, c) - rand() * barVol * 0.6;
+      curPrice = c;
 
-    const now = new Date();
-    const candlesList: Candle[] = [];
+      const totalMins = 555 + i;
+      const hrs = Math.floor(totalMins / 60) % 24;
+      const mins = totalMins % 60;
+      const timeLabel = `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}`;
 
-    for (let i = 0; i < count; i++) {
-      const o = i === 0 ? startPrice : candlesList[i - 1].c;
-      const c = rawCloses[i];
-      const r1 = pseudoRandom();
-      const r2 = pseudoRandom();
-      const wickHigh = (r1 * 0.5 + 0.1) * barVol;
-      const wickLow = (r2 * 0.5 + 0.1) * barVol;
-      let h = Math.max(o, c) + wickHigh;
-      let l = Math.min(o, c) - wickLow;
-
-      if (i === count - 1) {
-        h = Math.max(h, ltp);
-        l = Math.min(l, ltp);
-      }
-
-      // Format realistic readable time label
-      let timeLabel = "";
-      if (tf === "1m" || tf === "3m" || tf === "5m") {
-        const step = cfg.stepMinutes || 1;
-        const totalMinutes = 555 + i * step; // 555 = 09:15 AM
-        const hrs = Math.floor(totalMinutes / 60) % 24;
-        const mins = totalMinutes % 60;
-        timeLabel = `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}`;
-      } else if (tf === "15m") {
-        const barDate = new Date(now.getTime() - (count - 1 - i) * 15 * 60 * 1000 * 2.5);
-        timeLabel = `${barDate.getDate()} ${barDate.toLocaleString("en-US", { month: "short" })} ${String(barDate.getHours()).padStart(2, "0")}:${String(barDate.getMinutes()).padStart(2, "0")}`;
-      } else if (tf === "1h") {
-        const barDate = new Date(now.getTime() - (count - 1 - i) * 60 * 60 * 1000 * 3.5);
-        timeLabel = `${barDate.getDate()} ${barDate.toLocaleString("en-US", { month: "short" })}`;
-      } else {
-        const barDate = new Date(now.getTime() - (count - 1 - i) * 24 * 60 * 60 * 1000);
-        timeLabel = `${barDate.getDate()} ${barDate.toLocaleString("en-US", { month: "short" })}`;
-      }
-
-      candlesList.push({
+      out.push({
         t: i,
         o: Math.round(o * 100) / 100,
         h: Math.round(h * 100) / 100,
         l: Math.round(l * 100) / 100,
         c: Math.round(c * 100) / 100,
-        v: Math.floor(30000 + pseudoRandom() * 70000),
+        v: Math.floor(25000 + rand() * 75000),
         timeLabel,
       });
     }
-
-    return candlesList;
-  }, [inputCandles, tf, cleanSymbol, prevClose, ltp]);
+    return out;
+  }, [inputCandles, fetchedCandles, ltp, prevClose, cleanSymbol]);
 
   useEffect(() => {
     const cv = canvasRef.current;
@@ -290,18 +345,18 @@ export function InstitutionalChart({
     if (!ctx) return;
     ctx.scale(dpr, dpr);
 
-    // 1. Clear background
     ctx.fillStyle = THEME.bg;
     ctx.fillRect(0, 0, W, H);
 
     const rightGutter = W < 500 ? 75 : 85;
     const pw = W - rightGutter;
 
-    const maxBars = Math.floor(pw / 7.5);
+    // Show high density candles (~4px per bar) so the chart has plenty of candles
+    const maxBars = Math.max(40, Math.floor(pw / 4.8));
     const visible = activeCandles.slice(-maxBars);
     if (!visible.length) return;
 
-    const volH = Math.min(90, H * 0.15);
+    const volH = Math.min(85, H * 0.14);
     const ph = H - volH - 26;
 
     const currentPrice = ltp || visible[visible.length - 1].c;
@@ -315,9 +370,9 @@ export function InstitutionalChart({
 
     const X = (i: number) => (i + 0.5) * (pw / visible.length);
     const Y = (p: number) => ph - ((p - minPrice) / (maxPrice - minPrice)) * ph;
-    const barW = Math.max(2, (pw / visible.length) * 0.68);
+    const barW = Math.max(2, (pw / visible.length) * 0.72);
 
-    // 2. Grid lines
+    // Grid lines
     ctx.strokeStyle = THEME.grid;
     ctx.lineWidth = 1;
     for (let i = 1; i <= 6; i++) {
@@ -337,7 +392,7 @@ export function InstitutionalChart({
 
     const offset = activeCandles.length - visible.length;
 
-    // 3. SMC Order Blocks
+    // SMC Order Blocks
     if (indicators.ob) {
       for (const ob of findOrderBlocks(activeCandles)) {
         const vi = ob.i - offset;
@@ -356,7 +411,7 @@ export function InstitutionalChart({
       }
     }
 
-    // 4. SMC Fair Value Gaps
+    // SMC FVGs
     if (indicators.fvg) {
       for (const f of findFVGs(activeCandles)) {
         const vi = f.i - offset;
@@ -369,36 +424,36 @@ export function InstitutionalChart({
       }
     }
 
-    // 5. Candlesticks & Volume Histogram
+    // Candlesticks & Volume Histogram
     const maxVol = Math.max(...visible.map((k) => k.v), 1);
     visible.forEach((k, i) => {
       const isUp = k.c >= k.o;
       const x = X(i);
       const color = isUp ? THEME.bull : THEME.bear;
 
-      // Candle wick
+      // Wick
       ctx.strokeStyle = color;
-      ctx.lineWidth = 1.2;
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(x, Y(k.h));
       ctx.lineTo(x, Y(k.l));
       ctx.stroke();
 
-      // Candle body
+      // Body
       const yO = Y(k.o);
       const yC = Y(k.c);
       const top = Math.min(yO, yC);
-      const height = Math.max(1.5, Math.abs(yC - yO));
+      const height = Math.max(1, Math.abs(yC - yO));
       ctx.fillStyle = color;
       ctx.fillRect(x - barW / 2, top, barW, height);
 
       // Volume bar
-      const vh = (k.v / maxVol) * (volH - 12);
+      const vh = (k.v / maxVol) * (volH - 10);
       ctx.fillStyle = isUp ? "rgba(0, 240, 168, 0.22)" : "rgba(255, 46, 99, 0.22)";
       ctx.fillRect(x - barW / 2, H - 24 - vh, barW, vh);
     });
 
-    // 6. Indicators: EMA Ribbon (9, 21, 50, 200)
+    // Indicators: EMA
     const closes = activeCandles.map((k) => k.c);
     const drawEmaLine = (period: number, col: string) => {
       const vals = ema(closes, period).slice(-visible.length);
@@ -421,11 +476,11 @@ export function InstitutionalChart({
       drawEmaLine(200, THEME.ema200);
     }
 
-    // 7. Indicators: VWAP + Bands (Intraday only)
+    // Indicators: VWAP
     if (indicators.vwap && (tf === "1m" || tf === "3m" || tf === "5m" || tf === "15m")) {
       const v = vwapSeries(activeCandles).slice(-visible.length);
       ctx.strokeStyle = THEME.vwap;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       v.forEach((val, i) => {
         const x = X(i);
@@ -434,52 +489,9 @@ export function InstitutionalChart({
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
-
-      // +/- 2 StdDev VWAP Bands
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
-      ctx.lineWidth = 0.8;
-      ctx.setLineDash([2, 2]);
-      ctx.beginPath();
-      v.forEach((val, i) => {
-        const x = X(i);
-        const y = Y(val.vwap + 2 * val.sd);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-      ctx.beginPath();
-      v.forEach((val, i) => {
-        const x = X(i);
-        const y = Y(val.vwap - 2 * val.sd);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-      ctx.setLineDash([]);
     }
 
-    // 8. Opening Range Breakout (ORB 15m) on intraday charts
-    if ((tf === "1m" || tf === "3m" || tf === "5m") && activeCandles.length >= 15) {
-      const or = activeCandles.slice(0, 15);
-      const orH = Y(Math.max(...or.map((k) => k.h)));
-      const orL = Y(Math.min(...or.map((k) => k.l)));
-      ctx.strokeStyle = THEME.orb;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(0, orH);
-      ctx.lineTo(pw, orH);
-      ctx.moveTo(0, orL);
-      ctx.lineTo(pw, orL);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = THEME.orb;
-      ctx.font = "9px sans-serif";
-      ctx.fillText("ORB H", 6, orH - 3);
-      ctx.fillText("ORB L", 6, orL + 11);
-    }
-
-    // 9. User Drawings (Horizontal lines and Trend lines)
+    // User Drawings
     for (const d of draws) {
       ctx.strokeStyle = "#e2e8f0";
       ctx.lineWidth = 1.2;
@@ -499,7 +511,7 @@ export function InstitutionalChart({
       }
     }
 
-    // 10. Live LTP dashed tracking line
+    // Live LTP dashed line
     const ltpY = Y(currentPrice);
     ctx.strokeStyle = chg >= 0 ? THEME.bull : THEME.bear;
     ctx.lineWidth = 1;
@@ -510,7 +522,7 @@ export function InstitutionalChart({
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // 11. Right-side Price Axis & Scales
+    // Right-side Price Axis & Scales
     ctx.fillStyle = THEME.axisBg;
     ctx.fillRect(pw, 0, rightGutter, H);
     ctx.strokeStyle = THEME.grid;
@@ -524,17 +536,16 @@ export function InstitutionalChart({
     ctx.font = "10px monospace";
     ctx.textAlign = "left";
 
-    // Dynamic price scale labels
     const priceSteps = 6;
     for (let i = 0; i <= priceSteps; i++) {
       const p = minPrice + ((maxPrice - minPrice) / priceSteps) * i;
       const y = Y(p);
       if (y >= 10 && y <= ph + 10) {
-        ctx.fillText(p.toFixed(2), pw + 8, y + 3);
+        ctx.fillText(p.toFixed(2), pw + 6, y + 3);
       }
     }
 
-    // Prominent live LTP badge on the right price scale
+    // Live LTP badge
     const badgeH = 20;
     const badgeW = rightGutter - 8;
     const badgeY = Math.max(12, Math.min(ph - 10, ltpY));
@@ -548,7 +559,7 @@ export function InstitutionalChart({
     ctx.font = "bold 11px monospace";
     ctx.fillText(currentPrice.toFixed(2), pw + 7, badgeY + 4);
 
-    // 12. Bottom Time / Date Axis
+    // Bottom Time Axis
     ctx.fillStyle = THEME.axisBg;
     ctx.fillRect(0, H - 24, W, 24);
     ctx.strokeStyle = THEME.grid;
@@ -561,25 +572,23 @@ export function InstitutionalChart({
     ctx.font = "10px sans-serif";
     ctx.textAlign = "center";
 
-    const labelInterval = Math.max(1, Math.floor(visible.length / 5));
+    const labelInterval = Math.max(1, Math.floor(visible.length / 6));
     for (let i = 0; i < visible.length; i += labelInterval) {
       const label = visible[i].timeLabel || minuteLabel(visible[i].t);
       ctx.fillText(label, X(i), H - 8);
     }
 
-    // 13. Interactive Crosshair & Cursor HUD
+    // Interactive Crosshair HUD
     if (hover && hover.x < pw && hover.y < ph) {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.4)";
       ctx.lineWidth = 0.8;
       ctx.setLineDash([3, 3]);
 
-      // Vertical line
       ctx.beginPath();
       ctx.moveTo(hover.x, 0);
       ctx.lineTo(hover.x, ph);
       ctx.stroke();
 
-      // Horizontal line
       ctx.beginPath();
       ctx.moveTo(0, hover.y);
       ctx.lineTo(pw, hover.y);
@@ -593,7 +602,6 @@ export function InstitutionalChart({
       const k = visible[idx];
       const hoverPrice = maxPrice - (hover.y / ph) * (maxPrice - minPrice);
 
-      // Hover Price badge on right axis
       ctx.fillStyle = "#1e293b";
       ctx.fillRect(pw + 2, hover.y - 9, rightGutter - 4, 18);
       ctx.fillStyle = "#ffffff";
@@ -601,7 +609,6 @@ export function InstitutionalChart({
       ctx.textAlign = "left";
       ctx.fillText(hoverPrice.toFixed(2), pw + 6, hover.y + 4);
 
-      // OHLCV inspection text on top-left of canvas
       ctx.fillStyle = "rgba(7, 9, 14, 0.85)";
       ctx.fillRect(8, 8, 330, 20);
       ctx.fillStyle = THEME.text;
@@ -659,6 +666,7 @@ export function InstitutionalChart({
               <span className="text-[10px] sm:text-xs px-2 py-0.5 rounded bg-[#161c28] text-emerald-400 font-semibold border border-emerald-500/20">
                 NSE · SMC Institutional
               </span>
+              {loading && <span className="text-[10px] text-amber-400 animate-pulse">Loading data...</span>}
             </div>
             {name && name !== symbol && (
               <span className="text-[11px] text-slate-400 block">{name}</span>

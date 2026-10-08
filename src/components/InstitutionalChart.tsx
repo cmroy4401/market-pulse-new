@@ -162,6 +162,8 @@ export function InstitutionalChart({
 
   const [fetchedCandles, setFetchedCandles] = useState<Candle[]>([]);
   const [loading, setLoading] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [isDemo, setIsDemo] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -172,8 +174,18 @@ export function InstitutionalChart({
     setPanOffset(0);
   }, [symbol, tf]);
 
-  // Match instrumentKey for Upstox API
+  // Match instrumentKey for Upstox API (must be exact trading key)
   const instrumentKey = useMemo(() => {
+    const INDEX_KEYS: Record<string, string> = {
+      NIFTY: "NSE_INDEX|Nifty 50",
+      BANKNIFTY: "NSE_INDEX|Nifty Bank",
+      FINNIFTY: "NSE_INDEX|Nifty Fin Service",
+      MIDCPNIFTY: "NSE_INDEX|NIFTY MID SELECT",
+      SENSEX: "BSE_INDEX|SENSEX",
+      INDIAVIX: "NSE_INDEX|India VIX",
+    };
+    if (INDEX_KEYS[cleanSymbol]) return INDEX_KEYS[cleanSymbol];
+
     const all = [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
     const found = all.find(
       (item) =>
@@ -181,9 +193,6 @@ export function InstitutionalChart({
         item.name.toUpperCase() === (name || symbol || "").toUpperCase()
     );
     if (found?.instrumentKey) return found.instrumentKey;
-    if (cleanSymbol.includes("NIFTY") || cleanSymbol.includes("SENSEX")) {
-      return `NSE_INDEX|${cleanSymbol === "NIFTY" ? "Nifty 50" : cleanSymbol}`;
-    }
     return `NSE_EQ|${cleanSymbol}`;
   }, [cleanSymbol, name, symbol]);
 
@@ -196,24 +205,40 @@ export function InstitutionalChart({
 
     const fetchRealData = async () => {
       try {
+        setFetchError(null);
+        setIsDemo(false);
         const today = new Date();
         const toDate = today.toISOString().split("T")[0];
         const past = new Date();
-        // Extended lookback window so users have plenty of back dates
-        if (tf === "D") past.setDate(past.getDate() - 1100); // ~3 years of daily bars
-        else if (tf === "1h") past.setDate(past.getDate() - 90);
-        else past.setDate(past.getDate() - 30); // 30 days of intraday
+        if (tf === "D") past.setDate(past.getDate() - 400);
+        else if (tf === "1h") past.setDate(past.getDate() - 30);
+        else past.setDate(past.getDate() - 7); // recent intraday (faster + fewer API limits)
 
         const fromDate = past.toISOString().split("T")[0];
         const encodedKey = encodeURIComponent(instrumentKey);
 
+        // Upstox intervals: 1minute / 30minute / day (3m/5m/15m aggregated client-side)
         let apiInterval = "1minute";
         if (tf === "D") apiInterval = "day";
         else if (tf === "1h") apiInterval = "30minute";
 
+        const token =
+          useMarketStore.getState().settings?.accessToken ||
+          (import.meta as any).env?.VITE_UPSTOX_ACCESS_TOKEN ||
+          "";
+
+        const headers: Record<string, string> = {
+          Accept: "application/json",
+          "Api-Version": "2.0",
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+
         const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${apiInterval}/${toDate}/${fromDate}`;
-        const res = await fetch(url, { headers: { Accept: "application/json" } });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const res = await fetch(url, { headers });
+        if (!res.ok) {
+          const body = await res.text().catch(() => "");
+          throw new Error(`HTTP ${res.status}${body ? ": " + body.slice(0, 120) : ""}`);
+        }
         const json = await res.json();
         const raw = json?.data?.candles || [];
 
@@ -240,7 +265,8 @@ export function InstitutionalChart({
                 v: Number(c[5] || 0),
                 timeLabel,
               };
-            });
+            })
+            .filter((c: Candle) => c.o > 0 && c.h > 0 && c.l > 0 && c.c > 0);
 
           if (tf === "3m") list = aggregate(list, 3);
           else if (tf === "5m") list = aggregate(list, 5);
@@ -248,15 +274,20 @@ export function InstitutionalChart({
           else if (tf === "1h") list = aggregate(list, 2);
 
           setFetchedCandles(list);
+          setIsDemo(false);
           setLoading(false);
           return;
         }
-      } catch (e) {
+        throw new Error("Empty candle list from Upstox");
+      } catch (e: any) {
         console.warn("Upstox candle fetch fallback", e);
-      }
-      if (!cancelled) {
-        setFetchedCandles([]);
-        setLoading(false);
+        if (!cancelled) {
+          setFetchError(String(e?.message || e));
+          setFetchedCandles([]);
+          setIsDemo(true);
+          setLoading(false);
+        }
+        return;
       }
     };
 
@@ -271,7 +302,7 @@ export function InstitutionalChart({
       liveQuote?.ltp ??
       urlParams.ltp ??
       propLtp ??
-      (fetchedCandles.length ? fetchedCandles[fetchedCandles.length - 1].c : 25120.45)
+      (fetchedCandles.length ? fetchedCandles[fetchedCandles.length - 1].c : 0)
     );
   }, [liveQuote, urlParams, propLtp, fetchedCandles]);
 
@@ -288,55 +319,12 @@ export function InstitutionalChart({
     return liveQuote?.changePct ?? urlParams.chg ?? (prevClose > 0 ? ((ltp - prevClose) / prevClose) * 100 : 0);
   }, [liveQuote, urlParams, prevClose, ltp]);
 
-  // Keep historical candles intact - NO VERTICAL SPIKE
+  // Real candles only — no demo / synthetic bars
   const allCandles: Candle[] = useMemo(() => {
     if (inputCandles && inputCandles.length > 0) return inputCandles;
-    if (fetchedCandles && fetchedCandles.length > 0) {
-      return fetchedCandles;
-    }
-
-    // High density realistic fallback if offline (240 bars)
-    const count = 240;
-    const barVol = Math.max(ltp * 0.0006, 0.15);
-    const startPrice = prevClose > 0 ? prevClose : ltp * 0.99;
-
-    let seed = 12345;
-    for (let c = 0; c < cleanSymbol.length; c++) seed = (seed * 31 + cleanSymbol.charCodeAt(c)) >>> 0;
-    const rand = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
-
-    const out: Candle[] = [];
-    let curPrice = startPrice;
-    for (let i = 0; i < count; i++) {
-      const prog = i / (count - 1);
-      const target = startPrice + (ltp - startPrice) * prog;
-      const drift = (target - curPrice) * 0.1;
-      const o = curPrice;
-      const change = drift + (rand() - 0.49) * barVol;
-      const c = i === count - 1 ? ltp : o + change;
-      const h = Math.max(o, c) + rand() * barVol * 0.5;
-      const l = Math.min(o, c) - rand() * barVol * 0.5;
-      curPrice = c;
-
-      const totalMins = 555 + i;
-      const hrs = Math.floor(totalMins / 60) % 24;
-      const mins = totalMins % 60;
-      const timeLabel = `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}`;
-
-      out.push({
-        t: i,
-        o: Math.round(o * 100) / 100,
-        h: Math.round(h * 100) / 100,
-        l: Math.round(l * 100) / 100,
-        c: Math.round(c * 100) / 100,
-        v: Math.floor(25000 + rand() * 75000),
-        timeLabel,
-      });
-    }
-    return out;
-  }, [inputCandles, fetchedCandles, ltp, prevClose, cleanSymbol]);
+    if (fetchedCandles && fetchedCandles.length > 0) return fetchedCandles;
+    return [];
+  }, [inputCandles, fetchedCandles]);
 
   // Handle zoom bounds and visible slice
   const { visibleCandles, startIndex, endIndex } = useMemo(() => {
@@ -421,35 +409,42 @@ export function InstitutionalChart({
       ctx.stroke();
     }
 
-    // SMC Order Blocks
+    // SMC Order Blocks — short segments only (not full page width)
     if (indicators.ob) {
+      const segW = Math.max(barW * 4, 28);
       for (const ob of findOrderBlocks(allCandles)) {
         const vi = ob.i - startIndex;
-        if (vi < -20 || vi >= visibleCandles.length) continue;
-        const x = Math.max(0, X(vi));
+        if (vi < -5 || vi >= visibleCandles.length + 5) continue;
+        const x = Math.max(0, X(vi) - segW * 0.15);
         const yTop = Y(ob.hi);
         const yBot = Y(ob.lo);
-        ctx.fillStyle = ob.dir > 0 ? "rgba(0, 240, 168, 0.08)" : "rgba(255, 46, 99, 0.08)";
-        ctx.fillRect(x, yTop, pw - x, yBot - yTop);
-        ctx.strokeStyle = ob.dir > 0 ? "rgba(0, 240, 168, 0.4)" : "rgba(255, 46, 99, 0.4)";
+        const h = Math.max(2, yBot - yTop);
+        ctx.fillStyle = ob.dir > 0 ? "rgba(0, 240, 168, 0.12)" : "rgba(255, 46, 99, 0.12)";
+        ctx.fillRect(x, yTop, segW, h);
+        ctx.strokeStyle = ob.dir > 0 ? "rgba(0, 240, 168, 0.55)" : "rgba(255, 46, 99, 0.55)";
         ctx.lineWidth = 1;
-        ctx.strokeRect(x, yTop, pw - x, yBot - yTop);
+        ctx.strokeRect(x, yTop, segW, h);
         ctx.fillStyle = ob.dir > 0 ? THEME.bull : THEME.bear;
         ctx.font = "9px monospace";
-        ctx.fillText(ob.dir > 0 ? "OB+" : "OB-", Math.max(4, X(vi)), Y(ob.hi) - 3);
+        ctx.fillText(ob.dir > 0 ? "OB+" : "OB-", x + 2, yTop - 3);
       }
     }
 
-    // SMC FVGs
+    // SMC FVGs — short segments
     if (indicators.fvg) {
+      const segW = Math.max(barW * 4, 28);
       for (const f of findFVGs(allCandles)) {
         const vi = f.i - startIndex;
-        if (vi < -20 || vi >= visibleCandles.length) continue;
-        const x = Math.max(0, X(vi));
+        if (vi < -5 || vi >= visibleCandles.length + 5) continue;
+        const x = Math.max(0, X(vi) - segW * 0.15);
         const yTop = Y(f.hi);
         const yBot = Y(f.lo);
-        ctx.fillStyle = f.dir > 0 ? "rgba(14, 165, 233, 0.1)" : "rgba(234, 179, 8, 0.1)";
-        ctx.fillRect(x, yTop, pw - x, yBot - yTop);
+        const h = Math.max(2, yBot - yTop);
+        ctx.fillStyle = f.dir > 0 ? "rgba(14, 165, 233, 0.14)" : "rgba(234, 179, 8, 0.14)";
+        ctx.fillRect(x, yTop, segW, h);
+        ctx.strokeStyle = f.dir > 0 ? "rgba(14, 165, 233, 0.45)" : "rgba(234, 179, 8, 0.45)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x, yTop, segW, h);
       }
     }
 
@@ -869,7 +864,24 @@ export function InstitutionalChart({
 
       {/* Main Responsive Canvas View with Drag Pan & Wheel Zoom */}
       <div className="relative flex-1 w-full min-h-0 bg-[#07090e] rounded border border-[#161c28] overflow-hidden">
-        <canvas
+        {!loading && allCandles.length === 0 && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center pointer-events-none">
+          <div className="rounded-xl border border-rose-500/30 bg-slate-950/95 px-4 py-3 text-center shadow-xl max-w-sm">
+            <div className="text-sm font-bold text-rose-300">No live candles</div>
+            <div className="text-[11px] text-slate-400 mt-1">
+              {fetchError
+                ? fetchError.slice(0, 120)
+                : "Upstox history empty — check access token / CORS"}
+            </div>
+          </div>
+        </div>
+      )}
+      {loading && (
+        <div className="absolute top-12 left-1/2 z-20 -translate-x-1/2 rounded-lg border border-emerald-500/30 bg-slate-950/90 px-3 py-1.5 text-[11px] font-bold text-emerald-300 pointer-events-none">
+          Loading candles…
+        </div>
+      )}
+      <canvas
           ref={canvasRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}

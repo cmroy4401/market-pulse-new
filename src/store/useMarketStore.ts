@@ -166,24 +166,27 @@ export const useMarketStore = create<MarketState>()(
         })),
 
       openChart: (item) => {
-        if (typeof window !== 'undefined') {
-          const sym = encodeURIComponent(item.symbol);
-          const nm = encodeURIComponent(item.name || item.symbol);
-          const raw = (item.symbol || '').toUpperCase().trim();
-          const clean = raw.replace(/^(NSE|BSE):/, '');
-          const quotes = get().quotes;
-          const q = quotes[clean] || quotes[raw] || quotes[item.symbol];
-          const ltpParam = q?.ltp ? `&ltp=${encodeURIComponent(q.ltp)}` : '';
-          const pcParam = q?.prevClose ? `&prevClose=${encodeURIComponent(q.prevClose)}` : '';
-          const chgParam = q?.changePct != null ? `&chg=${encodeURIComponent(q.changePct)}` : '';
-          const now = Date.now();
-          if ((window as any).__lastChartOpen && now - (window as any).__lastChartOpen < 400) return;
-          (window as any).__lastChartOpen = now;
-          window.open(`?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`, 'market_pulse_chart');
-        }
-        set(() => ({
-          activeChart: item,
-        }));
+        // New tab only — do NOT set activeChart (avoids second in-app modal)
+        if (typeof window === 'undefined') return;
+        const now = Date.now();
+        if ((window as any).__lastChartOpen && now - (window as any).__lastChartOpen < 400) return;
+        (window as any).__lastChartOpen = now;
+
+        const sym = encodeURIComponent(item.symbol);
+        const nm = encodeURIComponent(item.name || item.symbol);
+        const raw = (item.symbol || '').toUpperCase().trim();
+        const clean = raw.replace(/^(NSE|BSE):/, '');
+        const quotes = get().quotes;
+        const q = quotes[clean] || quotes[raw] || quotes[item.symbol];
+        const ltpParam = q?.ltp ? `&ltp=${encodeURIComponent(String(q.ltp))}` : '';
+        const pcParam = q?.prevClose ? `&prevClose=${encodeURIComponent(String(q.prevClose))}` : '';
+        const chgParam =
+          q?.changePct != null ? `&chg=${encodeURIComponent(String(q.changePct))}` : '';
+
+        // Unique name each time avoids reusing a stuck tab; still one chart UI
+        const url = `?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`;
+        window.open(url, '_blank');
+        // activeChart stays null → StockChartDrawer will not open
       },
 
       closeChart: () =>

@@ -171,8 +171,8 @@ export const IntradayBooster: React.FC = () => {
               <div
                 className={`absolute inset-y-0 pointer-events-none transition-all duration-300 ${
                   side === "up"
-                    ? "right-0 bg-emerald-950/50 border-l-2 border-emerald-400"
-                    : "left-0 bg-rose-950/45 border-r-2 border-rose-400"
+                    ? "right-0 bg-emerald-500/15"
+                    : "left-0 bg-rose-500/15"
                 }`}
                 style={{ width: `${barWidth}%` }}
               />

@@ -142,13 +142,21 @@ const IndicesGrid = () => {
   }, []);
 
   return (
-    <div className="bg-[#080d1a] border-b border-emerald-500/60 px-2 py-1.5 md:py-2.5 md:px-6 shrink-0 select-none">
+    <div className="bg-[#080d1a] border-b border-emerald-500/60 px-2 py-1.5 md:py-2.5 md:px-4 lg:px-6 shrink-0 select-none overflow-x-auto">
       <div className="max-w-7xl mx-auto">
-        {/* Mobile: 2 rows of 3 boxes (grid-cols-3) | Desktop: 1 single row of 6 boxes (md:grid-cols-6) */}
-        <div className="grid grid-cols-3 md:grid-cols-6 gap-1.5 sm:gap-2 md:gap-3">
+        {/* Mobile: 2×3 | Desktop: all 6 boxes always visible (scroll if narrow) */}
+        <div className="grid grid-cols-3 md:grid-cols-6 gap-1.5 sm:gap-2 md:gap-2 lg:gap-3 w-full">
           {GRID_INDICES.map((item) => {
             const isOpen = isDomesticSessionOpen(istTime);
-            const quote = item.symbolKey ? quotes[item.symbolKey] : null;
+            // Robust quote key for FINNIFTY / indices (WS may use alternate keys)
+            const quote = item.symbolKey
+              ? quotes[item.symbolKey] ||
+                quotes[item.symbolKey.toUpperCase()] ||
+                (item.symbolKey === 'FINNIFTY'
+                  ? quotes['FINNIFTY'] || quotes['FinNifty'] || quotes['Nifty Fin Service']
+                  : undefined) ||
+                null
+              : null;
             const hasData = Boolean(quote && quote.ltp > 0);
 
             let priceDisplay = '--';
@@ -206,7 +214,7 @@ const IndicesGrid = () => {
                     isIndex: true,
                   });
                 }} 
-                className={`relative ${isSelected ? 'z-50' : 'z-0'} bg-[#080d16] border ${isSelected ? 'border-emerald-500/50 ring-2 ring-emerald-500/40' : 'border-slate-800/90 hover:border-emerald-500/50'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
+                className={`relative min-w-0 overflow-visible ${isSelected ? 'z-50' : 'z-0'} bg-[#080d16] border ${isSelected ? 'border-emerald-500/50 ring-2 ring-emerald-500/40' : 'border-slate-800/90 hover:border-emerald-500/50'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
               >
                 {/* Popover anchored directly to the clicked index card */}
                 {isSelected && (

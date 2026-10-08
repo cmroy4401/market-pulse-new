@@ -159,24 +159,14 @@ export const IntradayBooster: React.FC = () => {
               if (!hasData) return;
               openStock(entry.item.symbol, entry.item.name);
             }}
-            className={`relative overflow-hidden flex items-center justify-between px-3 py-2.5 rounded-xl border select-none ${
+            className={`relative flex items-center justify-between px-3 py-2.5 rounded-xl border select-none ${
               isFocused
                 ? "sp-row-active bg-emerald-950/30 border-emerald-500/45"
                 : side === "up"
-                ? "sp-row border-slate-800/80"
-                : "sp-row sp-row-bear border-slate-800/80"
+                ? "sp-row bg-[#0a0f1a] border-emerald-500/20"
+                : "sp-row bg-[#0a0f1a] border-rose-500/20"
             } ${hasData ? "cursor-pointer" : "opacity-50"}`}
           >
-            {hasData && (
-              <div
-                className={`absolute inset-y-0 pointer-events-none transition-all duration-300 ${
-                  side === "up"
-                    ? "right-0 bg-emerald-500/15"
-                    : "left-0 bg-rose-500/15"
-                }`}
-                style={{ width: `${barWidth}%` }}
-              />
-            )}
             <div className="relative z-10 flex items-center gap-2 md:gap-3">
               <span className="text-[11px] font-mono font-bold text-slate-500 w-4">
                 {index + 1}.

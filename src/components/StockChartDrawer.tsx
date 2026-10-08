@@ -8,8 +8,8 @@ export const StockChartDrawer: React.FC = () => {
   const closeChart = useMarketStore((s) => s.closeChart);
   const quotes = useMarketStore((s) => s.quotes);
 
-  const { displayName, quoteKey } = useMemo(() => {
-    if (!activeChart) return { displayName: '', quoteKey: '' };
+  const resolved = useMemo(() => {
+    if (!activeChart) return { symbol: '', name: '', instrumentKey: '' };
 
     const raw = (activeChart.symbol || '').toUpperCase().trim();
     const clean = raw.replace(/^(NSE|BSE):/, '');
@@ -24,14 +24,18 @@ export const StockChartDrawer: React.FC = () => {
     );
 
     return {
-      displayName: activeChart.name || found?.name || clean,
-      quoteKey: found?.symbol || clean,
+      symbol: found?.symbol || clean,
+      name: activeChart.name || found?.name || clean,
+      instrumentKey: found?.instrumentKey || '',
     };
   }, [activeChart]);
 
   if (!activeChart) return null;
 
-  const liveQuote = quotes[quoteKey] || quotes[activeChart.symbol] || null;
+  const liveQuote =
+    quotes[resolved.symbol] ||
+    quotes[activeChart.symbol] ||
+    null;
   const ltp = liveQuote?.ltp ?? 0;
   const prevClose = liveQuote?.prevClose ?? ltp;
 
@@ -45,9 +49,10 @@ export const StockChartDrawer: React.FC = () => {
         onClick={(e) => e.stopPropagation()}
       >
         <InstitutionalChart
-          symbol={displayName}
-          ltp={ltp || 100}
-          prevClose={prevClose || 100}
+          symbol={resolved.symbol}
+          name={resolved.name}
+          ltp={ltp > 0 ? ltp : undefined}
+          prevClose={prevClose > 0 ? prevClose : undefined}
           onClose={closeChart}
         />
       </div>

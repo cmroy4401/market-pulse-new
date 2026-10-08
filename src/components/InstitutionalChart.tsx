@@ -152,9 +152,13 @@ export function InstitutionalChart({
   const [draws, setDraws] = useState<DrawItem[]>([]);
   const [pendingPoint, setPendingPoint] = useState<[number, number] | null>(null);
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
+  const hoverRef = useRef<{ x: number; y: number } | null>(null);
+  const sizeRef = useRef({ w: 0, h: 0, dpr: 1 });
+  const rafRef = useRef(0);
+  const panRafRef = useRef(0);
 
   // Zoom & Pan state
-  const [zoomBars, setZoomBars] = useState<number>(120); // Number of candles visible
+  const [zoomBars, setZoomBars] = useState<number>(80); // fewer bars = smoother
   const [panOffset, setPanOffset] = useState<number>(0);   // Bars scrolled back in time
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef<{ x: number; pan: number }>({ x: 0, pan: 0 });
@@ -273,7 +277,7 @@ export function InstitutionalChart({
           else if (tf === "15m") list = aggregate(list, 15);
           else if (tf === "1h") list = aggregate(list, 2);
 
-          setFetchedCandles(list);
+          setFetchedCandles(list.length > 400 ? list.slice(-400) : list);
           setIsDemo(false);
           setLoading(false);
           return;
@@ -327,6 +331,9 @@ export function InstitutionalChart({
   }, [inputCandles, fetchedCandles]);
 
   // Handle zoom bounds and visible slice
+  const obZones = useMemo(() => findOrderBlocks(allCandles), [allCandles]);
+  const fvgZones = useMemo(() => findFVGs(allCandles), [allCandles]);
+
   const { visibleCandles, startIndex, endIndex } = useMemo(() => {
     const total = allCandles.length;
     if (total === 0) return { visibleCandles: [], startIndex: 0, endIndex: 0 };
@@ -347,14 +354,20 @@ export function InstitutionalChart({
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2); // cap DPR for speed
     const W = cv.clientWidth;
     const H = cv.clientHeight;
-    cv.width = W * dpr;
-    cv.height = H * dpr;
+    if (!W || !H) return;
+
+    // Resize canvas only when size/DPR changes (avoid full buffer clear every frame)
+    if (sizeRef.current.w !== W || sizeRef.current.h !== H || sizeRef.current.dpr !== dpr) {
+      cv.width = Math.floor(W * dpr);
+      cv.height = Math.floor(H * dpr);
+      sizeRef.current = { w: W, h: H, dpr };
+    }
     const ctx = cv.getContext("2d");
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     ctx.fillStyle = THEME.bg;
     ctx.fillRect(0, 0, W, H);
@@ -412,7 +425,7 @@ export function InstitutionalChart({
     // SMC Order Blocks — short segments only (not full page width)
     if (indicators.ob) {
       const segW = Math.max(barW * 4, 28);
-      for (const ob of findOrderBlocks(allCandles)) {
+      for (const ob of obZones) {
         const vi = ob.i - startIndex;
         if (vi < -5 || vi >= visibleCandles.length + 5) continue;
         const x = Math.max(0, X(vi) - segW * 0.15);
@@ -433,7 +446,7 @@ export function InstitutionalChart({
     // SMC FVGs — short segments
     if (indicators.fvg) {
       const segW = Math.max(barW * 4, 28);
-      for (const f of findFVGs(allCandles)) {
+      for (const f of fvgZones) {
         const vi = f.i - startIndex;
         if (vi < -5 || vi >= visibleCandles.length + 5) continue;
         const x = Math.max(0, X(vi) - segW * 0.15);
@@ -610,35 +623,36 @@ export function InstitutionalChart({
     }
 
     // Interactive Crosshair HUD
-    if (hover && hover.x < pw && hover.y < ph) {
+    const hoverNow = hoverRef.current || hover;
+    if (hoverNow && hoverNow.x < pw && hoverNow.y < ph) {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.4)";
       ctx.lineWidth = 0.8;
       ctx.setLineDash([3, 3]);
 
       ctx.beginPath();
-      ctx.moveTo(hover.x, 0);
-      ctx.lineTo(hover.x, ph);
+      ctx.moveTo(hoverNow.x, 0);
+      ctx.lineTo(hoverNow.x, ph);
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.moveTo(0, hover.y);
-      ctx.lineTo(pw, hover.y);
+      ctx.moveTo(0, hoverNow.y);
+      ctx.lineTo(pw, hoverNow.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
       const idx = Math.min(
         visibleCandles.length - 1,
-        Math.max(0, Math.floor((hover.x / pw) * visibleCandles.length))
+        Math.max(0, Math.floor((hoverNow.x / pw) * visibleCandles.length))
       );
       const k = visibleCandles[idx];
-      const hoverPrice = maxPrice - (hover.y / ph) * (maxPrice - minPrice);
+      const hoverPrice = maxPrice - (hoverNow.y / ph) * (maxPrice - minPrice);
 
       ctx.fillStyle = "#1e293b";
-      ctx.fillRect(pw + 2, hover.y - 9, rightGutter - 4, 18);
+      ctx.fillRect(pw + 2, hoverNow.y - 9, rightGutter - 4, 18);
       ctx.fillStyle = "#ffffff";
       ctx.font = "10px monospace";
       ctx.textAlign = "left";
-      ctx.fillText(hoverPrice.toFixed(2), pw + 6, hover.y + 4);
+      ctx.fillText(hoverPrice.toFixed(2), pw + 6, hoverNow.y + 4);
 
       ctx.fillStyle = "rgba(7, 9, 14, 0.85)";
       ctx.fillRect(8, 8, 330, 20);
@@ -648,7 +662,7 @@ export function InstitutionalChart({
       const ohlcText = `O:${k.o.toFixed(2)} H:${k.h.toFixed(2)} L:${k.l.toFixed(2)} C:${k.c.toFixed(2)} V:${(k.v / 1000).toFixed(0)}k`;
       ctx.fillText(ohlcText, 12, 22);
     }
-  }, [visibleCandles, startIndex, endIndex, indicators, draws, hover, ltp, chg, tf, panOffset]);
+  }, [visibleCandles, startIndex, endIndex, indicators, draws, hover, ltp, chg, tf, panOffset, obZones, fvgZones]);
 
   // Pointer & Drag Pan
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -664,14 +678,26 @@ export function InstitutionalChart({
     const r = cv.getBoundingClientRect();
     const x = e.clientX - r.left;
     const y = e.clientY - r.top;
-    setHover({ x, y });
+    hoverRef.current = { x, y };
+
+    // Crosshair: schedule one redraw without React state spam
+    if (!isDragging) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        setHover(hoverRef.current); // at most ~60fps state updates
+      });
+    }
 
     if (isDragging && tool === "none") {
       const dx = e.clientX - dragStartRef.current.x;
       const pw = geo.current.w || 300;
-      const barWidth = pw / (visibleCandles.length || 100);
-      const barsShift = Math.round(dx / barWidth);
-      setPanOffset(Math.max(0, dragStartRef.current.pan + barsShift));
+      const barWidth = pw / Math.max(1, visibleCandles.length || 80);
+      const barsShift = Math.round(dx / Math.max(barWidth, 2));
+      const next = Math.max(0, dragStartRef.current.pan + barsShift);
+      cancelAnimationFrame(panRafRef.current);
+      panRafRef.current = requestAnimationFrame(() => {
+        setPanOffset(next);
+      });
     }
   };
 
@@ -688,7 +714,7 @@ export function InstitutionalChart({
     if (e.ctrlKey || Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
       // Zoom
       const factor = e.deltaY > 0 ? 1.15 : 0.85;
-      setZoomBars((prev) => Math.min(300, Math.max(30, Math.round(prev * factor))));
+      setZoomBars((prev) => Math.min(180, Math.max(40, Math.round(prev * factor))));
     } else {
       // Pan
       const shift = e.deltaX > 0 ? 4 : -4;
@@ -794,7 +820,7 @@ export function InstitutionalChart({
             </button>
             <span className="px-1.5 text-[10px] text-slate-500 border-x border-[#1e293b]">Zoom</span>
             <button
-              onClick={() => setZoomBars((z) => Math.min(300, z + 25))}
+              onClick={() => setZoomBars((z) => Math.min(180, z + 25))}
               className="px-2 py-0.5 text-xs text-slate-300 hover:text-white hover:bg-[#1e293b] font-bold"
               title="Zoom Out (Chota Karein)"
             >

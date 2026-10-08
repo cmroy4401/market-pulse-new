@@ -1056,45 +1056,69 @@ export function computeActionableSetups(
         stage = existing.stage;
       }
 
-      // --- Option PREMIUM levels (not stock price) ---
-      // ATM CE/PE LTP from upstoxFeed; fallback only if premium missing
+      // --- Levels: INDEX = ATM option PREMIUM only | STOCK = premium if available else spot ---
+      const INDEX_OPTS = new Set([
+        'NIFTY',
+        'BANKNIFTY',
+        'SENSEX',
+      ]);
+      const isIndexOpt = INDEX_OPTS.has(
+        String(item.stock.symbol || '').toUpperCase()
+      );
+
       const atm = upstoxFeed.getAtmPremium(item.stock.symbol);
       const livePremium =
         type === 'CE' ? atm?.ceLtp || 0 : atm?.peLtp || 0;
       const strikeLabel = atm?.strike ? ` ATM ${atm.strike}` : '';
 
-      // Lock entry on first *premium* seen.
-      // If journal has old stock-level entry (e.g. 550) but live option premium exists (e.g. 40),
-      // ignore stock entry and use premium (clear wrong morning lock).
-      const existingLooksLikeStock =
+      // Reject journal rows that look like spot (e.g. 22000) when we need premium (~50–300)
+      const existingLooksLikeSpot =
         existing?.entryPrice != null &&
-        livePremium > 0.5 &&
-        existing.entryPrice > livePremium * 2.5;
+        (livePremium > 0.5
+          ? existing.entryPrice > livePremium * 2.5
+          : isIndexOpt && existing.entryPrice > 500);
 
       const premiumEntry =
         existing?.entryPrice &&
         existing.entryPrice > 0.5 &&
-        !existingLooksLikeStock
+        !existingLooksLikeSpot &&
+        !(isIndexOpt && existing.entryPrice > 500)
           ? existing.entryPrice
           : livePremium > 0.5
           ? livePremium
           : 0;
 
+      // Index options: NEVER use spot for Entry/SL/T — premium only
       const usingPremium = premiumEntry > 0.5;
+      if (isIndexOpt && !usingPremium) {
+        // Keep card as watch until ATM premium arrives
+        stage = 'WAITING_RETEST';
+      }
 
-      // Ignore bad journal row when it was stock LTP locked as "entry"
-      const journalOk = existing && !existingLooksLikeStock ? existing : undefined;
+      const journalOk =
+        existing && !existingLooksLikeSpot && !(isIndexOpt && (existing.entryPrice || 0) > 500)
+          ? existing
+          : undefined;
 
-      // Premium risk model: SL ~32% of premium, T1 +50%, T2 +100%, T3 +150%
-      const PREMIUM_SL_PCT = 0.32;
+      /**
+       * Index option premium (Nifty lot ~65): realistic intraday levels
+       * Example entry 120 → SL ~100 (−17%), T1 ~145 (+21%), T2 ~160 (+33%), T3 ~180 (+50%)
+       * (Old +50/+100/+150% was too aggressive for normal Indian sessions.)
+       * Stocks option premium: slightly wider SL still OK.
+       */
+      const PREMIUM_SL_PCT = isIndexOpt ? 0.17 : 0.28;
       const entryPrice = usingPremium
         ? Number(premiumEntry.toFixed(2))
+        : isIndexOpt
+        ? 0
         : journalOk?.entryPrice ?? ltp;
 
       const riskUnit = usingPremium
         ? journalOk
           ? Math.max(Math.abs(journalOk.entryPrice - journalOk.stopLoss), 0.05)
           : Math.max(entryPrice * PREMIUM_SL_PCT, 0.05)
+        : isIndexOpt
+        ? 0
         : journalOk
         ? Math.max(Math.abs(journalOk.entryPrice - journalOk.stopLoss), 0.4)
         : Math.max(entryPrice * 0.006, 0.4);
@@ -1105,21 +1129,41 @@ export function computeActionableSetups(
       let t3: number;
 
       if (usingPremium) {
-        // Same for CE and PE: risk is on premium paid (long options)
+        // Long option: levels on premium paid
         sl =
           journalOk?.stopLoss ??
-          Number((entryPrice - riskUnit).toFixed(2));
-        t1 =
-          journalOk?.target1 ??
-          Number((entryPrice + entryPrice * 0.5).toFixed(2));
-        t2 =
-          journalOk?.target2 ??
-          Number((entryPrice + entryPrice * 1.0).toFixed(2));
-        t3 =
-          journalOk?.target3 ??
-          Number((entryPrice + entryPrice * 1.5).toFixed(2));
+          Number(Math.max(0.05, entryPrice - riskUnit).toFixed(2));
+        if (isIndexOpt) {
+          // T1 ~ +1.25R, T2 ~ +2R, T3 ~ +3R  (entry 120 → 145 / 160 / 180)
+          t1 =
+            journalOk?.target1 ??
+            Number((entryPrice + riskUnit * 1.25).toFixed(2));
+          t2 =
+            journalOk?.target2 ??
+            Number((entryPrice + riskUnit * 2.0).toFixed(2));
+          t3 =
+            journalOk?.target3 ??
+            Number((entryPrice + riskUnit * 3.0).toFixed(2));
+        } else {
+          // Stock options: moderate stretch
+          t1 =
+            journalOk?.target1 ??
+            Number((entryPrice + entryPrice * 0.25).toFixed(2));
+          t2 =
+            journalOk?.target2 ??
+            Number((entryPrice + entryPrice * 0.4).toFixed(2));
+          t3 =
+            journalOk?.target3 ??
+            Number((entryPrice + entryPrice * 0.6).toFixed(2));
+        }
+      } else if (isIndexOpt) {
+        // No fake spot targets for index options
+        sl = 0;
+        t1 = 0;
+        t2 = 0;
+        t3 = 0;
       } else {
-        // Fallback stock levels only if option premium not available yet
+        // Stocks only: spot fallback when option premium not loaded
         sl =
           journalOk?.stopLoss ??
           (type === 'CE'
@@ -1239,11 +1283,26 @@ export function computeActionableSetups(
         isLiveTrade ? currentRR : 0
       );
 
+      const LOT: Record<string, number> = {
+        NIFTY: 65,
+        BANKNIFTY: 30,
+        SENSEX: 20,
+      };
+      const lot = LOT[String(item.stock.symbol || '').toUpperCase()] || 0;
+      const lotHint =
+        isIndexOpt && lot > 0 && usingPremium
+          ? ` · Lot ${lot} · ≈₹${Math.round(entryPrice * lot)}`
+          : isIndexOpt && lot > 0
+          ? ` · Lot ${lot}`
+          : '';
+
       const setupTag =
-        stage === 'WAITING_RETEST'
-          ? `Retest watch${strikeLabel}`
+        isIndexOpt && !usingPremium
+          ? `Awaiting ATM option premium${lotHint}`
+          : stage === 'WAITING_RETEST'
+          ? `Retest watch${strikeLabel}${lotHint}`
           : usingPremium
-          ? `Premium ${type}${strikeLabel}`
+          ? `${isIndexOpt ? 'Index ' : ''}Premium ${type}${strikeLabel}${lotHint}`
           : rank === 1
           ? 'Institutional confirm #1'
           : rank === 2
@@ -1320,10 +1379,11 @@ export function computeIndexOptionSetups(
   const INDEX_LIST = [
     { symbol: 'NIFTY', name: 'Nifty 50' },
     { symbol: 'BANKNIFTY', name: 'Bank Nifty' },
-    { symbol: 'FINNIFTY', name: 'FinNifty' },
-    { symbol: 'MIDCPNIFTY', name: 'Nifty Midcap Select' },
     { symbol: 'SENSEX', name: 'Sensex' },
   ];
+
+  /** Official lot sizes (for premium × lot capital hint on cards) */
+  // NIFTY 65 | BANKNIFTY 30 | SENSEX 20
   // Reuse stock pipeline but without stock-only blocklist for these symbols
   return computeActionableSetups(quotes, INDEX_LIST);
 }

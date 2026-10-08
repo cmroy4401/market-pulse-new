@@ -705,7 +705,7 @@ class UpstoxLiveFeedEngine {
         const trackedSet = new Set(TRACKED_STOCKS.map((s) => s.symbol.toUpperCase()));
         // Index option underlyings (ATM CE/PE premium for Nifty family)
         const INDEX_OPTION_UNDERLYINGS = [
-          'NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX',
+          'NIFTY', 'BANKNIFTY', 'SENSEX',
         ];
         INDEX_OPTION_UNDERLYINGS.forEach((s) => trackedSet.add(s));
         const now = Date.now();

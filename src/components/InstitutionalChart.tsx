@@ -393,55 +393,66 @@ export function InstitutionalChart({
       try {
         setFetchError(null);
         setIsDemo(false);
-        const today = new Date();
-        const toDate = today.toISOString().split("T")[0];
+
+        // IST calendar date (UTC ISO date is wrong for Indian market near midnight)
+        const istYmd = (d = new Date()) =>
+          new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Kolkata",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          }).format(d);
+
+        const toDate = istYmd();
         const past = new Date();
         if (tf === "D") past.setDate(past.getDate() - 400);
         else if (tf === "1h") past.setDate(past.getDate() - 30);
-        else past.setDate(past.getDate() - 7); // recent intraday (faster + fewer API limits)
+        else past.setDate(past.getDate() - 5);
+        const fromDate = istYmd(past);
 
-        const fromDate = past.toISOString().split("T")[0];
         const encodedKey = encodeURIComponent(instrumentKey);
 
-        // Upstox intervals: 1minute / 30minute / day (3m/5m/15m aggregated client-side)
-        let apiInterval = "1minute";
-        if (tf === "D") apiInterval = "day";
-        else if (tf === "1h") apiInterval = "30minute";
+        // Historical intervals: 1minute | 30minute | day
+        // 3m/5m/15m → fetch 1m then aggregate
+        let histInterval = "1minute";
+        let intraInterval = "1minute";
+        if (tf === "D") {
+          histInterval = "day";
+          intraInterval = "day";
+        } else if (tf === "1h") {
+          histInterval = "30minute";
+          intraInterval = "30minute";
+        }
 
         const token =
           useMarketStore.getState().settings?.accessToken ||
           (import.meta as any).env?.VITE_UPSTOX_ACCESS_TOKEN ||
           "";
 
+        if (!token) {
+          throw new Error("Upstox token missing (Cloudflare env VITE_UPSTOX_ACCESS_TOKEN)");
+        }
+
         const headers: Record<string, string> = {
           Accept: "application/json",
           "Api-Version": "2.0",
+          Authorization: `Bearer ${token}`,
         };
-        if (token) headers.Authorization = `Bearer ${token}`;
 
-        const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${apiInterval}/${toDate}/${fromDate}`;
-        const res = await fetch(url, { headers });
-        if (!res.ok) {
-          const body = await res.text().catch(() => "");
-          throw new Error(`HTTP ${res.status}${body ? ": " + body.slice(0, 120) : ""}`);
-        }
-        const json = await res.json();
-        const raw = json?.data?.candles || [];
-
-        if (cancelled) return;
-
-        if (raw.length > 0) {
-          let list: Candle[] = raw
+        const mapRaw = (raw: any[]): Candle[] =>
+          (raw || [])
             .slice()
-            .reverse()
             .map((c: any, idx: number) => {
               const dt = new Date(c[0]);
-              let timeLabel = "";
-              if (tf === "D") {
-                timeLabel = `${dt.getDate()} ${dt.toLocaleString("en-US", { month: "short" })}`;
-              } else {
-                timeLabel = `${dt.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: false })}`;
-              }
+              const timeLabel =
+                tf === "D"
+                  ? `${dt.getDate()} ${dt.toLocaleString("en-US", { month: "short", timeZone: "Asia/Kolkata" })}`
+                  : dt.toLocaleTimeString("en-IN", {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      hour12: false,
+                      timeZone: "Asia/Kolkata",
+                    });
               return {
                 t: Math.floor(dt.getTime() / 1000) || idx,
                 o: Number(c[1]),
@@ -454,26 +465,72 @@ export function InstitutionalChart({
             })
             .filter((c: Candle) => c.o > 0 && c.h > 0 && c.l > 0 && c.c > 0);
 
-          if (tf === "3m") list = aggregate(list, 3);
-          else if (tf === "5m") list = aggregate(list, 5);
-          else if (tf === "15m") list = aggregate(list, 15);
-          else if (tf === "1h") list = aggregate(list, 2);
-
-          setFetchedCandles(list.length > 400 ? list.slice(-400) : list);
-          setIsDemo(false);
-          setLoading(false);
-          return;
+        // 1) Past days — historical endpoint (often EXCLUDES today)
+        const histUrl = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${histInterval}/${toDate}/${fromDate}`;
+        const histRes = await fetch(histUrl, { headers });
+        let histRaw: any[] = [];
+        if (histRes.ok) {
+          const histJson = await histRes.json();
+          histRaw = histJson?.data?.candles || [];
+        } else {
+          const body = await histRes.text().catch(() => "");
+          console.warn("Upstox historical HTTP", histRes.status, body.slice(0, 120));
         }
-        throw new Error("Empty candle list from Upstox");
+
+        // 2) TODAY session — intraday endpoint (this is what Zerodha/Upstox apps use for live day)
+        // GET /v2/historical-candle/intraday/{instrument_key}/{interval}
+        let intraRaw: any[] = [];
+        if (tf !== "D") {
+          const intraUrl = `https://api.upstox.com/v2/historical-candle/intraday/${encodedKey}/${intraInterval}`;
+          const intraRes = await fetch(intraUrl, { headers });
+          if (intraRes.ok) {
+            const intraJson = await intraRes.json();
+            intraRaw = intraJson?.data?.candles || [];
+          } else {
+            const body = await intraRes.text().catch(() => "");
+            console.warn("Upstox intraday HTTP", intraRes.status, body.slice(0, 120));
+            // Fallback: try historical with only today as from=to
+            const todayUrl = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${histInterval}/${toDate}/${toDate}`;
+            const todayRes = await fetch(todayUrl, { headers });
+            if (todayRes.ok) {
+              const tj = await todayRes.json();
+              intraRaw = tj?.data?.candles || [];
+            }
+          }
+        }
+
+        if (cancelled) return;
+
+        // Merge: historical + today, dedupe by timestamp, sort ascending
+        const byTs = new Map<number, Candle>();
+        for (const c of [...mapRaw(histRaw), ...mapRaw(intraRaw)]) {
+          byTs.set(c.t, c);
+        }
+        let list = Array.from(byTs.values()).sort((a, b) => a.t - b.t);
+
+        if (list.length === 0) {
+          throw new Error(
+            `No candles from Upstox (key=${instrumentKey}). Check token scopes + instrument key.`
+          );
+        }
+
+        if (tf === "3m") list = aggregate(list, 3);
+        else if (tf === "5m") list = aggregate(list, 5);
+        else if (tf === "15m") list = aggregate(list, 15);
+        else if (tf === "1h" && histInterval === "30minute") list = aggregate(list, 2);
+
+        // Keep recent bars for performance; prefer latest
+        setFetchedCandles(list.length > 500 ? list.slice(-500) : list);
+        setIsDemo(false);
+        setLoading(false);
       } catch (e: any) {
-        console.warn("Upstox candle fetch fallback", e);
+        console.warn("Upstox candle fetch failed", e);
         if (!cancelled) {
           setFetchError(String(e?.message || e));
           setFetchedCandles([]);
           setIsDemo(true);
           setLoading(false);
         }
-        return;
       }
     };
 
@@ -517,12 +574,24 @@ export function InstitutionalChart({
     [allCandles, ltp, prevClose]
   );
 
+  // LIVE_LAST_CANDLE_PATCH: align last bar close with live WS LTP (today's tape)
+  const displayCandles = useMemo(() => {
+    if (!allCandles.length || !(ltp > 0)) return allCandles;
+    const copy = allCandles.slice();
+    const last = { ...copy[copy.length - 1] };
+    last.c = ltp;
+    last.h = Math.max(last.h, ltp);
+    last.l = Math.min(last.l, ltp);
+    copy[copy.length - 1] = last;
+    return copy;
+  }, [allCandles, ltp]);
+
   // Handle zoom bounds and visible slice
-  const obZones = useMemo(() => findOrderBlocks(allCandles), [allCandles]);
-  const fvgZones = useMemo(() => findFVGs(allCandles), [allCandles]);
+  const obZones = useMemo(() => findOrderBlocks(displayCandles), [displayCandles]);
+  const fvgZones = useMemo(() => findFVGs(displayCandles), [displayCandles]);
 
   const { visibleCandles, startIndex, endIndex } = useMemo(() => {
-    const total = allCandles.length;
+    const total = displayCandles.length;
     if (total === 0) return { visibleCandles: [], startIndex: 0, endIndex: 0 };
 
     const bars = Math.min(total, Math.max(25, zoomBars));
@@ -532,11 +601,11 @@ export function InstitutionalChart({
     const end = total - clampedPan;
     const start = Math.max(0, end - bars);
     return {
-      visibleCandles: allCandles.slice(start, end),
+      visibleCandles: displayCandles.slice(start, end),
       startIndex: start,
       endIndex: end,
     };
-  }, [allCandles, zoomBars, panOffset]);
+  }, [displayCandles, zoomBars, panOffset]);
 
   useEffect(() => {
     const cv = canvasRef.current;
@@ -704,7 +773,7 @@ export function InstitutionalChart({
 
     // Indicators: VWAP
     if (indicators.vwap && (tf === "1m" || tf === "3m" || tf === "5m" || tf === "15m")) {
-      const v = vwapSeries(allCandles).slice(startIndex, endIndex);
+      const v = vwapSeries(displayCandles).slice(startIndex, endIndex);
       ctx.strokeStyle = THEME.vwap;
       ctx.lineWidth = 1.4;
       ctx.beginPath();

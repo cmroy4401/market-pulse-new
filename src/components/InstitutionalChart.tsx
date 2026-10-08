@@ -93,6 +93,188 @@ export function minuteLabel(t: number): string {
   return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 }
 
+
+/** 7-rule panel under chart (SMC / ICT / Vol / CVD / EMA / VWAP / ORB) */
+export type ChartRule = { id: number; name: string; dir: -1 | 0 | 1; note: string };
+
+function swingsHL(c: Candle[]) {
+  const highs: { i: number; p: number }[] = [];
+  const lows: { i: number; p: number }[] = [];
+  for (let i = 2; i < c.length - 2; i++) {
+    if (
+      c[i].h > c[i - 1].h &&
+      c[i].h > c[i - 2].h &&
+      c[i].h >= c[i + 1].h &&
+      c[i].h >= c[i + 2].h
+    )
+      highs.push({ i, p: c[i].h });
+    if (
+      c[i].l < c[i - 1].l &&
+      c[i].l < c[i - 2].l &&
+      c[i].l <= c[i + 1].l &&
+      c[i].l <= c[i + 2].l
+    )
+      lows.push({ i, p: c[i].l });
+  }
+  return { highs, lows };
+}
+
+export function computeChartRules(
+  candles: Candle[],
+  ltp: number,
+  prevClose: number
+): ChartRule[] {
+  const c = candles;
+  if (c.length < 20 || ltp <= 0) {
+    return [
+      { id: 1, name: "SMC", dir: 0, note: "Need data" },
+      { id: 2, name: "ICT", dir: 0, note: "Need data" },
+      { id: 3, name: "Volume", dir: 0, note: "Need data" },
+      { id: 4, name: "CVD", dir: 0, note: "Need data" },
+      { id: 5, name: "EMA", dir: 0, note: "Need data" },
+      { id: 6, name: "VWAP", dir: 0, note: "Need data" },
+      { id: 7, name: "ORB", dir: 0, note: "Need data" },
+    ];
+  }
+
+  const last = c[c.length - 1];
+  const px = ltp || last.c;
+  const rules: ChartRule[] = [];
+  const { highs, lows } = swingsHL(c);
+  const sh = highs.at(-1);
+  const sl = lows.at(-1);
+
+  // 1 SMC
+  let smc: -1 | 0 | 1 = 0;
+  let smcNote = "Ranging";
+  const obs = findOrderBlocks(c);
+  if (sh && px > sh.p) {
+    const prevTrendDown = highs.length > 1 && highs.at(-2)!.p > sh.p;
+    smc = 1;
+    smcNote = prevTrendDown ? "Bullish CHoCH" : "Bullish BOS";
+  } else if (sl && px < sl.p) {
+    const prevTrendUp = lows.length > 1 && lows.at(-2)!.p < sl.p;
+    smc = -1;
+    smcNote = prevTrendUp ? "Bearish CHoCH" : "Bearish BOS";
+  } else if (obs.length) {
+    const ob = obs.at(-1)!;
+    if (px >= ob.lo && px <= ob.hi * 1.003) {
+      smc = ob.dir;
+      smcNote = ob.dir > 0 ? "At bullish OB" : "At bearish OB";
+    }
+  }
+  rules.push({ id: 1, name: "SMC", dir: smc, note: smcNote });
+
+  // 2 ICT
+  const fvgs = findFVGs(c.slice(-30));
+  const lastF = fvgs.at(-1);
+  let ict: -1 | 0 | 1 = 0;
+  let ictNote = "No FVG";
+  const sliceMid = c.slice(-12, -2);
+  if (sliceMid.length >= 3) {
+    const prevLow = Math.min(...sliceMid.map((k) => k.l));
+    const prevHigh = Math.max(...sliceMid.map((k) => k.h));
+    if (last.l < prevLow && last.c > prevLow) {
+      ict = 1;
+      ictNote = "SSL sweep";
+    } else if (last.h > prevHigh && last.c < prevHigh) {
+      ict = -1;
+      ictNote = "BSL sweep";
+    } else if (lastF) {
+      ict = lastF.dir;
+      ictNote = lastF.dir > 0 ? "Bull FVG" : "Bear FVG";
+    }
+  } else if (lastF) {
+    ict = lastF.dir;
+    ictNote = lastF.dir > 0 ? "Bull FVG" : "Bear FVG";
+  }
+  rules.push({ id: 2, name: "ICT", dir: ict, note: ictNote });
+
+  // 3 Volume RVOL
+  const recent = c.slice(-3).reduce((a, k) => a + k.v, 0) / 3;
+  const baseSlice = c.slice(-33, -3);
+  const base =
+    baseSlice.length > 0
+      ? baseSlice.reduce((a, k) => a + k.v, 0) / baseSlice.length
+      : 1;
+  const rvol = base ? recent / base : 1;
+  const ref = c[Math.max(0, c.length - 4)];
+  const vel = ref && ref.c ? ((last.c - ref.c) / ref.c) * 100 : 0;
+  const vdir: -1 | 0 | 1 = rvol >= 2.5 ? (vel >= 0 ? 1 : -1) : 0;
+  rules.push({
+    id: 3,
+    name: "Volume",
+    dir: vdir,
+    note: `RVOL ${rvol.toFixed(1)}x`,
+  });
+
+  // 4 CVD (approx buyer vol if bv missing)
+  let cvd = 0;
+  const cvdS: number[] = [];
+  for (const k of c) {
+    const bv =
+      k.bv != null && k.bv > 0
+        ? k.bv
+        : k.c >= k.o
+        ? k.v * 0.55
+        : k.v * 0.45;
+    cvd += 2 * bv - k.v;
+    cvdS.push(cvd);
+  }
+  const slope = cvd - (cvdS[cvdS.length - 11] ?? 0);
+  rules.push({
+    id: 4,
+    name: "CVD",
+    dir: slope > 0 ? 1 : slope < 0 ? -1 : 0,
+    note: slope > 0 ? "Accumulation" : slope < 0 ? "Distribution" : "Flat",
+  });
+
+  // 5 EMA ribbon
+  const closes = c.map((k) => k.c);
+  const e9 = ema(closes, 9).at(-1)!;
+  const e21 = ema(closes, 21).at(-1)!;
+  const e50 = ema(closes, 50).at(-1)!;
+  const e200 = ema(closes, Math.min(200, closes.length)).at(-1)!;
+  const er: -1 | 0 | 1 =
+    e9 > e21 && e21 > e50 && e50 > e200
+      ? 1
+      : e9 < e21 && e21 < e50 && e50 < e200
+      ? -1
+      : 0;
+  rules.push({
+    id: 5,
+    name: "EMA",
+    dir: er,
+    note: er ? (er > 0 ? "9>21>50>200" : "9<21<50<200") : "Mixed",
+  });
+
+  // 6 VWAP σ
+  const vw = vwapSeries(c).at(-1)!;
+  const dev = vw.sd ? (px - vw.vwap) / vw.sd : 0;
+  rules.push({
+    id: 6,
+    name: "VWAP",
+    dir: dev > 1 ? 1 : dev < -1 ? -1 : 0,
+    note: `${dev >= 0 ? "+" : ""}${dev.toFixed(1)}σ`,
+  });
+
+  // 7 ORB — first ~15 bars of series as opening range proxy
+  const or = c.slice(0, Math.min(15, c.length));
+  const orH = Math.max(...or.map((k) => k.h));
+  const orL = Math.min(...or.map((k) => k.l));
+  const orb: -1 | 0 | 1 =
+    c.length > 15 ? (px > orH ? 1 : px < orL ? -1 : 0) : 0;
+  rules.push({
+    id: 7,
+    name: "ORB",
+    dir: orb,
+    note: orb ? (orb > 0 ? "Above ORH" : "Below ORL") : "Inside OR",
+  });
+
+  return rules;
+}
+
+
 const THEME = {
   bg: "#07090e",
   axisBg: "#0a0e17",
@@ -329,6 +511,11 @@ export function InstitutionalChart({
     if (fetchedCandles && fetchedCandles.length > 0) return fetchedCandles;
     return [];
   }, [inputCandles, fetchedCandles]);
+
+  const chartRules = useMemo(
+    () => computeChartRules(allCandles, ltp || 0, prevClose || 0),
+    [allCandles, ltp, prevClose]
+  );
 
   // Handle zoom bounds and visible slice
   const obZones = useMemo(() => findOrderBlocks(allCandles), [allCandles]);
@@ -991,6 +1178,31 @@ export function InstitutionalChart({
             tool !== "none" ? "cursor-crosshair" : isDragging ? "cursor-grabbing" : "cursor-grab"
           }`}
         />
+      </div>
+
+      {/* 7-Rule signal panel (stock + index) */}
+      <div className="mt-2 grid grid-cols-2 gap-1.5 shrink-0">
+        {chartRules.map((r) => {
+          const color =
+            r.dir > 0
+              ? "text-emerald-400 border-emerald-500/25 bg-emerald-950/20"
+              : r.dir < 0
+              ? "text-rose-400 border-rose-500/25 bg-rose-950/20"
+              : "text-slate-400 border-slate-700/50 bg-slate-900/40";
+          return (
+            <div
+              key={r.id}
+              className={`rounded-lg border px-2.5 py-1.5 ${color}`}
+            >
+              <div className="text-[10px] font-bold uppercase tracking-wide opacity-80">
+                {r.id}. {r.name}
+              </div>
+              <div className="text-[11px] sm:text-xs font-semibold mt-0.5 leading-tight">
+                {r.note}
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

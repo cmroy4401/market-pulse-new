@@ -339,12 +339,20 @@ export function InstitutionalChart({
   const rafRef = useRef(0);
   const panRafRef = useRef(0);
 
-  // Zoom & Pan state
-  const [zoomBars, setZoomBars] = useState<number>(80); // fewer bars = smoother
+  // Zoom & Pan state (TradingView-like)
+  const [zoomBars, setZoomBars] = useState<number>(80); // fewer bars = horizontal zoom in
   const [panOffset, setPanOffset] = useState<number>(0);   // Bars scrolled back in time
+  const [priceScale, setPriceScale] = useState<number>(1); // >1 = candles taller (price zoom)
   const [isDragging, setIsDragging] = useState(false);
-  const dragStartRef = useRef<{ x: number; pan: number }>({ x: 0, pan: 0 });
+  const dragModeRef = useRef<"pan" | "price" | null>(null);
+  const dragStartRef = useRef<{ x: number; y: number; pan: number; priceScale: number }>({
+    x: 0,
+    y: 0,
+    pan: 0,
+    priceScale: 1,
+  });
   const touchDistRef = useRef<number | null>(null);
+  const touchBarsRef = useRef<number>(80);
 
   const [fetchedCandles, setFetchedCandles] = useState<Candle[]>([]);
   const [loading, setLoading] = useState(false);
@@ -358,6 +366,7 @@ export function InstitutionalChart({
   useEffect(() => {
     setDraws([]);
     setPanOffset(0);
+    setPriceScale(1);
   }, [symbol, tf]);
 
   // Match instrumentKey for Upstox API (must be exact trading key)
@@ -642,9 +651,13 @@ export function InstitutionalChart({
       minPrice = Math.min(minPrice, ltp);
       maxPrice = Math.max(maxPrice, ltp);
     }
-    const pad = (maxPrice - minPrice) * 0.08 || 1;
-    minPrice -= pad;
-    maxPrice += pad;
+    const mid = (minPrice + maxPrice) / 2;
+    const half = Math.max((maxPrice - minPrice) / 2, 1e-6);
+    // priceScale > 1 → tighter range → candles look bigger (TV / Zerodha style)
+    const scale = Math.max(0.35, Math.min(8, priceScale));
+    const pad = (half / scale) * 0.08 || 1;
+    minPrice = mid - half / scale - pad;
+    maxPrice = mid + half / scale + pad;
 
     geo.current = {
       min: minPrice,
@@ -654,7 +667,8 @@ export function InstitutionalChart({
       h: ph,
       visibleStart: startIndex,
       visibleEnd: endIndex,
-    };
+      gutter: rightGutter,
+    } as any;
 
     const X = (i: number) => (i + 0.5) * (pw / visibleCandles.length);
     const Y = (p: number) => ph - ((p - minPrice) / (maxPrice - minPrice)) * ph;
@@ -954,14 +968,28 @@ export function InstitutionalChart({
       const ohlcText = `O:${k.o.toFixed(2)} H:${k.h.toFixed(2)} L:${k.l.toFixed(2)} C:${k.c.toFixed(2)} V:${(k.v / 1000).toFixed(0)}k`;
       ctx.fillText(ohlcText, 12, 22);
     }
-  }, [visibleCandles, startIndex, endIndex, indicators, draws, hover, pendingPoint, ltp, chg, tf, panOffset, obZones, fvgZones]);
+  }, [visibleCandles, startIndex, endIndex, indicators, draws, hover, pendingPoint, ltp, chg, tf, panOffset, priceScale, obZones, fvgZones]);
 
-  // Pointer & Drag Pan
+  // Pointer: pan chart OR vertical-zoom on right price scale (TV / Zerodha style)
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (tool !== "none") return;
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const r = cv.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const pw = geo.current.w || r.width * 0.85;
+    const mode = x >= pw ? "price" : "pan";
+    dragModeRef.current = mode;
     setIsDragging(true);
-    dragStartRef.current = { x: e.clientX, pan: panOffset };
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    dragStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      pan: panOffset,
+      priceScale,
+    };
+    try {
+      (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    } catch (_) {}
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -972,51 +1000,104 @@ export function InstitutionalChart({
     const y = e.clientY - r.top;
     hoverRef.current = { x, y };
 
-    // Crosshair: schedule one redraw without React state spam
     if (!isDragging) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = requestAnimationFrame(() => {
-        setHover(hoverRef.current); // at most ~60fps state updates
+        setHover(hoverRef.current);
       });
+      return;
     }
 
-    if (isDragging && tool === "none") {
-      const dx = e.clientX - dragStartRef.current.x;
-      const pw = geo.current.w || 300;
-      const barWidth = pw / Math.max(1, visibleCandles.length || 80);
-      const barsShift = Math.round(dx / Math.max(barWidth, 2));
-      const next = Math.max(0, dragStartRef.current.pan + barsShift);
+    if (tool !== "none") return;
+
+    if (dragModeRef.current === "price") {
+      // Drag up on price axis → candles bigger; down → smaller
+      const dy = dragStartRef.current.y - e.clientY;
+      const next = Math.max(
+        0.35,
+        Math.min(8, dragStartRef.current.priceScale * Math.exp(dy / 180))
+      );
       cancelAnimationFrame(panRafRef.current);
-      panRafRef.current = requestAnimationFrame(() => {
-        setPanOffset(next);
-      });
+      panRafRef.current = requestAnimationFrame(() => setPriceScale(next));
+      return;
     }
+
+    // Horizontal pan
+    const dx = e.clientX - dragStartRef.current.x;
+    const pw = geo.current.w || 300;
+    const barWidth = pw / Math.max(1, visibleCandles.length || 80);
+    const barsShift = Math.round(dx / Math.max(barWidth, 2));
+    const next = Math.max(0, dragStartRef.current.pan + barsShift);
+    cancelAnimationFrame(panRafRef.current);
+    panRafRef.current = requestAnimationFrame(() => setPanOffset(next));
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const wasDrag = isDragging;
+    const mode = dragModeRef.current;
     setIsDragging(false);
+    dragModeRef.current = null;
     try {
       (e.target as HTMLElement).releasePointerCapture(e.pointerId);
     } catch (_) {}
-    // Touch only (mouse uses onClick — avoid double lines)
-    if (tool !== "none" && !wasDrag && e.pointerType !== "mouse") {
+    if (tool !== "none" && !wasDrag && e.pointerType !== "mouse" && mode !== "price") {
       placeDrawing(e.clientX, e.clientY);
     }
   };
 
-  // Wheel to Zoom / Pan
+  // Wheel: over price axis = vertical zoom; over chart = time zoom / pan
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    e.stopPropagation();
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const r = cv.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const pw = geo.current.w || r.width * 0.85;
+
+    if (x >= pw || e.shiftKey) {
+      // Price scale zoom
+      const factor = e.deltaY > 0 ? 0.92 : 1.08;
+      setPriceScale((prev) => Math.max(0.35, Math.min(8, prev * factor)));
+      return;
+    }
+
     if (e.ctrlKey || Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      // Zoom
-      const factor = e.deltaY > 0 ? 1.15 : 0.85;
-      setZoomBars((prev) => Math.min(180, Math.max(40, Math.round(prev * factor))));
+      const factor = e.deltaY > 0 ? 1.12 : 0.88;
+      setZoomBars((prev) => Math.min(180, Math.max(30, Math.round(prev * factor))));
     } else {
-      // Pan
       const shift = e.deltaX > 0 ? 4 : -4;
       setPanOffset((prev) => Math.max(0, prev + shift));
     }
+  };
+
+  // Two-finger pinch zoom (mobile) — same as Upstox / TV chart area
+  const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      touchDistRef.current = Math.hypot(dx, dy);
+      touchBarsRef.current = zoomBars;
+      setIsDragging(false);
+      dragModeRef.current = null;
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length === 2 && touchDistRef.current) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      const ratio = touchDistRef.current / Math.max(dist, 1);
+      // Pinch out → fewer bars (zoom in); pinch in → more bars
+      const next = Math.min(180, Math.max(30, Math.round(touchBarsRef.current * ratio)));
+      setZoomBars(next);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    touchDistRef.current = null;
   };
 
   const placeDrawing = (clientX: number, clientY: number) => {
@@ -1240,12 +1321,21 @@ export function InstitutionalChart({
           onPointerLeave={() => {
             setHover(null);
             setIsDragging(false);
+            dragModeRef.current = null;
           }}
           onWheel={handleWheel}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
           onClick={handleClick}
-          className={`absolute inset-0 w-full h-full touch-none ${
-            tool !== "none" ? "cursor-crosshair" : isDragging ? "cursor-grabbing" : "cursor-grab"
+          className={`absolute inset-0 w-full h-full touch-none select-none ${
+            tool !== "none"
+              ? "cursor-crosshair"
+              : isDragging
+              ? "cursor-grabbing"
+              : "cursor-grab"
           }`}
+          style={{ touchAction: "none" }}
         />
       </div>
 

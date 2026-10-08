@@ -35,23 +35,33 @@ body {
 .sp-scroll::-webkit-scrollbar-thumb { background: rgba(51, 65, 85, 0.85); border-radius: 99px; }
 
 .sp-card-bull {
-  background: linear-gradient(165deg, rgba(6, 95, 70, 0.28) 0%, rgba(8, 12, 22, 0.98) 40%);
-  border: 1px solid rgba(16, 185, 129, 0.45) !important;
+  background: linear-gradient(
+    165deg,
+    rgba(6, 95, 70, 0.32) 0%,
+    rgba(8, 12, 22, 1) 50%,
+    rgba(8, 12, 22, 1) 100%
+  );
+  border: 1px solid rgba(16, 185, 129, 0.4) !important;
   border-radius: 1rem;
   box-shadow:
-    0 0 0 1px rgba(16, 185, 129, 0.08),
-    0 0 40px -10px rgba(16, 185, 129, 0.45),
-    inset 0 1px 0 rgba(16, 185, 129, 0.12);
+    0 0 0 1px rgba(16, 185, 129, 0.06),
+    0 0 28px -12px rgba(16, 185, 129, 0.35);
 }
 
+
+
 .sp-card-bear {
-  background: linear-gradient(165deg, rgba(159, 18, 57, 0.22) 0%, rgba(8, 12, 22, 0.98) 40%);
-  border: 1px solid rgba(244, 63, 94, 0.45) !important;
+  background: linear-gradient(
+    165deg,
+    rgba(159, 18, 57, 0.28) 0%,
+    rgba(8, 12, 22, 1) 50%,
+    rgba(8, 12, 22, 1) 100%
+  );
+  border: 1px solid rgba(244, 63, 94, 0.4) !important;
   border-radius: 1rem;
   box-shadow:
-    0 0 0 1px rgba(244, 63, 94, 0.08),
-    0 0 40px -10px rgba(244, 63, 94, 0.4),
-    inset 0 1px 0 rgba(244, 63, 94, 0.1);
+    0 0 0 1px rgba(244, 63, 94, 0.06),
+    0 0 28px -12px rgba(244, 63, 94, 0.3);
 }
 
 .sp-row {

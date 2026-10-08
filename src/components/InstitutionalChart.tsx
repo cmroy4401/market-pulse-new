@@ -530,24 +530,60 @@ export function InstitutionalChart({
       ctx.stroke();
     }
 
-    // User Drawings
+    // User Drawings (H-Line / Trend) — high contrast
     for (const d of draws) {
-      ctx.strokeStyle = "#e2e8f0";
-      ctx.lineWidth = 1.2;
       if (d.kind === "h") {
         const y = Y(d.p);
-        ctx.setLineDash([3, 3]);
+        if (!Number.isFinite(y)) continue;
+        ctx.strokeStyle = "#f8fafc";
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([6, 4]);
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(pw, y);
         ctx.stroke();
         ctx.setLineDash([]);
+        // price label
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "bold 10px monospace";
+        ctx.textAlign = "left";
+        ctx.fillText(d.p.toFixed(2), 6, y - 4);
       } else if (d.kind === "t") {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([]);
         ctx.beginPath();
         ctx.moveTo(d.a[0], d.a[1]);
         ctx.lineTo(d.b[0], d.b[1]);
         ctx.stroke();
+        // endpoints
+        ctx.fillStyle = "#38bdf8";
+        ctx.beginPath();
+        ctx.arc(d.a[0], d.a[1], 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(d.b[0], d.b[1], 3.5, 0, Math.PI * 2);
+        ctx.fill();
       }
+    }
+
+    // Pending first point for Trend tool
+    if (pendingPoint) {
+      ctx.fillStyle = "#fbbf24";
+      ctx.beginPath();
+      ctx.arc(pendingPoint[0], pendingPoint[1], 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(pendingPoint[0], pendingPoint[1]);
+      const hv = hoverRef.current || hover;
+      if (hv) {
+        ctx.lineTo(hv.x, hv.y);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
     }
 
     // Live LTP dashed tracker line
@@ -662,7 +698,7 @@ export function InstitutionalChart({
       const ohlcText = `O:${k.o.toFixed(2)} H:${k.h.toFixed(2)} L:${k.l.toFixed(2)} C:${k.c.toFixed(2)} V:${(k.v / 1000).toFixed(0)}k`;
       ctx.fillText(ohlcText, 12, 22);
     }
-  }, [visibleCandles, startIndex, endIndex, indicators, draws, hover, ltp, chg, tf, panOffset, obZones, fvgZones]);
+  }, [visibleCandles, startIndex, endIndex, indicators, draws, hover, pendingPoint, ltp, chg, tf, panOffset, obZones, fvgZones]);
 
   // Pointer & Drag Pan
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -702,10 +738,15 @@ export function InstitutionalChart({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const wasDrag = isDragging;
     setIsDragging(false);
     try {
       (e.target as HTMLElement).releasePointerCapture(e.pointerId);
     } catch (_) {}
+    // Touch only (mouse uses onClick — avoid double lines)
+    if (tool !== "none" && !wasDrag && e.pointerType !== "mouse") {
+      placeDrawing(e.clientX, e.clientY);
+    }
   };
 
   // Wheel to Zoom / Pan
@@ -722,20 +763,27 @@ export function InstitutionalChart({
     }
   };
 
-  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const placeDrawing = (clientX: number, clientY: number) => {
     if (tool === "none") return;
     const cv = canvasRef.current;
     if (!cv) return;
     const r = cv.getBoundingClientRect();
-    const x = e.clientX - r.left;
-    const y = e.clientY - r.top;
+    const x = clientX - r.left;
+    const y = clientY - r.top;
 
     const { min, max, h } = geo.current;
+    if (!h || !Number.isFinite(min) || !Number.isFinite(max) || max === min) return;
+
+    // Only place inside price pane (not volume gutter)
+    if (y < 0 || y > h) return;
+
     const p = max - (y / h) * (max - min);
+    if (!Number.isFinite(p)) return;
 
     if (tool === "h") {
       setDraws((d) => [...d, { kind: "h", p }]);
       setTool("none");
+      setPendingPoint(null);
     } else if (tool === "t") {
       if (!pendingPoint) {
         setPendingPoint([x, y]);
@@ -745,6 +793,12 @@ export function InstitutionalChart({
         setTool("none");
       }
     }
+  };
+
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    placeDrawing(e.clientX, e.clientY);
   };
 
   return (
@@ -856,7 +910,11 @@ export function InstitutionalChart({
           <span className="text-slate-700">|</span>
 
           <button
-            onClick={() => setTool((t) => (t === "h" ? "none" : "h"))}
+            type="button"
+            onClick={() => {
+              setPendingPoint(null);
+              setTool((t) => (t === "h" ? "none" : "h"));
+            }}
             className={`px-2 py-1 rounded border text-[11px] font-semibold transition-colors ${
               tool === "h"
                 ? "bg-[#1e293b] border-emerald-500 text-[#00f0a8]"
@@ -867,7 +925,11 @@ export function InstitutionalChart({
           </button>
 
           <button
-            onClick={() => setTool((t) => (t === "t" ? "none" : "t"))}
+            type="button"
+            onClick={() => {
+              setPendingPoint(null);
+              setTool((t) => (t === "t" ? "none" : "t"));
+            }}
             className={`px-2 py-1 rounded border text-[11px] font-semibold transition-colors ${
               tool === "t"
                 ? "bg-[#1e293b] border-emerald-500 text-[#00f0a8]"
@@ -876,6 +938,12 @@ export function InstitutionalChart({
           >
             Trend
           </button>
+
+          {tool !== "none" && (
+            <span className="text-[10px] text-amber-300/90 font-medium">
+              {tool === "h" ? "Click chart = horizontal line" : pendingPoint ? "Click 2nd point" : "Click 1st point"}
+            </span>
+          )}
 
           {draws.length > 0 && (
             <button

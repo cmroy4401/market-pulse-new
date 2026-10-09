@@ -671,15 +671,18 @@ const IntradayBooster = () => (
 );
 
 const OrderFlow = () => (
-  <div className="space-y-4">
+  <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <OrderFlowTab />
   </div>
 );
 
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
-    <SectorHeatmap />
-    <SectorAIHub />
+    <OrderFlowTab />
+    <div className="pt-4 border-t border-slate-800">
+      <SectorHeatmap />
+      <SectorAIHub />
+    </div>
   </div>
 );
 
@@ -783,7 +786,16 @@ const DesktopNav = () => {
         <Zap size={15} />
         <span>INTRADAY BOOSTER</span>
       </NavLink>
-      <NavLink to="/order-flow" className={navClass}>
+      <NavLink
+        to="/order-flow"
+        className={({ isActive }) =>
+          `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.12em] transition-all border ${
+            isActive
+              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50 shadow-[0_0_20px_-6px_rgba(16,185,129,0.5)]'
+              : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/35 hover:bg-emerald-500/20'
+          }`
+        }
+      >
         <Activity size={15} />
         <span>ORDER FLOW</span>
       </NavLink>
@@ -819,9 +831,16 @@ const MobileNav = () => {
         <Zap size={16} />
         INTRA
       </NavLink>
-      <NavLink to="/order-flow" className={mobileNavClass}>
+      <NavLink
+        to="/order-flow"
+        className={({ isActive }) =>
+          `flex-col min-w-[64px] flex-1 py-2 text-[9px] font-black uppercase tracking-tight flex items-center justify-center gap-1 shrink-0 ${
+            isActive ? 'text-emerald-300' : 'text-emerald-400'
+          }`
+        }
+      >
         <Activity size={16} />
-        <span className="text-emerald-400">FLOW</span>
+        FLOW
       </NavLink>
       <NavLink to="/market" className={mobileNavClass}>
         <BarChart2 size={16} />

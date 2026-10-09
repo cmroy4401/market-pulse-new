@@ -265,43 +265,45 @@ export const IntradayBooster: React.FC = () => {
             {card.setupTag || "Retest watch"} — confirm ke baad promote
           </p>
         ) : (
-          <div className="mt-2.5 grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-black/35 rounded-lg p-2 border border-slate-800/80">
-            <div>
-              <div className="text-slate-500 text-[9px]">Entry</div>
-              <div className="font-bold text-white">
-                {card.entryPrice > 0 ? card.entryPrice.toFixed(1) : "--"}
+          <>
+            <div className="mt-2.5 grid grid-cols-5 gap-1 text-center font-mono text-[10px] sm:text-xs bg-black/35 rounded-lg p-2 border border-slate-800/80">
+              <div>
+                <div className="text-slate-500 text-[9px]">Entry</div>
+                <div className="font-bold text-white">
+                  {card.entryPrice > 0 ? card.entryPrice.toFixed(1) : "--"}
+                </div>
+              </div>
+              <div>
+                <div className="text-rose-400 text-[9px]">SL</div>
+                <div className="font-bold text-rose-400">
+                  {card.stopLoss > 0 ? card.stopLoss.toFixed(1) : "--"}
+                </div>
+              </div>
+              <div>
+                <div className="text-emerald-400 text-[9px]">T1</div>
+                <div className="font-bold text-emerald-400">
+                  {card.target1 > 0 ? card.target1.toFixed(1) : "--"}
+                </div>
+              </div>
+              <div>
+                <div className="text-emerald-400 text-[9px]">T2</div>
+                <div className="font-bold text-emerald-400">
+                  {card.target2 > 0 ? card.target2.toFixed(1) : "--"}
+                </div>
+              </div>
+              <div>
+                <div className="text-emerald-300 text-[9px]">T3</div>
+                <div className="font-bold text-emerald-300">
+                  {card.target3 > 0 ? card.target3.toFixed(1) : "--"}
+                </div>
               </div>
             </div>
-            <div>
-              <div className="text-rose-400 text-[9px]">SL</div>
-              <div className="font-bold text-rose-400">
-                {card.stopLoss > 0 ? card.stopLoss.toFixed(1) : "--"}
+            {card.entryPrice > 0 && card.entryPrice < 500 && (
+              <div className="mt-1 text-[9px] text-cyan-400/90 font-semibold tracking-wide">
+                ATM option premium · SL/T on premium
               </div>
-            </div>
-            <div>
-              <div className="text-emerald-400 text-[9px]">T1</div>
-              <div className="font-bold text-emerald-400">
-                {card.target1 > 0 ? card.target1.toFixed(1) : "--"}
-              </div>
-            </div>
-            <div>
-              <div className="text-emerald-400 text-[9px]">T2</div>
-              <div className="font-bold text-emerald-400">
-                {card.target2 > 0 ? card.target2.toFixed(1) : "--"}
-              </div>
-            </div>
-            <div>
-              <div className="text-emerald-300 text-[9px]">T3</div>
-              <div className="font-bold text-emerald-300">
-                {card.target3 > 0 ? card.target3.toFixed(1) : "--"}
-              </div>
-            </div>
-          </div>
-          {card.entryPrice > 0 && card.entryPrice < 500 && (
-            <div className="mt-1 text-[9px] text-cyan-400/90 font-semibold tracking-wide">
-              ATM option premium · SL/T on premium
-            </div>
-          )}
+            )}
+          </>
         )}
         {card.setupTag && !isWait && (
           <div className="mt-1.5 text-[10px] text-slate-500 font-medium">

@@ -18,6 +18,7 @@ import { StockChartDrawer } from './components/StockChartDrawer';
 import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
+import { OrderFlowTab } from './components/OrderFlowTab';
 import { SignalEngineTab } from './components/SignalEngineTab';
 import { StockJournal } from './components/StockJournal';
 import { getStoredJournal } from './services/signalEngine';
@@ -669,6 +670,12 @@ const IntradayBooster = () => (
   </div>
 );
 
+const OrderFlow = () => (
+  <div className="space-y-4">
+    <OrderFlowTab />
+  </div>
+);
+
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <SectorHeatmap />
@@ -776,6 +783,10 @@ const DesktopNav = () => {
         <Zap size={15} />
         <span>INTRADAY BOOSTER</span>
       </NavLink>
+      <NavLink to="/order-flow" className={navClass}>
+        <Activity size={15} />
+        <span>ORDER FLOW</span>
+      </NavLink>
       <NavLink to="/market" className={navClass}>
         <BarChart2 size={15} />
         <span>MARKET</span>
@@ -807,6 +818,10 @@ const MobileNav = () => {
       <NavLink to="/intraday" className={mobileNavClass}>
         <Zap size={16} />
         INTRADAY BOOSTER
+      </NavLink>
+      <NavLink to="/order-flow" className={mobileNavClass}>
+        <Activity size={16} />
+        ORDER FLOW
       </NavLink>
       <NavLink to="/market" className={mobileNavClass}>
         <BarChart2 size={16} />
@@ -1007,6 +1022,7 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
         <Routes>
           <Route path="/" element={<Navigate to="/intraday" replace />} />
           <Route path="/intraday" element={<IntradayBooster />} />
+          <Route path="/order-flow" element={<OrderFlow />} />
           <Route path="/market" element={<Market />} />
           <Route path="/stocks" element={<Stocks />} />
           <Route path="/signal" element={<SignalEngine />} />

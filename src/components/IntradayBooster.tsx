@@ -1,4 +1,3 @@
-import { Link } from 'react-router-dom';
 import React, { useMemo, useState } from "react";
 import { TRACKED_STOCKS, InstrumentInfo } from "../data/instruments";
 import { useMarketStore, Quote } from "../store/useMarketStore";
@@ -376,13 +375,7 @@ export const IntradayBooster: React.FC = () => {
                 Live terminal
               </span>
             </div>
-            <Link
-              to="/order-flow"
-              className="mb-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-            >
-              Order Flow →
-            </Link>
-            <h1 className="text-lg md:text-2xl font-black uppercase tracking-[0.14em] text-white">
+<h1 className="text-lg md:text-2xl font-black uppercase tracking-[0.14em] text-white">
               Market Movers
             </h1>
             <p className="text-[11px] text-slate-400 mt-1">

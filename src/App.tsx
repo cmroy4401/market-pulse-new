@@ -13,9 +13,8 @@ import {
   X, 
   RefreshCw 
 } from 'lucide-react';
-import { SectorHeatmap } from './components/SectorHeatmap';
+import { MarketSectorFlow } from './components/MarketSectorFlow';
 import { StockChartDrawer } from './components/StockChartDrawer';
-import { SectorAIHub } from './components/SectorAIHub';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 import { SignalEngineTab } from './components/SignalEngineTab';
@@ -672,8 +671,7 @@ const IntradayBooster = () => (
 
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
-    <SectorHeatmap />
-    <SectorAIHub />
+    <MarketSectorFlow />
   </div>
 );
 

@@ -166,7 +166,7 @@ export const useMarketStore = create<MarketState>()(
         })),
 
       openChart: (item) => {
-        // Official TradingView (India) chart — new browser tab only
+        // Own NovaQuant chart — new tab only (TradingView removed)
         if (typeof window === 'undefined') return;
         const now = Date.now();
         if ((window as any).__lastChartOpen && now - (window as any).__lastChartOpen < 400) return;
@@ -180,47 +180,17 @@ export const useMarketStore = create<MarketState>()(
           .replace(/^BSE_INDEX\|/, '')
           .trim();
 
-        // Map indices / special symbols to TradingView format
-        const TV_MAP: Record<string, string> = {
-          NIFTY: 'NSE:NIFTY',
-          NIFTY50: 'NSE:NIFTY',
-          'NIFTY 50': 'NSE:NIFTY',
-          BANKNIFTY: 'NSE:BANKNIFTY',
-          'BANK NIFTY': 'NSE:BANKNIFTY',
-          FINNIFTY: 'NSE:CNXFINANCE',
-          MIDCPNIFTY: 'NSE:NIFTY_MID_SELECT',
-          MIDCAPNIFTY: 'NSE:NIFTY_MID_SELECT',
-          SENSEX: 'BSE:SENSEX',
-          INDIAVIX: 'NSE:INDIAVIX',
-          'INDIA VIX': 'NSE:INDIAVIX',
-          NIFTY_IT: 'NSE:NIFTYIT',
-          NIFTY_BANK: 'NSE:NIFTYBANK',
-          NIFTY_PHARMA: 'NSE:NIFTYPHARMA',
-          NIFTY_AUTO: 'NSE:NIFTYAUTO',
-          NIFTY_METAL: 'NSE:NIFTYMETAL',
-          NIFTY_FMCG: 'NSE:NIFTYFMCG',
-          NIFTY_REALTY: 'NSE:NIFTYREALTY',
-          NIFTY_ENERGY: 'NSE:NIFTYENERGY',
-          NIFTY_MEDIA: 'NSE:NIFTYMEDIA',
-          NIFTY_PSU_BANK: 'NSE:NIFTYPSUBANK',
-          NIFTY_PVT_BANK: 'NSE:NIFTYPVTBANK',
-          NIFTY_FIN_SERVICE: 'NSE:CNXFINANCE',
-          NIFTY_HEALTHCARE: 'NSE:NIFTYHEALTH',
-        };
+        const sym = encodeURIComponent(clean || item.symbol);
+        const nm = encodeURIComponent(item.name || clean || item.symbol);
+        const quotes = get().quotes;
+        const q = quotes[clean] || quotes[raw] || quotes[item.symbol];
+        const ltpParam = q?.ltp ? `&ltp=${encodeURIComponent(String(q.ltp))}` : '';
+        const pcParam = q?.prevClose ? `&prevClose=${encodeURIComponent(String(q.prevClose))}` : '';
+        const chgParam =
+          q?.changePct != null ? `&chg=${encodeURIComponent(String(q.changePct))}` : '';
 
-        let tvSymbol: string;
-        if (item.isIndex || TV_MAP[clean] || TV_MAP[raw]) {
-          tvSymbol = TV_MAP[clean] || TV_MAP[raw] || `NSE:${clean.replace(/\s+/g, '')}`;
-        } else if (item.exchange?.toUpperCase() === 'BSE') {
-          tvSymbol = `BSE:${clean}`;
-        } else {
-          // Equity default NSE
-          tvSymbol = `NSE:${clean}`;
-        }
-
-        const url = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`;
-        window.open(url, '_blank', 'noopener,noreferrer');
-        // activeChart stays null → in-app chart drawer will not open
+        const ownUrl = `?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`;
+        window.open(ownUrl, '_blank', 'noopener,noreferrer');
       },
 
       closeChart: () =>

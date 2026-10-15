@@ -5,7 +5,7 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useMarketStore } from "../store/useMarketStore";
-import { TRACKED_INDICES } from "../data/instruments";
+import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from "../data/instruments";
 
 export interface Candle {
   t: number;
@@ -23,29 +23,57 @@ type StructLabel = {
   bull: boolean;
 };
 
-function resolveInstrumentKey(symbol: string): string {
+function resolveInstrumentKey(symbol: string, name?: string): string {
   const clean = (symbol || "")
     .toUpperCase()
     .trim()
     .replace(/^(NSE|BSE):/, "")
-    .replace(/\s+/g, "");
-  const map: Record<string, string> = {
+    .replace(/^NSE_EQ\|/, "")
+    .replace(/^NSE_INDEX\|/, "")
+    .replace(/^BSE_INDEX\|/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const compact = clean.replace(/\s+/g, "");
+
+  const INDEX_KEYS: Record<string, string> = {
     NIFTY: "NSE_INDEX|Nifty 50",
     NIFTY50: "NSE_INDEX|Nifty 50",
+    "NIFTY 50": "NSE_INDEX|Nifty 50",
     BANKNIFTY: "NSE_INDEX|Nifty Bank",
+    "BANK NIFTY": "NSE_INDEX|Nifty Bank",
     FINNIFTY: "NSE_INDEX|Nifty Fin Service",
     MIDCPNIFTY: "NSE_INDEX|NIFTY MID SELECT",
+    MIDCAPNIFTY: "NSE_INDEX|NIFTY MID SELECT",
     SENSEX: "BSE_INDEX|SENSEX",
     INDIAVIX: "NSE_INDEX|India VIX",
+    "INDIA VIX": "NSE_INDEX|India VIX",
   };
-  if (map[clean]) return map[clean];
-  const found = (TRACKED_INDICES || []).find(
-    (x: any) =>
-      (x.symbol || "").toUpperCase() === clean ||
-      (x.instrumentKey || "").includes(clean)
-  );
+  if (INDEX_KEYS[clean] || INDEX_KEYS[compact]) {
+    return INDEX_KEYS[clean] || INDEX_KEYS[compact];
+  }
+
+  const all = [
+    ...(TRACKED_INDICES || []),
+    ...(TRACKED_SECTOR_INDICES || []),
+    ...(TRACKED_STOCKS || []),
+  ];
+  const found = all.find((x: any) => {
+    const sym = (x.symbol || "").toUpperCase();
+    const nm = (x.name || "").toUpperCase();
+    const symC = sym.replace(/[-\s]/g, "");
+    const compactC = compact.replace(/[-\s]/g, "");
+    return (
+      sym === compact ||
+      sym === clean ||
+      symC === compactC ||
+      nm === (name || "").toUpperCase() ||
+      nm === clean
+    );
+  });
   if (found?.instrumentKey) return found.instrumentKey;
-  return `NSE_EQ|${clean}`;
+
+  // Equity keys on Upstox are ISIN-based; symbol-only often returns empty
+  return `NSE_EQ|${compact}`;
 }
 
 function aggregateCandles(raw: Candle[], factor: number): Candle[] {
@@ -319,7 +347,7 @@ export function NovaQuantChart({
     return s.quotes[raw] || s.quotes[symbol || ""] || null;
   });
 
-  const instrumentKey = useMemo(() => resolveInstrumentKey(symbol || "NIFTY"), [symbol]);
+  const instrumentKey = useMemo(() => resolveInstrumentKey(symbol || "NIFTY", name), [symbol, name]);
 
   useEffect(() => {
     let cancelled = false;
@@ -373,36 +401,51 @@ export function NovaQuantChart({
             .sort((a, b) => a.t - b.t);
 
         let raw: Candle[] = [];
-        if (timeframe === "D") {
+        // Always pull multi-day history so 1m/3m/5m/15m/1h show many candles
+        {
           const past = new Date();
-          past.setDate(past.getDate() - 200);
-          const url = `https://api.upstox.com/v2/historical-candle/${encodedKey}/day/${istYmd()}/${istYmd(past)}`;
-          const res = await fetch(url, { headers });
-          if (res.ok) {
-            const j = await res.json();
+          const days =
+            timeframe === "D"
+              ? 250
+              : timeframe === "1h"
+                ? 30
+                : timeframe === "15m"
+                  ? 12
+                  : timeframe === "5m"
+                    ? 8
+                    : timeframe === "3m"
+                      ? 6
+                      : 4;
+          past.setDate(past.getDate() - days);
+          const histInterval = timeframe === "D" ? "day" : interval;
+          const histUrl = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${histInterval}/${istYmd()}/${istYmd(past)}`;
+          const histRes = await fetch(histUrl, { headers });
+          if (histRes.ok) {
+            const j = await histRes.json();
             raw = mapRaw(j?.data?.candles || []);
+          } else {
+            const body = await histRes.text().catch(() => "");
+            console.warn("Upstox hist", histRes.status, instrumentKey, body.slice(0, 160));
           }
-        } else {
+        }
+        // Merge today's intraday (hist often excludes live session)
+        if (timeframe !== "D") {
           const intraUrl = `https://api.upstox.com/v2/historical-candle/intraday/${encodedKey}/${interval}`;
-          const res = await fetch(intraUrl, { headers });
-          if (res.ok) {
-            const j = await res.json();
-            raw = mapRaw(j?.data?.candles || []);
-          }
-          if (!raw.length) {
-            const past = new Date();
-            past.setDate(past.getDate() - 3);
-            const histUrl = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${interval}/${istYmd()}/${istYmd(past)}`;
-            const hr = await fetch(histUrl, { headers });
-            if (hr.ok) {
-              const j = await hr.json();
-              raw = mapRaw(j?.data?.candles || []);
+          const intraRes = await fetch(intraUrl, { headers });
+          if (intraRes.ok) {
+            const j = await intraRes.json();
+            const intra = mapRaw(j?.data?.candles || []);
+            if (intra.length) {
+              const byT = new Map<number, Candle>();
+              for (const c of raw) byT.set(c.t, c);
+              for (const c of intra) byT.set(c.t, c);
+              raw = Array.from(byT.values()).sort((a, b) => a.t - b.t);
             }
           }
         }
 
         let series = aggregateCandles(raw, agg);
-        if (series.length > 100) series = series.slice(-100);
+        if (series.length > 200) series = series.slice(-200);
         if (quote?.ltp && series.length) {
           const last = series[series.length - 1];
           series = [
@@ -416,7 +459,7 @@ export function NovaQuantChart({
           ];
         }
         if (!cancelled) {
-          if (!series.length) setError("No candles from Upstox");
+          if (!series.length) setError(`No candles (key=${instrumentKey}). Check ISIN in instruments.`);
           setCandles(series);
         }
       } catch (e: any) {

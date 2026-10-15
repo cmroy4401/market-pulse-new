@@ -1,4 +1,5 @@
 import InstitutionalChart from "./components/InstitutionalChart";
+import NovaQuantChart from "./components/NovaQuantChart";
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
 import { 
@@ -1032,8 +1033,8 @@ export default function App() {
 
   if (chartSymbol) {
     return (
-      <div className="w-screen h-screen bg-[#07090e] overflow-hidden">
-        <InstitutionalChart
+      <div className="w-screen h-screen bg-slate-50 overflow-hidden">
+        <NovaQuantChart
           symbol={chartSymbol}
           name={chartName || chartSymbol}
           onClose={() => {

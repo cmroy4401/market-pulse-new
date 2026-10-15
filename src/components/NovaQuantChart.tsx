@@ -18,7 +18,7 @@ export interface Candle {
 
 type StructLabel = {
   idx: number;
-  kind: "CHoCH" | "BOS" | "HH?" | "HL?" | "LL?" | "Phase End" | "EARs" | "BEARs";
+  kind: "CHoCH" | "BOS" | "HH" | "LH" | "HL" | "LL" | "Phase End" | "EARs" | "BEARs";
   price: number;
   bull: boolean;
 };
@@ -163,53 +163,139 @@ function computeStepTrail(candles: Candle[]) {
   return { vals, dir };
 }
 
-/** Structure: swings → CHoCH / BOS / HH HL LL */
+/** Structure: proper HH / LH / HL / LL + BOS / CHoCH */
 function detectStructure(candles: Candle[]): StructLabel[] {
   const labels: StructLabel[] = [];
-  if (candles.length < 12) return labels;
-  const swingL: { i: number; p: number }[] = [];
+  if (candles.length < 15) return labels;
+
+  // 1) Pivot swings (wider window = cleaner structure)
+  const w = 3;
   const swingH: { i: number; p: number }[] = [];
-  const w = 2;
+  const swingL: { i: number; p: number }[] = [];
   for (let i = w; i < candles.length - w; i++) {
-    let isH = true,
-      isL = true;
+    let isH = true;
+    let isL = true;
     for (let j = 1; j <= w; j++) {
-      if (candles[i].h < candles[i - j].h || candles[i].h < candles[i + j].h) isH = false;
-      if (candles[i].l > candles[i - j].l || candles[i].l > candles[i + j].l) isL = false;
+      if (candles[i].h <= candles[i - j].h || candles[i].h <= candles[i + j].h) isH = false;
+      if (candles[i].l >= candles[i - j].l || candles[i].l >= candles[i + j].l) isL = false;
     }
     if (isH) swingH.push({ i, p: candles[i].h });
     if (isL) swingL.push({ i, p: candles[i].l });
   }
-  // BOS / CHoCH on last few swings
-  for (let s = 1; s < swingH.length; s++) {
-    const prev = swingH[s - 1];
-    const cur = swingH[s];
+
+  // 2) De-noise: min bars between same-type swings + min price gap
+  const minGapBars = 4;
+  const avgRange =
+    candles.slice(-30).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(30, candles.length) ||
+    candles[0].c * 0.001;
+  const minGapPx = avgRange * 0.35;
+
+  const clean = (arr: { i: number; p: number }[]) => {
+    const out: { i: number; p: number }[] = [];
+    for (const s of arr) {
+      const prev = out[out.length - 1];
+      if (!prev) {
+        out.push(s);
+        continue;
+      }
+      if (s.i - prev.i < minGapBars) {
+        // keep more extreme
+        if (Math.abs(s.p - prev.p) < minGapPx) continue;
+        // replace if further extreme for highs/lows handled by caller order
+        if (s.i - prev.i < minGapBars) {
+          out[out.length - 1] = s;
+          continue;
+        }
+      }
+      if (Math.abs(s.p - prev.p) < minGapPx * 0.5) continue;
+      out.push(s);
+    }
+    return out;
+  };
+
+  const highs = clean(swingH);
+  const lows = clean(swingL);
+
+  // 3) Classify HH / LH on successive swing highs
+  for (let s = 1; s < highs.length; s++) {
+    const prev = highs[s - 1];
+    const cur = highs[s];
     if (cur.p > prev.p) {
-      labels.push({ idx: cur.i, kind: "BOS", price: cur.p, bull: true });
-    } else if (cur.p < prev.p * 0.998) {
-      labels.push({ idx: cur.i, kind: "CHoCH", price: cur.p, bull: false });
-      labels.push({ idx: cur.i, kind: "HH?", price: cur.p, bull: false });
+      labels.push({ idx: cur.i, kind: "HH", price: cur.p, bull: true });
+    } else if (cur.p < prev.p) {
+      labels.push({ idx: cur.i, kind: "LH", price: cur.p, bull: false });
     }
   }
-  for (let s = 1; s < swingL.length; s++) {
-    const prev = swingL[s - 1];
-    const cur = swingL[s];
-    if (cur.p < prev.p) {
-      labels.push({ idx: cur.i, kind: "BOS", price: cur.p, bull: false });
-      labels.push({ idx: cur.i, kind: "LL?", price: cur.p, bull: false });
-    } else {
-      labels.push({ idx: cur.i, kind: "HL?", price: cur.p, bull: true });
+
+  // 4) Classify HL / LL on successive swing lows
+  for (let s = 1; s < lows.length; s++) {
+    const prev = lows[s - 1];
+    const cur = lows[s];
+    if (cur.p > prev.p) {
+      labels.push({ idx: cur.i, kind: "HL", price: cur.p, bull: true });
+    } else if (cur.p < prev.p) {
+      labels.push({ idx: cur.i, kind: "LL", price: cur.p, bull: false });
     }
   }
-  // Phase end near recent extreme after long trend
+
+  // 5) BOS / CHoCH — break of prior opposite swing with candle close
+  // Track last confirmed swing high/low and structure bias
+  let lastSH = highs[0];
+  let lastSL = lows[0];
+  let bias: "bull" | "bear" | null = null;
+
+  const events: { i: number; kind: "BOS" | "CHoCH"; bull: boolean; price: number }[] = [];
+
+  // walk candles after first swings
+  const startI = Math.min(lastSH?.i ?? 10, lastSL?.i ?? 10) + 1;
+  for (let i = startI; i < candles.length; i++) {
+    // update swing references when we pass a pivot index
+    for (const h of highs) {
+      if (h.i === i) lastSH = h;
+    }
+    for (const l of lows) {
+      if (l.i === i) lastSL = l;
+    }
+
+    const c = candles[i];
+    if (!lastSH || !lastSL) continue;
+
+    // Break above last swing high
+    if (c.c > lastSH.p && c.o <= lastSH.p + avgRange * 0.1) {
+      // find if this SH was already broken
+      const already = events.some((e) => e.i === i);
+      if (!already) {
+        if (bias === "bear") {
+          events.push({ i, kind: "CHoCH", bull: true, price: lastSH.p });
+        } else {
+          events.push({ i, kind: "BOS", bull: true, price: lastSH.p });
+        }
+        bias = "bull";
+      }
+    }
+    // Break below last swing low
+    if (c.c < lastSL.p && c.o >= lastSL.p - avgRange * 0.1) {
+      const already = events.some((e) => e.i === i);
+      if (!already) {
+        if (bias === "bull") {
+          events.push({ i, kind: "CHoCH", bull: false, price: lastSL.p });
+        } else {
+          events.push({ i, kind: "BOS", bull: false, price: lastSL.p });
+        }
+        bias = "bear";
+      }
+    }
+  }
+
+  // keep last few BOS/CHoCH only (avoid clutter)
+  for (const e of events.slice(-6)) {
+    labels.push({ idx: e.i, kind: e.kind, price: e.price, bull: e.bull });
+  }
+
+  // Phase End on last trail flip
   const trail = computeStepTrail(candles);
-  let flips = 0;
-  for (let i = 1; i < trail.dir.length; i++) {
-    if (trail.dir[i] !== trail.dir[i - 1]) flips++;
-  }
   if (trail.dir.length > 20) {
     const lastDir = trail.dir[trail.dir.length - 1];
-    // find last flip
     for (let i = trail.dir.length - 2; i >= 5; i--) {
       if (trail.dir[i] !== lastDir) {
         labels.push({
@@ -222,18 +308,29 @@ function detectStructure(candles: Candle[]): StructLabel[] {
       }
     }
   }
-  // EARs / BEARs near first big structure break
-  const choch = labels.find((l) => l.kind === "CHoCH");
-  if (choch) {
+
+  // EARs / BEARs at last CHoCH
+  const chochs = labels.filter((l) => l.kind === "CHoCH");
+  const lastC = chochs[chochs.length - 1];
+  if (lastC) {
     labels.push({
-      idx: choch.idx,
-      kind: choch.bull ? "EARs" : "BEARs",
-      price: choch.price,
-      bull: choch.bull,
+      idx: lastC.idx,
+      kind: lastC.bull ? "EARs" : "BEARs",
+      price: lastC.price,
+      bull: lastC.bull,
     });
   }
-  // limit density
-  return labels.slice(-18);
+
+  // Prefer recent structure labels (last ~25 bars + all HH/HL/LH/LL in view but cap)
+  const structureMarks = labels.filter((l) =>
+    ["HH", "LH", "HL", "LL"].includes(l.kind)
+  );
+  const others = labels.filter((l) => !["HH", "LH", "HL", "LL"].includes(l.kind));
+  // keep all structure in last 40% of chart + spaced older ones
+  const cut = Math.floor(candles.length * 0.35);
+  const recentStruct = structureMarks.filter((l) => l.idx >= cut);
+  const olderStruct = structureMarks.filter((l) => l.idx < cut).slice(-4);
+  return [...olderStruct, ...recentStruct, ...others.slice(-8)];
 }
 
 function liquidityZones(candles: Candle[]) {
@@ -756,9 +853,25 @@ export function NovaQuantChart({
           ctx.fillText(s.kind, x - 14, y - 12);
           return;
         }
-        ctx.fillStyle = s.bull ? "#16a34a" : "#dc2626";
+        // HH / LH above highs; HL / LL below lows
+        const isHighMark = s.kind === "HH" || s.kind === "LH" || s.kind === "CHoCH" || s.kind === "BOS";
+        const tagY = isHighMark && !s.bull && s.kind !== "BOS" && s.kind !== "CHoCH"
+          ? y - 8
+          : s.kind === "HH" || (s.kind === "BOS" && s.bull) || (s.kind === "CHoCH" && s.bull)
+            ? y - 8
+            : s.kind === "HL" || s.kind === "LL"
+              ? y + 14
+              : s.bull
+                ? y - 8
+                : y + 14;
+        // pill background
         ctx.font = "bold 9px sans-serif";
-        ctx.fillText(s.kind, x - 14, s.bull ? y + 14 : y - 6);
+        const tw = ctx.measureText(s.kind).width + 6;
+        const isBullMark = s.kind === "HH" || s.kind === "HL" || (s.kind === "BOS" && s.bull) || (s.kind === "CHoCH" && s.bull);
+        ctx.fillStyle = isBullMark ? "rgba(22, 163, 74, 0.9)" : "rgba(220, 38, 38, 0.9)";
+        ctx.fillRect(x - tw / 2, tagY - 10, tw, 13);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(s.kind, x - tw / 2 + 3, tagY);
       });
     }
 

@@ -657,10 +657,11 @@ export function NovaQuantChart({
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, W, H);
 
-    const priceW = 78;
+    const priceW = 72;
+    const timeH = 28; // bottom time axis
+    const hudH = 96;
     const chartW = W - priceW;
-    const hudH = 100;
-    const chartH = H - hudH;
+    const chartH = Math.max(40, H - hudH - timeH);
 
     // --- Visible window (pan / zoom) ---
     const n = candles.length;
@@ -688,16 +689,124 @@ export function NovaQuantChart({
     const X = (i: number) => (i - start) * barW + barW / 2;
     const inView = (i: number) => i >= start && i <= end;
 
-    // grid
-    ctx.strokeStyle = "#f1f5f9";
+    // ---- Nice price steps (TradingView style) ----
+    function niceStep(range: number, target = 8): number {
+      const raw = range / target;
+      const pow = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-9))));
+      const n = raw / pow;
+      let step = pow;
+      if (n > 5) step = 10 * pow;
+      else if (n > 2) step = 5 * pow;
+      else if (n > 1) step = 2 * pow;
+      else step = pow;
+      return step;
+    }
+    const pStep = niceStep(maxP - minP, 8);
+    const pFirst = Math.ceil(minP / pStep) * pStep;
+
+    // horizontal grid + RIGHT price labels
+    ctx.strokeStyle = "#e2e8f0";
     ctx.lineWidth = 1;
-    for (let i = 0; i < 8; i++) {
-      const y = (chartH / 8) * i;
+    for (let p = pFirst; p <= maxP; p += pStep) {
+      const y = Y(p);
+      if (y < 4 || y > chartH - 4) continue;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(chartW, y);
       ctx.stroke();
+      // price label on right axis
+      ctx.fillStyle = "#64748b";
+      ctx.font = "10px monospace";
+      ctx.textAlign = "left";
+      const label =
+        p >= 1000 ? p.toFixed(pStep >= 1 ? 1 : 2) : p.toFixed(pStep < 0.1 ? 3 : 2);
+      ctx.fillText(label, chartW + 6, y + 3);
     }
+    // right axis line
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.beginPath();
+    ctx.moveTo(chartW + 0.5, 0);
+    ctx.lineTo(chartW + 0.5, chartH);
+    ctx.stroke();
+
+    // ---- BOTTOM time axis ----
+    const fmtTime = (ts: number) => {
+      // ts is unix seconds
+      const d = new Date(ts * 1000);
+      if (timeframe === "D") {
+        return d.toLocaleDateString("en-IN", {
+          day: "2-digit",
+          month: "short",
+          timeZone: "Asia/Kolkata",
+        });
+      }
+      return d.toLocaleTimeString("en-IN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: "Asia/Kolkata",
+      });
+    };
+    const fmtDate = (ts: number) => {
+      const d = new Date(ts * 1000);
+      return d.toLocaleDateString("en-IN", {
+        day: "2-digit",
+        month: "short",
+        timeZone: "Asia/Kolkata",
+      });
+    };
+
+    // how many time labels fit (~70px each)
+    const maxLabels = Math.max(3, Math.floor(chartW / 70));
+    const stepBars = Math.max(1, Math.ceil(vis.length / maxLabels));
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.fillStyle = "#64748b";
+    ctx.font = "9px monospace";
+    ctx.textAlign = "center";
+    // axis baseline
+    ctx.beginPath();
+    ctx.moveTo(0, chartH + 0.5);
+    ctx.lineTo(chartW, chartH + 0.5);
+    ctx.stroke();
+
+    let lastDate = "";
+    for (let vi = 0; vi < vis.length; vi += stepBars) {
+      const gi = start + vi;
+      const c = candles[gi];
+      if (!c?.t) continue;
+      const x = X(gi);
+      // tick
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.beginPath();
+      ctx.moveTo(x, chartH);
+      ctx.lineTo(x, chartH + 5);
+      ctx.stroke();
+      // vertical soft grid
+      ctx.strokeStyle = "#f1f5f9";
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, chartH);
+      ctx.stroke();
+
+      const timeStr = fmtTime(c.t);
+      const dateStr = fmtDate(c.t);
+      ctx.fillStyle = "#64748b";
+      ctx.font = "9px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(timeStr, x, chartH + 16);
+      // show date when day changes (or always on D)
+      if (timeframe === "D") {
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "8px monospace";
+        ctx.fillText(dateStr, x, chartH + 26);
+      } else if (dateStr !== lastDate) {
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "8px monospace";
+        ctx.fillText(dateStr, x, chartH + 26);
+        lastDate = dateStr;
+      }
+    }
+    ctx.textAlign = "left";
 
     // Liquidity zones
     if (showNova && showPOI) {
@@ -795,30 +904,31 @@ export function NovaQuantChart({
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // arrow tag on right
-        ctx.fillStyle = lv.color;
-        ctx.beginPath();
-        ctx.moveTo(chartW - 2, y);
-        ctx.lineTo(chartW + 8, y - 7);
-        ctx.lineTo(chartW + 8, y + 7);
-        ctx.closePath();
-        ctx.fill();
-
-        const tag = `${lv.label}: ${lv.price.toFixed(lv.price > 1000 ? 1 : 2)}`;
+        // label inside chart (left of price axis) — doesn't clash with price scale
+        const tag = `${lv.label} ${lv.price.toFixed(lv.price >= 1000 ? 1 : 2)}`;
         ctx.font = "bold 9px monospace";
-        const tw = ctx.measureText(tag).width + 8;
-        const tx = chartW - tw - 12;
+        const tw = ctx.measureText(tag).width + 10;
+        const tx = chartW - tw - 6;
         ctx.fillStyle = lv.color;
-        // rounded pill
-        ctx.beginPath();
-        ctx.roundRect?.(tx, y - 8, tw, 16, 4);
-        if (!ctx.roundRect) {
-          ctx.fillRect(tx, y - 8, tw, 16);
-        } else {
+        ctx.globalAlpha = 0.92;
+        if (ctx.roundRect) {
+          ctx.beginPath();
+          ctx.roundRect(tx, y - 8, tw, 16, 3);
           ctx.fill();
+        } else {
+          ctx.fillRect(tx, y - 8, tw, 16);
         }
+        ctx.globalAlpha = 1;
+        // small triangle pointing to axis
+        ctx.beginPath();
+        ctx.moveTo(chartW - 1, y);
+        ctx.lineTo(chartW + 5, y - 5);
+        ctx.lineTo(chartW + 5, y + 5);
+        ctx.closePath();
+        ctx.fillStyle = lv.color;
+        ctx.fill();
         ctx.fillStyle = "#fff";
-        ctx.fillText(tag, tx + 4, y + 3);
+        ctx.fillText(tag, tx + 5, y + 3);
       });
     }
 
@@ -910,16 +1020,36 @@ export function NovaQuantChart({
       });
     }
 
-    // LTP pill
+    // LTP pill on right price axis (TradingView style)
     if (ltp > 0) {
       const y = Y(ltp);
-      ctx.fillStyle = trail.dir[trail.dir.length - 1] === "bull" ? "#0f766e" : "#b91c1c";
-      ctx.fillRect(chartW, y - 11, priceW, 22);
-      ctx.fillStyle = "#fff";
-      ctx.font = "bold 10px monospace";
-      ctx.fillText(ltp.toFixed(2), chartW + 6, y + 4);
-      ctx.font = "8px sans-serif";
-      ctx.fillText((name || symbol || "").slice(0, 8), chartW + 6, y - 14 > 10 ? y - 14 : y + 28);
+      if (y > 2 && y < chartH - 2) {
+        // dashed LTP line across chart
+        ctx.strokeStyle = trail.dir[trail.dir.length - 1] === "bull" ? "#0f766e88" : "#b91c1c88";
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(chartW, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const up = trail.dir[trail.dir.length - 1] === "bull";
+        ctx.fillStyle = up ? "#0f766e" : "#b91c1c";
+        const pillH = 20;
+        ctx.fillRect(chartW + 1, y - pillH / 2, priceW - 2, pillH);
+        // left notch
+        ctx.beginPath();
+        ctx.moveTo(chartW + 1, y - 6);
+        ctx.lineTo(chartW - 5, y);
+        ctx.lineTo(chartW + 1, y + 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 10px monospace";
+        ctx.textAlign = "left";
+        const ltpStr = ltp >= 1000 ? ltp.toFixed(1) : ltp.toFixed(2);
+        ctx.fillText(ltpStr, chartW + 8, y + 4);
+      }
     }
   }, [
     candles,
@@ -935,6 +1065,7 @@ export function NovaQuantChart({
     name,
     viewCount,
     viewEnd,
+    timeframe,
   ]);
 
   return (

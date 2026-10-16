@@ -392,6 +392,151 @@ function liquidityZones(candles: Candle[]) {
   return { sells, buys };
 }
 
+
+/** Order Blocks + Fair Value Gaps (compact boxes, not full-width spaghetti) */
+function detectOBFVG(candles: Candle[]) {
+  type Zone = {
+    top: number;
+    bot: number;
+    start: number;
+    end: number;
+    kind: "OB" | "FVG";
+    bull: boolean;
+  };
+  const obs: Zone[] = [];
+  const fvgs: Zone[] = [];
+  if (candles.length < 8) return { obs, fvgs };
+
+  const n = candles.length;
+  const avg =
+    candles.slice(-40).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(40, n) ||
+    candles[0].c * 0.001;
+
+  // Order Block: last opposing candle before impulsive move (3+ bars)
+  for (let i = 3; i < n - 2; i++) {
+    const a = candles[i - 1];
+    const b = candles[i];
+    const c = candles[i + 1];
+    // Bullish OB: down candle then strong up displacement
+    if (b.c < b.o && c.c > c.o && c.c > b.h && c.c - c.o > avg * 0.8) {
+      obs.push({
+        top: Math.max(b.o, b.c),
+        bot: Math.min(b.o, b.c, b.l),
+        start: i,
+        end: Math.min(n - 1, i + 12),
+        kind: "OB",
+        bull: true,
+      });
+    }
+    // Bearish OB: up candle then strong down
+    if (b.c > b.o && c.c < c.o && c.c < b.l && c.o - c.c > avg * 0.8) {
+      obs.push({
+        top: Math.max(b.o, b.c, b.h),
+        bot: Math.min(b.o, b.c),
+        start: i,
+        end: Math.min(n - 1, i + 12),
+        kind: "OB",
+        bull: false,
+      });
+    }
+  }
+
+  // FVG: gap between candle[i-1] and candle[i+1] (3-candle imbalance)
+  for (let i = 1; i < n - 1; i++) {
+    const left = candles[i - 1];
+    const mid = candles[i];
+    const right = candles[i + 1];
+    // Bullish FVG: left high < right low
+    if (left.h < right.l) {
+      const gap = right.l - left.h;
+      if (gap > avg * 0.25) {
+        fvgs.push({
+          top: right.l,
+          bot: left.h,
+          start: i - 1,
+          end: Math.min(n - 1, i + 10),
+          kind: "FVG",
+          bull: true,
+        });
+      }
+    }
+    // Bearish FVG: left low > right high
+    if (left.l > right.h) {
+      const gap = left.l - right.h;
+      if (gap > avg * 0.25) {
+        fvgs.push({
+          top: left.l,
+          bot: right.h,
+          start: i - 1,
+          end: Math.min(n - 1, i + 10),
+          kind: "FVG",
+          bull: false,
+        });
+      }
+    }
+  }
+
+  // keep recent unmitigated-ish (price not fully through)
+  const last = candles[n - 1].c;
+  const filterZ = (arr: Zone[], maxN: number) => {
+    const kept = arr
+      .filter((z) => {
+        if (z.bull) return last > z.bot - avg; // not deep below
+        return last < z.top + avg;
+      })
+      .slice(-maxN);
+    return kept;
+  };
+  return { obs: filterZ(obs, 4), fvgs: filterZ(fvgs, 5) };
+}
+
+
+/** Standard Floor Pivot Points (previous session H/L/C) */
+function computeStandardPivots(candles: Candle[]) {
+  if (candles.length < 5) return [] as { price: number; color: string; label: string }[];
+
+  // Group by IST calendar day
+  const byDay = new Map<string, Candle[]>();
+  for (const c of candles) {
+    const ts = c.t > 1e12 ? c.t : c.t * 1000;
+    const d = new Date(ts);
+    const key = d.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }); // YYYY-MM-DD
+    if (!byDay.has(key)) byDay.set(key, []);
+    byDay.get(key)!.push(c);
+  }
+  const days = [...byDay.keys()].sort();
+  // Prefer previous completed day; if only one day, use first half as "prior"
+  let prior: Candle[] | null = null;
+  if (days.length >= 2) {
+    prior = byDay.get(days[days.length - 2]) || null;
+  } else {
+    const all = byDay.get(days[0]) || candles;
+    prior = all.slice(0, Math.max(5, Math.floor(all.length * 0.5)));
+  }
+  if (!prior?.length) return [];
+
+  const H = Math.max(...prior.map((c) => c.h));
+  const L = Math.min(...prior.map((c) => c.l));
+  const C = prior[prior.length - 1].c;
+  const PP = (H + L + C) / 3;
+  const R1 = 2 * PP - L;
+  const S1 = 2 * PP - H;
+  const R2 = PP + (H - L);
+  const S2 = PP - (H - L);
+  const R3 = H + 2 * (PP - L);
+  const S3 = L - 2 * (H - PP);
+
+  return [
+    { price: R3, color: "#b91c1c", label: "R3" },
+    { price: R2, color: "#dc2626", label: "R2" },
+    { price: R1, color: "#f87171", label: "R1" },
+    { price: PP, color: "#6366f1", label: "PP" },
+    { price: S1, color: "#4ade80", label: "S1" },
+    { price: S2, color: "#16a34a", label: "S2" },
+    { price: S3, color: "#15803d", label: "S3" },
+  ];
+}
+
 /** Z1 Z2 Z3 targets + RISK + BASE from structure */
 function computeLevels(candles: Candle[], trail: { vals: number[]; dir: ("bull" | "bear")[] }) {
   if (!candles.length) return [] as { price: number; color: string; label: string; side: "left" | "right" }[];
@@ -596,8 +741,10 @@ export function NovaQuantChart({
   const ltp = quote?.ltp || candles[candles.length - 1]?.c || 0;
   const trail = useMemo(() => computeStepTrail(candles), [candles]);
   const zones = useMemo(() => liquidityZones(candles), [candles]);
+  const obfvg = useMemo(() => detectOBFVG(candles), [candles]);
   const structs = useMemo(() => detectStructure(candles), [candles]);
   const levels = useMemo(() => computeLevels(candles, trail), [candles, trail]);
+  const pivots = useMemo(() => computeStandardPivots(candles), [candles]);
 
   const hud = useMemo(() => {
     const closes = candles.map((c) => c.c);
@@ -657,11 +804,12 @@ export function NovaQuantChart({
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, W, H);
 
-    const priceW = 72;
-    const timeH = 28; // bottom time axis
-    const hudH = 96;
+    // Layout like TradingView: chart body + right price scale + bottom time scale
+    // HUD floats over bottom; does not steal axis space
+    const priceW = Math.max(64, Math.min(88, Math.floor(W * 0.12)));
+    const timeH = 36;
     const chartW = W - priceW;
-    const chartH = Math.max(40, H - hudH - timeH);
+    const chartH = Math.max(60, H - timeH);
 
     // --- Visible window (pan / zoom) ---
     const n = candles.length;
@@ -679,6 +827,15 @@ export function NovaQuantChart({
         maxP = Math.max(maxP, lv.price);
       }
     });
+    // keep nearby pivots in scale (not far R3/S3 if way off)
+    const midVis = (minP + maxP) / 2;
+    const half = (maxP - minP) * 0.85 || 1;
+    pivots.forEach((pv) => {
+      if (Math.abs(pv.price - midVis) < half * 1.4) {
+        minP = Math.min(minP, pv.price);
+        maxP = Math.max(maxP, pv.price);
+      }
+    });
     const pad = (maxP - minP) * 0.08 || 1;
     minP -= pad;
     maxP += pad;
@@ -689,124 +846,166 @@ export function NovaQuantChart({
     const X = (i: number) => (i - start) * barW + barW / 2;
     const inView = (i: number) => i >= start && i <= end;
 
-    // ---- Nice price steps (TradingView style) ----
-    function niceStep(range: number, target = 8): number {
-      const raw = range / target;
-      const pow = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-9))));
+    // ---- TradingView-style price + time scales ----
+    function niceStep(range: number, target = 10): number {
+      const raw = range / Math.max(1, target);
+      const pow = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-12))));
       const n = raw / pow;
-      let step = pow;
-      if (n > 5) step = 10 * pow;
-      else if (n > 2) step = 5 * pow;
-      else if (n > 1) step = 2 * pow;
-      else step = pow;
-      return step;
+      if (n <= 1) return pow;
+      if (n <= 2) return 2 * pow;
+      if (n <= 5) return 5 * pow;
+      return 10 * pow;
     }
-    const pStep = niceStep(maxP - minP, 8);
+    function fmtPrice(p: number, step: number): string {
+      // Match video: 4,180.000 style for indices, 2–3 dp for stocks
+      const abs = Math.abs(p);
+      let dec = 2;
+      if (step >= 10) dec = 1;
+      if (step >= 50) dec = 0;
+      if (step < 0.1) dec = 3;
+      if (step < 0.01) dec = 4;
+      if (abs >= 1000) {
+        return p.toLocaleString("en-IN", {
+          minimumFractionDigits: abs >= 10000 ? 1 : 2,
+          maximumFractionDigits: abs >= 10000 ? 1 : 2,
+        });
+      }
+      return p.toFixed(dec);
+    }
+
+    const targetLines = Math.max(6, Math.min(12, Math.floor(chartH / 36)));
+    const pStep = niceStep(maxP - minP, targetLines);
     const pFirst = Math.ceil(minP / pStep) * pStep;
 
-    // horizontal grid + RIGHT price labels
-    ctx.strokeStyle = "#e2e8f0";
-    ctx.lineWidth = 1;
-    for (let p = pFirst; p <= maxP; p += pStep) {
+    // soft horizontal grid
+    ctx.save();
+    for (let p = pFirst; p <= maxP + pStep * 0.01; p += pStep) {
       const y = Y(p);
-      if (y < 4 || y > chartH - 4) continue;
+      if (y < 2 || y > chartH - 2) continue;
+      ctx.strokeStyle = "#eef2f7";
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(chartW, y);
       ctx.stroke();
-      // price label on right axis
-      ctx.fillStyle = "#64748b";
-      ctx.font = "10px monospace";
-      ctx.textAlign = "left";
-      const label =
-        p >= 1000 ? p.toFixed(pStep >= 1 ? 1 : 2) : p.toFixed(pStep < 0.1 ? 3 : 2);
-      ctx.fillText(label, chartW + 6, y + 3);
     }
-    // right axis line
-    ctx.strokeStyle = "#cbd5e1";
+    // right price scale background strip
+    ctx.fillStyle = "#fafbfc";
+    ctx.fillRect(chartW, 0, priceW, chartH);
+    ctx.strokeStyle = "#d0d7e2";
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(chartW + 0.5, 0);
     ctx.lineTo(chartW + 0.5, chartH);
     ctx.stroke();
 
-    // ---- BOTTOM time axis ----
-    const fmtTime = (ts: number) => {
-      // ts is unix seconds
-      const d = new Date(ts * 1000);
-      if (timeframe === "D") {
-        return d.toLocaleDateString("en-IN", {
-          day: "2-digit",
-          month: "short",
-          timeZone: "Asia/Kolkata",
-        });
-      }
-      return d.toLocaleTimeString("en-IN", {
+    // price labels — right aligned in scale
+    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let p = pFirst; p <= maxP + pStep * 0.01; p += pStep) {
+      const y = Y(p);
+      if (y < 10 || y > chartH - 10) continue;
+      // tick
+      ctx.strokeStyle = "#94a3b8";
+      ctx.beginPath();
+      ctx.moveTo(chartW, y);
+      ctx.lineTo(chartW + 5, y);
+      ctx.stroke();
+      ctx.fillStyle = "#475569";
+      ctx.fillText(fmtPrice(p, pStep), chartW + priceW - 8, y);
+    }
+    ctx.restore();
+
+    // ---- BOTTOM time axis (TV style) ----
+    const fmtHM = (ts: number) => {
+      const d = new Date((ts > 1e12 ? ts : ts * 1000));
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleTimeString("en-GB", {
         hour: "2-digit",
         minute: "2-digit",
         hour12: false,
         timeZone: "Asia/Kolkata",
       });
     };
-    const fmtDate = (ts: number) => {
-      const d = new Date(ts * 1000);
-      return d.toLocaleDateString("en-IN", {
+    const fmtDay = (ts: number) => {
+      const d = new Date((ts > 1e12 ? ts : ts * 1000));
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleDateString("en-GB", {
         day: "2-digit",
         month: "short",
         timeZone: "Asia/Kolkata",
       });
     };
+    const dayNum = (ts: number) => {
+      const d = new Date((ts > 1e12 ? ts : ts * 1000));
+      if (Number.isNaN(d.getTime())) return "";
+      return String(d.toLocaleDateString("en-GB", { day: "2-digit", timeZone: "Asia/Kolkata" }));
+    };
 
-    // how many time labels fit (~70px each)
-    const maxLabels = Math.max(3, Math.floor(chartW / 70));
-    const stepBars = Math.max(1, Math.ceil(vis.length / maxLabels));
-    ctx.strokeStyle = "#e2e8f0";
-    ctx.fillStyle = "#64748b";
-    ctx.font = "9px monospace";
-    ctx.textAlign = "center";
-    // axis baseline
+    // time strip bg
+    ctx.fillStyle = "#fafbfc";
+    ctx.fillRect(0, chartH, chartW + priceW, timeH);
+    ctx.strokeStyle = "#d0d7e2";
     ctx.beginPath();
     ctx.moveTo(0, chartH + 0.5);
     ctx.lineTo(chartW, chartH + 0.5);
     ctx.stroke();
 
-    let lastDate = "";
+    // pick ~1 label per 64–80px
+    const labelPx = 72;
+    const maxLab = Math.max(3, Math.floor(chartW / labelPx));
+    const stepBars = Math.max(1, Math.ceil(vis.length / maxLab));
+
+    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+
+    let prevDay = "";
     for (let vi = 0; vi < vis.length; vi += stepBars) {
       const gi = start + vi;
       const c = candles[gi];
-      if (!c?.t) continue;
+      if (!c) continue;
       const x = X(gi);
-      // tick
-      ctx.strokeStyle = "#cbd5e1";
-      ctx.beginPath();
-      ctx.moveTo(x, chartH);
-      ctx.lineTo(x, chartH + 5);
-      ctx.stroke();
-      // vertical soft grid
+      if (x < 8 || x > chartW - 8) continue;
+
+      // vertical grid
       ctx.strokeStyle = "#f1f5f9";
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, chartH);
       ctx.stroke();
 
-      const timeStr = fmtTime(c.t);
-      const dateStr = fmtDate(c.t);
-      ctx.fillStyle = "#64748b";
-      ctx.font = "9px monospace";
-      ctx.textAlign = "center";
-      ctx.fillText(timeStr, x, chartH + 16);
-      // show date when day changes (or always on D)
-      if (timeframe === "D") {
-        ctx.fillStyle = "#94a3b8";
-        ctx.font = "8px monospace";
-        ctx.fillText(dateStr, x, chartH + 26);
-      } else if (dateStr !== lastDate) {
-        ctx.fillStyle = "#94a3b8";
-        ctx.font = "8px monospace";
-        ctx.fillText(dateStr, x, chartH + 26);
-        lastDate = dateStr;
+      // tick on time axis
+      ctx.strokeStyle = "#94a3b8";
+      ctx.beginPath();
+      ctx.moveTo(x, chartH);
+      ctx.lineTo(x, chartH + 5);
+      ctx.stroke();
+
+      const ts = c.t || 0;
+      let main = ts ? fmtHM(ts) : "";
+      if (!main) {
+        // fallback if bad timestamps
+        main = `#${gi + 1}`;
+      }
+      const dstr = ts ? fmtDay(ts) : "";
+      const dnum = ts ? dayNum(ts) : "";
+
+      ctx.fillStyle = "#334155";
+      ctx.fillText(main, x, chartH + 8);
+
+      // day change → show date under time (like TV "16")
+      if (dnum && dnum !== prevDay) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillText(timeframe === "D" ? dstr : dnum, x, chartH + 22);
+        ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        prevDay = dnum;
       }
     }
     ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
 
     // Liquidity zones
     if (showNova && showPOI) {
@@ -824,7 +1023,10 @@ export function NovaQuantChart({
         ctx.fillText("● POI", x0 + 4, y1 + 12);
         ctx.fillStyle = "#ef4444";
         ctx.font = "9px sans-serif";
-        ctx.fillText("Sell Liquidity", Math.min(x0 + 50, chartW - 90), y1 + 12);
+        ctx.fillText("Sell Liquidity", Math.min(x0 + 48, chartW - 100), y1 + 12);
+        ctx.fillStyle = "#f87171";
+        ctx.font = "8px sans-serif";
+        ctx.fillText("Protected High", Math.min(x0 + 48, chartW - 100), y1 + 24);
       });
       zones.buys.forEach((z) => {
         const y1 = Y(z.top);
@@ -840,8 +1042,48 @@ export function NovaQuantChart({
         ctx.fillText("● POI", x0 + 4, y2 - 4);
         ctx.fillStyle = "#15803d";
         ctx.font = "9px sans-serif";
-        ctx.fillText("Buy Liquidity", Math.min(x0 + 50, chartW - 90), y2 - 4);
+        ctx.fillText("Buy Liquidity", Math.min(x0 + 48, chartW - 100), y2 - 4);
+        ctx.fillStyle = "#4ade80";
+        ctx.font = "8px sans-serif";
+        ctx.fillText("SUPPORT ZONE", Math.min(x0 + 48, chartW - 100), y2 + 10);
       });
+    }
+
+    // OB + FVG compact boxes (short span — not full page lines)
+    if (showNova && showPOI) {
+      const drawZ = (
+        z: { top: number; bot: number; start: number; end: number; kind: string; bull: boolean }
+      ) => {
+        if (z.end < start || z.start > end) return;
+        const x1 = Math.max(0, X(Math.max(z.start, start)) - barW / 2);
+        const x2 = Math.min(chartW, X(Math.min(z.end, end)) + barW / 2);
+        // max width ~ 8 bars so boxes stay compact
+        const maxW = barW * 8;
+        const w = Math.min(maxW, Math.max(barW * 2, x2 - x1));
+        const y1 = Y(z.top);
+        const y2 = Y(z.bot);
+        const h = Math.max(3, y2 - y1);
+        if (z.kind === "OB") {
+          ctx.fillStyle = z.bull ? "rgba(34, 197, 94, 0.22)" : "rgba(239, 68, 68, 0.22)";
+          ctx.strokeStyle = z.bull ? "#16a34a" : "#ef4444";
+        } else {
+          ctx.fillStyle = z.bull ? "rgba(56, 189, 248, 0.18)" : "rgba(251, 146, 60, 0.18)";
+          ctx.strokeStyle = z.bull ? "#0ea5e9" : "#f97316";
+        }
+        ctx.lineWidth = 1.2;
+        ctx.fillRect(x1, y1, w, h);
+        ctx.strokeRect(x1, y1, w, h);
+        // short top edge line only
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x1 + w, y1);
+        ctx.stroke();
+        ctx.font = "bold 8px sans-serif";
+        ctx.fillStyle = ctx.strokeStyle as string;
+        ctx.fillText(z.kind, x1 + 3, y1 + 10);
+      };
+      obfvg.obs.forEach(drawZ);
+      obfvg.fvgs.forEach(drawZ);
     }
 
     // Step trail ribbon
@@ -955,6 +1197,22 @@ export function NovaQuantChart({
       ctx.fillStyle = col;
       ctx.fillRect(x - barW * 0.35, top, barW * 0.7, bh);
 
+      // Yellow sweep / interest circle (video style)
+      if (showNova && k.v > 0) {
+        const avgV =
+          candles.slice(Math.max(0, i - 20), i + 1).reduce((a, c) => a + c.v, 0) /
+          Math.min(21, i + 1);
+        const longWick =
+          Math.max(k.h - Math.max(k.o, k.c), Math.min(k.o, k.c) - k.l) >
+          Math.abs(k.c - k.o) * 1.8;
+        if (avgV > 0 && (k.v > avgV * 2.2 || longWick)) {
+          ctx.strokeStyle = "#eab308";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(x, isUp ? Y(k.l) + 6 : Y(k.h) - 6, 7, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
       if (isTrigger && showNova) {
         const ay = isUp ? Y(k.l) + 14 : Y(k.h) - 10;
         ctx.fillStyle = isUp ? "#16a34a" : "#ef4444";
@@ -981,21 +1239,56 @@ export function NovaQuantChart({
         const y = Y(s.price);
         if (s.kind === "Phase End") {
           ctx.fillStyle = "#16a34a";
-          ctx.beginPath();
-          ctx.roundRect?.(x - 36, y - 10, 72, 18, 4);
-          if (!ctx.roundRect) ctx.fillRect(x - 36, y - 10, 72, 18);
-          else ctx.fill();
+          if (ctx.roundRect) {
+            ctx.beginPath();
+            ctx.roundRect(x - 40, y - 11, 80, 20, 5);
+            ctx.fill();
+          } else ctx.fillRect(x - 40, y - 11, 80, 20);
           ctx.fillStyle = "#fff";
-          ctx.font = "bold 9px sans-serif";
-          ctx.fillText("Phase End", x - 28, y + 3);
+          ctx.font = "bold 10px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("Phase End", x, y + 3);
+          ctx.textAlign = "left";
           return;
         }
-        if (s.kind === "EARs" || s.kind === "BEARs") {
-          ctx.fillStyle = "#dc2626";
-          ctx.fillRect(x - 18, y - 22, 36, 14);
+        if (s.kind === "BEARs" || s.kind === "EARs" || s.kind === "BULLs") {
+          const isBull = s.kind === "BULLs" || (s.kind === "EARs" && s.bull);
+          const label = s.kind === "EARs" ? (s.bull ? "BULLs" : "BEARs") : s.kind;
+          const tw = 48;
+          const bx = x - tw / 2;
+          const by = isBull ? y + 8 : y - 28;
+          ctx.fillStyle = isBull ? "#16a34a" : "#dc2626";
+          if (ctx.roundRect) {
+            ctx.beginPath();
+            ctx.roundRect(bx, by, tw, 18, 4);
+            ctx.fill();
+          } else ctx.fillRect(bx, by, tw, 18);
+          // speech tip
+          ctx.beginPath();
+          if (isBull) {
+            ctx.moveTo(x - 5, by);
+            ctx.lineTo(x, by - 6);
+            ctx.lineTo(x + 5, by);
+          } else {
+            ctx.moveTo(x - 5, by + 18);
+            ctx.lineTo(x, by + 24);
+            ctx.lineTo(x + 5, by + 18);
+          }
+          ctx.closePath();
+          ctx.fill();
           ctx.fillStyle = "#fff";
+          ctx.font = "bold 10px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(label, x, by + 13);
+          ctx.textAlign = "left";
+          return;
+        }
+        if (s.kind === "DBL TOP" || s.kind === "DBL BOT") {
+          ctx.fillStyle = s.kind === "DBL BOT" ? "#0ea5e9" : "#a855f7";
           ctx.font = "bold 9px sans-serif";
-          ctx.fillText(s.kind, x - 14, y - 12);
+          ctx.textAlign = "center";
+          ctx.fillText(s.kind, x, s.kind === "DBL BOT" ? y + 16 : y - 10);
+          ctx.textAlign = "left";
           return;
         }
         // HH / LH above highs; HL / LL below lows
@@ -1020,35 +1313,67 @@ export function NovaQuantChart({
       });
     }
 
-    // LTP pill on right price axis (TradingView style)
+    // Standard Pivot Points PP R1-R3 S1-S3 (full width dashed)
+    if (showNova && pivots.length) {
+      pivots.forEach((pv) => {
+        const y = Y(pv.price);
+        if (y < 2 || y > chartH - 2) return;
+        ctx.strokeStyle = pv.color + "99";
+        ctx.lineWidth = pv.label === "PP" ? 1.6 : 1;
+        ctx.setLineDash(pv.label === "PP" ? [6, 3] : [3, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(chartW, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // left tag
+        ctx.font = "bold 9px ui-monospace, monospace";
+        const tag = `${pv.label} ${pv.price >= 1000 ? pv.price.toFixed(1) : pv.price.toFixed(2)}`;
+        const tw = ctx.measureText(tag).width + 8;
+        ctx.fillStyle = pv.color;
+        ctx.globalAlpha = 0.9;
+        ctx.fillRect(4, y - 8, tw, 15);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#fff";
+        ctx.fillText(tag, 8, y + 3);
+      });
+    }
+
+    // LTP box on right scale (matches NovaQuant video green/red pill)
     if (ltp > 0) {
       const y = Y(ltp);
-      if (y > 2 && y < chartH - 2) {
-        // dashed LTP line across chart
-        ctx.strokeStyle = trail.dir[trail.dir.length - 1] === "bull" ? "#0f766e88" : "#b91c1c88";
-        ctx.setLineDash([4, 3]);
+      if (y > 4 && y < chartH - 4) {
+        const up = trail.dir[trail.dir.length - 1] === "bull";
+        // crosshair-style dashed line
+        ctx.strokeStyle = up ? "rgba(15,118,110,0.45)" : "rgba(185,28,28,0.45)";
+        ctx.setLineDash([5, 4]);
+        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(chartW, y);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        const up = trail.dir[trail.dir.length - 1] === "bull";
-        ctx.fillStyle = up ? "#0f766e" : "#b91c1c";
-        const pillH = 20;
-        ctx.fillRect(chartW + 1, y - pillH / 2, priceW - 2, pillH);
-        // left notch
+        const boxH = 22;
+        const boxY = y - boxH / 2;
+        ctx.fillStyle = up ? "#0f766e" : "#dc2626";
+        // full width of price scale
+        ctx.fillRect(chartW + 1, boxY, priceW - 2, boxH);
+        // left caret
         ctx.beginPath();
-        ctx.moveTo(chartW + 1, y - 6);
-        ctx.lineTo(chartW - 5, y);
-        ctx.lineTo(chartW + 1, y + 6);
+        ctx.moveTo(chartW + 1, y - 7);
+        ctx.lineTo(chartW - 6, y);
+        ctx.lineTo(chartW + 1, y + 7);
         ctx.closePath();
         ctx.fill();
+
         ctx.fillStyle = "#ffffff";
-        ctx.font = "bold 10px monospace";
+        ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(fmtPrice(ltp, pStep), chartW + priceW - 8, y);
         ctx.textAlign = "left";
-        const ltpStr = ltp >= 1000 ? ltp.toFixed(1) : ltp.toFixed(2);
-        ctx.fillText(ltpStr, chartW + 8, y + 4);
+        ctx.textBaseline = "alphabetic";
       }
     }
   }, [
@@ -1057,8 +1382,10 @@ export function NovaQuantChart({
     showPOI,
     showTrail,
     zones,
+    obfvg,
     structs,
     levels,
+    pivots,
     trail,
     ltp,
     symbol,

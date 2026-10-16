@@ -421,6 +421,12 @@ interface SystemAlert {
 const AlertNotificationCenter = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
+  const [healthTick, setHealthTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => setHealthTick((t) => t + 1), 15000);
+    return () => clearInterval(id);
+  }, []);
+  void healthTick; // force periodic re-scan
 
   const settings = useMarketStore((state) => state.settings);
   const quotes = useMarketStore((state) => state.quotes);
@@ -428,6 +434,7 @@ const AlertNotificationCenter = () => {
   const openChart = useMarketStore((state) => state.openChart);
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
   const connectionError = useMarketStore((state) => state.connectionError);
+  const lastTickAt = useMarketStore((state) => state.lastTickAt);
 
   const quotesCount = [...TRACKED_STOCKS, ...TRACKED_INDICES].filter(
     (item) => Boolean(quotes[item.symbol] && quotes[item.symbol].ltp > 0)
@@ -437,27 +444,34 @@ const AlertNotificationCenter = () => {
   );
 
   const alerts: SystemAlert[] = [];
+  const now = Date.now();
 
+  // Market hours IST rough check (09:00–15:40 weekdays)
+  const ist = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  const day = ist.getDay(); // 0 Sun
+  const mins = ist.getHours() * 60 + ist.getMinutes();
+  const inSession = day >= 1 && day <= 5 && mins >= 9 * 60 && mins <= 15 * 60 + 40;
+
+  // ── 1. Token / WebSocket ──
   if (!hasToken || connectionStatus === 'no-token') {
     alerts.push({
       id: 'token-missing',
       title: 'Upstox Token Missing',
-      detail: 'Access token nahi mila. Cloudflare env ya .env me token set karein.',
+      detail: 'Access token nahi mila. Cloudflare env / .env me VITE_UPSTOX_ACCESS_TOKEN set karein.',
       severity: 'error',
     });
   } else if (connectionStatus === 'error' || connectionStatus === 'disconnected') {
     alerts.push({
       id: 'ws-disconnected',
       title: 'WebSocket Disconnected',
-      detail:
-        connectionError || 'Upstox live feed se connection disconnect ho gaya hai.',
+      detail: connectionError || 'Upstox live feed disconnect. Reconnect dabao.',
       severity: 'error',
     });
   } else if (connectionStatus === 'connecting') {
     alerts.push({
       id: 'ws-connecting',
       title: 'Connecting to Upstox',
-      detail: 'Live feed se handshake ho raha hai...',
+      detail: 'Live feed handshake chal raha hai...',
       severity: 'warning',
     });
   }
@@ -466,19 +480,17 @@ const AlertNotificationCenter = () => {
   const validQuotesCount = allTracked.filter(
     (s) => Boolean(quotes[s.symbol] && quotes[s.symbol].ltp > 0)
   ).length;
-  const totalExpected = allTracked.length; // 219
+  const totalExpected = allTracked.length;
 
-  // 1. Agar ek bhi valid quote nahi mila
+  // ── 2. Feed volume ──
   if (hasToken && connectionStatus === 'connected' && validQuotesCount === 0) {
     alerts.push({
       id: 'no-quotes',
       title: 'No Market Data Received',
-      detail: 'WebSocket connected hai par ek bhi stock/index ka live tick nahi mila.',
+      detail: 'WS connected hai par koi bhi LTP tick nahi aaya (stocks + indices).',
       severity: 'error',
     });
   }
-
-  // 2. Agar aadhi-adhuri quotes aayi (e.g. market chal raha hai par 80% se kam data aaya)
   if (
     hasToken &&
     connectionStatus === 'connected' &&
@@ -487,44 +499,135 @@ const AlertNotificationCenter = () => {
   ) {
     alerts.push({
       id: 'partial-feed',
-      title: 'Incomplete Feed Data',
-      detail: `${validQuotesCount}/${totalExpected} instruments ka data mil raha hai. Kuch subscriptions miss ho sakti hain.`,
+      title: 'Incomplete Feed',
+      detail: `${validQuotesCount}/${totalExpected} instruments live. Kuch subscribe miss ho sakte hain.`,
       severity: 'warning',
     });
   }
 
-  const hasNifty = Boolean(quotes['NIFTY'] && quotes['NIFTY'].ltp > 0);
-  const hasBankNifty = Boolean(quotes['BANKNIFTY'] && quotes['BANKNIFTY'].ltp > 0);
-  if (hasToken && (!hasNifty || !hasBankNifty) && quotesCount > 0) {
+  // ── 3. Stale ticks (session ke dauran) ──
+  if (
+    hasToken &&
+    connectionStatus === 'connected' &&
+    inSession &&
+    lastTickAt &&
+    now - lastTickAt > 45000
+  ) {
+    const sec = Math.round((now - lastTickAt) / 1000);
     alerts.push({
-      id: 'indices-missing',
-      title: 'Indices Data Incomplete',
-      detail: 'NIFTY ya BANK NIFTY ka tick data abhi receive nahi hua.',
+      id: 'stale-ticks',
+      title: 'Feed Stale',
+      detail: `Last tick ${sec}s pehle. Market open hai par data ruk sa gaya — Reconnect try karo.`,
       severity: 'warning',
     });
   }
 
-  // 3. SECTOR HEATMAP — har sector ke official NSE index ka data check karo
+  // ── 4. Core indices (Intraday Booster boxes) ──
+  const coreIdx: { sym: string; label: string }[] = [
+    { sym: 'NIFTY', label: 'Nifty 50' },
+    { sym: 'BANKNIFTY', label: 'Bank Nifty' },
+    { sym: 'SENSEX', label: 'Sensex' },
+    { sym: 'FINNIFTY', label: 'FinNifty' },
+    { sym: 'MIDCPNIFTY', label: 'Midcap Nifty' },
+    { sym: 'INDIAVIX', label: 'India VIX' },
+  ];
+  const missingCore = coreIdx.filter((x) => !(quotes[x.sym]?.ltp > 0));
+  if (hasToken && connectionStatus === 'connected' && validQuotesCount > 0 && missingCore.length) {
+    alerts.push({
+      id: 'core-indices-missing',
+      title: 'Index Box Data Missing',
+      detail: `Intraday Booster / indices: ${missingCore.map((x) => x.label).join(', ')} ka LTP nahi aa raha.`,
+      severity: missingCore.some((x) => x.sym === 'NIFTY' || x.sym === 'BANKNIFTY')
+        ? 'error'
+        : 'warning',
+    });
+  }
+
+  // ── 5. Sector indices (Market / sector flow) ──
   const sectorIndexStatus = INITIAL_SECTORS_DATA.filter((s) => s.indexSymbol).map((s) => ({
     name: s.name,
     symbol: s.indexSymbol!,
     ok: Boolean(quotes[s.indexSymbol!] && quotes[s.indexSymbol!].ltp > 0),
   }));
   const missingSectors = sectorIndexStatus.filter((s) => !s.ok);
-  const totalSectors = sectorIndexStatus.length;
-
+  const totalSectors = sectorIndexStatus.length || 1;
   if (
     hasToken &&
     connectionStatus === 'connected' &&
     validQuotesCount > 0 &&
     missingSectors.length > 0
   ) {
+    const names = missingSectors
+      .slice(0, 6)
+      .map((s) => `${s.name} (${s.symbol})`)
+      .join(', ');
     alerts.push({
       id: 'sector-data-missing',
-      title: 'Sector Data Missing',
-      detail: `${missingSectors.length}/${totalSectors} sectors ka index data nahi aa raha hai: ${missingSectors
-        .map((s) => `${s.name} (${s.symbol})`)
-        .join(', ')}.`,
+      title: 'Sector / Market Tab Gaps',
+      detail: `${missingSectors.length}/${totalSectors} sector indices missing: ${names}${
+        missingSectors.length > 6 ? '…' : ''
+      }.`,
+      severity: 'warning',
+    });
+  }
+
+  // ── 6. Stocks tab coverage ──
+  const stockLive = TRACKED_STOCKS.filter((s) => quotes[s.symbol]?.ltp > 0).length;
+  const stockTotal = TRACKED_STOCKS.length;
+  if (
+    hasToken &&
+    connectionStatus === 'connected' &&
+    stockLive > 0 &&
+    stockLive < stockTotal * 0.7
+  ) {
+    const dead = TRACKED_STOCKS.filter((s) => !(quotes[s.symbol]?.ltp > 0))
+      .slice(0, 8)
+      .map((s) => s.symbol);
+    alerts.push({
+      id: 'stocks-partial',
+      title: 'Stocks Tab Incomplete',
+      detail: `${stockLive}/${stockTotal} F&O stocks live. Missing e.g. ${dead.join(', ')}${
+        stockTotal - stockLive > 8 ? '…' : ''
+      }.`,
+      severity: 'warning',
+    });
+  }
+
+  // ── 7. Chart readiness (instrument keys present for tracked list) ──
+  const noKey = TRACKED_STOCKS.filter((s) => !s.instrumentKey).length;
+  if (noKey > 0) {
+    alerts.push({
+      id: 'instrument-keys',
+      title: 'Chart Key Gap',
+      detail: `${noKey} stocks me instrumentKey missing — NovaQuant chart empty aa sakta hai.`,
+      severity: 'warning',
+    });
+  }
+
+  // ── 8. Signal / Booster data health (need LTP + prevClose for % ) ──
+  const withPrev = allTracked.filter(
+    (s) => quotes[s.symbol]?.ltp > 0 && (quotes[s.symbol]?.prevClose || 0) > 0
+  ).length;
+  if (
+    hasToken &&
+    connectionStatus === 'connected' &&
+    validQuotesCount > 20 &&
+    withPrev < validQuotesCount * 0.5
+  ) {
+    alerts.push({
+      id: 'prevclose-missing',
+      title: 'Change% / Signals Weak',
+      detail: `Bohot se quotes me prevClose nahi — Top gainers/losers aur signal % galat/empty dikh sakte hain.`,
+      severity: 'warning',
+    });
+  }
+
+  // ── 9. Off-session note (info as warning soft) ──
+  if (hasToken && connectionStatus === 'connected' && !inSession && validQuotesCount === 0) {
+    alerts.push({
+      id: 'off-session',
+      title: 'Market Closed Window',
+      detail: 'IST session ke bahar ho sakte ho — live ticks kam / zero normal ho sakta hai.',
       severity: 'warning',
     });
   }
@@ -557,7 +660,7 @@ const AlertNotificationCenter = () => {
     ? 'bg-red-500 animate-ping'
     : 'bg-amber-400 animate-pulse';
   const headerTitle = isHealthy
-    ? 'All Systems OK'
+    ? 'Site Health OK'
     : hasErrors
     ? `${errorCount} Error(s)`
     : `${warningCount} Warning(s)`;
@@ -612,9 +715,9 @@ const AlertNotificationCenter = () => {
             <div className="p-3 max-h-[320px] overflow-y-auto space-y-2 text-xs">
               {isHealthy ? (
                 <div className="p-3 bg-emerald-950/20 border border-emerald-500/30 rounded-lg text-emerald-300">
-                  <p className="font-bold">Heatmap OK</p>
+                  <p className="font-bold">Full site scan OK</p>
                   <p className="text-[11px] text-slate-400 mt-0.5">
-                    Sabhi {totalSectors} sectors ka live index data aa raha hai. Token valid hai, WebSocket open hai aur live feed active hai.
+                    Token, WebSocket, core indices, sectors ({totalSectors}), stocks feed — koi critical issue nahi. Quotes live aa rahe hain.
                   </p>
                 </div>
               ) : (

@@ -438,6 +438,10 @@ export function NovaQuantChart({
   const [showTrail, setShowTrail] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Viewport: how many bars on screen + end index (pan left = older candles)
+  const [viewCount, setViewCount] = useState(80);
+  const [viewEnd, setViewEnd] = useState(-1); // -1 = stick to latest
+  const dragRef = useRef<{ x: number; end: number; active: boolean } | null>(null);
 
   const quote = useMarketStore((s) => {
     const raw = (symbol || "").toUpperCase().trim();
@@ -558,6 +562,7 @@ export function NovaQuantChart({
         if (!cancelled) {
           if (!series.length) setError(`No candles (key=${instrumentKey}). Check ISIN in instruments.`);
           setCandles(series);
+          setViewEnd(-1); // snap to latest on new data / TF change
         }
       } catch (e: any) {
         if (!cancelled) setError(e?.message || "Fetch failed");
@@ -623,6 +628,20 @@ export function NovaQuantChart({
     };
   }, [candles, trail, quote?.changePct]);
 
+  // Non-passive wheel so preventDefault works (zoom)
+  useEffect(() => {
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (!candles.length) return;
+      if (e.deltaY > 0) setViewCount((c) => Math.min(220, c + 10));
+      else setViewCount((c) => Math.max(20, c - 10));
+    };
+    cv.addEventListener("wheel", onWheel, { passive: false });
+    return () => cv.removeEventListener("wheel", onWheel);
+  }, [candles.length]);
+
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv || !candles.length) return;
@@ -643,19 +662,31 @@ export function NovaQuantChart({
     const hudH = 100;
     const chartH = H - hudH;
 
-    let minP = Math.min(...candles.map((c) => c.l));
-    let maxP = Math.max(...candles.map((c) => c.h));
+    // --- Visible window (pan / zoom) ---
+    const n = candles.length;
+    const count = Math.max(20, Math.min(viewCount, n));
+    const end = viewEnd < 0 ? n - 1 : Math.min(n - 1, Math.max(count - 1, viewEnd));
+    const start = Math.max(0, end - count + 1);
+    const vis = candles.slice(start, end + 1);
+    if (!vis.length) return;
+
+    let minP = Math.min(...vis.map((c) => c.l));
+    let maxP = Math.max(...vis.map((c) => c.h));
     levels.forEach((lv) => {
-      minP = Math.min(minP, lv.price);
-      maxP = Math.max(maxP, lv.price);
+      if (lv.price >= minP - (maxP - minP) && lv.price <= maxP + (maxP - minP)) {
+        minP = Math.min(minP, lv.price);
+        maxP = Math.max(maxP, lv.price);
+      }
     });
-    const pad = (maxP - minP) * 0.06 || 1;
+    const pad = (maxP - minP) * 0.08 || 1;
     minP -= pad;
     maxP += pad;
 
     const Y = (p: number) => ((maxP - p) / (maxP - minP)) * chartH;
-    const barW = chartW / candles.length;
-    const X = (i: number) => i * barW + barW / 2;
+    const barW = chartW / vis.length;
+    // Map global candle index → x
+    const X = (i: number) => (i - start) * barW + barW / 2;
+    const inView = (i: number) => i >= start && i <= end;
 
     // grid
     ctx.strokeStyle = "#f1f5f9";
@@ -673,7 +704,7 @@ export function NovaQuantChart({
       zones.sells.forEach((z) => {
         const y1 = Y(z.top);
         const y2 = Y(z.bot);
-        const x0 = X(z.start);
+        const x0 = Math.max(0, X(Math.max(z.start, start)));
         ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
         ctx.fillRect(x0, y1, chartW - x0, Math.max(3, y2 - y1));
         ctx.strokeStyle = "#f87171";
@@ -689,7 +720,7 @@ export function NovaQuantChart({
       zones.buys.forEach((z) => {
         const y1 = Y(z.top);
         const y2 = Y(z.bot);
-        const x0 = X(z.start);
+        const x0 = Math.max(0, X(Math.max(z.start, start)));
         ctx.fillStyle = "rgba(34, 197, 94, 0.12)";
         ctx.fillRect(x0, y1, chartW - x0, Math.max(3, y2 - y1));
         ctx.strokeStyle = "#4ade80";
@@ -707,7 +738,7 @@ export function NovaQuantChart({
     // Step trail ribbon
     if (showNova && showTrail && trail.vals.length) {
       // staircase blocks
-      for (let i = 0; i < trail.vals.length; i++) {
+      for (let i = start; i <= end && i < trail.vals.length; i++) {
         const x1 = X(i) - barW / 2 + 1;
         const y = Y(trail.vals[i]);
         const isBull = trail.dir[i] === "bull";
@@ -718,11 +749,13 @@ export function NovaQuantChart({
       // trail line
       ctx.lineWidth = 2.2;
       ctx.beginPath();
-      for (let i = 0; i < trail.vals.length; i++) {
+      let trailStarted = false;
+      for (let i = start; i <= end && i < trail.vals.length; i++) {
         const x = X(i);
         const y = Y(trail.vals[i]);
         const col = trail.dir[i] === "bull" ? "#16a34a" : "#dc2626";
-        if (i === 0) {
+        if (!trailStarted) {
+          trailStarted = true;
           ctx.strokeStyle = col;
           ctx.moveTo(x - barW / 2, y);
           ctx.lineTo(x + barW / 2, y);
@@ -740,9 +773,9 @@ export function NovaQuantChart({
       }
       ctx.stroke();
 
-      // TRAIL TREND text
-      const midI = Math.floor(candles.length * 0.55);
-      if (midI < trail.vals.length) {
+      // TRAIL TREND text (center of visible window)
+      const midI = Math.floor((start + end) / 2);
+      if (midI < trail.vals.length && inView(midI)) {
         ctx.fillStyle = trail.dir[midI] === "bull" ? "#16a34a88" : "#3b82f688";
         ctx.font = "bold 11px sans-serif";
         ctx.fillText("TRAIL TREND", X(midI) - 30, Y(trail.vals[midI]) - 8);
@@ -792,7 +825,8 @@ export function NovaQuantChart({
     // Candles + trigger
     const avgVol =
       candles.reduce((a, c) => a + c.v, 0) / (candles.length || 1);
-    candles.forEach((k, i) => {
+    for (let i = start; i <= end; i++) {
+      const k = candles[i];
       const x = X(i);
       const isUp = k.c >= k.o;
       let col = isUp ? "#16a34a" : "#dc2626";
@@ -827,11 +861,12 @@ export function NovaQuantChart({
         ctx.closePath();
         ctx.fill();
       }
-    });
+    }
 
     // Structure labels
     if (showNova) {
       structs.forEach((s) => {
+        if (s.idx < start || s.idx > end) return;
         const x = X(s.idx);
         const y = Y(s.price);
         if (s.kind === "Phase End") {
@@ -898,6 +933,8 @@ export function NovaQuantChart({
     ltp,
     symbol,
     name,
+    viewCount,
+    viewEnd,
   ]);
 
   return (
@@ -978,7 +1015,48 @@ export function NovaQuantChart({
       </div>
 
       <div className="relative flex-1 min-h-0 bg-white">
-        <canvas ref={canvasRef} className="h-full w-full block cursor-crosshair" />
+        <canvas
+          ref={canvasRef}
+          className="h-full w-full block cursor-grab active:cursor-grabbing touch-none"
+          onPointerDown={(e) => {
+            const cv = canvasRef.current;
+            if (!cv || !candles.length) return;
+            cv.setPointerCapture(e.pointerId);
+            const n = candles.length;
+            const count = Math.max(20, Math.min(viewCount, n));
+            const end = viewEnd < 0 ? n - 1 : Math.min(n - 1, Math.max(count - 1, viewEnd));
+            dragRef.current = { x: e.clientX, end, active: true };
+          }}
+          onPointerMove={(e) => {
+            const d = dragRef.current;
+            if (!d?.active || !candles.length) return;
+            const cv = canvasRef.current;
+            if (!cv) return;
+            const chartW = cv.clientWidth - 78;
+            const count = Math.max(20, Math.min(viewCount, candles.length));
+            const barW = chartW / count;
+            if (barW < 0.5) return;
+            const dx = e.clientX - d.x;
+            const shift = Math.round(-dx / barW); // drag right → older (lower end)
+            const n = candles.length;
+            let next = d.end + shift;
+            next = Math.max(count - 1, Math.min(n - 1, next));
+            setViewEnd(next >= n - 1 ? -1 : next);
+          }}
+          onPointerUp={(e) => {
+            if (dragRef.current) dragRef.current.active = false;
+            try {
+              canvasRef.current?.releasePointerCapture(e.pointerId);
+            } catch {}
+          }}
+          onPointerCancel={() => {
+            if (dragRef.current) dragRef.current.active = false;
+          }}
+                  />
+        {/* Pan hint */}
+        <div className="pointer-events-none absolute top-2 right-20 rounded bg-slate-900/70 px-2 py-0.5 text-[9px] text-white/80 font-mono">
+          Drag ← → scroll history · Wheel zoom
+        </div>
         {!loading && !candles.length && (
           <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-400">
             No candle data

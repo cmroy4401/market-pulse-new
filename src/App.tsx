@@ -1136,7 +1136,7 @@ export default function App() {
 
   if (chartSymbol) {
     return (
-      <div className="w-screen h-screen bg-slate-50 overflow-hidden">
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50">
         <NovaQuantChart
           symbol={chartSymbol}
           name={chartName || chartSymbol}

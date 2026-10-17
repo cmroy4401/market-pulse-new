@@ -393,7 +393,7 @@ function liquidityZones(candles: Candle[]) {
 }
 
 
-/** Order Blocks + Fair Value Gaps (compact boxes, not full-width spaghetti) */
+/** Order Blocks + Fair Value Gaps — relaxed so they actually show on real data */
 function detectOBFVG(candles: Candle[]) {
   type Zone = {
     top: number;
@@ -405,70 +405,77 @@ function detectOBFVG(candles: Candle[]) {
   };
   const obs: Zone[] = [];
   const fvgs: Zone[] = [];
-  if (candles.length < 8) return { obs, fvgs };
+  if (candles.length < 10) return { obs, fvgs };
 
   const n = candles.length;
-  const avg =
-    candles.slice(-40).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(40, n) ||
-    candles[0].c * 0.001;
+  const ranges = candles.map((c) => c.h - c.l).filter((r) => r > 0);
+  const avg = ranges.reduce((a, b) => a + b, 0) / (ranges.length || 1) || candles[0].c * 0.001;
 
-  // Order Block: last opposing candle before impulsive move (3+ bars)
-  for (let i = 3; i < n - 2; i++) {
-    const a = candles[i - 1];
+  // --- Order Blocks (last opposite candle before displacement) ---
+  for (let i = 2; i < n - 1; i++) {
     const b = candles[i];
     const c = candles[i + 1];
-    // Bullish OB: down candle then strong up displacement
-    if (b.c < b.o && c.c > c.o && c.c > b.h && c.c - c.o > avg * 0.8) {
-      obs.push({
-        top: Math.max(b.o, b.c),
-        bot: Math.min(b.o, b.c, b.l),
-        start: i,
-        end: Math.min(n - 1, i + 12),
-        kind: "OB",
-        bull: true,
-      });
+    const bodyB = Math.abs(b.c - b.o);
+    const bodyC = Math.abs(c.c - c.o);
+    // Bullish OB: red/down candle then green displacement
+    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.1 && bodyC > avg * 0.2) {
+      const top = Math.max(b.o, b.c);
+      const bot = Math.min(b.l, b.o, b.c);
+      if (top > bot) {
+        obs.push({
+          top,
+          bot,
+          start: i,
+          end: Math.min(n - 1, i + 18),
+          kind: "OB",
+          bull: true,
+        });
+      }
     }
-    // Bearish OB: up candle then strong down
-    if (b.c > b.o && c.c < c.o && c.c < b.l && c.o - c.c > avg * 0.8) {
-      obs.push({
-        top: Math.max(b.o, b.c, b.h),
-        bot: Math.min(b.o, b.c),
-        start: i,
-        end: Math.min(n - 1, i + 12),
-        kind: "OB",
-        bull: false,
-      });
+    // Bearish OB: green then red displacement
+    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.1 && bodyC > avg * 0.2) {
+      const top = Math.max(b.h, b.o, b.c);
+      const bot = Math.min(b.o, b.c);
+      if (top > bot) {
+        obs.push({
+          top,
+          bot,
+          start: i,
+          end: Math.min(n - 1, i + 18),
+          kind: "OB",
+          bull: false,
+        });
+      }
     }
   }
 
-  // FVG: gap between candle[i-1] and candle[i+1] (3-candle imbalance)
+  // --- Fair Value Gaps (3-candle imbalance) ---
   for (let i = 1; i < n - 1; i++) {
     const left = candles[i - 1];
-    const mid = candles[i];
     const right = candles[i + 1];
-    // Bullish FVG: left high < right low
+    // Bullish FVG
     if (left.h < right.l) {
       const gap = right.l - left.h;
-      if (gap > avg * 0.25) {
+      if (gap >= avg * 0.08) {
         fvgs.push({
           top: right.l,
           bot: left.h,
           start: i - 1,
-          end: Math.min(n - 1, i + 10),
+          end: Math.min(n - 1, i + 14),
           kind: "FVG",
           bull: true,
         });
       }
     }
-    // Bearish FVG: left low > right high
+    // Bearish FVG
     if (left.l > right.h) {
       const gap = left.l - right.h;
-      if (gap > avg * 0.25) {
+      if (gap >= avg * 0.08) {
         fvgs.push({
           top: left.l,
           bot: right.h,
           start: i - 1,
-          end: Math.min(n - 1, i + 10),
+          end: Math.min(n - 1, i + 14),
           kind: "FVG",
           bull: false,
         });
@@ -476,48 +483,38 @@ function detectOBFVG(candles: Candle[]) {
     }
   }
 
-  // keep recent unmitigated-ish (price not fully through)
-  const last = candles[n - 1].c;
-  const filterZ = (arr: Zone[], maxN: number) => {
-    const kept = arr
-      .filter((z) => {
-        if (z.bull) return last > z.bot - avg; // not deep below
-        return last < z.top + avg;
-      })
-      .slice(-maxN);
-    return kept;
-  };
-  return { obs: filterZ(obs, 4), fvgs: filterZ(fvgs, 5) };
+  // Prefer recent zones; keep last few of each type
+  const takeLast = (arr: Zone[], nKeep: number) => arr.slice(-nKeep);
+  return { obs: takeLast(obs, 5), fvgs: takeLast(fvgs, 6) };
 }
 
-
-/** Standard Floor Pivot Points (previous session H/L/C) */
+/** Standard Floor Pivot Points — always returns values near price */
 function computeStandardPivots(candles: Candle[]) {
-  if (candles.length < 5) return [] as { price: number; color: string; label: string }[];
+  if (candles.length < 3) return [] as { price: number; color: string; label: string }[];
 
-  // Group by IST calendar day
+  // Group by IST day
   const byDay = new Map<string, Candle[]>();
   for (const c of candles) {
-    const ts = c.t > 1e12 ? c.t : c.t * 1000;
-    const d = new Date(ts);
-    const key = d.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }); // YYYY-MM-DD
+    const ms = c.t > 1e12 ? c.t : c.t * 1000;
+    const key = new Date(ms).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
     if (!byDay.has(key)) byDay.set(key, []);
     byDay.get(key)!.push(c);
   }
   const days = [...byDay.keys()].sort();
-  // Prefer previous completed day; if only one day, use first half as "prior"
   let prior: Candle[] | null = null;
   if (days.length >= 2) {
     prior = byDay.get(days[days.length - 2]) || null;
-  } else {
-    const all = byDay.get(days[0]) || candles;
-    prior = all.slice(0, Math.max(5, Math.floor(all.length * 0.5)));
   }
-  if (!prior?.length) return [];
+  // Fallback: previous half of series (still valid H/L/C)
+  if (!prior || prior.length < 2) {
+    prior = candles.slice(0, Math.max(3, Math.floor(candles.length * 0.6)));
+  }
 
   const H = Math.max(...prior.map((c) => c.h));
   const L = Math.min(...prior.map((c) => c.l));
   const C = prior[prior.length - 1].c;
+  if (!(H >= L) || !C) return [];
+
   const PP = (H + L + C) / 3;
   const R1 = 2 * PP - L;
   const S1 = 2 * PP - H;
@@ -807,7 +804,7 @@ export function NovaQuantChart({
     // Layout like TradingView: chart body + right price scale + bottom time scale
     // HUD floats over bottom; does not steal axis space
     const priceW = Math.max(64, Math.min(88, Math.floor(W * 0.12)));
-    const timeH = 36;
+    const timeH = 44;
     const chartW = W - priceW;
     const chartH = Math.max(60, H - timeH);
 
@@ -819,24 +816,23 @@ export function NovaQuantChart({
     const vis = candles.slice(start, end + 1);
     if (!vis.length) return;
 
+    // Candle range + only nearby pivots (PP/R1/S1) so pivots visible without 200pt gaps
     let minP = Math.min(...vis.map((c) => c.l));
     let maxP = Math.max(...vis.map((c) => c.h));
-    levels.forEach((lv) => {
-      if (lv.price >= minP - (maxP - minP) && lv.price <= maxP + (maxP - minP)) {
-        minP = Math.min(minP, lv.price);
-        maxP = Math.max(maxP, lv.price);
-      }
-    });
-    // keep nearby pivots in scale (not far R3/S3 if way off)
-    const midVis = (minP + maxP) / 2;
-    const half = (maxP - minP) * 0.85 || 1;
-    pivots.forEach((pv) => {
-      if (Math.abs(pv.price - midVis) < half * 1.4) {
+    if (!(maxP > minP)) {
+      minP = (vis[0]?.c || 0) * 0.99;
+      maxP = (vis[0]?.c || 0) * 1.01;
+    }
+    const mid0 = (minP + maxP) / 2;
+    const band = Math.max(maxP - minP, mid0 * 0.002) * 1.25;
+    for (const pv of pivots) {
+      // only pull in levels close to price action
+      if (Math.abs(pv.price - mid0) <= band * 1.15) {
         minP = Math.min(minP, pv.price);
         maxP = Math.max(maxP, pv.price);
       }
-    });
-    const pad = (maxP - minP) * 0.08 || 1;
+    }
+    const pad = Math.max((maxP - minP) * 0.05, mid0 * 0.0003);
     minP -= pad;
     maxP += pad;
 
@@ -873,7 +869,7 @@ export function NovaQuantChart({
       return p.toFixed(dec);
     }
 
-    const targetLines = Math.max(6, Math.min(12, Math.floor(chartH / 36)));
+    const targetLines = Math.max(10, Math.min(16, Math.floor(chartH / 28)));
     const pStep = niceStep(maxP - minP, targetLines);
     const pFirst = Math.ceil(minP / pStep) * pStep;
 
@@ -992,8 +988,9 @@ export function NovaQuantChart({
       const dstr = ts ? fmtDay(ts) : "";
       const dnum = ts ? dayNum(ts) : "";
 
-      ctx.fillStyle = "#334155";
-      ctx.fillText(main, x, chartH + 8);
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(main, x, chartH + 10);
 
       // day change → show date under time (like TV "16")
       if (dnum && dnum !== prevDay) {
@@ -1049,41 +1046,42 @@ export function NovaQuantChart({
       });
     }
 
-    // OB + FVG compact boxes (short span — not full page lines)
+    // OB + FVG boxes — always draw if POI on
     if (showNova && showPOI) {
       const drawZ = (
         z: { top: number; bot: number; start: number; end: number; kind: string; bull: boolean }
       ) => {
-        if (z.end < start || z.start > end) return;
-        const x1 = Math.max(0, X(Math.max(z.start, start)) - barW / 2);
-        const x2 = Math.min(chartW, X(Math.min(z.end, end)) + barW / 2);
-        // max width ~ 8 bars so boxes stay compact
-        const maxW = barW * 8;
-        const w = Math.min(maxW, Math.max(barW * 2, x2 - x1));
-        const y1 = Y(z.top);
-        const y2 = Y(z.bot);
-        const h = Math.max(3, y2 - y1);
+        // clamp into visible index range
+        const zs = Math.max(z.start, start);
+        const ze = Math.min(z.end, end);
+        if (ze < start || zs > end) return;
+        const x1 = Math.max(0, X(zs) - barW * 0.5);
+        let w = Math.max(barW * 3, X(ze) - X(zs) + barW);
+        w = Math.min(w, barW * 14, chartW - x1);
+        let y1 = Y(z.top);
+        let y2 = Y(z.bot);
+        // if zone outside scale, skip
+        if (y2 < -20 || y1 > chartH + 20) return;
+        y1 = Math.max(0, Math.min(chartH, y1));
+        y2 = Math.max(0, Math.min(chartH, y2));
+        const h = Math.max(4, Math.abs(y2 - y1));
+        const topY = Math.min(y1, y2);
         if (z.kind === "OB") {
-          ctx.fillStyle = z.bull ? "rgba(34, 197, 94, 0.22)" : "rgba(239, 68, 68, 0.22)";
+          ctx.fillStyle = z.bull ? "rgba(34, 197, 94, 0.35)" : "rgba(239, 68, 68, 0.35)";
           ctx.strokeStyle = z.bull ? "#16a34a" : "#ef4444";
         } else {
-          ctx.fillStyle = z.bull ? "rgba(56, 189, 248, 0.18)" : "rgba(251, 146, 60, 0.18)";
-          ctx.strokeStyle = z.bull ? "#0ea5e9" : "#f97316";
+          ctx.fillStyle = z.bull ? "rgba(14, 165, 233, 0.3)" : "rgba(249, 115, 22, 0.3)";
+          ctx.strokeStyle = z.bull ? "#0284c7" : "#ea580c";
         }
-        ctx.lineWidth = 1.2;
-        ctx.fillRect(x1, y1, w, h);
-        ctx.strokeRect(x1, y1, w, h);
-        // short top edge line only
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x1 + w, y1);
-        ctx.stroke();
-        ctx.font = "bold 8px sans-serif";
-        ctx.fillStyle = ctx.strokeStyle as string;
-        ctx.fillText(z.kind, x1 + 3, y1 + 10);
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(x1, topY, w, h);
+        ctx.strokeRect(x1, topY, w, h);
+        ctx.font = "bold 9px sans-serif";
+        ctx.fillStyle = z.kind === "OB" ? (z.bull ? "#166534" : "#991b1b") : (z.bull ? "#075985" : "#9a3412");
+        ctx.fillText(z.kind + (z.bull ? "▲" : "▼"), x1 + 3, topY + 11);
       };
-      obfvg.obs.forEach(drawZ);
-      obfvg.fvgs.forEach(drawZ);
+      (obfvg?.obs || []).forEach(drawZ);
+      (obfvg?.fvgs || []).forEach(drawZ);
     }
 
     // Step trail ribbon
@@ -1523,7 +1521,7 @@ export function NovaQuantChart({
 
         {/* Bottom HUD — video style */}
         {showNova && (
-          <div className="absolute bottom-2 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 rounded border border-slate-700/40 bg-[#0d1424]/95 p-1.5 shadow-xl backdrop-blur-md max-w-[96vw]">
+          <div className="absolute bottom-12 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 rounded border border-slate-700/40 bg-[#0d1424]/95 p-1.5 shadow-xl backdrop-blur-md max-w-[96vw]">
             <div className="grid grid-cols-4 gap-1 text-center font-mono text-[10px] text-white">
               <div className="rounded bg-slate-800 px-3 py-0.5">
                 <div className="text-[9px] text-slate-400 font-bold">RSI</div>

@@ -584,6 +584,8 @@ export function NovaQuantChart({
   const [viewCount, setViewCount] = useState(80);
   const [viewEnd, setViewEnd] = useState(-1); // -1 = stick to latest
   const dragRef = useRef<{ x: number; end: number; active: boolean } | null>(null);
+  const [timeLabels, setTimeLabels] = useState<{ xPct: number; text: string; sub?: string }[]>([]);
+  const timeLabelsKeyRef = useRef("");
 
   const quote = useMarketStore((s) => {
     const raw = (symbol || "").toUpperCase().trim();
@@ -804,7 +806,7 @@ export function NovaQuantChart({
     // Layout like TradingView: chart body + right price scale + bottom time scale
     // HUD floats over bottom; does not steal axis space
     const priceW = Math.max(64, Math.min(88, Math.floor(W * 0.12)));
-    const timeH = 44;
+    const timeH = 28; // canvas footer; main labels on HTML bar below
     const chartW = W - priceW;
     const chartH = Math.max(60, H - timeH);
 
@@ -958,6 +960,7 @@ export function NovaQuantChart({
     ctx.textBaseline = "top";
 
     let prevDay = "";
+    const htmlTimeLabs: { xPct: number; text: string; sub?: string }[] = [];
     for (let vi = 0; vi < vis.length; vi += stepBars) {
       const gi = start + vi;
       const c = candles[gi];
@@ -972,7 +975,7 @@ export function NovaQuantChart({
       ctx.lineTo(x, chartH);
       ctx.stroke();
 
-      // tick on time axis
+      // tick on canvas time strip
       ctx.strokeStyle = "#94a3b8";
       ctx.beginPath();
       ctx.moveTo(x, chartH);
@@ -981,25 +984,31 @@ export function NovaQuantChart({
 
       const ts = c.t || 0;
       let main = ts ? fmtHM(ts) : "";
-      if (!main) {
-        // fallback if bad timestamps
-        main = `#${gi + 1}`;
-      }
+      if (!main) main = `#${gi + 1}`;
       const dstr = ts ? fmtDay(ts) : "";
       const dnum = ts ? dayNum(ts) : "";
 
       ctx.fillStyle = "#0f172a";
-      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillText(main, x, chartH + 10);
+      ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText(main, x, chartH + 8);
 
-      // day change → show date under time (like TV "16")
+      let sub: string | undefined;
       if (dnum && dnum !== prevDay) {
+        sub = timeframe === "D" ? dstr : dnum;
         ctx.fillStyle = "#64748b";
-        ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
-        ctx.fillText(timeframe === "D" ? dstr : dnum, x, chartH + 22);
-        ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "8px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillText(sub, x, chartH + 18);
         prevDay = dnum;
       }
+
+      const xPct = chartW > 0 ? (x / chartW) * 100 : 0;
+      htmlTimeLabs.push({ xPct, text: main, sub });
+    }
+    // HTML time bar under canvas (mobile-safe)
+    const labKey = htmlTimeLabs.map((l) => l.text + (l.sub || "")).join("|");
+    if (labKey !== timeLabelsKeyRef.current) {
+      timeLabelsKeyRef.current = labKey;
+      queueMicrotask(() => setTimeLabels(htmlTimeLabs));
     }
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
@@ -1470,7 +1479,8 @@ export function NovaQuantChart({
         </div>
       </div>
 
-      <div className="relative flex-1 min-h-0 bg-white">
+      <div className="relative flex-1 min-h-0 bg-white flex flex-col">
+        <div className="relative flex-1 min-h-0 overflow-hidden">
         <canvas
           ref={canvasRef}
           className="h-full w-full block cursor-grab active:cursor-grabbing touch-none"
@@ -1577,6 +1587,36 @@ export function NovaQuantChart({
             </div>
           </div>
         )}
+        </div>
+        {/* Always-visible time axis (HTML — not clipped on mobile) */}
+        <div
+          className="relative h-11 shrink-0 border-t border-slate-300 bg-[#f8fafc] select-none"
+          style={{ paddingRight: "72px" }}
+        >
+          {timeLabels.length === 0 ? (
+            <div className="absolute inset-0 flex items-center justify-center text-[10px] text-slate-400 font-mono">
+              time axis · scroll / zoom chart
+            </div>
+          ) : (
+            timeLabels.map((lab, i) => (
+              <div
+                key={`${lab.text}-${i}`}
+                className="absolute top-0 bottom-0 flex flex-col items-center justify-center pointer-events-none"
+                style={{ left: `${lab.xPct}%`, transform: "translateX(-50%)" }}
+              >
+                <div className="w-px h-1.5 bg-slate-400 mb-0.5" />
+                <span className="text-[11px] font-bold font-mono text-slate-800 leading-none">
+                  {lab.text}
+                </span>
+                {lab.sub ? (
+                  <span className="text-[9px] font-mono text-slate-500 leading-none mt-0.5">
+                    {lab.sub}
+                  </span>
+                ) : null}
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );

@@ -534,6 +534,85 @@ function computeStandardPivots(candles: Candle[]) {
   ];
 }
 
+
+/** Educational Buy/Sell markers from structure + OB/FVG + trail (not a guarantee) */
+function detectTradeSignals(
+  candles: Candle[],
+  structs: StructLabel[],
+  obfvg: { obs: { top: number; bot: number; start: number; end: number; kind: string; bull: boolean }[]; fvgs: { top: number; bot: number; start: number; end: number; kind: string; bull: boolean }[] },
+  trail: { vals: number[]; dir: ("bull" | "bear")[] }
+) {
+  type Sig = { idx: number; price: number; side: "BUY" | "SELL"; reason: string };
+  const out: Sig[] = [];
+  if (candles.length < 20) return out;
+
+  const n = candles.length;
+  const lastClose = candles[n - 1].c;
+
+  // 1) Bullish CHoCH / BOS → BUY near that bar low
+  for (const s of structs) {
+    if ((s.kind === "CHoCH" || s.kind === "BOS") && s.bull) {
+      out.push({
+        idx: s.idx,
+        price: candles[s.idx]?.l ?? s.price,
+        side: "BUY",
+        reason: s.kind,
+      });
+    }
+    if ((s.kind === "CHoCH" || s.kind === "BOS") && !s.bull) {
+      out.push({
+        idx: s.idx,
+        price: candles[s.idx]?.h ?? s.price,
+        side: "SELL",
+        reason: s.kind,
+      });
+    }
+  }
+
+  // 2) Price revisits bullish OB/FVG while trail bull → BUY
+  for (const z of [...obfvg.obs, ...obfvg.fvgs]) {
+    if (z.end < n - 25) continue; // recent only
+    for (let i = Math.max(z.start, n - 40); i <= Math.min(z.end, n - 1); i++) {
+      const c = candles[i];
+      if (!c) continue;
+      const inZone = c.l <= z.top && c.h >= z.bot;
+      if (!inZone) continue;
+      const trailBull = trail.dir[i] === "bull";
+      if (z.bull && trailBull && c.c >= c.o) {
+        out.push({ idx: i, price: z.bot, side: "BUY", reason: z.kind + " hold" });
+        break;
+      }
+      if (!z.bull && !trailBull && c.c <= c.o) {
+        out.push({ idx: i, price: z.top, side: "SELL", reason: z.kind + " reject" });
+        break;
+      }
+    }
+  }
+
+  // 3) Trail flip → signal
+  for (let i = 5; i < n; i++) {
+    if (!trail.dir[i] || !trail.dir[i - 1]) continue;
+    if (trail.dir[i] !== trail.dir[i - 1]) {
+      if (trail.dir[i] === "bull") {
+        out.push({ idx: i, price: candles[i].l, side: "BUY", reason: "Trail flip" });
+      } else {
+        out.push({ idx: i, price: candles[i].h, side: "SELL", reason: "Trail flip" });
+      }
+    }
+  }
+
+  // De-dupe: same side within 4 bars keep one
+  out.sort((a, b) => a.idx - b.idx);
+  const cleaned: Sig[] = [];
+  for (const s of out) {
+    const prev = cleaned[cleaned.length - 1];
+    if (prev && prev.side === s.side && s.idx - prev.idx < 5) continue;
+    cleaned.push(s);
+  }
+  // Cap so chart not noisy
+  return cleaned.slice(-12);
+}
+
 /** Z1 Z2 Z3 targets + RISK + BASE from structure */
 function computeLevels(candles: Candle[], trail: { vals: number[]; dir: ("bull" | "bear")[] }) {
   if (!candles.length) return [] as { price: number; color: string; label: string; side: "left" | "right" }[];
@@ -744,6 +823,10 @@ export function NovaQuantChart({
   const structs = useMemo(() => detectStructure(candles), [candles]);
   const levels = useMemo(() => computeLevels(candles, trail), [candles, trail]);
   const pivots = useMemo(() => computeStandardPivots(candles), [candles]);
+  const tradeSignals = useMemo(
+    () => detectTradeSignals(candles, structs, obfvg, trail),
+    [candles, structs, obfvg, trail]
+  );
 
   const hud = useMemo(() => {
     const closes = candles.map((c) => c.c);
@@ -1320,6 +1403,56 @@ export function NovaQuantChart({
       });
     }
 
+
+    // BUY / SELL arrows (SOT-style educational markers)
+    if (showNova && tradeSignals.length) {
+      tradeSignals.forEach((sig) => {
+        if (sig.idx < start || sig.idx > end) return;
+        const x = X(sig.idx);
+        const y = Y(sig.price);
+        const isBuy = sig.side === "BUY";
+        // yellow pointer triangle
+        ctx.fillStyle = "#eab308";
+        ctx.beginPath();
+        if (isBuy) {
+          // arrow up below bar
+          const ay = Math.min(chartH - 8, y + 6);
+          ctx.moveTo(x, ay);
+          ctx.lineTo(x - 7, ay + 12);
+          ctx.lineTo(x + 7, ay + 12);
+        } else {
+          const ay = Math.max(8, y - 6);
+          ctx.moveTo(x, ay);
+          ctx.lineTo(x - 7, ay - 12);
+          ctx.lineTo(x + 7, ay - 12);
+        }
+        ctx.closePath();
+        ctx.fill();
+        // label pill
+        const label = isBuy ? "Buy ▲" : "Sell ▼";
+        ctx.font = "bold 10px sans-serif";
+        const tw = ctx.measureText(label).width + 10;
+        const lx = x - tw / 2;
+        const ly = isBuy ? Math.min(chartH - 28, y + 22) : Math.max(4, y - 34);
+        ctx.fillStyle = isBuy ? "#16a34a" : "#dc2626";
+        if (ctx.roundRect) {
+          ctx.beginPath();
+          ctx.roundRect(lx, ly, tw, 16, 3);
+          ctx.fill();
+        } else ctx.fillRect(lx, ly, tw, 16);
+        ctx.fillStyle = "#fff";
+        ctx.textAlign = "center";
+        ctx.fillText(label, x, ly + 12);
+        ctx.textAlign = "left";
+        // small reason
+        ctx.font = "8px sans-serif";
+        ctx.fillStyle = isBuy ? "#166534" : "#991b1b";
+        ctx.textAlign = "center";
+        ctx.fillText(sig.reason, x, isBuy ? ly + 26 : ly - 4);
+        ctx.textAlign = "left";
+      });
+    }
+
     // Standard Pivot Points PP R1-R3 S1-S3 (full width dashed)
     if (showNova && pivots.length) {
       pivots.forEach((pv) => {
@@ -1393,6 +1526,7 @@ export function NovaQuantChart({
     structs,
     levels,
     pivots,
+    tradeSignals,
     trail,
     ltp,
     symbol,

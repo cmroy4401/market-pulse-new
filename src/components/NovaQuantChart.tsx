@@ -1584,9 +1584,9 @@ export function NovaQuantChart({
   ]);
 
   return (
-    <div className="flex h-full min-h-[100dvh] w-full flex-col bg-white font-sans text-slate-800 antialiased select-none">
+    <div className="flex h-full max-h-full w-full flex-col overflow-hidden bg-white font-sans text-slate-800 antialiased select-none">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between border-b border-slate-200 bg-white px-3 py-2 gap-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-between border-b border-slate-200 bg-white px-3 py-2 gap-2">
         <div className="flex items-center gap-2 flex-wrap">
           <span className="text-amber-500 font-bold text-base">⚡</span>
           <span className="font-bold text-sm tracking-tight text-slate-900">
@@ -1769,34 +1769,36 @@ export function NovaQuantChart({
           </div>
         )}
         </div>
-        {/* Always-visible time axis (HTML — not clipped on mobile) */}
-        <div
-          className="relative z-20 h-12 min-h-[48px] shrink-0 border-t-2 border-slate-400 bg-slate-100 select-none shadow-[0_-2px_8px_rgba(0,0,0,0.06)]"
-          style={{ paddingRight: "80px" }}
-        >
-          {axisTimeLabels.length === 0 ? (
-            <div className="absolute inset-0 flex items-center justify-center text-[10px] text-slate-400 font-mono">
-              time axis · scroll / zoom chart
-            </div>
-          ) : (
-            axisTimeLabels.map((lab, i) => (
-              <div
-                key={`${lab.text}-${i}`}
-                className="absolute top-0 bottom-0 flex flex-col items-center justify-center pointer-events-none"
-                style={{ left: `${lab.xPct}%`, transform: "translateX(-50%)" }}
-              >
-                <div className="w-px h-1.5 bg-slate-400 mb-0.5" />
-                <span className="text-[11px] font-bold font-mono text-slate-800 leading-none">
-                  {lab.text}
-                </span>
-                {lab.sub ? (
-                  <span className="text-[9px] font-mono text-slate-500 leading-none mt-0.5">
-                    {lab.sub}
-                  </span>
-                ) : null}
+        {/* Time axis — flex row, shrink-0, never clipped on PC */}
+        <div className="z-30 flex h-12 min-h-[48px] shrink-0 items-center border-t-2 border-slate-500 bg-slate-200 px-1 select-none">
+          <div className="flex h-full flex-1 items-stretch">
+            {axisTimeLabels.length === 0 ? (
+              <div className="flex flex-1 items-center justify-center font-mono text-[11px] text-slate-600">
+                {candles.length ? "loading time…" : "no candles"}
               </div>
-            ))
-          )}
+            ) : (
+              axisTimeLabels.map((lab, i) => (
+                <div
+                  key={`${lab.text}-${i}-${lab.sub || ""}`}
+                  className="flex flex-1 flex-col items-center justify-center border-l border-slate-300 first:border-l-0 px-0.5"
+                >
+                  <span className="text-[12px] font-bold font-mono text-slate-900 leading-tight">
+                    {lab.text}
+                  </span>
+                  {lab.sub ? (
+                    <span className="text-[10px] font-mono text-slate-600 leading-tight">
+                      {lab.sub}
+                    </span>
+                  ) : (
+                    <span className="h-3" />
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+          <div className="flex w-20 shrink-0 items-center justify-center border-l border-slate-400 font-mono text-[10px] text-slate-500">
+            IST
+          </div>
         </div>
       </div>
     </div>

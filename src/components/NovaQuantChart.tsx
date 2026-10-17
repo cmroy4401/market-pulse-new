@@ -828,6 +828,53 @@ export function NovaQuantChart({
     [candles, structs, obfvg, trail]
   );
 
+  // Time axis labels from data (not only canvas paint — works on desktop + mobile)
+  const axisTimeLabels = useMemo(() => {
+    if (!candles.length) return [] as { xPct: number; text: string; sub?: string }[];
+    const n = candles.length;
+    const count = Math.max(20, Math.min(viewCount, n));
+    const end = viewEnd < 0 ? n - 1 : Math.min(n - 1, Math.max(count - 1, viewEnd));
+    const start = Math.max(0, end - count + 1);
+    const vis = candles.slice(start, end + 1);
+    if (!vis.length) return [];
+
+    const fmtHM = (ts: number) => {
+      const d = new Date(ts > 1e12 ? ts : ts * 1000);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleTimeString("en-GB", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: "Asia/Kolkata",
+      });
+    };
+    const dayNum = (ts: number) => {
+      const d = new Date(ts > 1e12 ? ts : ts * 1000);
+      if (Number.isNaN(d.getTime())) return "";
+      return String(
+        d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "Asia/Kolkata" })
+      );
+    };
+
+    const maxLab = 8;
+    const step = Math.max(1, Math.ceil(vis.length / maxLab));
+    const labs: { xPct: number; text: string; sub?: string }[] = [];
+    let prevDay = "";
+    for (let vi = 0; vi < vis.length; vi += step) {
+      const c = vis[vi];
+      if (!c) continue;
+      const xPct = ((vi + 0.5) / vis.length) * 100;
+      const main = c.t ? fmtHM(c.t) : `#${start + vi + 1}`;
+      const d = c.t ? dayNum(c.t) : "";
+      const sub = d && d !== prevDay ? d : undefined;
+      if (d) prevDay = d;
+      labs.push({ xPct, text: main || "—", sub });
+    }
+    return labs;
+  }, [candles, viewCount, viewEnd, timeframe]);
+
+
+
   const hud = useMemo(() => {
     const closes = candles.map((c) => c.c);
     const vol = candles.reduce((a, c) => a + (c.v || 0), 0);
@@ -889,7 +936,7 @@ export function NovaQuantChart({
     // Layout like TradingView: chart body + right price scale + bottom time scale
     // HUD floats over bottom; does not steal axis space
     const priceW = Math.max(64, Math.min(88, Math.floor(W * 0.12)));
-    const timeH = 28; // canvas footer; main labels on HTML bar below
+    const timeH = 36; // canvas footer backup; primary labels on HTML bar
     const chartW = W - priceW;
     const chartH = Math.max(60, H - timeH);
 
@@ -1537,7 +1584,7 @@ export function NovaQuantChart({
   ]);
 
   return (
-    <div className="flex h-full w-full flex-col bg-white font-sans text-slate-800 antialiased select-none">
+    <div className="flex h-full min-h-[100dvh] w-full flex-col bg-white font-sans text-slate-800 antialiased select-none">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between border-b border-slate-200 bg-white px-3 py-2 gap-2">
         <div className="flex items-center gap-2 flex-wrap">
@@ -1724,15 +1771,15 @@ export function NovaQuantChart({
         </div>
         {/* Always-visible time axis (HTML — not clipped on mobile) */}
         <div
-          className="relative h-11 shrink-0 border-t border-slate-300 bg-[#f8fafc] select-none"
-          style={{ paddingRight: "72px" }}
+          className="relative z-20 h-12 min-h-[48px] shrink-0 border-t-2 border-slate-400 bg-slate-100 select-none shadow-[0_-2px_8px_rgba(0,0,0,0.06)]"
+          style={{ paddingRight: "80px" }}
         >
-          {timeLabels.length === 0 ? (
+          {axisTimeLabels.length === 0 ? (
             <div className="absolute inset-0 flex items-center justify-center text-[10px] text-slate-400 font-mono">
               time axis · scroll / zoom chart
             </div>
           ) : (
-            timeLabels.map((lab, i) => (
+            axisTimeLabels.map((lab, i) => (
               <div
                 key={`${lab.text}-${i}`}
                 className="absolute top-0 bottom-0 flex flex-col items-center justify-center pointer-events-none"

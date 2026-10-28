@@ -27,6 +27,10 @@ export function TradingBotPanel() {
         })),
       scanIntervalMs: 15_000,
     });
+    // Default: bot ON — scanning only when market LIVE
+    if (tradingBot.snapshot().status === "ENABLED") {
+      tradingBot.enable();
+    }
     return tradingBot.subscribe(setSnap);
   }, []);
 
@@ -46,14 +50,20 @@ export function TradingBotPanel() {
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-              snap.status === "RUNNING"
-                ? "bg-emerald-500/20 text-emerald-400"
-                : snap.status === "PAUSED"
-                  ? "bg-amber-500/20 text-amber-400"
-                  : "bg-slate-700 text-slate-400"
+              snap.status === "OFF"
+                ? "bg-slate-700 text-slate-400"
+                : snap.marketPhase === "LIVE"
+                  ? "bg-emerald-500/20 text-emerald-400"
+                  : "bg-amber-500/20 text-amber-300"
             }`}
           >
-            {snap.status}
+            {snap.status === "OFF"
+              ? "OFF"
+              : snap.marketPhase === "LIVE"
+                ? "LIVE · scanning"
+                : snap.marketPhase === "WEEKEND"
+                  ? "WEEKEND · wait"
+                  : "MARKET CLOSED · wait"}
           </span>
           <select
             value={snap.mode}
@@ -115,38 +125,33 @@ export function TradingBotPanel() {
         </div>
       )}
 
-      <div className="flex flex-wrap gap-2 px-4 pb-3">
-        <button
-          type="button"
-          onClick={() => {
-            tradingBot.requestNotifyPermission();
-            tradingBot.start();
-          }}
-          className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-bold"
-        >
-          Start
-        </button>
-        <button
-          type="button"
-          onClick={() => tradingBot.pause()}
-          className="rounded-lg bg-amber-600/90 px-3 py-1.5 text-xs font-bold"
-        >
-          Pause
-        </button>
-        <button
-          type="button"
-          onClick={() => tradingBot.stop()}
-          className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-bold"
-        >
-          Stop
-        </button>
+      <div className="flex flex-wrap items-center gap-2 px-4 pb-3">
+        <label className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-xs">
+          <input
+            type="checkbox"
+            checked={snap.status === "ENABLED"}
+            onChange={(e) => {
+              if (e.target.checked) {
+                tradingBot.requestNotifyPermission();
+                tradingBot.enable();
+              } else {
+                tradingBot.disable();
+              }
+            }}
+          />
+          <span className="font-semibold text-slate-200">Bot on</span>
+          <span className="text-slate-500">(auto in market hours)</span>
+        </label>
         <button
           type="button"
           onClick={() => tradingBot.scanOnce()}
-          className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold"
+          className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-300"
         >
           Scan now
         </button>
+      </div>
+      <div className="px-4 pb-2 text-[10px] text-slate-500">
+        Market live (09:15–15:30 IST) → automatic scan. Band / weekend → wait, no alert spam.
       </div>
 
       {/* Universe hint */}
@@ -307,7 +312,7 @@ export function TradingBotPanel() {
         </div>
         {snap.active.filter((a) => a.status === "ACTIVE").length === 0 ? (
           <div className="text-xs text-slate-500 py-4 text-center">
-            No active signals — Start during market hours
+            No active signals — market open hone par auto scan
           </div>
         ) : (
           <div className="space-y-2">

@@ -18,7 +18,9 @@ import {
 } from './signalEngine';
 
 export type BotMode = 'SIGNAL_ONLY' | 'PAPER';
-export type BotStatus = 'STOPPED' | 'RUNNING' | 'PAUSED';
+/** ENABLED = auto scan in market hours only; OFF = fully stopped */
+export type BotStatus = 'OFF' | 'ENABLED';
+export type MarketPhase = 'LIVE' | 'CLOSED' | 'WEEKEND';
 /** INDEX_OPTIONS = only NIFTY/BANKNIFTY/SENSEX premium setups */
 export type BotUniverse = 'INDEX_OPTIONS' | 'STOCKS' | 'BOTH';
 
@@ -70,6 +72,8 @@ export interface BotSignal {
 
 export interface BotStateSnapshot {
   status: BotStatus;
+  /** LIVE = market open & scanning; CLOSED/WEEKEND = waiting (no spam) */
+  marketPhase: MarketPhase;
   mode: BotMode;
   risk: BotRiskConfig;
   whatsapp: WhatsAppConfig;
@@ -130,7 +134,7 @@ function confidenceFromSetup(s: ActionableTradeSetup, analysisScore: number): nu
 }
 
 class TradingBot {
-  private status: BotStatus = 'STOPPED';
+  private status: BotStatus = 'ENABLED'; // default ON — market hours control scanning
   private mode: BotMode = 'SIGNAL_ONLY';
   private risk: BotRiskConfig = { ...DEFAULT_RISK };
   private whatsapp: WhatsAppConfig = { ...DEFAULT_WA };
@@ -172,6 +176,7 @@ class TradingBot {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
+          status: this.status,
           mode: this.mode,
           risk: this.risk,
           whatsapp: { ...this.whatsapp, apiKey: this.whatsapp.apiKey }, // stored locally only
@@ -195,6 +200,8 @@ class TradingBot {
       if (!raw) return;
       const j = JSON.parse(raw);
       if (j.mode) this.mode = j.mode;
+      if (j.status === 'ENABLED' || j.status === 'OFF') this.status = j.status;
+      else if (j.status === 'RUNNING' || j.status === 'PAUSED') this.status = 'ENABLED';
       if (j.risk) this.risk = { ...DEFAULT_RISK, ...j.risk };
       if (j.whatsapp) this.whatsapp = { ...DEFAULT_WA, ...j.whatsapp };
       if (Array.isArray(j.active)) this.active = j.active;
@@ -216,6 +223,8 @@ class TradingBot {
     this.getQuotes = opts.getQuotes;
     this.getTracked = opts.getTracked;
     if (opts.scanIntervalMs && opts.scanIntervalMs >= 5000) this.scanMs = opts.scanIntervalMs;
+    // Auto: if ENABLED, keep interval — market hours gate is inside scanOnce
+    if (this.status === 'ENABLED') this.ensureTimer();
   }
 
   setMode(mode: BotMode) {
@@ -236,31 +245,51 @@ class TradingBot {
     this.emit();
   }
 
-  start() {
-    if (this.status === 'RUNNING') return;
-    this.status = 'RUNNING';
+  private getMarketPhase(): MarketPhase {
+    if (typeof signalEngine.isWithinMarketHours === 'function') {
+      // signalEngine already encodes IST session; weekend → false
+      if (signalEngine.isWithinMarketHours()) return 'LIVE';
+    }
+    const day = new Date().toLocaleDateString('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' });
+    if (day === 'Sat' || day === 'Sun') return 'WEEKEND';
+    return 'CLOSED';
+  }
+
+  /** Turn bot on — then auto-scans only when market is LIVE */
+  enable() {
+    this.status = 'ENABLED';
     this.lastError = null;
+    this.ensureTimer();
     this.scanOnce();
+    this.persist();
+    this.emit();
+  }
+
+  /** Fully off — no scans even in market hours */
+  disable() {
+    this.status = 'OFF';
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.persist();
+    this.emit();
+  }
+
+  private ensureTimer() {
+    if (this.timer) return;
     this.timer = setInterval(() => this.scanOnce(), this.scanMs);
-    this.emit();
   }
 
-  pause() {
-    this.status = 'PAUSED';
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    this.emit();
+  // aliases for older UI
+  start() {
+    this.enable();
   }
-
   stop() {
-    this.status = 'STOPPED';
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    this.emit();
+    this.disable();
+  }
+  pause() {
+    this.disable();
   }
 
   subscribe(fn: Listener): () => void {
@@ -272,6 +301,7 @@ class TradingBot {
   snapshot(): BotStateSnapshot {
     return {
       status: this.status,
+      marketPhase: this.getMarketPhase(),
       mode: this.mode,
       risk: { ...this.risk },
       whatsapp: { ...this.whatsapp },
@@ -372,19 +402,20 @@ class TradingBot {
   scanOnce() {
     this.rollDayIfNeeded();
     try {
-      if (this.status !== 'RUNNING') {
+      // Auto: only work when ENABLED and market LIVE
+      if (this.status !== 'ENABLED') {
         this.lastScanAt = nowIso();
         this.emit();
         return;
       }
 
-      if (this.risk.marketHoursOnly && typeof signalEngine.isWithinMarketHours === 'function') {
-        if (!signalEngine.isWithinMarketHours()) {
-          this.lastScanAt = nowIso();
-          this.updateOpenPnL();
-          this.emit();
-          return;
-        }
+      const phase = this.getMarketPhase();
+      if (this.risk.marketHoursOnly && phase !== 'LIVE') {
+        this.lastScanAt = nowIso();
+        this.lastError = null; // quiet wait — not an error
+        this.updateOpenPnL();
+        this.emit();
+        return;
       }
 
       if (this.paperPnlPct <= this.risk.dailyLossStopPct) {

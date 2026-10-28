@@ -12,13 +12,15 @@ import {
   AlertTriangle, 
   CheckCircle2, 
   X, 
-  RefreshCw 
+  RefreshCw,
+  Bot,
 } from 'lucide-react';
 import { MarketSectorFlow } from './components/MarketSectorFlow';
 import { StockChartDrawer } from './components/StockChartDrawer';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 import { SignalEngineTab } from './components/SignalEngineTab';
+import TradingBotPanel from './components/TradingBotPanel';
 import { StockJournal } from './components/StockJournal';
 import { getStoredJournal } from './services/signalEngine';
 import { useMarketStore } from './store/useMarketStore';
@@ -789,6 +791,12 @@ const SignalEngine = () => (
   <SignalEngineTab />
 );
 
+const BotDesk = () => (
+  <div className="p-3 md:p-6 text-white max-w-6xl mx-auto space-y-4 pb-24">
+    <TradingBotPanel />
+  </div>
+);
+
 const Profile = () => {
   const [showJournal, setShowJournal] = useState(false);
   const journalEntries = getStoredJournal();
@@ -891,6 +899,10 @@ const DesktopNav = () => {
         <Crosshair size={15} />
         <span>SIGNAL ENGINE</span>
       </NavLink>
+      <NavLink to="/bot" className={navClass}>
+        <Bot size={15} />
+        <span>BOT</span>
+      </NavLink>
       <NavLink to="/profile" className={navClass}>
         <User size={15} />
         <span>PROFILE</span>
@@ -922,6 +934,10 @@ const MobileNav = () => {
       <NavLink to="/signal" className={mobileNavClass}>
         <Crosshair size={16} />
         SIGNAL
+      </NavLink>
+      <NavLink to="/bot" className={mobileNavClass}>
+        <Bot size={16} />
+        BOT
       </NavLink>
       <NavLink to="/profile" className={mobileNavClass}>
         <User size={16} />
@@ -1113,6 +1129,7 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
           <Route path="/market" element={<Market />} />
           <Route path="/stocks" element={<Stocks />} />
           <Route path="/signal" element={<SignalEngine />} />
+          <Route path="/bot" element={<BotDesk />} />
           <Route path="/profile" element={<Profile />} />
         </Routes>
       </main>

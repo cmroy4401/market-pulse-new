@@ -1,7 +1,6 @@
 /**
- * Professional Trading Bot Panel
- * Drop into: src/components/TradingBotPanel.tsx
- * Wire in Signal Engine tab or Intraday page.
+ * Pro Trading Bot Panel — index options + WhatsApp
+ * Path: src/components/TradingBotPanel.tsx
  */
 import React, { useEffect, useState } from "react";
 import { useMarketStore } from "../store/useMarketStore";
@@ -10,11 +9,13 @@ import {
   tradingBot,
   BotStateSnapshot,
   BotMode,
+  BotUniverse,
 } from "../services/tradingBot";
 
 export function TradingBotPanel() {
   const quotes = useMarketStore((s) => s.quotes);
   const [snap, setSnap] = useState<BotStateSnapshot>(() => tradingBot.snapshot());
+  const [waBusy, setWaBusy] = useState(false);
 
   useEffect(() => {
     tradingBot.configure({
@@ -29,25 +30,20 @@ export function TradingBotPanel() {
     return tradingBot.subscribe(setSnap);
   }, []);
 
-  // keep quotes reference warm
   useEffect(() => {
     void quotes;
   }, [quotes]);
-
-  const setMode = (m: BotMode) => tradingBot.setMode(m);
 
   return (
     <div className="rounded-xl border border-slate-700/80 bg-[#0a0f1a] text-slate-100 shadow-xl overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
         <div>
-          <div className="text-sm font-bold tracking-wide text-emerald-400">
-            PRO TRADING BOT
-          </div>
+          <div className="text-sm font-bold tracking-wide text-emerald-400">PRO TRADING BOT</div>
           <div className="text-[10px] text-slate-500">
-            Signal + risk · no live order placement · paper optional
+            Index premium · WhatsApp · risk guards · no live orders
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span
             className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
               snap.status === "RUNNING"
@@ -61,11 +57,20 @@ export function TradingBotPanel() {
           </span>
           <select
             value={snap.mode}
-            onChange={(e) => setMode(e.target.value as BotMode)}
+            onChange={(e) => tradingBot.setMode(e.target.value as BotMode)}
             className="rounded bg-slate-900 border border-slate-700 text-xs px-2 py-1"
           >
             <option value="SIGNAL_ONLY">Signal only</option>
             <option value="PAPER">Paper</option>
+          </select>
+          <select
+            value={snap.risk.universe}
+            onChange={(e) => tradingBot.setRisk({ universe: e.target.value as BotUniverse })}
+            className="rounded bg-slate-900 border border-slate-700 text-xs px-2 py-1"
+          >
+            <option value="INDEX_OPTIONS">Index options only</option>
+            <option value="STOCKS">Stocks only</option>
+            <option value="BOTH">Index + Stocks</option>
           </select>
         </div>
       </div>
@@ -124,24 +129,106 @@ export function TradingBotPanel() {
         <button
           type="button"
           onClick={() => tradingBot.pause()}
-          className="rounded-lg bg-amber-600/90 hover:bg-amber-500 px-3 py-1.5 text-xs font-bold"
+          className="rounded-lg bg-amber-600/90 px-3 py-1.5 text-xs font-bold"
         >
           Pause
         </button>
         <button
           type="button"
           onClick={() => tradingBot.stop()}
-          className="rounded-lg bg-slate-700 hover:bg-slate-600 px-3 py-1.5 text-xs font-bold"
+          className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-bold"
         >
           Stop
         </button>
         <button
           type="button"
           onClick={() => tradingBot.scanOnce()}
-          className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-300"
+          className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold"
         >
           Scan now
         </button>
+      </div>
+
+      {/* Universe hint */}
+      <div className="px-4 pb-2 text-[10px] text-slate-500">
+        {snap.risk.universe === "INDEX_OPTIONS" &&
+          "Mode: NIFTY · BANKNIFTY · SENSEX — entry/SL/T from option premium when ATM feed available."}
+        {snap.risk.universe === "STOCKS" && "Mode: F&O stocks only (tracked list)."}
+        {snap.risk.universe === "BOTH" && "Mode: Index options + stocks."}
+      </div>
+
+      {/* WhatsApp */}
+      <div className="border-t border-slate-800 px-4 py-3 space-y-2">
+        <div className="flex items-center justify-between">
+          <div className="text-[10px] font-bold uppercase text-slate-500">WhatsApp alert</div>
+          <label className="flex items-center gap-2 text-[11px] text-slate-400">
+            <input
+              type="checkbox"
+              checked={snap.whatsapp.enabled}
+              onChange={(e) => tradingBot.setWhatsApp({ enabled: e.target.checked })}
+            />
+            Enable
+          </label>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+          <label className="flex flex-col gap-0.5">
+            <span className="text-slate-500">Phone (91XXXXXXXXXX)</span>
+            <input
+              type="text"
+              placeholder="9198XXXXXXXX"
+              value={snap.whatsapp.phone}
+              onChange={(e) => tradingBot.setWhatsApp({ phone: e.target.value })}
+              className="rounded bg-slate-900 border border-slate-700 px-2 py-1 font-mono"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5">
+            <span className="text-slate-500">CallMeBot API key</span>
+            <input
+              type="password"
+              placeholder="apikey"
+              value={snap.whatsapp.apiKey}
+              onChange={(e) => tradingBot.setWhatsApp({ apiKey: e.target.value })}
+              className="rounded bg-slate-900 border border-slate-700 px-2 py-1 font-mono"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 sm:col-span-2">
+            <span className="text-slate-500">Or webhook URL (POST JSON text)</span>
+            <input
+              type="url"
+              placeholder="https://..."
+              value={snap.whatsapp.webhookUrl}
+              onChange={(e) => tradingBot.setWhatsApp({ webhookUrl: e.target.value })}
+              className="rounded bg-slate-900 border border-slate-700 px-2 py-1 font-mono text-[10px]"
+            />
+          </label>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={waBusy}
+            onClick={async () => {
+              setWaBusy(true);
+              await tradingBot.testWhatsApp();
+              setWaBusy(false);
+            }}
+            className="rounded border border-emerald-600/50 text-emerald-400 px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
+          >
+            {waBusy ? "Sending…" : "Test WhatsApp"}
+          </button>
+          {snap.lastWhatsAppAt && (
+            <span className="text-[10px] text-slate-500">
+              Last WA:{" "}
+              {new Date(snap.lastWhatsAppAt).toLocaleTimeString("en-GB", {
+                timeZone: "Asia/Kolkata",
+              })}
+            </span>
+          )}
+        </div>
+        <p className="text-[9px] text-slate-600 leading-relaxed">
+          CallMeBot: WhatsApp pe +34 644 44 44 44 add karo → message{" "}
+          <span className="text-slate-400">I allow callmebot to send me messages</span> → apikey
+          lo → yahan phone + key. CORS kabhi block kare to webhook use karo.
+        </p>
       </div>
 
       {/* Risk */}
@@ -155,9 +242,7 @@ export function TradingBotPanel() {
               min={1}
               max={10}
               value={snap.risk.maxOpenTrades}
-              onChange={(e) =>
-                tradingBot.setRisk({ maxOpenTrades: Number(e.target.value) || 3 })
-              }
+              onChange={(e) => tradingBot.setRisk({ maxOpenTrades: Number(e.target.value) || 3 })}
               className="rounded bg-slate-900 border border-slate-700 px-2 py-1"
             />
           </label>
@@ -168,35 +253,29 @@ export function TradingBotPanel() {
               min={30}
               max={95}
               value={snap.risk.minConfidence}
-              onChange={(e) =>
-                tradingBot.setRisk({ minConfidence: Number(e.target.value) || 55 })
-              }
+              onChange={(e) => tradingBot.setRisk({ minConfidence: Number(e.target.value) || 55 })}
               className="rounded bg-slate-900 border border-slate-700 px-2 py-1"
             />
           </label>
           <label className="flex flex-col gap-0.5">
-            <span className="text-slate-500">Cooldown minutes</span>
+            <span className="text-slate-500">Cooldown min</span>
             <input
               type="number"
               min={5}
               max={120}
               value={snap.risk.cooldownMinutes}
-              onChange={(e) =>
-                tradingBot.setRisk({ cooldownMinutes: Number(e.target.value) || 20 })
-              }
+              onChange={(e) => tradingBot.setRisk({ cooldownMinutes: Number(e.target.value) || 20 })}
               className="rounded bg-slate-900 border border-slate-700 px-2 py-1"
             />
           </label>
           <label className="flex flex-col gap-0.5">
-            <span className="text-slate-500">Max signals / day</span>
+            <span className="text-slate-500">Max / day</span>
             <input
               type="number"
               min={1}
               max={50}
               value={snap.risk.maxSignalsPerDay}
-              onChange={(e) =>
-                tradingBot.setRisk({ maxSignalsPerDay: Number(e.target.value) || 12 })
-              }
+              onChange={(e) => tradingBot.setRisk({ maxSignalsPerDay: Number(e.target.value) || 12 })}
               className="rounded bg-slate-900 border border-slate-700 px-2 py-1"
             />
           </label>
@@ -206,9 +285,7 @@ export function TradingBotPanel() {
               type="number"
               step={0.5}
               value={snap.risk.dailyLossStopPct}
-              onChange={(e) =>
-                tradingBot.setRisk({ dailyLossStopPct: Number(e.target.value) })
-              }
+              onChange={(e) => tradingBot.setRisk({ dailyLossStopPct: Number(e.target.value) })}
               className="rounded bg-slate-900 border border-slate-700 px-2 py-1"
             />
           </label>
@@ -223,14 +300,14 @@ export function TradingBotPanel() {
         </div>
       </div>
 
-      {/* Active signals */}
+      {/* Active */}
       <div className="border-t border-slate-800 px-4 py-3 max-h-64 overflow-y-auto">
         <div className="text-[10px] font-bold uppercase text-slate-500 mb-2">
-          Active signals ({snap.active.filter((a) => a.status === "ACTIVE").length})
+          Active ({snap.active.filter((a) => a.status === "ACTIVE").length})
         </div>
         {snap.active.filter((a) => a.status === "ACTIVE").length === 0 ? (
           <div className="text-xs text-slate-500 py-4 text-center">
-            No active signals — Start bot during market hours
+            No active signals — Start during market hours
           </div>
         ) : (
           <div className="space-y-2">
@@ -242,7 +319,7 @@ export function TradingBotPanel() {
                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700/60 bg-slate-900/50 px-3 py-2"
                 >
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-bold text-sm">{s.symbol}</span>
                       <span
                         className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
@@ -253,6 +330,9 @@ export function TradingBotPanel() {
                       >
                         {s.action}
                       </span>
+                      {s.isIndex && (
+                        <span className="text-[9px] text-indigo-400 font-semibold">PREMIUM</span>
+                      )}
                       <span className="text-[10px] text-slate-500">{s.confidence}%</span>
                     </div>
                     <div className="text-[10px] text-slate-500 font-mono mt-0.5">
@@ -283,8 +363,8 @@ export function TradingBotPanel() {
       </div>
 
       <div className="border-t border-slate-800 px-4 py-2 text-[9px] text-slate-600">
-        Disclaimer: Signals are rule-based, not advice. You place trades. Live auto-order is
-        intentionally disabled.
+        Not financial advice. No auto-order. Index mode uses ATM premium when Upstox premium map
+        available.
       </div>
     </div>
   );

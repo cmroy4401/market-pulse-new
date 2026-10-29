@@ -550,7 +550,7 @@ export const MarketSectorFlow: React.FC = () => {
     if (focus) {
       const sec = sectorStats.find((s) => s.id === focus);
       if (!sec) return { rows: [] as Row[], nodes: [] as SectorStat[] };
-      const list = sec.stocks.slice(0, 24);
+      const list = [...sec.stocks].sort((a, b) => b.changePct - a.changePct).slice(0, 24);
       const r: Row[] = [];
       for (let i = 0; i < list.length; i += 3) r.push({ sec, stocks: list.slice(i, i + 3) });
       return { rows: r, nodes: [sec] };
@@ -559,11 +559,13 @@ export const MarketSectorFlow: React.FC = () => {
     const r: Row[] = [];
     const list =
       mode === 'all'
-        ? [...sectorStats].sort((a, b) => b.turnover - a.turnover || Math.abs(b.avgChange) - Math.abs(a.avgChange))
-        : eligible.slice(0, 6);
+        ? [...sectorStats].sort((a, b) => b.avgChange - a.avgChange)
+        : [...eligible.slice(0, 6)].sort((a, b) => b.avgChange - a.avgChange);
     for (const sec of list) {
       // top mode me stocks repeat nahi; all mode me har sector ke apne top-3
-      const picks = (mode === 'all' ? sec.stocks : sec.stocks.filter((s) => !used.has(s.symbol))).slice(0, 3);
+      const picks = (mode === 'all' ? sec.stocks : sec.stocks.filter((s) => !used.has(s.symbol)))
+        .slice(0, 3)
+        .sort((a, b) => b.changePct - a.changePct);
       if (!picks.length) continue;
       picks.forEach((p) => used.add(p.symbol));
       r.push({ sec, stocks: picks });
@@ -797,7 +799,7 @@ export const MarketSectorFlow: React.FC = () => {
       <section className={`${PANEL} p-2.5 sm:p-3`}>
         <div className="flex items-center justify-between gap-2 mb-2">
           <h3 className="text-[10.5px] font-bold tracking-[0.08em] text-slate-200">
-            {focus ? `${sectorStats.find((s) => s.id === focus)?.name ?? ''} · STOCKS` : (mode === 'all' ? 'ALL SECTORS → TOP STOCKS' : 'TOP FLOW SECTORS → STOCKS')}
+            {focus ? `${sectorStats.find((s) => s.id === focus)?.name ?? ''} · STOCKS` : (mode === 'all' ? 'ALL SECTORS · GAINERS ↑ LOSERS ↓' : 'TOP FLOW SECTORS · GAINERS ↑ LOSERS ↓')}
           </h3>
           {focus && (
             <button

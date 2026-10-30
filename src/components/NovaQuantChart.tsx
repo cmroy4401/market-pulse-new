@@ -145,25 +145,23 @@ function toMs(t: number): number {
   return t;
 }
 
+const MON3 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const p2 = (n: number) => (n < 10 ? "0" + n : String(n));
+/** IST wall-clock Date (UTC getters se padho) — Intl se ~50x tez */
+function istDate(ts: number): Date | null {
+  const ms = toMs(ts);
+  if (!(ms > 946684800000)) return null; // 2000 se pehle = invalid
+  return new Date(ms + 19800000);
+}
+
 function fmtHM(ts: number): string {
-  const d = new Date(toMs(ts));
-  if (Number.isNaN(d.getTime()) || d.getFullYear() < 2000) return "";
-  return d.toLocaleTimeString("en-GB", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: "Asia/Kolkata",
-  });
+  const d = istDate(ts);
+  return d ? p2(d.getUTCHours()) + ":" + p2(d.getUTCMinutes()) : "";
 }
 
 function fmtDay(ts: number): string {
-  const d = new Date(toMs(ts));
-  if (Number.isNaN(d.getTime()) || d.getFullYear() < 2000) return "";
-  return d.toLocaleDateString("en-GB", {
-    day: "2-digit",
-    month: "short",
-    timeZone: "Asia/Kolkata",
-  });
+  const d = istDate(ts);
+  return d ? p2(d.getUTCDate()) + " " + MON3[d.getUTCMonth()] : "";
 }
 
 function niceStep(range: number, target = 10): number {
@@ -176,16 +174,17 @@ function niceStep(range: number, target = 10): number {
   return 10 * pow;
 }
 
+const NF_P1 = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const NF_P2 = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const NF_M1 = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 1 });
+
 function fmtPrice(p: number, step: number): string {
   const abs = Math.abs(p);
   let dec = 2;
   if (step >= 10) dec = 1;
   if (step >= 50) dec = 0;
   if (abs >= 1000) {
-    return p.toLocaleString("en-IN", {
-      minimumFractionDigits: abs >= 10000 ? 1 : 2,
-      maximumFractionDigits: abs >= 10000 ? 1 : 2,
-    });
+    return (abs >= 10000 ? NF_P1 : NF_P2).format(p);
   }
   return p.toFixed(dec);
 }
@@ -1173,7 +1172,7 @@ const fmtNum = (v: number) => {
   const a = Math.abs(v);
   if (a >= 1e7) return (v / 1e7).toFixed(2) + "Cr";
   if (a >= 1e5) return (v / 1e5).toFixed(2) + "L";
-  if (a >= 1e3) return v.toLocaleString("en-IN", { maximumFractionDigits: 1 });
+  if (a >= 1e3) return NF_M1.format(v);
   return v.toFixed(2);
 };
 
@@ -1338,8 +1337,16 @@ export function NovaQuantChart({
   /* ── view (zoom / pan) — rAF se batch, isliye smooth ── */
   const [view, setView] = useState<View>({ barW: 7, off: 4 });
   const viewRef = useRef<View>(view);
-  const pendingView = useRef<View | null>(null);
-  const rafRef = useRef(0);
+  const rafRef = useRef(0); // draw rAF
+  const syncTimer = useRef(0); // React state sync (footer labels etc) — throttled
+  const drawRef = useRef<() => void>(() => {});
+  const scheduleDraw = useCallback(() => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = 0;
+      drawRef.current();
+    });
+  }, []);
   const viewInit = useRef(false);
 
   const chartWOf = useCallback(() => {
@@ -1352,18 +1359,15 @@ export function NovaQuantChart({
     (v: View) => {
       const next = clampView(v, seriesRef.current.list.length, chartWOf());
       viewRef.current = next;
-      pendingView.current = next;
-      if (!rafRef.current) {
-        rafRef.current = requestAnimationFrame(() => {
-          rafRef.current = 0;
-          if (pendingView.current) {
-            setView(pendingView.current);
-            pendingView.current = null;
-          }
-        });
+      scheduleDraw(); // canvas turant (React render ke bina)
+      if (!syncTimer.current) {
+        syncTimer.current = window.setTimeout(() => {
+          syncTimer.current = 0;
+          setView(viewRef.current); // footer / legend / history-load ke liye, ~6 Hz
+        }, 160);
       }
     },
-    [chartWOf]
+    [chartWOf, scheduleDraw]
   );
 
   const quote = useMarketStore((s) => {
@@ -1672,9 +1676,9 @@ export function NovaQuantChart({
     const tf = series.tf;
     const isDay = tf === "D" || tf === "W" || tf === "M";
     const yearOf = (t: number) =>
-      new Date(toMs(t)).toLocaleDateString("en-GB", { year: "numeric", timeZone: "Asia/Kolkata" });
+      String(istDate(t)?.getUTCFullYear() ?? "");
     const monOf = (t: number) =>
-      new Date(toMs(t)).toLocaleDateString("en-GB", { month: "short", timeZone: "Asia/Kolkata" });
+      istDate(t) ? MON3[istDate(t)!.getUTCMonth()] : "";
     const slots = Math.min(8, Math.max(4, Math.min(vis.length, 8)));
     const labs: { text: string; sub?: string }[] = [];
     let prevDay = "";
@@ -1709,14 +1713,15 @@ export function NovaQuantChart({
     };
   }, [candles, trail]);
 
-  /* ── canvas draw ── */
-  useEffect(() => {
+  /* ── canvas draw (rAF se, React render ke bina) ── */
+  const drawNow = () => {
     const cv = canvasRef.current;
     if (!cv) return;
     const ctx = cv.getContext("2d");
     if (!ctx) return;
+    const view = viewRef.current; // hamesha latest, state ka intezaar nahi
 
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const W = cv.clientWidth;
     const H = cv.clientHeight;
     if (W < 10 || H < 10) return;
@@ -2256,30 +2261,11 @@ export function NovaQuantChart({
         ctx.fillText(txt, 10, 16);
       }
     }
-  }, [
-    candles,
-    haCandles,
-    chartType,
-    loading,
-    error,
-    showNova,
-    showPOI,
-    showTrail,
-    trail,
-    structs,
-    obfvg,
-    pivots,
-    zones,
-    signals,
-    indOuts,
-    ltp,
-    view,
-    size,
-    cross,
-    yZoom,
-    legIdx,
-    series.tf,
-  ]);
+  };
+  drawRef.current = drawNow;
+  useEffect(() => {
+    scheduleDraw(); // data / indicator / size badla to ek draw
+  });
 
   /* ── resize ── */
   useEffect(() => {
@@ -2344,6 +2330,7 @@ export function NovaQuantChart({
     () => () => {
       stopInertia();
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (syncTimer.current) clearTimeout(syncTimer.current);
     },
     []
   );

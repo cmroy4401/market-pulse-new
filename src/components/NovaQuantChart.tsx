@@ -1294,6 +1294,31 @@ function prependOlder(list: Candle[], olderRaw: Candle[], tf: string): Candle[] 
 const failMsg = (status: number) =>
   status === 401 || status === 403 ? "Upstox token expire / invalid" : status === 429 ? "Upstox rate limit — thoda ruko" : `History HTTP ${status}`;
 
+const DARK_CSS = `
+[data-nova="dark"]{color-scheme:dark;background:#0b1220;color:#e2e8f0}
+[data-nova="dark"] .bg-white{background-color:#0b1220}
+[data-nova="dark"] .bg-white\/85{background-color:rgba(11,18,32,.85)}
+[data-nova="dark"] .bg-slate-50{background-color:#111a2c}
+[data-nova="dark"] .bg-slate-100{background-color:#1a2438}
+[data-nova="dark"] .bg-slate-200{background-color:#111a2c}
+[data-nova="dark"] .hover\:bg-slate-100:hover{background-color:#1a2438}
+[data-nova="dark"] .bg-teal-100{background-color:rgba(20,184,166,.2)}
+[data-nova="dark"] .bg-rose-100{background-color:rgba(244,63,94,.2)}
+[data-nova="dark"] .text-slate-900{color:#f1f5f9}
+[data-nova="dark"] .text-slate-800{color:#e2e8f0}
+[data-nova="dark"] .text-slate-700,[data-nova="dark"] .text-slate-600{color:#cbd5e1}
+[data-nova="dark"] .text-slate-500{color:#94a3b8}
+[data-nova="dark"] .text-black{color:#e5e7eb}
+[data-nova="dark"] .text-teal-800{color:#5eead4}
+[data-nova="dark"] .text-rose-800{color:#fda4af}
+[data-nova="dark"] .text-rose-600{color:#fb7185}
+[data-nova="dark"] .border-slate-200{border-color:#1f2a40}
+[data-nova="dark"] .border-slate-300,[data-nova="dark"] .border-slate-400{border-color:#334155}
+[data-nova="dark"] .border-slate-700{border-color:#475569}
+[data-nova="dark"] input,[data-nova="dark"] textarea,[data-nova="dark"] select{background-color:#0f172a;color:#e2e8f0;border-color:#334155}
+[data-nova="dark"] button{color-scheme:dark}
+`;
+
 export function NovaQuantChart({
   symbol = "NIFTY",
   name,
@@ -1311,6 +1336,21 @@ export function NovaQuantChart({
 
   const [timeframe, setTimeframe] = useState("5m");
   const [chartType, setChartType] = useState<ChartType>("candle");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      return localStorage.getItem("nova_theme") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+  const toggleTheme = () =>
+    setTheme((t) => {
+      const n = t === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem("nova_theme", n);
+      } catch {}
+      return n;
+    });
   const [showNova, setShowNova] = useState(true);
   const [showPOI, setShowPOI] = useState(true);
   const [showTrail, setShowTrail] = useState(true);
@@ -1720,6 +1760,21 @@ export function NovaQuantChart({
     const ctx = cv.getContext("2d");
     if (!ctx) return;
     const view = viewRef.current; // hamesha latest, state ka intezaar nahi
+    const dk = theme === "dark";
+    const TH = {
+      bg: dk ? "#0b1220" : "#ffffff",
+      grid: dk ? "#1a2438" : "#eef2f7",
+      axisTxt: dk ? "#94a3b8" : "#64748b",
+      axisLine: dk ? "#2b3750" : "#cbd5e1",
+      paneSep: dk ? "#2b3750" : "#d0d7e2",
+      subSep: dk ? "#1f2a40" : "#e2e8f0",
+      msg: dk ? "#64748b" : "#94a3b8",
+      crossLine: dk ? "rgba(148,163,184,0.6)" : "rgba(71,85,105,0.55)",
+      tagBg: dk ? "#475569" : "#334155",
+      stripBg: dk ? "rgba(11,18,32,0.92)" : "rgba(255,255,255,0.92)",
+      stripUp: dk ? "#4ade80" : "#15803d",
+      stripDn: dk ? "#f87171" : "#b91c1c",
+    };
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const W = cv.clientWidth;
@@ -1736,7 +1791,7 @@ export function NovaQuantChart({
     ctx.setLineDash([]);
     ctx.textAlign = "left";
 
-    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = TH.bg;
     ctx.fillRect(0, 0, W, H);
 
     const priceW = priceWOf(W);
@@ -1750,7 +1805,7 @@ export function NovaQuantChart({
     const rc = haCandles;
     const vis = n ? rc.slice(start, end + 1) : [];
     if (!vis.length) {
-      ctx.fillStyle = "#94a3b8";
+      ctx.fillStyle = TH.msg;
       ctx.font = "14px sans-serif";
       ctx.textAlign = "center";
       ctx.fillText(loading ? "Loading candles…" : error || "No data", W / 2, H / 2);
@@ -1839,22 +1894,22 @@ export function NovaQuantChart({
     for (let p = pFirst; p <= maxP + pStep * 0.01; p += pStep) {
       const y = Y(p);
       if (y < 2 || y > chartH - 2) continue;
-      ctx.strokeStyle = "#eef2f7";
+      ctx.strokeStyle = TH.grid;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(chartW, y);
       ctx.stroke();
-      ctx.fillStyle = "#64748b";
+      ctx.fillStyle = TH.axisTxt;
       ctx.font = "11px ui-monospace, monospace";
       ctx.textAlign = "left";
       ctx.fillText(fmtPrice(p, pStep), chartW + 8, y + 4);
-      ctx.strokeStyle = "#cbd5e1";
+      ctx.strokeStyle = TH.axisLine;
       ctx.beginPath();
       ctx.moveTo(chartW, y);
       ctx.lineTo(chartW + 5, y);
       ctx.stroke();
     }
-    ctx.strokeStyle = "#d0d7e2";
+    ctx.strokeStyle = TH.paneSep;
     ctx.beginPath();
     ctx.moveTo(chartW + 0.5, 0);
     ctx.lineTo(chartW + 0.5, chartH);
@@ -2112,15 +2167,15 @@ export function NovaQuantChart({
       ctx.beginPath();
       ctx.rect(0, y0, W, paneH);
       ctx.clip();
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = TH.bg;
       ctx.fillRect(0, y0, W, paneH);
-      ctx.strokeStyle = "#cbd5e1";
+      ctx.strokeStyle = TH.axisLine;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(0, y0 + 0.5);
       ctx.lineTo(W, y0 + 0.5);
       ctx.stroke();
-      ctx.strokeStyle = "#d0d7e2";
+      ctx.strokeStyle = TH.paneSep;
       ctx.beginPath();
       ctx.moveTo(chartW + 0.5, y0);
       ctx.lineTo(chartW + 0.5, y0 + paneH);
@@ -2161,7 +2216,7 @@ export function NovaQuantChart({
       for (const lv of out.levels || []) {
         const y = Yp(lv);
         if (y < top - 2 || y > bot + 2) continue;
-        ctx.strokeStyle = "#e2e8f0";
+        ctx.strokeStyle = TH.subSep;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
         ctx.moveTo(0, y);
@@ -2184,7 +2239,7 @@ export function NovaQuantChart({
       }
       for (const l of out.lines) strokeSeries(l.v, Yp, l.color, l.w || 1.4, l.dash);
 
-      ctx.fillStyle = "#64748b";
+      ctx.fillStyle = TH.axisTxt;
       ctx.font = "10px ui-monospace, monospace";
       ctx.textAlign = "left";
       for (const v of [hi, (hi + lo) / 2, lo]) {
@@ -2215,7 +2270,7 @@ export function NovaQuantChart({
       if (k && cross.x < chartW) {
         const cx = Math.round(X(idx)) + 0.5;
         const cy = Math.max(0, Math.min(H, cross.y));
-        ctx.strokeStyle = "rgba(71,85,105,0.55)";
+        ctx.strokeStyle = TH.crossLine;
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
@@ -2227,7 +2282,7 @@ export function NovaQuantChart({
         ctx.setLineDash([]);
         if (cy <= chartH) {
           const pr = maxP - (cy / chartH) * (maxP - minP);
-          ctx.fillStyle = "#334155";
+          ctx.fillStyle = TH.tagBg;
           ctx.fillRect(chartW + 1, cy - 11, priceW - 2, 22);
           ctx.fillStyle = "#fff";
           ctx.font = "bold 11px monospace";
@@ -2238,7 +2293,7 @@ export function NovaQuantChart({
         ctx.font = "bold 10px monospace";
         const tw = ctx.measureText(tl).width + 10;
         const tx = Math.max(2, Math.min(chartW - tw - 2, cx - tw / 2));
-        ctx.fillStyle = "#334155";
+        ctx.fillStyle = TH.tagBg;
         ctx.fillRect(tx, H - 20, tw, 17);
         ctx.fillStyle = "#fff";
         ctx.textAlign = "left";
@@ -2255,9 +2310,9 @@ export function NovaQuantChart({
         ctx.font = "bold 10px monospace";
         ctx.textAlign = "left";
         const bw = ctx.measureText(txt).width + 12;
-        ctx.fillStyle = "rgba(255,255,255,0.92)";
+        ctx.fillStyle = TH.stripBg;
         ctx.fillRect(4, 4, Math.min(bw, chartW - 8), 18);
-        ctx.fillStyle = up ? "#15803d" : "#b91c1c";
+        ctx.fillStyle = up ? TH.stripUp : TH.stripDn;
         ctx.fillText(txt, 10, 16);
       }
     }
@@ -2543,7 +2598,11 @@ export function NovaQuantChart({
   const sinceLatest = view.off < -3;
 
   return (
-    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-white text-slate-800">
+    <div
+      data-nova={theme}
+      className="flex h-[100dvh] w-full flex-col overflow-hidden bg-white text-slate-800"
+    >
+      <style>{DARK_CSS}</style>
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-bold text-amber-500">⚡</span>
@@ -2610,6 +2669,15 @@ export function NovaQuantChart({
             className={`rounded px-2 py-0.5 text-xs font-semibold ${showTrail ? "bg-red-600 text-white" : "bg-slate-100"}`}
           >
             TRAIL
+          </button>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={theme === "dark" ? "Light theme" : "Dark theme"}
+            aria-label={theme === "dark" ? "Light theme" : "Dark theme"}
+            className="rounded bg-slate-100 px-2 py-0.5 text-xs font-semibold"
+          >
+            {theme === "dark" ? "☀ Light" : "☾ Dark"}
           </button>
           {onClose && (
             <button type="button" onClick={onClose} className="ml-1 rounded p-1 text-slate-400 hover:bg-slate-100">

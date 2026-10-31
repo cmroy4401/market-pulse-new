@@ -332,23 +332,35 @@ function SpotlightModal({
   );
 }
 
-/* ───────────────────────── orbital theme ───────────────────────── */
+/* ───────────────────────── orbital HUD theme ───────────────────────── */
 
 const UP = '#2dd4bf'; // teal  (gainer)
 const DN = '#fb923c'; // orange (loser)
-const CARD = 'rounded-xl border border-[#123043] bg-[#06101c]';
-const NODE_D = 30; // sector node circle
-const LABEL_W = 70; // sector label width
-const TH = 50; // tile height
-const TG = 6; // tile gap
-const PAD = 14;
+const CARD = 'hud rounded-lg';
 const TILE_MAX = 24;
 
 type Orbit = SectorStat & { has: boolean };
 type Ev = { id: number; t: string; sym: string; txt: string; up: boolean };
 
-const hex = (w: number, h: number) =>
-  `polygon(9px 0, ${w - 9}px 0, ${w}px ${h / 2}px, ${w - 9}px ${h}px, 9px ${h}px, 0 ${h / 2}px)`;
+/** chhote naam — ring ke bahar label ke liye */
+const SHORT: Record<string, string> = {
+  pvt_bank: 'PVT BANK', psu_bank: 'PSU BANK', auto: 'AUTO', it: 'IT', pharma: 'PHARMA', healthcare: 'HEALTH',
+  metal: 'METAL', fmcg: 'FMCG', oil_gas: 'OIL&GAS', energy: 'ENERGY', financial_services: 'FIN SRV',
+  finsrv_25_50: 'FIN 25/50', realty: 'REALTY', consumer_durables: 'CONS DUR', consumption: 'CONSUMP',
+  defence: 'DEFENCE', media: 'MEDIA', pse: 'PSE', manufacturing: 'MANUF', commodities: 'COMMOD',
+  infra: 'INFRA', services: 'SERVICES',
+};
+
+const hex = (w: number, h: number, c = 9) =>
+  `polygon(${c}px 0, ${w - c}px 0, ${w}px ${h / 2}px, ${w - c}px ${h}px, ${c}px ${h}px, 0 ${h / 2}px)`;
+
+const qSpark = (q?: Quote) => {
+  if (!q || !(q.ltp > 0)) return [] as number[];
+  const o = q.open > 0 ? q.open : q.prevClose || q.ltp;
+  const lo = q.low || o;
+  const hi = q.high || q.ltp;
+  return [o, (o + lo) / 2, lo, (lo + hi) / 2, hi, q.ltp];
+};
 
 function Gauge({ value, label, color, na }: { value: number; label: string; color: string; na?: boolean }) {
   const v = Math.max(0, Math.min(100, value));
@@ -377,8 +389,55 @@ function Gauge({ value, label, color, na }: { value: number; label: string; colo
   );
 }
 
+/** sectors ka radar: angle = sector, doori = |avg change| */
+function Radar({ items }: { items: { id: string; avg: number; up: boolean; has: boolean }[] }) {
+  const n = Math.max(1, items.length);
+  return (
+    <div className="relative h-[78px] w-[78px] shrink-0" role="img" aria-label="Sector radar">
+      <div
+        className="sfo-sweep absolute inset-0 rounded-full"
+        style={{ background: 'conic-gradient(from 0deg, rgba(34,211,238,0.5), rgba(34,211,238,0) 70deg)' }}
+      />
+      <svg viewBox="-40 -40 80 80" className="absolute inset-0 h-full w-full">
+        {[38, 26, 14].map((r) => (
+          <circle key={r} r={r} fill="none" stroke="#22d3ee" strokeOpacity="0.28" />
+        ))}
+        <line x1="-38" y1="0" x2="38" y2="0" stroke="#22d3ee" strokeOpacity="0.2" />
+        <line x1="0" y1="-38" x2="0" y2="38" stroke="#22d3ee" strokeOpacity="0.2" />
+        {items.map((s, i) => {
+          if (!s.has) return null;
+          const a = (-90 + (i * 360) / n) * (Math.PI / 180);
+          const r = 8 + Math.min(Math.abs(s.avg) / 3, 1) * 28;
+          return <circle key={s.id} cx={Math.cos(a) * r} cy={Math.sin(a) * r} r="2.1" fill={s.up ? UP : DN} />;
+        })}
+      </svg>
+    </div>
+  );
+}
+
 export const MarketSectorFlow: React.FC = () => {
-  const quotes = useMarketStore((s) => s.quotes);
+  /* live quotes: store har tick par badalta hai, UI ko max ~1 baar/sec render karte hain (phone par smooth) */
+  const [quotes, setQuotes] = useState(() => useMarketStore.getState().quotes);
+  useEffect(() => {
+    let latest = useMarketStore.getState().quotes;
+    let dirty = false;
+    const unsub = useMarketStore.subscribe((st) => {
+      if (st.quotes !== latest) {
+        latest = st.quotes;
+        dirty = true;
+      }
+    });
+    const id = setInterval(() => {
+      if (dirty) {
+        dirty = false;
+        setQuotes(latest);
+      }
+    }, 1000);
+    return () => {
+      unsub();
+      clearInterval(id);
+    };
+  }, []);
   const openChart = useMarketStore((s) => s.openChart);
   const [focus, setFocus] = useState<string | null>(null);
   const [spotlight, setSpotlight] = useState<LiveStock | null>(null);
@@ -589,52 +648,115 @@ export const MarketSectorFlow: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  /* ───────── stage geometry (px) ───────── */
+  /* ───────── stage geometry (px): ring -> hub -> honeycomb tiles ───────── */
+  const wide = cw >= 760;
   const n = orbit.length;
   const m = tiles.length;
-  const tilesH = m > 0 ? m * (TH + TG) - TG : 0;
-  const H = Math.max(n * 34 + PAD * 2, tilesH + PAD * 2, 420);
-  const TILE_W = Math.round(Math.max(156, Math.min(280, cw * 0.46)));
-  const tx = cw - TILE_W;
-  const hy = H / 2;
-  const nodeY = (i: number) => PAD + ((H - PAD * 2) * (i + 0.5)) / Math.max(1, n);
-  const nodeX = (i: number) => {
-    const t = n > 1 ? (i / (n - 1)) * 2 - 1 : 0;
-    return 4 + 20 * t * t; // beech wale left me, kinare right me = arc
-  };
-  const nodeEnd = (i: number) => nodeX(i) + NODE_D + 4 + LABEL_W;
-  const hx = Math.round((NODE_D + 4 + LABEL_W + 28 + tx) / 2);
-  const tileY = (j: number) => (m > 0 ? PAD + (H - PAD * 2 - tilesH) / 2 + j * (TH + TG) : 0);
+  const nodeD = wide ? 34 : 28;
+  const GAP = 52; // ring me exit ka khula hissa (degrees)
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const ang = (i: number) => (wide ? 0 : 90) + GAP / 2 + (i * (360 - GAP)) / Math.max(1, n - 1);
+
+  const G = useMemo(() => {
+    const tilePos: { x: number; y: number; w: number; h: number }[] = [];
+    let H: number, ringCx: number, ringCy: number, R: number, hubX: number, hubY: number;
+    if (wide) {
+      const Wt = Math.max(120, Math.min(190, Math.floor((cw * 0.4 - 8) / 2)));
+      const Ht = 52;
+      const pitch = 58;
+      const rows = Math.ceil(m / 2);
+      H = Math.max(540, rows * pitch + pitch / 2 + 48);
+      R = Math.min(H / 2 - 60, cw * 0.18);
+      ringCx = 84 + R;
+      ringCy = H / 2;
+      const left = cw - (2 * Wt + 8) - 14;
+      hubX = Math.round(Math.min(ringCx + R + 44, left - 72));
+      hubY = H / 2;
+      const top = (H - (rows * pitch + pitch / 2)) / 2;
+      for (let j = 0; j < m; j++) {
+        const col = j % 2;
+        tilePos.push({ x: left + col * (Wt + 8), y: top + Math.floor(j / 2) * pitch + (col ? pitch / 2 : 0), w: Wt, h: Ht });
+      }
+    } else {
+      const padX = 6;
+      const gap = 6;
+      const Wt = Math.floor((cw - padX * 2 - gap * 2) / 3);
+      const Ht = 46;
+      const pitch = 51;
+      R = Math.max(92, Math.min(cw / 2 - 54, 150));
+      ringCx = cw / 2;
+      ringCy = 36 + R;
+      hubX = cw / 2;
+      hubY = ringCy + R + 34;
+      const top = hubY + 52;
+      let j = 0;
+      let r = 0;
+      while (j < m) {
+        const cnt = r % 2 === 0 ? 3 : 2;
+        const x0 = padX + (r % 2 === 0 ? 0 : (Wt + gap) / 2);
+        for (let c = 0; c < cnt && j < m; c++, j++) tilePos.push({ x: x0 + c * (Wt + gap), y: top + r * pitch, w: Wt, h: Ht });
+        r++;
+      }
+      H = top + Math.max(1, r) * pitch + 8;
+    }
+    return { tilePos, H, ringCx, ringCy, R, hubX, hubY };
+  }, [wide, cw, m]);
+
+  const { tilePos, H, ringCx, ringCy, R, hubX, hubY } = G;
+  const nodeP = (i: number) => ({ x: ringCx + R * Math.cos(rad(ang(i))), y: ringCy + R * Math.sin(rad(ang(i))) });
+
+  const maxTK = Math.max(1, ...orbit.map((s) => s.turnover));
+  const lineKey =
+    orbit
+      .map((s) => `${s.id}:${s.has ? (s.up ? 1 : 0) : 2}:${Math.round(Math.min(Math.abs(s.avgChange) / 2, 1) * 8)}:${Math.round((s.turnover / maxTK) * 8)}`)
+      .join('|') +
+    '#' +
+    tiles.map((t) => t.symbol + (t.changePct >= 0 ? '+' : '-')).join(',');
 
   const lines = useMemo(() => {
-    const out: { d: string; c: string; w: number; o: number; glow?: boolean; pulse?: boolean }[] = [];
+    const out: { d: string; c: string; w: number; o: number; pulse?: boolean }[] = [];
     const maxT = Math.max(1, ...orbit.map((s) => s.turnover));
     orbit.forEach((s, i) => {
       if (!s.has) return;
-      const xs = nodeEnd(i);
-      const ys = nodeY(i);
-      const yh = hy + (n > 1 ? (i / (n - 1) - 0.5) * 16 : 0);
-      const dim = focus && focus !== s.id ? 0.18 : 1;
-      const o = (0.3 + Math.min(Math.abs(s.avgChange) / 2, 1) * 0.55) * dim;
-      const w = 1 + (s.turnover / maxT) * 1.4;
+      const a = rad(ang(i));
+      const px = ringCx + R * Math.cos(a);
+      const py = ringCy + R * Math.sin(a);
+      const dim = focus && focus !== s.id ? 0.16 : 1;
+      const base = (0.32 + Math.min(Math.abs(s.avgChange) / 2, 1) * 0.5) * dim;
       const c = s.up ? UP : DN;
-      const d = `M${xs},${ys} C${xs + (hx - xs) * 0.55},${ys} ${hx - (hx - xs) * 0.45},${yh} ${hx},${yh}`;
-      out.push({ d, c, w: w + 3, o: o * 0.18, glow: true });
-      out.push({ d, c, w, o });
+      const w = 0.9 + (s.turnover / maxT) * 1.2;
+      for (const k of [-1, 0, 1]) {
+        const c1x = px + (ringCx - px) * 0.6;
+        const c1y = py + (ringCy - py) * 0.6;
+        const c2x = wide ? hubX - 90 : hubX + k * 7;
+        const c2y = wide ? hubY + k * 7 : hubY - 80;
+        const ex = wide ? hubX : hubX + k * 2.5;
+        const ey = wide ? hubY + k * 2.5 : hubY;
+        const d = `M${px},${py} C${c1x},${c1y} ${c2x},${c2y} ${ex},${ey}`;
+        out.push({ d, c, w: k === 0 ? w : w * 0.55, o: k === 0 ? base : base * 0.55 });
+      }
     });
-    tiles.forEach((t, j) => {
-      const ty = tileY(j) + TH / 2;
-      const yh = hy + (m > 1 ? (j / (m - 1) - 0.5) * 16 : 0);
+    tilePos.forEach((p, j) => {
+      const t = tiles[j];
+      if (!t) return;
       const c = t.changePct >= 0 ? UP : DN;
-      const d = `M${hx},${yh} C${hx + (tx - hx) * 0.55},${yh} ${tx - (tx - hx) * 0.45},${ty} ${tx},${ty}`;
-      out.push({ d, c, w: 4.5, o: 0.12, glow: true });
-      out.push({ d, c, w: 1.3, o: 0.75, pulse: true });
-      const d2 = `M${hx},${yh} C${hx + (tx - hx) * 0.5},${yh + 3} ${tx - (tx - hx) * 0.5},${ty - 4} ${tx},${ty - 3}`;
-      out.push({ d: d2, c, w: 0.8, o: 0.35 });
+      for (const k of [-1, 0, 1]) {
+        let d: string;
+        if (wide) {
+          const tx = p.x + 6;
+          const ty = p.y + p.h / 2 + k * 2;
+          d = `M${hubX},${hubY + k * 2.5} C${hubX + (tx - hubX) * 0.55},${hubY + k * 6} ${tx - (tx - hubX) * 0.5},${ty} ${tx},${ty}`;
+        } else {
+          const tx = p.x + p.w / 2 + k * 6;
+          const ty = p.y + 4;
+          d = `M${hubX + k * 2.5},${hubY} C${hubX + k * 6},${hubY + (ty - hubY) * 0.5} ${tx},${ty - (ty - hubY) * 0.5} ${tx},${ty}`;
+        }
+        out.push({ d, c, w: k === 0 ? 1.4 : 0.7, o: k === 0 ? 0.8 : 0.35, pulse: k === 0 });
+      }
     });
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orbit, tiles, focus, cw, H]);
+  }, [lineKey, focus, G, wide]);
 
   const idx = (sym: string) => quotes[sym];
   const focusName = focus ? orbit.find((s) => s.id === focus)?.name : null;
@@ -647,23 +769,100 @@ export const MarketSectorFlow: React.FC = () => {
   ];
   const vix = idx('INDIAVIX');
 
+  const dots = useMemo(
+    () =>
+      lines
+        .filter((l) => l.pulse)
+        .filter((_, i) => i % 2 === 0)
+        .slice(0, 12)
+        .map((l, i) => (
+          <span
+            key={i}
+            className="sfo-dot"
+            style={
+              {
+                offsetPath: `path('${l.d}')`,
+                animationDelay: `${((i * 0.43) % 2.6).toFixed(2)}s`,
+                background: l.c,
+                boxShadow: `0 0 7px 2px ${l.c}`,
+              } as React.CSSProperties
+            }
+          />
+        )),
+    [lines],
+  );
+
+  const stageSvg = useMemo(
+    () => (
+              <svg width={cw} height={H} className="absolute inset-0" style={{ willChange: 'transform' }} aria-hidden="true">
+                {/* orbit rings */}
+                <circle cx={ringCx} cy={ringCy} r={R - 26} fill="none" stroke="#22d3ee" strokeOpacity="0.08" />
+                <circle cx={ringCx} cy={ringCy} r={R} fill="none" stroke="#22d3ee" strokeOpacity="0.14" strokeDasharray="2 6" />
+                {(() => {
+                  const ro = R + nodeD / 2 + 9;
+                  const a0 = rad(ang(0) - 5);
+                  const a1 = rad(ang(n - 1) + 5);
+                  return (
+                    <path
+                      d={`M${ringCx + ro * Math.cos(a0)},${ringCy + ro * Math.sin(a0)} A${ro},${ro} 0 1 1 ${ringCx + ro * Math.cos(a1)},${ringCy + ro * Math.sin(a1)}`}
+                      fill="none"
+                      stroke="#2563eb"
+                      strokeOpacity="0.55"
+                      strokeWidth="2"
+                      style={{ filter: 'drop-shadow(0 0 4px #3b82f6)' }}
+                    />
+                  );
+                })()}
+                {/* glow strands */}
+                {lines.map((l, i) => (
+                  <path key={`g${i}`} d={l.d} fill="none" stroke={l.c} strokeWidth={l.w + 3} strokeOpacity={l.o * 0.12} strokeLinecap="round" />
+                ))}
+                {lines.map((l, i) => (
+                  <path
+                    key={i}
+                    d={l.d}
+                    fill="none"
+                    stroke={l.c}
+                    strokeWidth={l.w}
+                    strokeOpacity={l.o}
+                    strokeLinecap="round"
+                      />
+                ))}
+              </svg>
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [lines, cw, H, ringCx, ringCy, R, nodeD, n, wide],
+  );
+
   return (
     <div className="w-full text-slate-200 flex flex-col gap-2.5 pb-4">
       <style>{`
         @keyframes sfo-dash { from { stroke-dashoffset: 22; } to { stroke-dashoffset: 0; } }
-        @keyframes sfo-hub { 0%,100% { box-shadow: 0 0 14px 2px rgba(45,212,191,.45), inset 0 0 10px rgba(45,212,191,.35); } 50% { box-shadow: 0 0 24px 6px rgba(45,212,191,.6), inset 0 0 14px rgba(45,212,191,.5); } }
-        .sfo-pulse { stroke-dasharray: 2 20; animation: sfo-dash 1.7s linear infinite; }
-        .sfo-hub { animation: sfo-hub 2.4s ease-in-out infinite; }
-        @media (prefers-reduced-motion: reduce) { .sfo-pulse, .sfo-hub { animation: none; } }
+        @keyframes sfo-spin { to { transform: rotate(360deg); } }
+        @keyframes sfo-ring { 0% { transform: scale(1); opacity: .65; } 100% { transform: scale(2.6); opacity: 0; } }
+        .sfo-dot { will-change: transform; position: absolute; left: 0; top: 0; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 9999px; offset-rotate: 0deg; pointer-events: none; animation: sfo-travel 2.6s linear infinite; }
+        @keyframes sfo-travel { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+        .sfo-sweep { animation: sfo-spin 4s linear infinite; }
+        .sfo-ring { position: absolute; border-radius: 9999px; border: 1.5px solid rgba(103,232,249,.8); will-change: transform, opacity; animation: sfo-ring 2.4s ease-out infinite; pointer-events: none; }
+        .hud { position: relative; border: 1px solid #0b4254; background: linear-gradient(180deg, rgba(6,26,40,.94), rgba(4,12,22,.97)); box-shadow: inset 0 0 26px rgba(20,184,166,.06), 0 0 16px rgba(20,184,166,.07); }
+        .hud::before, .hud::after { content: ""; position: absolute; width: 14px; height: 14px; border: 2px solid #22d3ee; pointer-events: none; filter: drop-shadow(0 0 3px #22d3ee); }
+        .hud::before { top: -1px; left: -1px; border-right: 0; border-bottom: 0; border-top-left-radius: 8px; }
+        .hud::after { bottom: -1px; right: -1px; border-left: 0; border-top: 0; border-bottom-right-radius: 8px; }
+        @media (prefers-reduced-motion: reduce) { .sfo-dot, .sfo-ring, .sfo-sweep { animation: none; } }
       `}</style>
 
       {/* ─── header ─── */}
-      <header className={`${CARD} p-3`} style={{ background: 'linear-gradient(180deg,#071826,#06101c)' }}>
-        <div className="flex items-center justify-between gap-2">
+      <header className={`${CARD} p-3`}>
+        <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <h2 className="text-[16px] sm:text-xl font-extrabold tracking-[0.12em] text-white leading-tight">SECTOR FLOW MAP</h2>
-            <p className="text-[8.5px] sm:text-[10px] font-semibold tracking-[0.1em] text-teal-300/80">
-              INDIAN MARKET · 22 SECTOR MODE · ORBITAL RADIAL
+            <h2
+              className="text-[17px] sm:text-2xl font-extrabold tracking-[0.14em] text-white leading-tight"
+              style={{ textShadow: '0 0 14px rgba(34,211,238,.55)' }}
+            >
+              SECTOR FLOW MAP
+            </h2>
+            <p className="text-[8px] sm:text-[10px] font-semibold tracking-[0.08em] text-cyan-300/80">
+              INDIAN MARKET 22 SECTOR MODE (ORBITAL RADIAL MODE)
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -678,7 +877,7 @@ export const MarketSectorFlow: React.FC = () => {
               onClick={exportCsv}
               disabled={!hasData}
               aria-label="Export CSV"
-              className="rounded-md border border-teal-500/40 p-1.5 text-teal-300 hover:bg-teal-500/10 disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-teal-300"
+              className="rounded-md border border-cyan-500/40 p-1.5 text-cyan-300 hover:bg-cyan-500/10 disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-cyan-300"
             >
               <Download size={13} />
             </button>
@@ -689,13 +888,18 @@ export const MarketSectorFlow: React.FC = () => {
             const ok = !!q && q.ltp > 0;
             const up = (q?.changePct ?? 0) >= 0;
             return (
-              <div key={label} className="rounded-lg border border-[#123043] bg-[#050d18] px-2.5 py-1.5">
+              <div
+                key={label}
+                className="border border-[#0b4254] bg-[#04101b] px-2.5 py-1.5"
+                style={{ clipPath: hex(400, 44, 8), borderRadius: 4 }}
+              >
                 <div className="text-[8.5px] font-bold tracking-wide text-slate-400">{label}</div>
-                <div className="flex items-baseline justify-between gap-1">
+                <div className="flex items-center justify-between gap-1">
                   <span className="text-[13px] font-extrabold text-white tabular-nums">{ok ? fmt(q!.ltp) : '--'}</span>
-                  <span className={`text-[10px] font-bold tabular-nums ${ok ? (up ? 'text-teal-300' : 'text-orange-400') : 'text-slate-500'}`}>
-                    {ok ? pct(q!.changePct) : '--'}
-                  </span>
+                  <Sparkline data={qSpark(q)} up={up} w={34} h={14} />
+                </div>
+                <div className={`text-[10px] font-bold tabular-nums ${ok ? (up ? 'text-teal-300' : 'text-orange-400') : 'text-slate-500'}`}>
+                  {ok ? `${up ? '▲' : '▼'} ${pct(q!.changePct)}` : '--'}
                 </div>
               </div>
             );
@@ -706,7 +910,7 @@ export const MarketSectorFlow: React.FC = () => {
       {/* ─── constellation stage ─── */}
       <section className={`${CARD} p-2.5`}>
         <div className="mb-1.5 flex items-center justify-between gap-2">
-          <div className="min-w-0 truncate text-[9px] font-bold tracking-[0.06em] text-teal-300/90">22 SECTOR CONSTELLATION ORBIT</div>
+          <div className="min-w-0 truncate text-[9px] font-bold tracking-[0.08em] text-cyan-300">{wide ? '22 SECTOR CONSTELLATION ORBIT' : '22 SECTOR ORBIT'}</div>
           {focus ? (
             <button
               type="button"
@@ -716,124 +920,133 @@ export const MarketSectorFlow: React.FC = () => {
               {focusName} <X size={10} />
             </button>
           ) : (
-            <div className="shrink-0 whitespace-nowrap text-[9px] font-bold tracking-[0.06em] text-slate-400">GAINERS ↑ LOSERS ↓</div>
+            <div className="shrink-0 whitespace-nowrap text-[9px] font-bold tracking-[0.06em] text-slate-300">{wide ? 'ANGLED INDIAN STOCKS · GRID & HEXAGONS' : 'GRID & HEXAGONS'}</div>
           )}
         </div>
 
         <div
           ref={stageRef}
-          className="relative w-full overflow-hidden rounded-lg"
+          className="relative w-full overflow-hidden rounded-md"
           style={{
             height: H,
-            background: `radial-gradient(circle at ${(hx / cw) * 100}% 50%, rgba(20,184,166,0.13), transparent 55%), #050b16`,
+            background: `radial-gradient(circle at ${(hubX / cw) * 100}% ${(hubY / H) * 100}%, rgba(45,212,191,0.16), transparent 42%), radial-gradient(circle at ${(ringCx / cw) * 100}% ${(ringCy / H) * 100}%, rgba(37,99,235,0.12), transparent 60%), #040a14`,
           }}
         >
-          <svg width={cw} height={H} className="absolute inset-0" aria-hidden="true">
-            <path
-              d={orbit.map((_, i) => `${i ? 'L' : 'M'}${nodeX(i) + NODE_D / 2},${nodeY(i)}`).join(' ')}
-              fill="none"
-              stroke={UP}
-              strokeOpacity="0.2"
-              strokeDasharray="3 5"
-            />
-            {lines.map((l, i) => (
-              <path
-                key={i}
-                d={l.d}
-                fill="none"
-                stroke={l.c}
-                strokeWidth={l.w}
-                strokeOpacity={l.o}
-                strokeLinecap="round"
-                className={l.pulse ? 'sfo-pulse' : undefined}
-              />
-            ))}
-          </svg>
+          {stageSvg}
+          {dots}
 
-          {/* sector nodes */}
+          {/* sector nodes (ring par) */}
           {orbit.map((s, i) => {
             const Icon = ICONS[s.id] || Activity;
             const col = !s.has ? '#475569' : s.up ? UP : DN;
             const active = focus === s.id;
+            const { x, y } = nodeP(i);
+            const cs = Math.cos(rad(ang(i)));
+            const sn = Math.sin(rad(ang(i)));
+            const lx = x + cs * (nodeD / 2 + 4);
+            const ly = y + sn * (nodeD / 2 + 4);
+            const tx = cs < -0.35 ? '-100%' : cs > 0.35 ? '0%' : '-50%';
+            const ty = sn < -0.35 ? '-100%' : sn > 0.35 ? '0%' : '-50%';
+            const al = cs < -0.35 ? 'right' : cs > 0.35 ? 'left' : 'center';
             return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => setFocus(active ? null : s.id)}
-                aria-pressed={active}
-                aria-label={`${s.name} ${s.has ? pct(s.avgChange) : 'no data'}`}
-                className="absolute flex items-center gap-1 text-left focus-visible:outline-2 focus-visible:outline-teal-300 rounded-full"
-                style={{ left: nodeX(i), top: nodeY(i) - NODE_D / 2, height: NODE_D, opacity: focus && !active ? 0.55 : 1 }}
-              >
-                <span
-                  className="flex shrink-0 items-center justify-center rounded-full bg-[#04101a]"
+              <React.Fragment key={s.id}>
+                <button
+                  type="button"
+                  onClick={() => setFocus(active ? null : s.id)}
+                  aria-pressed={active}
+                  aria-label={`${s.name} ${s.has ? pct(s.avgChange) : 'no data'}`}
+                  className="absolute flex items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-cyan-300"
                   style={{
-                    width: NODE_D,
-                    height: NODE_D,
-                    border: `${active ? 2.5 : 1.5}px solid ${col}`,
+                    left: x - nodeD / 2,
+                    top: y - nodeD / 2,
+                    width: nodeD,
+                    height: nodeD,
+                    background: 'radial-gradient(circle,#06222d 0%,#03101a 75%)',
+                    border: `${active ? 2.5 : 1.6}px solid ${col}`,
                     color: col,
-                    boxShadow: s.has ? `0 0 ${active ? 16 : 9}px -1px ${col}, inset 0 0 8px -3px ${col}` : 'none',
+                    opacity: focus && !active ? 0.5 : 1,
+                    boxShadow: s.has ? `0 0 ${active ? 18 : 10}px -1px ${col}, inset 0 0 8px -3px ${col}, 0 0 0 3px rgba(34,211,238,0.07)` : 'none',
                   }}
                 >
-                  <Icon size={14} strokeWidth={2} />
-                </span>
-                <span className="block min-w-0" style={{ width: LABEL_W }}>
-                  <span className="block truncate text-[8px] font-bold leading-[10px] text-slate-200">{s.name}</span>
-                  <span className="block text-[10px] font-extrabold leading-[11px] tabular-nums" style={{ color: col }}>
+                  <Icon size={wide ? 15 : 13} strokeWidth={2} />
+                </button>
+                <div
+                  className="pointer-events-none absolute leading-none"
+                  style={{ left: lx, top: ly, transform: `translate(${tx},${ty})`, textAlign: al, opacity: focus && !active ? 0.5 : 1, whiteSpace: 'nowrap' }}
+                >
+                  <div className="text-[7px] sm:text-[8px] font-bold text-slate-200">{SHORT[s.id] || s.name}</div>
+                  <div className="mt-[1px] text-[8.5px] sm:text-[9.5px] font-extrabold tabular-nums" style={{ color: col }}>
                     {s.has ? pct(s.avgChange) : '--'}
-                  </span>
-                </span>
-              </button>
+                  </div>
+                </div>
+              </React.Fragment>
             );
           })}
 
-          {/* hub */}
+          {/* hub / knot */}
           <div
-            className="sfo-hub absolute rounded-full border border-teal-300/70"
+            className="absolute rounded-full border border-cyan-200/70"
             style={{
-              left: hx - 15,
-              top: hy - 15,
+              left: hubX - 15,
+              top: hubY - 15,
               width: 30,
               height: 30,
-              background: 'radial-gradient(circle,#0f766e 0%,#042f2e 70%)',
+              background: 'radial-gradient(circle,#67e8f9 0%,#0e7490 45%,#042f2e 80%)',
+              boxShadow: '0 0 22px 5px rgba(103,232,249,.55), inset 0 0 12px rgba(103,232,249,.5)',
             }}
             aria-hidden="true"
-          />
+          >
+            <span className="sfo-ring" style={{ inset: -1 }} />
+          </div>
 
-          {/* tiles */}
+          {/* honeycomb tiles */}
           {tiles.map((s, j) => {
+            const p = tilePos[j];
+            if (!p) return null;
             const up = s.changePct >= 0;
             const col = up ? UP : DN;
-            const tag = flowTag(s);
+            const fs = s.symbol.length > 9 ? 8.5 : s.symbol.length > 7 ? 9.5 : 10.5;
             return (
               <button
                 key={s.symbol}
                 type="button"
                 onClick={() => setSpotlight(s)}
-                className="absolute block focus-visible:outline-2 focus-visible:outline-teal-300"
-                style={{ left: tx, top: tileY(j), width: TILE_W, height: TH, clipPath: hex(TILE_W, TH), background: `linear-gradient(90deg,${col},${col}55)` }}
+                className="absolute block focus-visible:outline-2 focus-visible:outline-cyan-300"
+                style={{ left: p.x, top: p.y, width: p.w, height: p.h, clipPath: hex(p.w, p.h), background: `linear-gradient(120deg,${col},${col}44 60%,${col}99)` }}
                 aria-label={`${s.symbol} ${pct(s.changePct)}`}
               >
                 <span
-                  className="absolute flex items-center gap-1.5 pl-3.5 pr-2.5"
-                  style={{ inset: 1.2, clipPath: hex(TILE_W - 2.4, TH - 2.4), background: 'linear-gradient(180deg,#071a29,#050e19)' }}
+                  className="absolute flex flex-col justify-center"
+                  style={{ inset: 1.3, padding: '0 12px', clipPath: hex(p.w - 2.6, p.h - 2.6), background: 'linear-gradient(180deg,#07202e,#040d17)' }}
                 >
-                  <span className="min-w-0 flex-1 text-left">
-                    <span
-                      className="block truncate font-extrabold leading-tight text-white"
-                      style={{ fontSize: s.symbol.length > 9 ? 9 : s.symbol.length > 7 ? 10 : 11.5 }}
-                    >
-                      {s.symbol}
-                    </span>
-                    <span className={`block truncate text-[7.5px] font-bold leading-tight ${tag.cls.split(' ')[0]}`}>{tag.short}</span>
-                  </span>
-                  {TILE_W >= 210 && <Sparkline data={s.spark} up={up} w={36} h={18} />}
-                  <span className="shrink-0 text-right">
-                    <span className="block text-[9px] text-slate-300 tabular-nums leading-tight">{fmt(s.ltp)}</span>
-                    <span className="block text-[11.5px] font-extrabold tabular-nums leading-tight" style={{ color: col }}>
-                      {pct(s.changePct)}
-                    </span>
-                  </span>
+                  {p.w < 118 ? (
+                    <>
+                      <span className="block truncate font-extrabold leading-none text-white" style={{ fontSize: fs }}>
+                        {s.symbol}
+                      </span>
+                      <span className="mt-1.5 flex items-baseline justify-between gap-1">
+                        <span className="text-[10.5px] font-extrabold leading-none tabular-nums" style={{ color: col }}>
+                          {pct(s.changePct)}
+                        </span>
+                        <span className="text-[8px] leading-none text-slate-300 tabular-nums">{fmt(s.ltp)}</span>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="flex items-baseline justify-between gap-1">
+                        <span className="truncate font-extrabold leading-none text-white" style={{ fontSize: fs }}>
+                          {s.symbol}
+                        </span>
+                        <span className="shrink-0 text-[10.5px] font-extrabold leading-none tabular-nums" style={{ color: col }}>
+                          {pct(s.changePct)}
+                        </span>
+                      </span>
+                      <span className="mt-1 flex items-center justify-between gap-1">
+                        <Sparkline data={s.spark} up={up} w={Math.max(34, p.w - 66)} h={14} />
+                        <span className="shrink-0 text-[8.5px] leading-none text-slate-300 tabular-nums">{fmt(s.ltp)}</span>
+                      </span>
+                    </>
+                  )}
                 </span>
               </button>
             );
@@ -845,7 +1058,7 @@ export const MarketSectorFlow: React.FC = () => {
         </div>
         <div className="mt-1.5 flex justify-between text-[8.5px] font-bold tracking-[0.08em] text-slate-500">
           <span>CONSTELLATION ORBIT</span>
-          <span>{focus ? 'SECTOR STOCKS' : 'ANGLED INDIAN STOCKS'}</span>
+          <span>{focus ? 'SECTOR STOCKS' : 'TOP GAINERS ↑ · LOSERS ↓'}</span>
         </div>
       </section>
 
@@ -853,7 +1066,14 @@ export const MarketSectorFlow: React.FC = () => {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
         {/* 1. sonar */}
         <section className={`${CARD} p-3`}>
-          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-teal-200">1. VOLUME BREADTH &amp; SENTIMENT SONAR</h3>
+          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-cyan-200">1. VOLUME BREADTH &amp; SENTIMENT SONAR</h3>
+          <div className="mb-1 flex items-center gap-3">
+            <Radar items={orbit.map((s) => ({ id: s.id, avg: s.avgChange, up: s.up, has: s.has }))} />
+            <div className="min-w-0 flex-1 text-[8.5px] font-bold leading-snug tracking-wide text-slate-400">
+              CONSTELLATION ORBIT
+              <div className="text-[10px] text-slate-300">SECTOR BLIPS · DOORI = |CHANGE|</div>
+            </div>
+          </div>
           <div className="flex items-center justify-between text-[11px] font-bold tabular-nums">
             <span className="text-teal-300">ADV {advancing}</span>
             <span className="text-[9px] text-slate-500">vs</span>
@@ -886,7 +1106,7 @@ export const MarketSectorFlow: React.FC = () => {
 
         {/* 2. momentum gauges */}
         <section className={`${CARD} p-3`}>
-          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-teal-200">2. MOMENTUM RADAR</h3>
+          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-cyan-200">2. MOMENTUM RADAR</h3>
           <div className="flex items-start justify-around">
             <Gauge value={vwapPct} label="ABOVE VWAP %" color={UP} na={!withVwap.length} />
             <Gauge value={rangePos} label="DAY-RANGE POS %" color="#22d3ee" na={!ranged.length} />
@@ -897,7 +1117,7 @@ export const MarketSectorFlow: React.FC = () => {
 
         {/* 3. telemetry */}
         <section className={`${CARD} p-3`}>
-          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-teal-200">3. LIVE BREAKOUT TELEMETRY FEED</h3>
+          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-cyan-200">3. LIVE BREAKOUT TELEMETRY FEED</h3>
           <ul className="max-h-[150px] space-y-1 overflow-y-auto pr-1" aria-live="polite">
             {events.length === 0 && <li className="py-3 text-center text-[10px] text-slate-500">Live events ka wait… (day high/low, VWAP cross)</li>}
             {events.map((e) => (
@@ -905,7 +1125,7 @@ export const MarketSectorFlow: React.FC = () => {
                 <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${e.up ? 'bg-teal-300' : 'bg-orange-400'}`} />
                 <span className="font-bold text-white">{e.sym}</span>
                 <span className={`min-w-0 flex-1 truncate ${e.up ? 'text-teal-300/90' : 'text-orange-300/90'}`}>{e.txt}</span>
-                <span className="shrink-0 tabular-nums text-slate-500">{e.t}</span>
+                <span className="shrink-0 tabular-nums text-slate-500">[{e.t}]</span>
               </li>
             ))}
           </ul>
@@ -913,7 +1133,7 @@ export const MarketSectorFlow: React.FC = () => {
 
         {/* 4. derivatives radial */}
         <section className={`${CARD} p-3`}>
-          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-teal-200">4. DERIVATIVES RISK RADIAL</h3>
+          <h3 className="mb-2 text-[10px] font-bold tracking-[0.08em] text-cyan-200">4. DERIVATIVES RISK RADIAL</h3>
           <div className="flex items-center justify-around gap-3">
             <div className="flex flex-col items-center">
               <svg viewBox="0 0 90 90" className="h-[92px] w-[92px]" role="img" aria-label="Long short build-up ratio">

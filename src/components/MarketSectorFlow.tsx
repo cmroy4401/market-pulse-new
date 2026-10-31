@@ -72,49 +72,49 @@ export interface LiveStock {
   ask: number;
 }
 
-// 22 Orbital Coordinates along the S-Curve Constellation Loop (in a 1440 x 500 SVG coordinate space)
+// 22 Orbital Coordinates — tight S-curve (1440 x 520) so no empty void like live screenshot
 const ORBIT_COORDS: { x: number; y: number; labelSide: 'top' | 'left' | 'right' | 'bottom' }[] = [
-  // Top-left arch going clockwise up & right
-  { x: 205, y: 122, labelSide: 'top' },    // 1. BANK
-  { x: 268, y: 92,  labelSide: 'top' },    // 2. IT
-  { x: 336, y: 80,  labelSide: 'top' },    // 3. AUTO
-  { x: 404, y: 86,  labelSide: 'top' },    // 4. PHARMA
-  { x: 468, y: 108, labelSide: 'top' },    // 5. ENERGY
-  { x: 528, y: 138, labelSide: 'top' },    // 6. INFRA
-  { x: 582, y: 175, labelSide: 'top' },    // 7. TELECOM
-  { x: 632, y: 218, labelSide: 'right' },  // 8. HEALTHCARE
-  // Spine curving down through center
-  { x: 668, y: 268, labelSide: 'right' },  // 9. FINANCIALS
-  { x: 694, y: 320, labelSide: 'right' },  // 10. MEDIA
-  { x: 714, y: 372, labelSide: 'right' },  // 11. CHEMICALS
-  { x: 726, y: 424, labelSide: 'right' },  // 12. TEXTILES
-  { x: 730, y: 474, labelSide: 'right' },  // 13. REALTY
-  { x: 720, y: 522, labelSide: 'right' },  // 14. CONSUMER DUR.
-  // Outer left sweeping crescent from top-left down to bottom-left
-  { x: 162, y: 170, labelSide: 'left' },   // 15. PSU BANK
-  { x: 145, y: 232, labelSide: 'left' },   // 16. METAL
-  { x: 148, y: 296, labelSide: 'left' },   // 17. FMCG
-  { x: 168, y: 360, labelSide: 'left' },   // 18. OIL & GAS
-  { x: 204, y: 416, labelSide: 'left' },   // 19. POWER / PSE
-  { x: 256, y: 464, labelSide: 'bottom' }, // 20. DEFENCE
-  { x: 320, y: 500, labelSide: 'bottom' }, // 21. CEMENT / MFG
-  { x: 392, y: 520, labelSide: 'bottom' }, // 22. TOURISM & HOSP.
+  // Top arch L→R
+  { x: 200, y: 110, labelSide: 'top' },
+  { x: 265, y: 78,  labelSide: 'top' },
+  { x: 335, y: 62,  labelSide: 'top' },
+  { x: 405, y: 70,  labelSide: 'top' },
+  { x: 470, y: 95,  labelSide: 'top' },
+  { x: 530, y: 125, labelSide: 'top' },
+  { x: 585, y: 160, labelSide: 'top' },
+  { x: 635, y: 200, labelSide: 'right' },
+  // Spine down-right (center of flow)
+  { x: 675, y: 245, labelSide: 'right' },
+  { x: 700, y: 290, labelSide: 'right' },
+  { x: 715, y: 335, labelSide: 'right' },
+  { x: 725, y: 380, labelSide: 'right' },
+  { x: 728, y: 425, labelSide: 'right' },
+  { x: 715, y: 468, labelSide: 'right' },
+  // Outer left crescent top→bottom
+  { x: 155, y: 155, labelSide: 'left' },
+  { x: 138, y: 215, labelSide: 'left' },
+  { x: 140, y: 275, labelSide: 'left' },
+  { x: 160, y: 335, labelSide: 'left' },
+  { x: 195, y: 390, labelSide: 'left' },
+  { x: 250, y: 435, labelSide: 'bottom' },
+  { x: 315, y: 470, labelSide: 'bottom' },
+  { x: 385, y: 490, labelSide: 'bottom' },
 ];
 
-// Right-side 12 Hexagon Stock Card positions (2 staggered columns x 6 rows in 1440 x 560 space)
+// Right hex cards — 2 staggered cols, tighter vertical packing inside 520 height
 const HEX_CARD_SLOTS: { x: number; y: number; col: number; row: number }[] = [
-  { x: 1075, y: 88,  col: 0, row: 0 },
-  { x: 1245, y: 88,  col: 1, row: 0 },
-  { x: 1125, y: 168, col: 0, row: 1 },
-  { x: 1295, y: 168, col: 1, row: 1 },
-  { x: 1160, y: 248, col: 0, row: 2 },
-  { x: 1330, y: 248, col: 1, row: 2 },
-  { x: 1175, y: 328, col: 0, row: 3 },
-  { x: 1345, y: 328, col: 1, row: 3 },
-  { x: 1175, y: 408, col: 0, row: 4 },
-  { x: 1345, y: 408, col: 1, row: 4 },
-  { x: 1155, y: 488, col: 0, row: 5 },
-  { x: 1325, y: 488, col: 1, row: 5 },
+  { x: 1060, y: 55,  col: 0, row: 0 },
+  { x: 1235, y: 55,  col: 1, row: 0 },
+  { x: 1110, y: 125, col: 0, row: 1 },
+  { x: 1285, y: 125, col: 1, row: 1 },
+  { x: 1145, y: 195, col: 0, row: 2 },
+  { x: 1320, y: 195, col: 1, row: 2 },
+  { x: 1160, y: 265, col: 0, row: 3 },
+  { x: 1335, y: 265, col: 1, row: 3 },
+  { x: 1160, y: 335, col: 0, row: 4 },
+  { x: 1335, y: 335, col: 1, row: 4 },
+  { x: 1140, y: 405, col: 0, row: 5 },
+  { x: 1315, y: 405, col: 1, row: 5 },
 ];
 
 function getSectorIcon(id: string) {
@@ -793,7 +793,7 @@ export const MarketSectorFlow: React.FC = () => {
   }, []);
 
   return (
-    <div className="relative w-full min-h-[calc(100dvh-115px)] rounded-2xl border border-cyan-500/30 bg-[#030914] text-slate-100 overflow-hidden shadow-[0_0_60px_rgba(0,0,0,0.9)] select-none flex flex-col justify-between p-2 sm:p-3.5 font-sans">
+    <div className="relative w-full min-h-[calc(100dvh-100px)] rounded-2xl border border-cyan-500/30 bg-[#030914] text-slate-100 overflow-hidden shadow-[0_0_60px_rgba(0,0,0,0.9)] select-none flex flex-col gap-2 p-2 sm:p-3 font-sans">
       {/* Ambient Cyber-Grid & Radial Glow Background */}
       <div
         className="pointer-events-none absolute inset-0 opacity-25"
@@ -1008,12 +1008,21 @@ export const MarketSectorFlow: React.FC = () => {
           </div>
         </div>
 
-        {/* Interactive SVG Orbital Flow + Hexagon Matrix (Scales cleanly across Desktop & Mobile) */}
-        <div className="relative w-full overflow-x-auto sp-scroll">
-          <div className="min-w-[980px] w-full aspect-[1440/545] relative">
+        {/* Interactive SVG Orbital Flow + Hexagon Matrix — dense fill, no empty void */}
+        <div className="relative w-full overflow-x-auto sp-scroll rounded-xl border border-cyan-500/20 bg-[#020810]/60">
+          <div
+            className="relative w-full"
+            style={{
+              minWidth: 'min(100%, 980px)',
+              width: '100%',
+              aspectRatio: '1440 / 520',
+              minHeight: '280px',
+              maxHeight: 'min(52vh, 520px)',
+            }}
+          >
             <svg
-              viewBox="0 0 1440 545"
-              className="w-full h-full overflow-visible"
+              viewBox="0 0 1440 520"
+              className="absolute inset-0 w-full h-full"
               preserveAspectRatio="xMidYMid meet"
             >
               <defs>
@@ -1068,87 +1077,87 @@ export const MarketSectorFlow: React.FC = () => {
                 </radialGradient>
               </defs>
 
-              {/* 1. Outer & Inner Orbital S-Curve Constellation Tracks */}
+              {/* 1. Outer & Inner Orbital S-Curve Constellation Tracks (tight, fills viewBox) */}
               <path
-                d="M 392 520 C 210 515, 115 390, 145 230 C 175 75, 360 40, 528 138 C 675 225, 755 370, 720 525"
+                d="M 385 490 C 200 485, 105 365, 140 210 C 170 70, 355 35, 530 125 C 670 205, 750 345, 715 470"
                 fill="none"
                 stroke="url(#orbitTrackGrad)"
-                strokeWidth="22"
-                strokeOpacity="0.16"
+                strokeWidth="26"
+                strokeOpacity="0.22"
                 strokeLinecap="round"
               />
               <path
-                d="M 392 520 C 210 515, 115 390, 145 230 C 175 75, 360 40, 528 138 C 675 225, 755 370, 720 525"
+                d="M 385 490 C 200 485, 105 365, 140 210 C 170 70, 355 35, 530 125 C 670 205, 750 345, 715 470"
                 fill="none"
                 stroke="#22d3ee"
-                strokeWidth="2.5"
-                strokeOpacity="0.75"
+                strokeWidth="3"
+                strokeOpacity="0.85"
                 filter="url(#softGlow)"
               />
               <path
-                d="M 410 538 C 195 530, 95 395, 125 225 C 155 55, 365 20, 545 122 C 695 210, 775 365, 740 532"
+                d="M 400 505 C 185 500, 90 370, 120 205 C 150 55, 360 18, 545 110 C 690 195, 770 340, 730 485"
                 fill="none"
                 stroke="#0ea5e9"
-                strokeWidth="1.2"
+                strokeWidth="1.4"
                 strokeDasharray="6 6"
                 strokeOpacity="0.55"
               />
 
               {/* Right-side Orbital Boundary Arc behind Hexagon Grid */}
               <path
-                d="M 945 45 C 1075 180, 1110 355, 1020 528"
+                d="M 940 30 C 1065 160, 1100 320, 1010 490"
                 fill="none"
                 stroke="#22d3ee"
-                strokeWidth="2.5"
-                strokeOpacity="0.65"
+                strokeWidth="3"
+                strokeOpacity="0.7"
                 filter="url(#softGlow)"
               />
               <path
-                d="M 965 40 C 1095 180, 1130 355, 1040 532"
+                d="M 960 25 C 1085 160, 1120 320, 1030 495"
                 fill="none"
                 stroke="#10b981"
-                strokeWidth="1"
+                strokeWidth="1.2"
                 strokeDasharray="5 5"
-                strokeOpacity="0.45"
+                strokeOpacity="0.5"
               />
 
-              {/* 2. Swirling S-Curve Energy Filaments connecting 22 Sector Nodes → Nexus (665,260) → 12 Stock Hexagons */}
+              {/* 2. Dense neon filaments — reference-style thick multi-stream */}
               {orbitalSectors.map((sec, idx) => {
                 const targetSlot = HEX_CARD_SLOTS[idx % HEX_CARD_SLOTS.length];
-                const endX = targetSlot.x - 82;
+                const endX = targetSlot.x - 78;
                 const endY = targetSlot.y;
 
-                // Nexus crossover point around (665, 255) for the signature infinity S-wave
-                const nexusX = 665;
-                const nexusY = 245 + ((idx % 7) - 3) * 14;
+                const nexusX = 660;
+                const nexusY = 230 + ((idx % 7) - 3) * 12;
 
-                const c1x = sec.coord.x + (nexusX - sec.coord.x) * 0.55;
-                const c1y = sec.coord.y + (nexusY - sec.coord.y) * 0.15;
-
-                const c2x = nexusX + (endX - nexusX) * 0.42;
-                const c2y = nexusY - 125 + (idx % 5) * 28;
+                const c1x = sec.coord.x + (nexusX - sec.coord.x) * 0.5;
+                const c1y = sec.coord.y + (nexusY - sec.coord.y) * 0.2;
 
                 const isHighlighted = !selectedSectorId || selectedSectorId === sec.id;
                 const isWarm = !sec.up || idx % 4 === 3;
 
                 const dPath = `M ${sec.coord.x} ${sec.coord.y} Q ${c1x} ${c1y}, ${nexusX} ${nexusY} T ${endX} ${endY}`;
-                void c2x;
-                void c2y;
 
                 return (
-                  <g key={`stream-${sec.id}`} opacity={isHighlighted ? 0.88 : 0.14}>
-                    {/* Outer soft glow filament */}
+                  <g key={`stream-${sec.id}`} opacity={isHighlighted ? 0.95 : 0.18}>
                     <path
                       d={dPath}
                       fill="none"
                       stroke={isWarm ? 'url(#streamAmber)' : 'url(#streamGreen)'}
-                      strokeWidth={selectedSectorId === sec.id ? 3.4 : 1.8}
-                      filter="url(#softGlow)"
+                      strokeWidth={selectedSectorId === sec.id ? 4.2 : 2.6}
+                      filter="url(#neonGlowCyan)"
+                      strokeLinecap="round"
                     />
-                    {/* Animated light pulse travelling along filament */}
-                    <circle r="2.5" fill={isWarm ? '#fbbf24' : '#34d399'}>
+                    <path
+                      d={dPath}
+                      fill="none"
+                      stroke={isWarm ? '#fbbf24' : '#67e8f9'}
+                      strokeWidth={selectedSectorId === sec.id ? 1.4 : 0.9}
+                      strokeOpacity="0.9"
+                    />
+                    <circle r="3" fill={isWarm ? '#fbbf24' : '#34d399'}>
                       <animateMotion
-                        dur={`${4.5 + (idx % 5) * 0.8}s`}
+                        dur={`${3.8 + (idx % 5) * 0.7}s`}
                         repeatCount="indefinite"
                         path={dPath}
                       />
@@ -1159,11 +1168,20 @@ export const MarketSectorFlow: React.FC = () => {
 
               {/* Central Convergence Glow Core */}
               <circle
-                cx="665"
-                cy="255"
-                r="42"
-                fill="rgba(16, 185, 129, 0.14)"
+                cx="660"
+                cy="235"
+                r="48"
+                fill="rgba(16, 185, 129, 0.16)"
                 filter="url(#neonGlowCyan)"
+              />
+              <circle
+                cx="660"
+                cy="235"
+                r="18"
+                fill="rgba(34, 211, 238, 0.2)"
+                stroke="#22d3ee"
+                strokeWidth="1"
+                strokeOpacity="0.6"
               />
 
               {/* 3. Render 22 Sector Constellation Nodes */}
@@ -1393,7 +1411,7 @@ export const MarketSectorFlow: React.FC = () => {
               {orbitalSectors.map((sec) => {
                 const Icon = sec.IconComp;
                 const leftPct = (sec.coord.x / 1440) * 100;
-                const topPct = ((sec.coord.y - 4) / 545) * 100;
+                const topPct = ((sec.coord.y - 4) / 520) * 100;
                 return (
                   <div
                     key={`icon-${sec.id}`}

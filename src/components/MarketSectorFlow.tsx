@@ -747,7 +747,7 @@ export const MarketSectorFlow: React.FC = () => {
     items.map((t) => t.secId + t.stock.symbol + colorFor(t.stock.changePct)).join(',');
 
   const flow = useMemo(() => {
-    const paths: { d: string; stroke: string; w: number; o: number; glow?: boolean }[] = [];
+    const paths: { d: string; stroke: string; w: number; o: number; glow?: boolean; c?: string }[] = [];
     const grads: { id: string; a: string; b: string }[] = [];
     const dust: { x: number; y: number; c: string; r: number }[] = [];
     const rowOf = new Map(orbit.map((s, i) => [s.id, i]));
@@ -771,7 +771,7 @@ export const MarketSectorFlow: React.FC = () => {
         const c2 = 0.36 + 0.13 * Math.cos(s * 1.3 + j);
         const d = `M${portL},${yl + off} C${portL + dx * c1},${yl + off} ${portR - dx * c2},${yr + off * 0.6} ${portR},${yr + off * 0.6}`;
         const mid = s === Math.floor(k / 2);
-        paths.push({ d, stroke: `url(#${gid})`, w: mid ? 1.5 : 0.9, o: mid ? 0.95 : 0.55 });
+        paths.push({ d, stroke: `url(#${gid})`, w: mid ? 1.5 : 0.9, o: mid ? 0.95 : 0.55, c: cb });
         if (mid) paths.push({ d, stroke: `url(#${gid})`, w: 5, o: 0.12, glow: true });
       }
       for (let q = 0; q < 5; q++) {
@@ -783,21 +783,54 @@ export const MarketSectorFlow: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lineKey, focus, cw, H, LZ, RZ]);
 
-  const dots = useMemo(
-    () =>
-      flow.paths
-        .filter((p) => !p.glow && p.w > 1.2)
-        .filter((_, i) => i % 2 === 0)
-        .slice(0, 12)
-        .map((p, i) => (
-          <span
-            key={i}
-            className="sfo-dot"
-            style={{ offsetPath: `path('${p.d}')`, animationDelay: `${((i * 0.43) % 2.6).toFixed(2)}s`, background: '#e6fbfa', boxShadow: '0 0 7px 2px #22d3ee' } as React.CSSProperties}
-          />
-        )),
-    [flow],
-  );
+  /* pulse: har connecting line par chamakta dot (head + comet tail), alag-alag speed */
+  const dots = useMemo(() => {
+    const mids = flow.paths.filter((p) => !p.glow && p.w > 1.2);
+    return mids.flatMap((p, i) => {
+      const dur = 1.9 + ((i * 37) % 17) / 10; // 1.9s .. 3.5s
+      const dl = -(((i * 53) % 29) / 10); // negative delay = pehle se chalta hua
+      const c = p.c || '#22d3ee';
+      const vars = { ['--d' as string]: `${dur.toFixed(2)}s` };
+      return [
+        <span
+          key={`h${i}`}
+          className="sfo-dot"
+          style={{ ...vars, offsetPath: `path('${p.d}')`, animationDelay: `${dl.toFixed(2)}s`, background: '#fff', boxShadow: `0 0 8px 3px ${c}` } as React.CSSProperties}
+        />,
+        <span
+          key={`t${i}`}
+          className="sfo-dot sfo-tail"
+          style={{ ...vars, offsetPath: `path('${p.d}')`, animationDelay: `${(dl + 0.16).toFixed(2)}s`, background: c, boxShadow: `0 0 6px 2px ${c}` } as React.CSSProperties}
+        />,
+      ];
+    });
+  }, [flow]);
+
+  /* ports par ping rings (sector side + stock side) */
+  const pings = useMemo(() => {
+    const out: React.ReactNode[] = [];
+    orbit.forEach((sec, i) => {
+      if (!sec.has) return;
+      out.push(
+        <span
+          key={`pl${sec.id}`}
+          className="sfo-ping"
+          style={{ left: portL - 3, top: yRow(i) - 3, borderColor: colorFor(sec.avgChange), animationDelay: `${(-((i * 0.31) % 2.4)).toFixed(2)}s` }}
+        />,
+      );
+    });
+    items.forEach((it, j) => {
+      out.push(
+        <span
+          key={`pr${j}`}
+          className="sfo-ping"
+          style={{ left: portR - 3, top: yTile(j) - 3, borderColor: colorFor(it.stock.changePct), animationDelay: `${(-((j * 0.37) % 2.4)).toFixed(2)}s` }}
+        />,
+      );
+    });
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineKey, cw, H, portL, portR]);
 
   const stageSvg = useMemo(
     () => (
@@ -853,11 +886,14 @@ export const MarketSectorFlow: React.FC = () => {
   return (
     <div className="w-full text-slate-200 flex flex-col gap-2.5 pb-4">
       <style>{`
-        .sfo-dot { will-change: transform; position: absolute; left: 0; top: 0; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 9999px; offset-rotate: 0deg; pointer-events: none; animation: sfo-travel 2.6s linear infinite; }
+        .sfo-dot { will-change: transform; position: absolute; left: 0; top: 0; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 9999px; offset-rotate: 0deg; pointer-events: none; animation: sfo-travel var(--d, 2.6s) linear infinite; }
+        .sfo-tail { width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px; opacity: .6; }
+        .sfo-ping { position: absolute; width: 6px; height: 6px; border-radius: 9999px; border: 1.5px solid; will-change: transform, opacity; animation: sfo-ping 2.4s ease-out infinite; pointer-events: none; }
+        @keyframes sfo-ping { 0% { transform: scale(1); opacity: .85; } 100% { transform: scale(3.8); opacity: 0; } }
         @keyframes sfo-travel { from { offset-distance: 0%; } to { offset-distance: 100%; } }
         .sfo-noscroll { scrollbar-width: none; }
         .sfo-noscroll::-webkit-scrollbar { display: none; }
-        @media (prefers-reduced-motion: reduce) { .sfo-dot { animation: none; } }
+        @media (prefers-reduced-motion: reduce) { .sfo-dot, .sfo-ping { animation: none; } }
       `}</style>
 
       {/* ─── header ─── */}
@@ -938,6 +974,7 @@ export const MarketSectorFlow: React.FC = () => {
         >
           {stageSvg}
           {dots}
+          {pings}
 
           {/* sector plates */}
           {orbit.map((s, i) => {

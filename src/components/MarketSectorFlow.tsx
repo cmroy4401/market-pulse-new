@@ -1,6 +1,6 @@
 /**
  * MARKET TAB — SECTOR FLOW MAP (Design 19 · Tactical command deck, live Upstox)
- * Drop-in replacement for src/components/MarketSectorFlow.tsx
+ * Drop-in replacement for src/components/MarketSectorFlow.tsx (ek hi file — Sector Flow + Order-Block Matrix)
  * Same export names (MarketSectorFlow + default) — App.tsx me kuch nahi badalna.
  *
  * Sab kuch live quotes se; koi demo data nahi. Jo Upstox feed me nahi aata
@@ -14,6 +14,7 @@ import {
   Briefcase,
   Building2,
   Car,
+  CheckCircle2,
   Cpu,
   Download,
   Factory,
@@ -22,14 +23,19 @@ import {
   Hammer,
   HeartPulse,
   Landmark,
+  Layers,
   Network,
   Pill,
   Shield,
   ShoppingBasket,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
   Truck,
   Tv,
   Wallet,
   X,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
@@ -74,6 +80,8 @@ type SectorStat = {
   stocks: LiveStock[]; // sorted by turnover desc
   up: boolean;
 };
+
+type Tag = { full: string; short: string; cls: string };
 
 /* ───────────────────────── helpers ───────────────────────── */
 
@@ -462,6 +470,499 @@ function Bar3D({ x, h, color, base }: { x: number; h: number; color: string; bas
   );
 }
 
+/* ───────────────────────── Order-Block Matrix (live, koi demo data nahi) ───────────────────────── */
+/* Upstox feed me depth nahi hai: depth bars ki jagah live pressure bars (MOVE/VWAP/RANGE/OI/VOLUME/GAP/FROM OPEN) */
+
+type MatrixInput = {
+  symbol: string;
+  name: string;
+  sector: string;
+  ltp: number;
+  prevClose: number;
+  open: number;
+  high: number;
+  low: number;
+  vwap: number;
+  volume: number;
+  turnover: number;
+  oi: number;
+  oiPrev: number;
+  hasOI: boolean;
+  changePct: number;
+};
+
+type Rule = { label: string; ok: boolean; note: string };
+type Row = { label: string; bull: number; bear: number };
+
+type Scored = MatrixInput & {
+  bullish: boolean;
+  rules: Rule[];
+  passed: number;
+  score: number;
+  rows: Row[];
+  oiClass: OIClass | null;
+  oiChg: number;
+  s1: number;
+  obLo: number;
+  obHi: number;
+  r1: number;
+};
+
+const UP = '#2dd4bf';
+const DN = '#fb923c';
+const clamp01 = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
+const pctTxt = (n: number) => `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`;
+
+/* ───────────────────────── scoring (sab live fields se) ───────────────────────── */
+
+function scoreStock(s: MatrixInput, maxTurn: number, medVol: number): Scored {
+  const bullish = s.changePct >= 0;
+  const chg = s.changePct;
+  const range = s.high - s.low;
+  const pos = range > 0 ? clamp01((s.ltp - s.low) / range) : 0.5;
+  const vdist = s.vwap > 0 ? ((s.ltp - s.vwap) / s.vwap) * 100 : 0;
+  const oiChg = s.hasOI && s.oiPrev > 0 ? ((s.oi - s.oiPrev) / s.oiPrev) * 100 : 0;
+  const oiClass: OIClass | null = s.hasOI
+    ? chg >= 0
+      ? oiChg >= 0
+        ? 'LBU'
+        : 'SC'
+      : oiChg >= 0
+        ? 'SBU'
+        : 'LU'
+    : null;
+  const oiAligned = oiClass != null && (bullish ? oiClass === 'LBU' || oiClass === 'SC' : oiClass === 'SBU' || oiClass === 'LU');
+  const gap = s.prevClose > 0 && s.open > 0 ? ((s.open - s.prevClose) / s.prevClose) * 100 : 0;
+  const fromOpen = s.open > 0 ? ((s.ltp - s.open) / s.open) * 100 : 0;
+  const volK = maxTurn > 0 ? clamp01(Math.sqrt(s.turnover / maxTurn)) : 0;
+
+  const rules: Rule[] = [
+    { label: 'Price move ≥ 0.5% (direction me)', ok: Math.abs(chg) >= 0.5, note: pctTxt(chg) },
+    { label: 'Price move ≥ 1.5% (strong)', ok: Math.abs(chg) >= 1.5, note: pctTxt(chg) },
+    {
+      label: bullish ? 'Price VWAP ke upar' : 'Price VWAP ke neeche',
+      ok: s.vwap > 0 && (bullish ? s.ltp >= s.vwap : s.ltp <= s.vwap),
+      note: s.vwap > 0 ? `${vdist >= 0 ? '+' : ''}${vdist.toFixed(2)}% vs VWAP` : 'VWAP nahi',
+    },
+    { label: 'Volume universe ke median se zyada', ok: medVol > 0 && s.volume >= medVol, note: s.volume > 0 ? `${(s.volume / 1e5).toFixed(1)}L shares` : '—' },
+    { label: bullish ? 'OI build-up long side (LBU/SC)' : 'OI build-up short side (SBU/LU)', ok: oiAligned, note: oiClass ?? 'OI nahi' },
+    { label: 'OI change ≥ 0.5%', ok: s.hasOI && Math.abs(oiChg) >= 0.5, note: s.hasOI ? pctTxt(oiChg) : 'OI nahi' },
+    {
+      label: bullish ? 'Day high ke paas (range ka upar 30%)' : 'Day low ke paas (range ka neeche 30%)',
+      ok: range > 0 && (bullish ? pos >= 0.7 : pos <= 0.3),
+      note: range > 0 ? `range me ${(pos * 100).toFixed(0)}%` : '—',
+    },
+  ];
+  const passed = rules.filter((r) => r.ok).length;
+
+  const score = Math.round(
+    Math.min(
+      100,
+      30 * clamp01(Math.abs(chg) / 3) +
+        (passed / 7) * 30 +
+        (rules[2].ok ? 15 : 0) +
+        15 * (bullish ? pos : 1 - pos) +
+        (oiAligned ? 10 : 0),
+    ),
+  );
+
+  const oiMag = clamp01(Math.max(0.25, Math.abs(oiChg) / 3));
+  const rows: Row[] = [
+    { label: 'MOVE', bull: clamp01(chg / 3), bear: clamp01(-chg / 3) },
+    { label: 'VWAP', bull: s.vwap > 0 ? clamp01(vdist / 1.5) : 0, bear: s.vwap > 0 ? clamp01(-vdist / 1.5) : 0 },
+    { label: 'RANGE', bull: pos, bear: 1 - pos },
+    { label: 'OI', bull: oiClass === 'LBU' || oiClass === 'SC' ? oiMag : 0, bear: oiClass === 'SBU' || oiClass === 'LU' ? oiMag : 0 },
+    { label: 'VOLUME', bull: chg >= 0 ? volK : 0, bear: chg < 0 ? volK : 0 },
+    { label: 'GAP', bull: clamp01(gap / 1.5), bear: clamp01(-gap / 1.5) },
+    { label: 'FROM OPEN', bull: clamp01(fromOpen / 1.5), bear: clamp01(-fromOpen / 1.5) },
+  ];
+
+  const mid = (s.high + s.low) / 2;
+  const half = Math.max(range, s.ltp * 0.004) * 0.35;
+  return { ...s, bullish, rules, passed, score, rows, oiClass, oiChg, s1: s.low, obLo: mid - half, obHi: mid + half, r1: s.high };
+}
+
+/* ───────────────────────── pieces ───────────────────────── */
+
+const OI_STYLE: Record<OIClass, string> = {
+  LBU: 'border-teal-400/40 bg-teal-500/10 text-teal-300',
+  SBU: 'border-orange-400/40 bg-orange-500/10 text-orange-300',
+  SC: 'border-sky-400/40 bg-sky-500/10 text-sky-300',
+  LU: 'border-amber-400/40 bg-amber-500/10 text-amber-300',
+};
+
+function OIBadge({ kind }: { kind: OIClass | null }) {
+  if (!kind) return <span className="rounded border border-slate-600/50 px-1 text-[8px] font-mono font-bold text-slate-500">NO OI</span>;
+  return <span className={`rounded border px-1 text-[8px] font-mono font-bold tracking-wider ${OI_STYLE[kind]}`}>{kind}</span>;
+}
+
+/** live pressure bars: left (teal) = bullish evidence, right (orange) = bearish evidence */
+function PressureBars({ rows, only, h = 3, labels }: { rows: Row[]; only?: number[]; h?: number; labels?: boolean }) {
+  const list = only ? only.map((i) => rows[i]) : rows;
+  return (
+    <div className="flex flex-col gap-[2px]">
+      {list.map((r) => (
+        <div key={r.label} className="flex items-center gap-1">
+          <div className="flex flex-1 items-center gap-[1px]" style={{ height: h }}>
+            <div className="flex h-full flex-1 justify-end">
+              <div className="h-full rounded-sm" style={{ width: `${r.bull * 100}%`, background: UP, opacity: 0.9 }} />
+            </div>
+            <div className="flex h-full flex-1">
+              <div className="h-full rounded-sm" style={{ width: `${r.bear * 100}%`, background: DN, opacity: 0.9 }} />
+            </div>
+          </div>
+          {labels && <span className="w-[52px] shrink-0 text-right font-mono text-[8px] font-bold tracking-wide text-slate-400">{r.label}</span>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const CELL_CLIP = 'polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 0 100%)';
+
+function MatrixCell({ s, big, onClick }: { s: Scored; big?: boolean; onClick: () => void }) {
+  const col = s.bullish ? UP : DN;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={`${s.symbol} ${pctTxt(s.changePct)}`}
+      className="group relative block w-full min-w-0 text-left focus-visible:outline-2 focus-visible:outline-cyan-300"
+      style={{ clipPath: CELL_CLIP, background: `linear-gradient(135deg,${col},${col}33)` }}
+    >
+      <span
+        className={`block ${big ? 'p-2' : 'p-1.5'}`}
+        style={{ margin: 1, clipPath: CELL_CLIP, background: 'linear-gradient(180deg,#08202f,#050f1b)' }}
+      >
+        <span className="flex items-start justify-between gap-1">
+          <span className="min-w-0">
+            <span className={`block truncate font-mono font-extrabold leading-tight text-white ${big ? 'text-[11px]' : 'text-[9.5px]'}`}>{s.symbol}</span>
+            <span className={`block font-mono font-bold leading-tight tabular-nums ${big ? 'text-[10px]' : 'text-[9px]'}`} style={{ color: col }}>
+              {pctTxt(s.changePct)}
+            </span>
+          </span>
+          <span className="shrink-0 pr-2 font-mono text-[8px] font-bold text-slate-400">{s.passed}/7</span>
+        </span>
+        <span className="mt-1 block">
+          <PressureBars rows={s.rows} only={big ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 4]} h={big ? 3 : 2.5} />
+        </span>
+        {big && (
+          <span className="mt-1.5 flex items-center justify-between border-t border-[#12344a] pt-1">
+            <OIBadge kind={s.oiClass} />
+            <span className="font-mono text-[9px] font-bold tabular-nums text-slate-200">₹{s.ltp.toFixed(2)}</span>
+          </span>
+        )}
+      </span>
+    </button>
+  );
+}
+
+function MatrixHalf({ list, up, onSelect }: { list: Scored[]; up: boolean; onSelect: (s: Scored) => void }) {
+  const featured = list.slice(0, 3);
+  const rest = list.slice(3);
+  return (
+    <div className="rounded-md border p-2" style={{ borderColor: up ? 'rgba(45,212,191,.3)' : 'rgba(251,146,60,.3)', background: '#06121f', boxShadow: 'inset 0 0 22px rgba(34,211,238,.04)' }}>
+      {list.length === 0 ? (
+        <div className="py-6 text-center font-mono text-[10px] text-slate-500">Is side me abhi koi stock nahi</div>
+      ) : (
+        <div className="flex flex-col-reverse gap-1.5 md:flex-row">
+          <div className="grid flex-1 grid-cols-3 content-start gap-1.5 md:grid-cols-5">
+            {rest.map((s) => (
+              <MatrixCell key={s.symbol} s={s} onClick={() => onSelect(s)} />
+            ))}
+          </div>
+          <div className="flex w-full shrink-0 flex-row gap-1.5 md:w-[26%] md:flex-col">
+            {featured.map((s) => (
+              <div key={s.symbol} className="min-w-0 flex-1">
+                <MatrixCell s={s} big onClick={() => onSelect(s)} />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MatrixConnectors({ nBull, nBear }: { nBull: number; nBear: number }) {
+  const lines = (n: number, top: boolean) =>
+    Array.from({ length: Math.min(24, n) }).map((_, i, arr) => {
+      const y = top ? 6 + (i / arr.length) * 42 : 52 + (i / arr.length) * 42;
+      return (
+        <path
+          key={`${top}-${i}`}
+          d={`M 4,50 C 42,50 54,${y} 100,${y}`}
+          fill="none"
+          stroke={top ? UP : DN}
+          strokeOpacity={0.5}
+          strokeWidth="1"
+          vectorEffect="non-scaling-stroke"
+        />
+      );
+    });
+  return (
+    <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-full w-full select-none" aria-hidden="true">
+      {lines(nBull, true)}
+      {lines(nBear, false)}
+      <circle cx="4" cy="50" r="2.4" fill="#22d3ee" />
+    </svg>
+  );
+}
+
+function MatrixModal({ s, onClose, onOpenChart }: { s: Scored; onClose: () => void; onOpenChart: () => void }) {
+  const col = s.bullish ? UP : DN;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" onClick={onClose}>
+      <div
+        className="relative max-h-[92vh] w-full max-w-md overflow-y-auto rounded-xl border border-[#0f3b52] bg-[#06121f] p-5 text-slate-100 shadow-2xl"
+        style={{ boxShadow: '0 0 40px rgba(34,211,238,.12)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between border-b border-[#12344a] pb-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-mono text-lg font-extrabold">{s.symbol}</h3>
+              <OIBadge kind={s.oiClass} />
+              <span className="rounded bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-cyan-300">{s.sector}</span>
+            </div>
+            <p className="text-xs text-slate-400">{s.name}</p>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close" className="rounded p-1 text-slate-400 hover:bg-slate-800">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="my-4 flex items-end justify-between">
+          <div>
+            <div className="font-mono text-[10px] uppercase text-slate-400">LAST TRADED PRICE</div>
+            <div className="font-mono text-2xl font-extrabold tabular-nums">₹{fmt(s.ltp)}</div>
+          </div>
+          <div className="text-right">
+            <div className="font-mono text-base font-extrabold tabular-nums" style={{ color: col }}>
+              {pctTxt(s.changePct)}
+            </div>
+            <div className="font-mono text-[10px] text-slate-400">SCORE {s.score}/100</div>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#12344a] bg-[#050f1b] p-3">
+          <div className="mb-2 flex items-center justify-between text-xs font-bold">
+            <span>LIVE CONFLUENCE RULES</span>
+            <span className="font-mono text-cyan-300">{s.passed}/7 PASSED</span>
+          </div>
+          <ul className="space-y-1.5 font-mono text-[10px]">
+            {s.rules.map((r) => (
+              <li key={r.label} className="flex items-start justify-between gap-2" style={{ color: r.ok ? UP : '#64748b' }}>
+                <span className="flex items-start gap-1">
+                  {r.ok ? <CheckCircle2 className="mt-px h-3 w-3 shrink-0" /> : <XCircle className="mt-px h-3 w-3 shrink-0" />}
+                  {r.label}
+                </span>
+                <span className="shrink-0 tabular-nums">{r.note}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        <div className="mt-4 grid grid-cols-3 gap-2 text-center font-mono text-xs">
+          <div className="rounded border border-[#12344a] bg-[#050f1b] p-2">
+            <div className="text-[9px] text-slate-400">SUPPORT 1</div>
+            <div className="font-bold tabular-nums" style={{ color: UP }}>₹{fmt(s.s1)}</div>
+          </div>
+          <div className="rounded border border-cyan-400/40 bg-cyan-500/5 p-2">
+            <div className="text-[9px] text-cyan-300">OB ZONE</div>
+            <div className="font-bold tabular-nums text-cyan-300">
+              ₹{fmt(s.obLo)}–{fmt(s.obHi)}
+            </div>
+          </div>
+          <div className="rounded border border-[#12344a] bg-[#050f1b] p-2">
+            <div className="text-[9px] text-slate-400">RESISTANCE 1</div>
+            <div className="font-bold tabular-nums" style={{ color: DN }}>₹{fmt(s.r1)}</div>
+          </div>
+        </div>
+        <p className="mt-1 text-center font-mono text-[8px] text-slate-500">levels aaj ke day low / mid / high se</p>
+
+        <div className="mt-4 rounded border border-[#12344a] p-2">
+          <div className="mb-1.5 flex justify-between font-mono text-[9px] font-bold">
+            <span style={{ color: UP }}>BULLISH EVIDENCE</span>
+            <span style={{ color: DN }}>BEARISH EVIDENCE</span>
+          </div>
+          <PressureBars rows={s.rows} h={5} labels />
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenChart}
+          className="mt-5 flex w-full items-center justify-center gap-2 rounded-lg bg-cyan-500 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-cyan-400"
+        >
+          <Zap className="h-4 w-4" />
+          Open Chart
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ───────────────────────── main ───────────────────────── */
+
+function OrderBlockMatrix({
+  stocks,
+  onOpenChart,
+}: {
+  stocks: MatrixInput[];
+  onOpenChart: (s: { name: string; symbol: string }) => void;
+}) {
+  const [limit, setLimit] = useState(15);
+  const [sel, setSel] = useState<Scored | null>(null);
+
+  const scored = useMemo(() => {
+    const maxTurn = Math.max(0, ...stocks.map((s) => s.turnover));
+    const vols = stocks.map((s) => s.volume).filter((v) => v > 0).sort((a, b) => a - b);
+    const medVol = vols.length ? vols[Math.floor(vols.length / 2)] : 0;
+    return stocks.map((s) => scoreStock(s, maxTurn, medVol));
+  }, [stocks]);
+
+  const bull = useMemo(() => scored.filter((s) => s.bullish).sort((a, b) => b.score - a.score || b.changePct - a.changePct), [scored]);
+  const bear = useMemo(() => scored.filter((s) => !s.bullish).sort((a, b) => b.score - a.score || a.changePct - b.changePct), [scored]);
+
+  const total = bull.length + bear.length;
+  const bullPct = total ? Math.round((bull.length / total) * 100) : 50;
+  const bullT = bull.reduce((a, s) => a + s.turnover, 0);
+  const bearT = bear.reduce((a, s) => a + s.turnover, 0);
+  const flowPct = bullT + bearT > 0 ? Math.round((bullT / (bullT + bearT)) * 100) : 50;
+  const live = total > 0;
+  const selLive = sel ? scored.find((s) => s.symbol === sel.symbol) ?? sel : null; // modal bhi live update hota rahe
+
+  const limits = [15, 30, 60, 9999];
+  const nextLimit = limits[(limits.indexOf(limit) + 1) % limits.length];
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      <style>{`@keyframes obm-ping { 0% { transform: scale(1); opacity: .8; } 100% { transform: scale(2.6); opacity: 0; } } .obm-ping { animation: obm-ping 1.8s ease-out infinite; will-change: transform, opacity; } @media (prefers-reduced-motion: reduce) { .obm-ping { animation: none; } }`}</style>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#0f3b52] bg-[#06121f] px-3 py-2" style={{ boxShadow: 'inset 0 0 26px rgba(34,211,238,.06)' }}>
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-wider text-slate-400">
+            <Layers className="h-3 w-3 text-cyan-300" />
+            OrderBlock Terminal / Matrix Engine
+          </div>
+          <h3 className="text-[15px] font-extrabold tracking-tight text-cyan-300 sm:text-xl" style={{ textShadow: '0 0 12px rgba(34,211,238,.45)' }}>
+            ORDER-BLOCK SPLIT MATRIX
+          </h3>
+        </div>
+        <div className="flex items-center gap-2 font-mono text-[10px]">
+          <span className="flex items-center gap-1.5 rounded-full px-2 py-0.5 font-bold" style={{ background: live ? 'rgba(45,212,191,.12)' : 'rgba(100,116,139,.15)', color: live ? UP : '#94a3b8' }}>
+            <span className="relative flex h-1.5 w-1.5">
+              {live && <span className="obm-ping absolute inset-0 rounded-full" style={{ background: UP }} />}
+              <span className="relative h-1.5 w-1.5 rounded-full" style={{ background: live ? UP : '#64748b' }} />
+            </span>
+            {live ? 'LIVE SCANNER' : 'WAITING'}
+          </span>
+          <span className="border-l border-[#12344a] pl-2 text-slate-400">{total} F&amp;O LIVE</span>
+        </div>
+      </div>
+
+      <div className="flex flex-col items-stretch md:flex-row">
+        <div className="flex w-full shrink-0 flex-col gap-2.5 pb-2.5 md:w-56 md:pb-0">
+          <div className="rounded-md border border-[#0f3b52] bg-[#06121f] p-3.5">
+            <div className="flex items-baseline justify-between font-mono">
+              <div>
+                <div className="text-[9px] font-bold tracking-widest" style={{ color: UP }}>● BULLISH</div>
+                <div className="text-3xl font-extrabold tabular-nums" style={{ color: UP }}>{bull.length}</div>
+              </div>
+              <div className="text-right">
+                <div className="text-[9px] font-bold tracking-widest" style={{ color: DN }}>BEARISH ●</div>
+                <div className="text-3xl font-extrabold tabular-nums" style={{ color: DN }}>{bear.length}</div>
+              </div>
+            </div>
+            <div className="mt-2.5 flex h-2 overflow-hidden rounded-full bg-slate-800">
+              <div className="h-full transition-all duration-300" style={{ width: `${bullPct}%`, background: UP }} />
+              <div className="h-full flex-1" style={{ background: DN }} />
+            </div>
+            <div className="mt-1.5 flex justify-between font-mono text-[9px] text-slate-400">
+              <span>{bullPct}% by count</span>
+              <span>{100 - bullPct}%</span>
+            </div>
+            <div className="mt-2 flex h-1.5 overflow-hidden rounded-full bg-slate-800">
+              <div className="h-full transition-all duration-300" style={{ width: `${flowPct}%`, background: '#22d3ee' }} />
+              <div className="h-full flex-1" style={{ background: '#f59e0b' }} />
+            </div>
+            <div className="mt-1.5 flex justify-between font-mono text-[9px] text-slate-400">
+              <span>{flowPct}% turnover bullish</span>
+              <span>{100 - flowPct}%</span>
+            </div>
+          </div>
+
+          <div className="rounded-md border border-[#0f3b52] bg-[#06121f] p-3 font-mono text-[10px] leading-relaxed text-slate-400">
+            <div className="mb-1 flex items-center gap-1 font-bold text-slate-200">
+              <Sparkles className="h-3 w-3 text-cyan-300" /> Matrix Architecture
+            </div>
+            <p>
+              • <b className="text-slate-200">Pressure bars</b> = live evidence: <span style={{ color: UP }}>teal</span> bullish, <span style={{ color: DN }}>orange</span> bearish (MOVE, VWAP, RANGE, OI, VOLUME).
+            </p>
+            <p className="mt-1">
+              • <b className="text-slate-200">Bade cards</b> = sabse zyada live score wale 3 stocks.
+            </p>
+            <p className="mt-1">
+              • <b className="text-slate-200">Card par tap</b> = rules, levels aur chart.
+            </p>
+          </div>
+        </div>
+
+        <div className="hidden w-14 shrink-0 md:block">
+          <MatrixConnectors nBull={bull.length} nBear={bear.length} />
+        </div>
+
+        <div className="min-w-0 flex-1 space-y-2.5">
+          {!live ? (
+            <div className="rounded-md border border-[#0f3b52] bg-[#06121f] py-12 text-center text-sm text-slate-500">Upstox live quotes ka wait…</div>
+          ) : (
+            <>
+              <div>
+                <div className="mb-1 flex items-center justify-between font-mono text-[10px] font-bold" style={{ color: UP }}>
+                  <span className="flex items-center gap-1">
+                    <TrendingUp className="h-3.5 w-3.5" /> BULLISH ORDER BLOCKS ({bull.length})
+                  </span>
+                  <span className="text-[9px] font-normal text-slate-500">Order flow accumulation</span>
+                </div>
+                <MatrixHalf list={bull.slice(0, limit)} up onSelect={setSel} />
+              </div>
+              <div>
+                <div className="mb-1 flex items-center justify-between font-mono text-[10px] font-bold" style={{ color: DN }}>
+                  <span className="flex items-center gap-1">
+                    <TrendingDown className="h-3.5 w-3.5" /> BEARISH ORDER BLOCKS ({bear.length})
+                  </span>
+                  <span className="text-[9px] font-normal text-slate-500">Order flow distribution</span>
+                </div>
+                <MatrixHalf list={bear.slice(0, limit)} up={false} onSelect={setSel} />
+              </div>
+              {total > 30 && (
+                <button
+                  type="button"
+                  onClick={() => setLimit(nextLimit)}
+                  className="w-full rounded-md border border-cyan-400/40 bg-cyan-500/5 py-1.5 font-mono text-[10px] font-bold text-cyan-300 hover:bg-cyan-500/10"
+                >
+                  {nextLimit === 9999 ? 'SHOW ALL' : `SHOW ${nextLimit} PER SIDE`} ▾ (abhi {limit >= 9999 ? 'ALL' : limit})
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      {selLive && (
+        <MatrixModal
+          s={selLive}
+          onClose={() => setSel(null)}
+          onOpenChart={() => {
+            onOpenChart({ name: selLive.name, symbol: selLive.symbol });
+            setSel(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
 export const MarketSectorFlow: React.FC = () => {
   /* live quotes: store har tick par badalta hai, UI ko max ~1 baar/sec render karte hain (phone par smooth) */
   const [quotes, setQuotes] = useState(() => useMarketStore.getState().quotes);
@@ -486,6 +987,7 @@ export const MarketSectorFlow: React.FC = () => {
     };
   }, []);
   const openChart = useMarketStore((s) => s.openChart);
+  const [view, setView] = useState<'flow' | 'matrix'>('flow');
   const [focus, setFocus] = useState<string | null>(null);
   const [spotlight, setSpotlight] = useState<LiveStock | null>(null);
   const clock = useIST();
@@ -556,6 +1058,29 @@ export const MarketSectorFlow: React.FC = () => {
     const seen = new Set<string>();
     return liveStocks.filter((s) => (seen.has(s.symbol) ? false : (seen.add(s.symbol), true)));
   }, [liveStocks]);
+
+  /* Order-Block Matrix ke liye live input (koi demo data nahi) */
+  const matrixStocks = useMemo(
+    () =>
+      unique.map((s) => ({
+        symbol: s.symbol,
+        name: s.name,
+        sector: SHORT[s.sectorId] || s.sectorName,
+        ltp: s.ltp,
+        prevClose: s.prevClose,
+        open: s.open,
+        high: s.high,
+        low: s.low,
+        vwap: s.vwap,
+        volume: s.volume,
+        turnover: s.turnover,
+        oi: s.oi,
+        oiPrev: s.oiPrev,
+        hasOI: s.hasOI,
+        changePct: s.changePct,
+      })),
+    [unique],
+  );
 
   const sectorStats: SectorStat[] = useMemo(() => {
     return INITIAL_SECTORS_DATA.map((sec, idx) => {
@@ -919,6 +1444,25 @@ export const MarketSectorFlow: React.FC = () => {
             <Download size={13} />
           </button>
         </div>
+        <div className="mt-2 flex gap-1.5" role="tablist" aria-label="Market view">
+          {([
+            ['flow', 'SECTOR FLOW'],
+            ['matrix', 'ORDER-BLOCK MATRIX'],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={view === id}
+              onClick={() => setView(id)}
+              className={`flex-1 rounded-md border px-2 py-1.5 text-[10px] font-extrabold tracking-[0.06em] transition-colors focus-visible:outline-2 focus-visible:outline-cyan-300 ${
+                view === id ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-200' : 'border-[#0f3b52] bg-[#050c18] text-slate-400 hover:border-cyan-400/40'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <div className="sfo-noscroll mt-2 flex gap-2.5 overflow-x-auto border-t border-[#0f3b52] pt-2">
           {ribbon.map(({ label, q }) => {
             const ok = !!q && q.ltp > 0;
@@ -942,6 +1486,7 @@ export const MarketSectorFlow: React.FC = () => {
         </div>
       </header>
 
+      <div className={view === 'flow' ? 'contents' : 'hidden'}>
       {/* ─── command deck ─── */}
       <section className="rounded-md border border-[#0f3b52] bg-[#050c18] p-2" style={{ boxShadow: 'inset 0 0 30px rgba(34,211,238,.04)' }}>
         <div className="mb-1.5 flex items-end text-[9px] sm:text-[12px] font-extrabold tracking-[0.04em] text-slate-200" style={{ paddingLeft: 2 }}>
@@ -1215,6 +1760,9 @@ export const MarketSectorFlow: React.FC = () => {
           </div>
         </Panel>
       </div>
+      </div>
+
+      {view === 'matrix' && <OrderBlockMatrix stocks={matrixStocks} onOpenChart={openChart} />}
 
       <SpotlightModal
         stock={spotlight}

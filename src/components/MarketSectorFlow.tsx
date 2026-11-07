@@ -7,8 +7,8 @@
  * Upstox feed me bid/ask depth nahi aata, isliye depth bars ki jagah live "pressure bars":
  *   MOVE / VWAP / RANGE / OI / VOLUME / GAP / FROM OPEN  (green = bullish evidence, red = bearish evidence)
  */
-import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Layers, Sparkles, TrendingDown, TrendingUp, X, XCircle, Zap } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, Sparkles, X, XCircle, Zap } from 'lucide-react';
 import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
 import { useMarketStore } from '../store/useMarketStore';
 
@@ -49,7 +49,7 @@ type MatrixStock = MatrixInput & {
   r1: number;
 };
 
-const PER_SIDE = 12; // har side me top 12 (3 bade + 9 chhote), design jaisa
+const FEATURED = 4; // har side ke top 4 bade cards
 
 const SECTOR_SHORT: Record<string, string> = {
   pvt_bank: 'BANK', psu_bank: 'PSU BANK', auto: 'AUTO', it: 'IT', pharma: 'PHARMA', healthcare: 'HEALTH',
@@ -132,24 +132,26 @@ const OI_CFG: Record<OIClass, string> = {
   LU: 'bg-amber-500/10 text-amber-400 border-amber-500/30',
 };
 
+const OI_LABEL: Record<OIClass, string> = { LBU: 'LONG BUILD-UP', SBU: 'SHORT BUILD-UP', SC: 'SHORT COVERING', LU: 'LONG UNWINDING' };
+
 function OIBadge({ kind }: { kind: OIClass | null }) {
   if (!kind) return <span className="rounded border border-slate-700 px-1 text-[8px] font-mono font-bold tracking-wider text-slate-500">NO OI</span>;
   return <span className={`rounded border px-1 text-[8px] font-mono font-bold tracking-wider ${OI_CFG[kind]}`}>{kind}</span>;
 }
 
-/** depth bars ki jagah live pressure bars: left green = bullish evidence, right red = bearish evidence */
-function PressureBars({ rows, only, h = 2.5, labels }: { rows: Row[]; only?: number[]; h?: number; labels?: boolean }) {
+/** depth bars ki jagah live pressure bars. Jo side dominant hai (card ki direction) wo gehri, dusri halki */
+function PressureBars({ rows, only, up, h = 3, labels }: { rows: Row[]; only?: number[]; up: boolean; h?: number; labels?: boolean }) {
   const list = only ? only.map((i) => rows[i]) : rows;
   return (
-    <div className="flex flex-col gap-[1.5px]">
+    <div className="flex flex-col gap-[2px]">
       {list.map((r) => (
         <div key={r.label} className="flex items-center gap-1">
           <div className="flex flex-1 items-center gap-[1px]" style={{ height: h }}>
             <div className="flex h-full flex-1 justify-end">
-              <div className="h-full rounded-xs bg-emerald-500" style={{ width: `${r.bull * 100}%` }} />
+              <div className={`h-full rounded-xs ${up ? 'bg-emerald-500' : 'bg-emerald-500/40'}`} style={{ width: `${r.bull * 100}%` }} />
             </div>
             <div className="flex h-full flex-1">
-              <div className="h-full rounded-xs bg-rose-500" style={{ width: `${r.bear * 100}%` }} />
+              <div className={`h-full rounded-xs ${up ? 'bg-rose-500/40' : 'bg-rose-500'}`} style={{ width: `${r.bear * 100}%` }} />
             </div>
           </div>
           {labels && <span className="w-[54px] shrink-0 text-right font-mono text-[8px] font-bold tracking-wide text-slate-400">{r.label}</span>}
@@ -159,7 +161,7 @@ function PressureBars({ rows, only, h = 2.5, labels }: { rows: Row[]; only?: num
   );
 }
 
-function MatrixCell({ stock, big, onClick }: { stock: MatrixStock; big?: boolean; onClick: () => void }) {
+const MatrixCell = React.memo(function MatrixCell({ stock, big, onClick }: { stock: MatrixStock; big?: boolean; onClick: () => void }) {
   const up = stock.changePct >= 0;
   return (
     <button
@@ -168,49 +170,73 @@ function MatrixCell({ stock, big, onClick }: { stock: MatrixStock; big?: boolean
       aria-label={`${stock.symbol} ${pctTxt(stock.changePct)}`}
       className={`group relative w-full overflow-hidden rounded border text-left transition-all duration-150 ${big ? 'p-2' : 'p-1.5'} ${
         up
-          ? 'border-emerald-500/25 bg-emerald-500/5 hover:border-emerald-500 hover:bg-emerald-500/10'
-          : 'border-rose-500/25 bg-rose-500/5 hover:border-rose-500 hover:bg-rose-500/10'
+          ? 'border-emerald-500/45 bg-emerald-500/10 hover:border-emerald-400 hover:bg-emerald-500/20'
+          : 'border-rose-500/45 bg-rose-500/10 hover:border-rose-400 hover:bg-rose-500/20'
       }`}
     >
       <div className="flex items-start justify-between gap-1">
         <div className="min-w-0">
-          <div className={`truncate font-mono font-bold leading-tight text-white group-hover:text-primary ${big ? 'text-xs' : 'text-[10px]'}`}>{stock.symbol}</div>
-          <div className={`font-mono font-semibold ${big ? 'text-[10px]' : 'text-[9px]'} ${up ? 'text-emerald-400' : 'text-rose-400'}`}>{pctTxt(stock.changePct)}</div>
+          <div className={`truncate font-mono font-bold leading-tight text-white ${big ? 'text-xs' : 'text-[10px]'}`}>{stock.symbol}</div>
+          <div className={`font-mono font-semibold leading-tight ${big ? 'text-[10px]' : 'text-[9px]'} ${up ? 'text-emerald-400' : 'text-rose-400'}`}>{pctTxt(stock.changePct)}</div>
         </div>
         <span className="font-mono text-[8px] font-semibold text-slate-400">{stock.confluence}/7</span>
       </div>
 
-      <div className="mt-1">
-        <PressureBars rows={stock.rows} only={big ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 4]} h={big ? 3 : 2.5} />
+      <div className="mt-1.5">
+        <PressureBars rows={stock.rows} up={up} only={big ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4]} h={big ? 3 : 3} />
       </div>
 
       {big && (
-        <div className="mt-1.5 flex items-center justify-between border-t border-slate-700/50 pt-1">
-          <OIBadge kind={stock.oiClass} />
-          <span className="font-mono text-[9px] font-bold text-white">₹{stock.ltp.toFixed(2)}</span>
+        <div className="mt-1.5 flex items-center justify-between gap-1 border-t border-slate-600/40 pt-1">
+          <span className={`truncate font-mono text-[7.5px] font-bold tracking-wide ${stock.oiClass ? OI_TXT[stock.oiClass] : 'text-slate-500'}`}>
+            {stock.oiClass ? OI_LABEL[stock.oiClass] : 'NO OI'}
+          </span>
+          <span className="shrink-0 font-mono text-[9px] font-bold text-white">{stock.ltp.toFixed(2)}</span>
         </div>
       )}
     </button>
   );
-}
-
-function MatrixHalf({ stocks, up, onSelect }: { stocks: MatrixStock[]; up: boolean; onSelect: (s: MatrixStock) => void }) {
-  const featured = stocks.slice(0, 3);
-  const rest = stocks.slice(featured.length);
+}, (prev, next) => {
+  // sirf tab dobara banao jab is stock ka live data badla ho (onClick ignore: wo sirf symbol use karta hai)
+  const a = prev.stock;
+  const b = next.stock;
   return (
-    <div className={`rounded-lg border bg-card/40 p-2 transition-all ${up ? 'border-emerald-500/20' : 'border-rose-500/20'}`}>
+    prev.big === next.big &&
+    a.symbol === b.symbol &&
+    a.ltp === b.ltp &&
+    a.high === b.high &&
+    a.low === b.low &&
+    a.vwap === b.vwap &&
+    a.volume === b.volume &&
+    a.oi === b.oi &&
+    a.confluence === b.confluence
+  );
+});
+
+const OI_TXT: Record<OIClass, string> = { LBU: 'text-emerald-400', SBU: 'text-rose-400', SC: 'text-sky-400', LU: 'text-amber-400' };
+
+type Geo = { H: number; mid: number; b0: number; b1: number; r0: number; r1: number };
+
+const MatrixHalf = React.forwardRef<HTMLDivElement, { stocks: MatrixStock[]; up: boolean; onSelect: (s: MatrixStock) => void }>(function MatrixHalf(
+  { stocks, up, onSelect },
+  ref,
+) {
+  const featured = stocks.slice(0, FEATURED);
+  const rest = stocks.slice(FEATURED);
+  return (
+    <div ref={ref} className={`rounded-lg border bg-card/40 p-2 transition-all ${up ? 'border-emerald-500/25' : 'border-rose-500/25'}`}>
       {stocks.length === 0 ? (
         <div className="py-6 text-center font-mono text-[10px] text-slate-500">Is side me abhi koi stock nahi</div>
       ) : (
         <div className="flex flex-col-reverse gap-1.5 md:flex-row">
-          <div className="grid flex-1 grid-cols-3 content-start gap-1.5 md:grid-cols-5">
+          <div className="grid flex-1 grid-cols-3 content-start gap-1.5 md:grid-cols-6">
             {rest.map((s) => (
               <MatrixCell key={s.symbol} stock={s} onClick={() => onSelect(s)} />
             ))}
           </div>
-          <div className="flex w-full shrink-0 flex-row gap-1.5 md:w-[26%] md:flex-col">
+          <div className="grid shrink-0 grid-cols-2 gap-1.5 md:flex md:w-[26%] md:flex-col md:self-start">
             {featured.map((s) => (
-              <div key={s.symbol} className="min-w-0 flex-1">
+              <div key={s.symbol} className="min-w-0">
                 <MatrixCell stock={s} big onClick={() => onSelect(s)} />
               </div>
             ))}
@@ -219,29 +245,34 @@ function MatrixHalf({ stocks, up, onSelect }: { stocks: MatrixStock[]; up: boole
       )}
     </div>
   );
-}
+});
 
-function MatrixConnectors({ nBull, nBear }: { nBull: number; nBear: number }) {
-  const lines = (n: number, top: boolean) =>
-    Array.from({ length: Math.min(24, n) }).map((_, i, arr) => {
-      const y = top ? 6 + (i / arr.length) * 42 : 52 + (i / arr.length) * 42;
+/** beech ka node dono halves ke milne ki jagah, wahan se har half ke saare rows tak ghani lines */
+function MatrixConnectors({ geo, nBull, nBear }: { geo: Geo | null; nBull: number; nBear: number }) {
+  if (!geo || geo.H <= 0) return null;
+  const W = 56;
+  const fan = (n: number, y0: number, y1: number, top: boolean) => {
+    const m = Math.min(70, n);
+    return Array.from({ length: m }).map((_, i) => {
+      const y = y0 + ((i + 0.5) / m) * Math.max(1, y1 - y0);
       return (
         <path
           key={`${top}-${i}`}
-          d={`M 0,50 C 42,50 54,${y} 100,${y}`}
+          d={`M 3,${geo.mid} C ${W * 0.4},${geo.mid} ${W * 0.55},${y} ${W},${y}`}
           fill="none"
           stroke={top ? '#10b981' : '#f43f5e'}
-          strokeOpacity={0.4}
+          strokeOpacity={0.45}
           strokeWidth="0.8"
-          vectorEffect="non-scaling-stroke"
         />
       );
     });
+  };
   return (
-    <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-full w-full select-none text-slate-300" aria-hidden="true">
-      {lines(nBull, true)}
-      {lines(nBear, false)}
-      <circle cx="2" cy="50" r="2.5" fill="currentColor" opacity={0.8} />
+    <svg width={W} height={geo.H} className="block select-none" aria-hidden="true">
+      {fan(nBull, geo.b0, geo.b1, true)}
+      {fan(nBear, geo.r0, geo.r1, false)}
+      <line x1="2" x2="2" y1={geo.mid - 36} y2={geo.mid + 36} stroke="#cbd5e1" strokeWidth="1.5" />
+      <circle cx="3" cy={geo.mid} r="2.2" fill="#e2e8f0" />
     </svg>
   );
 }
@@ -317,7 +348,7 @@ function MatrixSpotlightModal({ stock, onClose, onOpenChart }: { stock: MatrixSt
             <span className="text-emerald-400">BULLISH EVIDENCE</span>
             <span className="text-rose-400">BEARISH EVIDENCE</span>
           </div>
-          <PressureBars rows={stock.rows} h={5} labels />
+          <PressureBars rows={stock.rows} up={up} h={5} labels />
         </div>
 
         <button
@@ -360,6 +391,12 @@ export const MarketSectorFlow: React.FC = () => {
   }, []);
   const openChart = useMarketStore((s) => s.openChart);
   const [spotlight, setSpotlight] = useState<string | null>(null);
+
+  /* connectors ke liye dono halves ki asli position naapte hain */
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const bullRef = useRef<HTMLDivElement>(null);
+  const bearRef = useRef<HTMLDivElement>(null);
+  const [geo, setGeo] = useState<Geo | null>(null);
 
   /* universe: sectors data ke saare stocks jinka live quote aa gaya (har symbol ek baar) */
   const stocks: MatrixInput[] = useMemo(() => {
@@ -404,40 +441,54 @@ export const MarketSectorFlow: React.FC = () => {
   }, [stocks]);
 
   const { bullStocks, bearStocks } = useMemo(() => {
-    const bull = scored.filter((s) => s.bullish).sort((a, b) => b.score - a.score || b.changePct - a.changePct);
-    const bear = scored.filter((s) => !s.bullish).sort((a, b) => b.score - a.score || a.changePct - b.changePct);
+    // pehle zyada rules pass (n/7), phir bada move
+    const bull = scored.filter((s) => s.bullish).sort((a, b) => b.confluence - a.confluence || b.changePct - a.changePct);
+    const bear = scored.filter((s) => !s.bullish).sort((a, b) => b.confluence - a.confluence || a.changePct - b.changePct);
     return { bullStocks: bull, bearStocks: bear };
   }, [scored]);
 
   const total = bullStocks.length + bearStocks.length;
   const bullPct = total ? Math.round((bullStocks.length / total) * 100) : 50;
   const live = total > 0;
+
+  useEffect(() => {
+    const w = wrapRef.current;
+    const a = bullRef.current;
+    const b = bearRef.current;
+    if (!w || !a || !b) return;
+    const measure = () => {
+      const wr = w.getBoundingClientRect();
+      const ar = a.getBoundingClientRect();
+      const br = b.getBoundingClientRect();
+      const next: Geo = { H: wr.height, b0: ar.top - wr.top + 8, b1: ar.bottom - wr.top - 8, r0: br.top - wr.top + 8, r1: br.bottom - wr.top - 8, mid: (ar.bottom + br.top) / 2 - wr.top };
+      setGeo((g) => (g && Object.keys(next).every((k) => Math.abs((g as any)[k] - (next as any)[k]) < 0.6) ? g : next));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(w);
+    ro.observe(a);
+    ro.observe(b);
+    return () => ro.disconnect();
+  }, [live, bullStocks.length, bearStocks.length]);
   const selected = spotlight ? scored.find((s) => s.symbol === spotlight) ?? null : null; // popup live update hota rahe
 
   return (
     <div className="font-sans text-slate-100">
-      {/* Top Header */}
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
-        <div>
-          <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
-            <Layers className="h-3 w-3 text-primary" />
-            OrderBlock Terminal / Matrix Engine
-          </div>
-          <h1 className="text-xl font-bold tracking-tight text-white sm:text-2xl">Institutional Order-Block Split Matrix</h1>
+      {/* Top tally bar: 108 BULLISH ==== 105 BEARISH · 213 F&O */}
+      <div className="mb-3 flex items-center gap-3 font-mono text-[10px] font-bold">
+        <span className="shrink-0 text-emerald-400">{bullStocks.length} BULLISH</span>
+        <div className="flex h-[3px] flex-1 overflow-hidden rounded-full bg-slate-800">
+          <div style={{ width: `${bullPct}%`, background: 'linear-gradient(90deg,#059669,#10b981)' }} />
+          <div className="flex-1" style={{ background: 'linear-gradient(90deg,#f43f5e,#be123c)' }} />
         </div>
-
-        <div className="flex items-center gap-2 font-mono text-[10px]">
-          <span className={`flex items-center gap-1.5 rounded-full px-2 py-0.5 font-bold ${live ? 'bg-emerald-500/10 text-emerald-400' : 'bg-slate-700/40 text-slate-400'}`}>
-            <span className={`h-1.5 w-1.5 rounded-full ${live ? 'animate-pulse bg-emerald-500' : 'bg-slate-500'}`} />
-            {live ? 'LIVE SCANNER' : 'WAITING'}
-          </span>
-          <span className="border-l border-slate-800 pl-2 text-slate-400">{total} F&amp;O Universe</span>
-        </div>
-      </header>
+        <span className="shrink-0 text-rose-400">
+          {bearStocks.length} BEARISH <span className="font-normal text-slate-500">· {total} F&amp;O</span>
+        </span>
+      </div>
 
       {/* Main Split Matrix Layout */}
       <div className="flex flex-col items-stretch gap-0 md:flex-row">
-        {/* Left Column: Tally Banner & Instructions */}
+        {/* Left Column: Tally + legend */}
         <div className="flex w-full shrink-0 flex-col gap-3 pb-3 md:w-56 md:pb-0">
           <div className="rounded-lg border border-slate-800 bg-card/60 p-3.5 shadow-xs">
             <div className="flex items-baseline justify-between font-mono">
@@ -450,66 +501,37 @@ export const MarketSectorFlow: React.FC = () => {
                 <div className="text-3xl font-extrabold tabular-nums text-rose-400">{bearStocks.length}</div>
               </div>
             </div>
-
             <div className="mt-2.5 flex h-2 overflow-hidden rounded-full bg-slate-800">
               <div className="bg-emerald-500 transition-all duration-300" style={{ width: `${bullPct}%` }} />
               <div className="flex-1 bg-rose-500 transition-all duration-300" />
-            </div>
-
-            <div className="mt-2 flex justify-between font-mono text-[9px] text-slate-400">
-              <span>{bullPct}% Bullish Ratio</span>
-              <span>{100 - bullPct}% Bearish Ratio</span>
             </div>
           </div>
 
           <div className="rounded-lg border border-slate-800 bg-card/40 p-3 font-mono text-[10px] leading-relaxed text-slate-400">
             <div className="mb-1 flex items-center gap-1 font-bold text-slate-100">
-              <Sparkles className="h-3 w-3 text-primary" /> Matrix Architecture
+              <Sparkles className="h-3 w-3 text-primary" /> Matrix
             </div>
-            <p>
-              • <strong className="text-slate-200">Pressure bars</strong> = live evidence: <span className="text-emerald-400">green</span> bullish / <span className="text-rose-400">red</span> bearish (MOVE, VWAP, RANGE, OI, VOLUME).
-            </p>
-            <p className="mt-1">
-              • <strong className="text-slate-200">Large cards</strong> = Highest live-score setups.
-            </p>
-            <p className="mt-1">
-              • <strong className="text-slate-200">Click card</strong> = rules, levels aur chart.
-            </p>
+            <p>Pressure bars = live evidence (MOVE, VWAP, RANGE, OI, VOLUME). Large cards = highest-confluence setups. Click any card for rules &amp; chart.</p>
           </div>
         </div>
 
-        {/* Center: Bezier Flow Ribbon Connectors */}
-        <div className="hidden w-14 shrink-0 md:block">
-          <MatrixConnectors nBull={bullStocks.length} nBear={bearStocks.length} />
-        </div>
-
-        {/* Right Area: Top Bullish Half + Bottom Bearish Half */}
-        <div className="min-w-0 flex-1 space-y-2.5">
-          {!live ? (
-            <div className="rounded-lg border border-slate-800 bg-card/40 py-12 text-center text-sm text-slate-500">Upstox live quotes ka wait…</div>
-          ) : (
-            <>
-              <div>
-                <div className="mb-1 flex items-center justify-between font-mono text-[10px] font-bold text-emerald-400">
-                  <span className="flex items-center gap-1">
-                    <TrendingUp className="h-3.5 w-3.5" /> BULLISH ORDER BLOCKS ({bullStocks.length})
-                  </span>
-                  <span className="text-[9px] font-normal text-slate-500">Order flow accumulation</span>
-                </div>
-                <MatrixHalf stocks={bullStocks.slice(0, PER_SIDE)} up onSelect={(s) => setSpotlight(s.symbol)} />
-              </div>
-
-              <div>
-                <div className="mb-1 flex items-center justify-between font-mono text-[10px] font-bold text-rose-400">
-                  <span className="flex items-center gap-1">
-                    <TrendingDown className="h-3.5 w-3.5" /> BEARISH ORDER BLOCKS ({bearStocks.length})
-                  </span>
-                  <span className="text-[9px] font-normal text-slate-500">Order flow distribution</span>
-                </div>
-                <MatrixHalf stocks={bearStocks.slice(0, PER_SIDE)} up={false} onSelect={(s) => setSpotlight(s.symbol)} />
-              </div>
-            </>
-          )}
+        {/* Right: bullish half + bearish half (saare stocks) + beech me connectors */}
+        <div ref={wrapRef} className="flex min-w-0 flex-1 flex-col md:flex-row">
+          <div className="relative hidden w-14 shrink-0 md:block">
+            <div className="absolute left-0 top-0">
+              <MatrixConnectors geo={geo} nBull={bullStocks.length} nBear={bearStocks.length} />
+            </div>
+          </div>
+          <div className="min-w-0 flex-1 space-y-2.5">
+            {!live ? (
+              <div className="rounded-lg border border-slate-800 bg-card/40 py-12 text-center text-sm text-slate-500">Upstox live quotes ka wait…</div>
+            ) : (
+              <>
+                <MatrixHalf ref={bullRef} stocks={bullStocks} up onSelect={(s) => setSpotlight(s.symbol)} />
+                <MatrixHalf ref={bearRef} stocks={bearStocks} up={false} onSelect={(s) => setSpotlight(s.symbol)} />
+              </>
+            )}
+          </div>
         </div>
       </div>
 

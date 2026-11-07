@@ -3,12 +3,13 @@
  * Drop-in replacement for src/components/MarketSectorFlow.tsx  (same export: MarketSectorFlow)
  *
  * Design: tumhare diye "Institutional Order-Block Split Matrix" code wala.
+ * Left side: Money flow (sector-wise inflow/outflow, live). Right: Order-Block matrix (saare stocks).
  * Data: koi mock/demo nahi — sab kuch useMarketStore ke live quotes se.
  * Upstox feed me bid/ask depth nahi aata, isliye depth bars ki jagah live "pressure bars":
  *   MOVE / VWAP / RANGE / OI / VOLUME / GAP / FROM OPEN  (green = bullish evidence, red = bearish evidence)
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Sparkles, X, XCircle, Zap } from 'lucide-react';
+import { CheckCircle2, Waves, X, XCircle, Zap } from 'lucide-react';
 import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
 import { useMarketStore } from '../store/useMarketStore';
 
@@ -364,6 +365,187 @@ function MatrixSpotlightModal({ stock, onClose, onOpenChart }: { stock: MatrixSt
   );
 }
 
+/* ───────────────────────── Money flow (left side) ───────────────────────── */
+
+const crTxt = (rupees: number) => `₹${Math.round(rupees / 1e7).toLocaleString('en-IN')} cr`;
+
+/**
+ * Sector-wise money flow (live): har stock sirf ek sector me gina jaata hai.
+ * INFLOW = badhte stocks ka traded value (ltp x volume), OUTFLOW = girte stocks ka.
+ * Sector bars -> ribbons -> right ke INFLOW / OUTFLOW totals.
+ */
+function MoneyFlowPanel({ stocks }: { stocks: MatrixInput[] }) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [W, setW] = useState(340);
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const upd = () => setW(Math.max(260, Math.round(el.clientWidth)));
+    upd();
+    const ro = new ResizeObserver(upd);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const { rows, totIn, totOut } = useMemo(() => {
+    const m = new Map<string, { name: string; inflow: number; outflow: number }>();
+    let tin = 0;
+    let tout = 0;
+    for (const s of stocks) {
+      const r = m.get(s.sector) ?? { name: s.sector, inflow: 0, outflow: 0 };
+      if (s.changePct > 0) {
+        r.inflow += s.turnover;
+        tin += s.turnover;
+      } else if (s.changePct < 0) {
+        r.outflow += s.turnover;
+        tout += s.turnover;
+      }
+      m.set(s.sector, r);
+    }
+    const list = [...m.values()].filter((r) => r.inflow + r.outflow > 0).sort((a, b) => b.inflow - a.inflow || a.outflow - b.outflow);
+    return { rows: list, totIn: tin, totOut: tout };
+  }, [stocks]);
+
+  const rowH = 30;
+  const n = rows.length;
+  const H = Math.max(120, n * rowH + 16);
+  const nameW = Math.min(92, Math.round(W * 0.27));
+  const barX0 = nameW + 8;
+  const barMax = Math.round(W * 0.27);
+  const destX = W - 20;
+  const maxV = Math.max(1, ...rows.map((r) => Math.max(r.inflow, r.outflow)));
+  const totSum = totIn + totOut;
+  const Hb = H * 0.82;
+  const hi = totSum > 0 ? Math.max(24, (Hb - 22) * (totIn / totSum)) : 24;
+  const ho = totSum > 0 ? Math.max(14, Hb - 22 - hi) : 14;
+  const yG0 = H * 0.09;
+  const yR0 = yG0 + hi + 20;
+
+  // ribbons sirf tab dobara banao jab values ~1% se zyada badlein
+  const key = rows.map((r) => `${r.name}:${Math.round((r.inflow / maxV) * 80)}:${Math.round((r.outflow / maxV) * 80)}`).join('|') + `#${Math.round((totIn / Math.max(1, totSum)) * 100)}:${W}`;
+
+  const art = useMemo(() => {
+    const ribbons: { d: string; c: string; o: number }[] = [];
+    const bars: { x: number; y: number; w: number; h: number; c: string }[] = [];
+    const centers: { d: string; c: string; v: number }[] = [];
+    let accIn = 0;
+    let accOut = 0;
+    rows.forEach((r, i) => {
+      const cy = 8 + rowH * (i + 0.5);
+      const lenIn = Math.max(2, (r.inflow / maxV) * barMax);
+      const lenOut = r.outflow > 0 ? Math.max(2, (r.outflow / maxV) * barMax) : 0;
+      bars.push({ x: barX0, y: cy - 7, w: lenIn, h: 6, c: '#22a24f' });
+      if (lenOut) bars.push({ x: barX0, y: cy + 1, w: lenOut, h: 5, c: '#e0243b' });
+
+      const ribbon = (x0: number, y0: number, s: number, y1: number, t: number, c: string, o: number, center: boolean) => {
+        const dx = destX - x0;
+        const c1 = x0 + dx * 0.55;
+        const d = `M${x0},${y0 - s / 2} C${c1},${y0 - s / 2} ${c1},${y1 - t / 2} ${destX},${y1 - t / 2} L${destX},${y1 + t / 2} C${c1},${y1 + t / 2} ${c1},${y0 + s / 2} ${x0},${y0 + s / 2} Z`;
+        ribbons.push({ d, c, o });
+        if (center) centers.push({ d: `M${x0},${y0} C${c1},${y0} ${c1},${y1} ${destX},${y1}`, c, v: t });
+      };
+      if (r.inflow > 0 && totIn > 0) {
+        const t = Math.max(0.8, hi * (r.inflow / totIn));
+        ribbon(barX0 + lenIn, cy - 4, 5, yG0 + accIn + t / 2, t, '#22c55e', 0.3, true);
+        accIn += t;
+      }
+      if (r.outflow > 0 && totOut > 0) {
+        const t = Math.max(0.8, ho * (r.outflow / totOut));
+        ribbon(barX0 + lenOut, cy + 3.5, 4, yR0 + accOut + t / 2, t, '#ef4444', 0.35, true);
+        accOut += t;
+      }
+    });
+    return { ribbons, bars, centers };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
+  const dots = useMemo(() => {
+    const ins = art.centers.filter((c) => c.c === '#22c55e').slice(0, 14);
+    const outs = art.centers.filter((c) => c.c === '#ef4444').slice(0, 6);
+    return [...ins, ...outs].map((c, i) => (
+      <span
+        key={i}
+        className="mf-dot"
+        style={
+          {
+            offsetPath: `path('${c.d}')`,
+            ['--d' as string]: `${(3.2 + ((i * 7) % 9) / 3).toFixed(2)}s`,
+            animationDelay: `${(-((i * 0.77) % 4)).toFixed(2)}s`,
+            background: c.c,
+            boxShadow: `0 0 6px 1px ${c.c}`,
+          } as React.CSSProperties
+        }
+      />
+    ));
+  }, [art]);
+
+  return (
+    <div className="rounded-lg border border-slate-800 bg-card/60 p-3">
+      <style>{`
+        .mf-dot { position: absolute; left: 0; top: 0; width: 4px; height: 6px; margin: -3px 0 0 -2px; border-radius: 9999px; will-change: transform; pointer-events: none; animation: mf-travel var(--d, 4s) linear infinite; }
+        @keyframes mf-travel { from { offset-distance: 0%; opacity: 0; } 10% { opacity: .95; } 90% { opacity: .95; } to { offset-distance: 100%; opacity: 0; } }
+        @media (prefers-reduced-motion: reduce) { .mf-dot { animation: none; opacity: 0; } }
+      `}</style>
+      <div className="mb-2 flex items-center justify-between">
+        <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
+          <Waves className="h-4 w-4 text-slate-400" /> Money flow
+        </div>
+        <span className="flex items-center gap-1 rounded-full bg-slate-800/80 px-2 py-1 text-[10px] font-semibold text-slate-300">
+          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" /> Live session
+        </span>
+      </div>
+
+      <div ref={boxRef} className="relative w-full" style={{ height: H }}>
+        {n === 0 ? (
+          <div className="flex h-full items-center justify-center text-xs text-slate-500">Upstox live quotes ka wait…</div>
+        ) : (
+          <>
+            <svg width={W} height={H} className="absolute inset-0" role="img" aria-label="Sector money flow">
+              <defs>
+                <linearGradient id="mfg" gradientUnits="userSpaceOnUse" x1={barX0} y1="0" x2={destX} y2="0">
+                  <stop offset="0" stopColor="#22c55e" stopOpacity="0.55" />
+                  <stop offset="1" stopColor="#22c55e" stopOpacity="0.22" />
+                </linearGradient>
+                <linearGradient id="mfr" gradientUnits="userSpaceOnUse" x1={barX0} y1="0" x2={destX} y2="0">
+                  <stop offset="0" stopColor="#ef4444" stopOpacity="0.6" />
+                  <stop offset="1" stopColor="#ef4444" stopOpacity="0.3" />
+                </linearGradient>
+              </defs>
+              {art.ribbons.map((r, i) => (
+                <path key={i} d={r.d} fill={r.c === '#22c55e' ? 'url(#mfg)' : 'url(#mfr)'} />
+              ))}
+              {rows.map((r, i) => (
+                <text key={r.name} x={nameW} y={8 + rowH * (i + 0.5) + 4} textAnchor="end" fontSize="11" fill="#e2e8f0">
+                  {r.name}
+                </text>
+              ))}
+              {art.bars.map((b, i) => (
+                <rect key={i} x={b.x} y={b.y} width={b.w} height={b.h} rx="2" fill={b.c} />
+              ))}
+              <rect x={destX} y={yG0} width="12" height={hi} rx="6" fill="#16a34a" />
+              <rect x={destX} y={yR0} width="12" height={ho} rx="6" fill="#dc2626" />
+            </svg>
+            {dots}
+            <div className="absolute right-1 text-right" style={{ top: Math.max(0, yG0 - 46) }}>
+              <div className="flex items-center justify-end gap-1 text-[10px] font-bold tracking-widest text-emerald-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> INFLOW
+              </div>
+              <div className="text-base font-extrabold leading-tight tabular-nums text-white">{crTxt(totIn)}</div>
+            </div>
+            <div className="absolute right-1 text-right" style={{ top: yR0 + ho + 6 }}>
+              <div className="flex items-center justify-end gap-1 text-[10px] font-bold tracking-widest text-rose-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-rose-500" /> OUTFLOW
+              </div>
+              <div className="text-base font-extrabold leading-tight tabular-nums text-white">{crTxt(totOut)}</div>
+            </div>
+          </>
+        )}
+      </div>
+      <p className="mt-1 text-[9px] text-slate-500">traded value (ltp × volume): badhte stocks = inflow, girte = outflow</p>
+    </div>
+  );
+}
+
 /* ───────────────────────── main ───────────────────────── */
 
 export const MarketSectorFlow: React.FC = () => {
@@ -488,30 +670,10 @@ export const MarketSectorFlow: React.FC = () => {
 
       {/* Main Split Matrix Layout */}
       <div className="flex flex-col items-stretch gap-0 md:flex-row">
-        {/* Left Column: Tally + legend */}
-        <div className="flex w-full shrink-0 flex-col gap-3 pb-3 md:w-56 md:pb-0">
-          <div className="rounded-lg border border-slate-800 bg-card/60 p-3.5 shadow-xs">
-            <div className="flex items-baseline justify-between font-mono">
-              <div>
-                <div className="text-[9px] font-bold tracking-widest text-emerald-400">● BULLISH</div>
-                <div className="text-3xl font-extrabold tabular-nums text-emerald-400">{bullStocks.length}</div>
-              </div>
-              <div className="text-right">
-                <div className="text-[9px] font-bold tracking-widest text-rose-400">BEARISH ●</div>
-                <div className="text-3xl font-extrabold tabular-nums text-rose-400">{bearStocks.length}</div>
-              </div>
-            </div>
-            <div className="mt-2.5 flex h-2 overflow-hidden rounded-full bg-slate-800">
-              <div className="bg-emerald-500 transition-all duration-300" style={{ width: `${bullPct}%` }} />
-              <div className="flex-1 bg-rose-500 transition-all duration-300" />
-            </div>
-          </div>
-
-          <div className="rounded-lg border border-slate-800 bg-card/40 p-3 font-mono text-[10px] leading-relaxed text-slate-400">
-            <div className="mb-1 flex items-center gap-1 font-bold text-slate-100">
-              <Sparkles className="h-3 w-3 text-primary" /> Matrix
-            </div>
-            <p>Pressure bars = live evidence (MOVE, VWAP, RANGE, OI, VOLUME). Large cards = highest-confluence setups. Click any card for rules &amp; chart.</p>
+        {/* Left: Money flow (sector inflow / outflow) */}
+        <div className="w-full shrink-0 pb-3 md:w-80 md:pb-0 md:pr-1">
+          <div className="md:sticky md:top-2">
+            <MoneyFlowPanel stocks={stocks} />
           </div>
         </div>
 

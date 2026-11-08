@@ -1,8 +1,8 @@
 /**
- * MARKET TAB: "Cap Mkts" style (video-inspired)
- * TOP: bullish/bearish counters + breadth bar + search
- * LEFT: sector heat tiles | CENTER: intraday % spaghetti + ranking strip | RIGHT: bullish / bearish signal cards
- * Same data flow as before (useMarketStore quotes, INITIAL_SECTORS_DATA, StockDetail modal).
+ * MARKET TAB: Order-Block style "CAP MKTS" intraday spaghetti
+ * TOP: search + breadth histogram + market avg / bullish / bearish
+ * MAIN: sector labels with mini bars | all stock % lines fanning out | +/- scale | session time axis
+ * Uses the same store, sector data and detail modal as before.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X, Search, TrendingUp, TrendingDown } from 'lucide-react';
@@ -103,164 +103,6 @@ function seedPath(currentPct: number, seed: string, n = HISTORY_MAX): number[] {
   }
   pts.push(currentPct);
   return pts;
-}
-
-/* ------------------------------------------------------------------ */
-/* Small presentational pieces                                         */
-/* ------------------------------------------------------------------ */
-
-function heatStyle(value: number, maxAbs: number): React.CSSProperties {
-  const k = Math.min(1, Math.abs(value) / Math.max(maxAbs, 0.01));
-  const rgb = value >= 0 ? '34,197,94' : '244,63,94';
-  const a = 0.1 + k * 0.4;
-  return {
-    background: `linear-gradient(135deg, rgba(${rgb},${a.toFixed(3)}) 0%, rgba(${rgb},${(a * 0.3).toFixed(3)}) 100%)`,
-    borderColor: `rgba(${rgb},${(0.2 + k * 0.5).toFixed(3)})`,
-  };
-}
-
-function SectorTile({
-  name,
-  value,
-  up,
-  maxAbs,
-  active,
-  onClick,
-}: {
-  name: string;
-  value: number;
-  up: boolean;
-  maxAbs: number;
-  active: boolean;
-  onClick: () => void;
-}) {
-  const k = Math.min(1, Math.abs(value) / Math.max(maxAbs, 0.01));
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      style={heatStyle(value, maxAbs)}
-      className={`relative flex h-[50px] flex-col justify-between overflow-hidden rounded-md border px-1.5 pb-2 pt-1 text-left transition-all hover:brightness-125 ${
-        active ? 'ring-2 ring-cyan-400/70' : ''
-      }`}
-    >
-      <span className="truncate text-[9px] font-black uppercase tracking-wide text-white/90">{name}</span>
-      <span className={`font-mono text-[12px] font-black leading-none ${up ? 'text-emerald-300' : 'text-rose-300'}`}>
-        {pct(value)}
-      </span>
-      <span
-        className="absolute bottom-0 left-0 h-[3px] rounded-r-full"
-        style={{ width: `${Math.max(8, k * 100)}%`, background: up ? BULL : BEAR }}
-      />
-    </button>
-  );
-}
-
-function Spark({ data, up }: { data: number[]; up: boolean }) {
-  const pts = data.slice(-48);
-  if (pts.length < 2) return <div className="h-7" />;
-  const min = Math.min(...pts);
-  const max = Math.max(...pts);
-  const span = max - min || 1;
-  const H = 28;
-  const coords = pts.map((v, i) => [(i / (pts.length - 1)) * 100, H - 2 - ((v - min) / span) * (H - 4)] as const);
-  const d = coords.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(2)} ${y.toFixed(2)}`).join(' ');
-  const color = up ? BULL : BEAR;
-  return (
-    <svg viewBox={`0 0 100 ${H}`} preserveAspectRatio="none" className="h-7 w-full">
-      <path d={`${d} L100 ${H} L0 ${H} Z`} fill={color} fillOpacity={0.12} />
-      <path d={d} fill="none" stroke={color} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
-    </svg>
-  );
-}
-
-function ScoreRing({ value, up }: { value: number; up: boolean }) {
-  const c = up ? BULL : BEAR;
-  return (
-    <div
-      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border-2 font-mono"
-      style={{ borderColor: c, color: c, boxShadow: `0 0 10px ${c}55` }}
-    >
-      <span className="text-[10px] font-black leading-none">{value}</span>
-    </div>
-  );
-}
-
-function Level({ label, value, tone }: { label: string; value: string; tone: 'emerald' | 'rose' | 'cyan' }) {
-  const cls =
-    tone === 'emerald'
-      ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
-      : tone === 'rose'
-      ? 'border-rose-500/25 bg-rose-500/10 text-rose-300'
-      : 'border-cyan-500/25 bg-cyan-500/10 text-cyan-300';
-  return (
-    <div className={`rounded border px-1 py-0.5 text-center ${cls}`}>
-      <div className="text-[7.5px] font-black uppercase opacity-80">{label}</div>
-      <div className="font-mono text-[9.5px] font-bold text-white">{value}</div>
-    </div>
-  );
-}
-
-function SignalCard({
-  stock,
-  bullish,
-  pick,
-  data,
-  onOpen,
-}: {
-  stock: LiveStock;
-  bullish: boolean;
-  pick: boolean;
-  data: number[];
-  onOpen: () => void;
-}) {
-  const badge = buildupBadge(stock.buildup);
-  const textCls = bullish ? 'text-emerald-400' : 'text-rose-400';
-  const badgeCls = badge.tone === 'bull' ? 'text-emerald-300' : badge.tone === 'bear' ? 'text-rose-300' : 'text-slate-400';
-  return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className={`mb-1.5 w-full rounded-lg border p-2 text-left transition-all hover:brightness-125 ${
-        bullish
-          ? 'border-emerald-500/30 bg-gradient-to-b from-emerald-500/15 to-[#070d17]'
-          : 'border-rose-500/30 bg-gradient-to-b from-rose-500/15 to-[#070d17]'
-      } ${pick ? (bullish ? 'shadow-[0_0_18px_rgba(34,197,94,0.25)]' : 'shadow-[0_0_18px_rgba(244,63,94,0.25)]') : ''}`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="truncate text-[13px] font-black tracking-tight text-white">{stock.symbol}</span>
-            {pick && (
-              <span className="shrink-0 rounded bg-amber-400/20 px-1 text-[8px] font-black tracking-wide text-amber-300">
-                PICK #1
-              </span>
-            )}
-          </div>
-          <div className={`mt-0.5 truncate text-[8.5px] font-black uppercase tracking-wider ${badgeCls}`}>
-            {badge.label}
-          </div>
-        </div>
-        <div className="shrink-0 text-right">
-          <div className={`font-mono text-base font-black leading-none ${textCls}`}>{pct(stock.changePct)}</div>
-          <div className="mt-0.5 font-mono text-[9px] text-slate-400">₹{fmt(stock.ltp)}</div>
-        </div>
-      </div>
-
-      <div className="mt-1.5 flex items-center gap-2">
-        <ScoreRing value={stock.confluence} up={bullish} />
-        <div className="min-w-0 flex-1">
-          <Spark data={data} up={bullish} />
-        </div>
-      </div>
-
-      <div className="mt-1.5 grid grid-cols-3 gap-1">
-        <Level label="S1" value={fmt(stock.support1)} tone="emerald" />
-        <Level label="VWAP" value={fmt(stock.vwap || stock.ltp)} tone="cyan" />
-        <Level label="R1" value={fmt(stock.resist1)} tone="rose" />
-      </div>
-    </button>
-  );
 }
 
 function StockDetail({
@@ -381,8 +223,29 @@ function StockDetail({
 }
 
 /* ------------------------------------------------------------------ */
-/* Main tab                                                            */
+/* Main tab: CAP MKTS intraday spaghetti                               */
 /* ------------------------------------------------------------------ */
+
+type HitMap = {
+  rows: { id: string; y0: number; y1: number }[];
+  ends: { symbol: string; y: number }[];
+  labelRight: number;
+  plotRight: number;
+};
+
+/** Session axis labels in IST: 09:15 at the left, current time (capped at 15:30) at the right. */
+function sessionTimeLabels(): string[] {
+  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const open = 9 * 60 + 15;
+  const close = 15 * 60 + 30;
+  const end = Math.min(Math.max(nowMin, open + 1), close);
+  const fmtT = (m: number) => {
+    const t = Math.round(m);
+    return `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
+  };
+  return [0, 0.25, 0.5, 0.75, 1].map((f) => fmtT(open + (end - open) * f));
+}
 
 export const MarketSectorFlow: React.FC = () => {
   const quotes = useMarketStore((s) => s.quotes);
@@ -392,6 +255,9 @@ export const MarketSectorFlow: React.FC = () => {
   const [detail, setDetail] = useState<LiveStock | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const histRef = useRef<HTMLCanvasElement>(null);
+  const histWrapRef = useRef<HTMLDivElement>(null);
+  const hitRef = useRef<HitMap>({ rows: [], ends: [], labelRight: 0, plotRight: 0 });
   const historyRef = useRef<Record<string, number[]>>({});
 
   const liveStocks: LiveStock[] = useMemo(() => {
@@ -445,7 +311,7 @@ export const MarketSectorFlow: React.FC = () => {
     return out;
   }, [quotes]);
 
-  // Keep a rolling intraday % history per stock (feeds the chart and card sparklines)
+  // Rolling intraday % history per stock (feeds every line on the chart)
   useEffect(() => {
     const hist = historyRef.current;
     for (const s of liveStocks) {
@@ -480,167 +346,169 @@ export const MarketSectorFlow: React.FC = () => {
     [sectors]
   );
 
-  const filteredStocks = useMemo(() => {
-    let list = liveStocks;
-    if (selectedSector) list = list.filter((s) => s.sectorId === selectedSector);
-    if (query.trim()) {
-      const q = query.trim().toUpperCase();
-      list = list.filter((s) => s.symbol.includes(q) || s.name.toUpperCase().includes(q));
-    }
-    return [...list].sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct));
-  }, [liveStocks, selectedSector, query]);
-
-  const bullCards = useMemo(
-    () => filteredStocks.filter((s) => s.changePct >= 0).sort((a, b) => b.changePct - a.changePct).slice(0, 30),
-    [filteredStocks]
-  );
-  const bearCards = useMemo(
-    () => filteredStocks.filter((s) => s.changePct < 0).sort((a, b) => a.changePct - b.changePct).slice(0, 30),
-    [filteredStocks]
-  );
-
-  // Highest-confluence name in each column gets the "PICK #1" tag
-  const pickBull = useMemo(
-    () => bullCards.reduce<LiveStock | null>((best, s) => (!best || s.confluence > best.confluence ? s : best), null),
-    [bullCards]
-  );
-  const pickBear = useMemo(
-    () => bearCards.reduce<LiveStock | null>((best, s) => (!best || s.confluence > best.confluence ? s : best), null),
-    [bearCards]
-  );
-
   const bullCount = liveStocks.filter((s) => s.changePct >= 0).length;
-  const bearCount = liveStocks.filter((s) => s.changePct < 0).length;
-  const breadthTotal = bullCount + bearCount || 1;
+  const bearCount = liveStocks.length - bullCount;
+  const avgPct = liveStocks.length
+    ? liveStocks.reduce((a, s) => a + s.changePct, 0) / liveStocks.length
+    : 0;
 
+  // Every tracked stock is a line; biggest movers are drawn brightest
   const chartLines = useMemo(
     () =>
-      (selectedSector ? liveStocks.filter((s) => s.sectorId === selectedSector) : liveStocks)
+      liveStocks
         .slice()
         .sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct))
-        .slice(0, 100),
-    [liveStocks, selectedSector]
+        .slice(0, 250),
+    [liveStocks]
   );
 
-  const chartExtremes = useMemo(
-    () => ({
-      hi: chartLines.length ? Math.max(...chartLines.map((s) => s.changePct)) : 0,
-      lo: chartLines.length ? Math.min(...chartLines.map((s) => s.changePct)) : 0,
-    }),
-    [chartLines]
-  );
+  const selectedName = selectedSector ? sectors.find((s) => s.id === selectedSector)?.name ?? null : null;
 
   const drawChart = useCallback(() => {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
     if (!canvas || !wrap) return;
-    const rw = wrap.clientWidth;
-    const rh = wrap.clientHeight;
-    if (rw < 20 || rh < 20) return;
+    const W = wrap.clientWidth;
+    const H = wrap.clientHeight;
+    if (W < 80 || H < 80) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(rw * dpr);
-    canvas.height = Math.floor(rh * dpr);
-    canvas.style.width = `${rw}px`;
-    canvas.style.height = `${rh}px`;
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    canvas.style.width = `${W}px`;
+    canvas.style.height = `${H}px`;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#05080d';
+    ctx.fillRect(0, 0, W, H);
 
-    // background: deep navy vignette
-    const bg = ctx.createLinearGradient(0, 0, 0, rh);
-    bg.addColorStop(0, '#07101b');
-    bg.addColorStop(1, '#03070c');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, rw, rh);
+    const histOf = (s: LiveStock) => historyRef.current[s.symbol] || seedPath(s.changePct, s.symbol);
+    const q = query.trim().toUpperCase();
+    const isFocus = (s: LiveStock) =>
+      (!selectedSector || s.sectorId === selectedSector) &&
+      (!q || s.symbol.includes(q) || s.name.toUpperCase().includes(q));
 
-    const pad = 14;
-    const barW = Math.min(70, rw * 0.14);
-    const plotR = rw - barW;
+    // Layout: sector labels | +/- scale | plot | right ranking strip
+    const LBL_L = 12;
+    const LBL_R = Math.min(140, W * 0.2);
+    const AX_X = LBL_R + 34;
+    const PL = AX_X + 8;
+    const PR = Math.max(PL + 80, W - 66);
+    const TOPY = 8;
+    const BOTY = H - 24;
+    const zeroY = (TOPY + BOTY) / 2;
 
-    // grid
-    ctx.strokeStyle = 'rgba(51,65,85,0.22)';
+    let m = 0.5;
+    for (const s of chartLines) for (const v of histOf(s)) m = Math.max(m, Math.abs(v));
+    m *= 1.08;
+    const half = (BOTY - TOPY) / 2;
+    const yOf = (v: number) => zeroY - (v / m) * half;
+    const xOf = (i: number, n: number) => PL + (i / Math.max(1, n - 1)) * (PR - PL);
+
+    // vertical time grid
+    ctx.strokeStyle = 'rgba(51,65,85,0.18)';
     ctx.lineWidth = 1;
-    for (let i = 1; i < 6; i++) {
-      const y = (rh * i) / 6;
+    for (let i = 1; i <= 4; i++) {
+      const x = PL + ((PR - PL) * i) / 5;
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(plotR, y);
-      ctx.stroke();
-    }
-    for (let i = 1; i < 8; i++) {
-      const x = (plotR * i) / 8;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, rh);
+      ctx.moveTo(x, TOPY);
+      ctx.lineTo(x, BOTY);
       ctx.stroke();
     }
 
-    let min = -0.5;
-    let max = 0.5;
-    for (const s of chartLines) {
-      const path = historyRef.current[s.symbol] || seedPath(s.changePct, s.symbol);
-      for (const v of path) {
-        if (v < min) min = v;
-        if (v > max) max = v;
+    // +/- % scale, green above zero, red below
+    const step = m > 2.5 ? 1 : m > 1.2 ? 0.5 : 0.25;
+    for (let v = step; v <= m; v += step) {
+      for (const sg of [1, -1]) {
+        const y = yOf(sg * v);
+        ctx.strokeStyle = 'rgba(51,65,85,0.14)';
+        ctx.beginPath();
+        ctx.moveTo(PL, y);
+        ctx.lineTo(PR, y);
+        ctx.stroke();
       }
     }
-    const span = max - min || 1;
-    const yOf = (v: number) => pad + ((max - v) / span) * (rh - pad * 2);
-    const y0 = yOf(0);
+    ctx.fillStyle = BULL;
+    ctx.fillRect(AX_X, TOPY, 2, zeroY - TOPY);
+    ctx.fillStyle = BEAR;
+    ctx.fillRect(AX_X, zeroY, 2, BOTY - zeroY);
+    ctx.font = '9px ui-monospace, monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let v = step; v <= m; v += step) {
+      for (const sg of [1, -1]) {
+        const y = yOf(sg * v);
+        ctx.fillStyle = sg > 0 ? BULL : BEAR;
+        ctx.fillRect(AX_X - 4, y, 4, 1);
+        ctx.fillText(`${sg > 0 ? '+' : '-'}${v.toFixed(step < 1 ? 2 : 0)}%`, AX_X - 7, y);
+      }
+    }
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('0', AX_X - 7, zeroY);
 
     // zero line
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = 'rgba(148,163,184,0.45)';
+    ctx.setLineDash([3, 4]);
+    ctx.strokeStyle = 'rgba(203,213,225,0.5)';
     ctx.beginPath();
-    ctx.moveTo(0, y0);
-    ctx.lineTo(plotR, y0);
+    ctx.moveTo(PL, zeroY);
+    ctx.lineTo(PR, zeroY);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // ranking strip on the right
-    ctx.fillStyle = 'rgba(15,23,42,0.5)';
-    ctx.fillRect(plotR, 0, barW, rh);
-    ctx.strokeStyle = 'rgba(51,65,85,0.6)';
-    ctx.beginPath();
-    ctx.moveTo(plotR + 0.5, 0);
-    ctx.lineTo(plotR + 0.5, rh);
-    ctx.stroke();
+    // blue reference levels: selected sector, otherwise top 3 and bottom 3
+    const refSectors = selectedSector
+      ? sectors.filter((s) => s.id === selectedSector)
+      : [...sectors.slice(0, 3), ...sectors.slice(-3)];
+    ctx.strokeStyle = 'rgba(59,130,246,0.75)';
+    ctx.lineWidth = 1;
+    for (const sec of refSectors) {
+      const y = yOf(sec.changePct);
+      ctx.beginPath();
+      ctx.moveTo(PL, y);
+      ctx.lineTo(PR, y);
+      ctx.stroke();
+    }
 
-    // spaghetti lines: faint tail, glowing top movers
+    // all stock lines: faint tail, brighter glowing top movers
     chartLines.forEach((s, idx) => {
-      const path = historyRef.current[s.symbol] || seedPath(s.changePct, s.symbol);
+      const p = histOf(s);
       const up = s.changePct >= 0;
-      const top = idx < 12;
-      const alpha = top ? 0.92 : Math.min(0.45, 0.12 + Math.abs(s.changePct) * 0.07);
-      const color = up ? `rgba(34,197,94,${alpha})` : `rgba(244,63,94,${alpha})`;
+      const focus = isFocus(s);
+      const base = Math.min(0.42, 0.14 + Math.abs(s.changePct) * 0.08);
+      const alpha = !focus ? 0.04 : idx < 15 ? 0.95 : base;
       ctx.save();
-      if (top) {
-        ctx.shadowColor = up ? 'rgba(34,197,94,0.8)' : 'rgba(244,63,94,0.8)';
-        ctx.shadowBlur = 8;
+      if (focus && idx < 15) {
+        ctx.shadowColor = up ? 'rgba(34,197,94,0.9)' : 'rgba(244,63,94,0.9)';
+        ctx.shadowBlur = 6;
       }
       ctx.beginPath();
-      path.forEach((v, i) => {
-        const x = (i / (path.length - 1)) * plotR;
+      p.forEach((v, i) => {
+        const x = xOf(i, p.length);
         const y = yOf(v);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
-      ctx.strokeStyle = color;
-      ctx.lineWidth = top ? 1.6 : 0.8;
+      ctx.strokeStyle = up ? `rgba(34,197,94,${alpha})` : `rgba(244,63,94,${alpha})`;
+      ctx.lineWidth = idx < 15 ? 1.5 : 0.8;
       ctx.stroke();
       ctx.restore();
     });
 
-    // ranking bars + end dots in the strip
+    // right ranking strip: each stock's current value as a tick
+    ctx.fillStyle = 'rgba(15,23,42,0.45)';
+    ctx.fillRect(PR, TOPY, W - PR, BOTY - TOPY);
     chartLines.forEach((s, idx) => {
       const up = s.changePct >= 0;
-      const endY = yOf(s.changePct);
-      const len = Math.min(barW - 12, 6 + Math.abs(s.changePct) * 8);
-      ctx.fillStyle = up ? 'rgba(34,197,94,0.85)' : 'rgba(244,63,94,0.85)';
-      ctx.fillRect(plotR + 6, endY - 1.5, len, 3);
-      if (idx < 12) {
+      const focus = isFocus(s);
+      const y = yOf(s.changePct);
+      const len = Math.min(W - PR - 12, 3 + Math.abs(s.changePct) * 12);
+      ctx.fillStyle = up
+        ? focus ? 'rgba(34,197,94,0.85)' : 'rgba(34,197,94,0.12)'
+        : focus ? 'rgba(244,63,94,0.85)' : 'rgba(244,63,94,0.12)';
+      ctx.fillRect(PR + 5, y - 0.75, len, 1.5);
+      if (idx < 12 && focus) {
         ctx.beginPath();
-        ctx.arc(plotR, endY, 2.5, 0, Math.PI * 2);
+        ctx.arc(PR, y, 2.5, 0, Math.PI * 2);
         ctx.fillStyle = up ? BULL : BEAR;
         ctx.shadowColor = up ? BULL : BEAR;
         ctx.shadowBlur = 10;
@@ -649,162 +517,209 @@ export const MarketSectorFlow: React.FC = () => {
       }
     });
 
-    // axis labels
-    ctx.fillStyle = '#64748b';
+    // sector labels: name, value and a mini bar per row (click to focus)
+    const rowH = Math.min(24, (BOTY - TOPY) / Math.max(1, sectors.length));
+    const rows: HitMap['rows'] = [];
+    sectors.forEach((sec, i) => {
+      const y0 = TOPY + i * rowH;
+      const cy = y0 + rowH / 2;
+      const up = sec.changePct >= 0;
+      const color = up ? BULL : BEAR;
+      const active = selectedSector === sec.id;
+      if (active) {
+        ctx.fillStyle = 'rgba(56,189,248,0.12)';
+        ctx.fillRect(LBL_L - 6, y0, LBL_R - LBL_L + 10, rowH);
+      }
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      const valTxt = pct(sec.changePct);
+      ctx.font = 'bold 9.5px ui-monospace, monospace';
+      const valW = ctx.measureText(valTxt).width;
+      ctx.font = 'bold 9.5px ui-sans-serif, system-ui, sans-serif';
+      const avail = LBL_R - LBL_L - valW - 8;
+      let name = sec.name;
+      if (ctx.measureText(name).width > avail) {
+        while (name.length > 3 && ctx.measureText(name + '…').width > avail) name = name.slice(0, -1);
+        name = name.trimEnd() + '…';
+      }
+      ctx.textAlign = 'left';
+      ctx.fillStyle = active ? '#7dd3fc' : '#e2e8f0';
+      ctx.fillText(name, LBL_L, cy - 2);
+      ctx.font = 'bold 9.5px ui-monospace, monospace';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = color;
+      ctx.fillText(valTxt, LBL_R, cy - 2);
+      const bw = (Math.abs(sec.changePct) / maxSectorAbs) * (LBL_R - LBL_L);
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = color;
+      ctx.fillRect(LBL_L, cy + 2, Math.max(2, bw), 2);
+      ctx.globalAlpha = 1;
+      rows.push({ id: sec.id, y0, y1: y0 + rowH });
+    });
+
+    // session time axis
+    const tl = sessionTimeLabels();
     ctx.font = '10px ui-monospace, monospace';
+    ctx.fillStyle = '#64748b';
+    ctx.textBaseline = 'top';
+    tl.forEach((t, i) => {
+      ctx.textAlign = i === 0 ? 'left' : i === tl.length - 1 ? 'right' : 'center';
+      ctx.fillText(t, PL + (i / (tl.length - 1)) * (PR - PL), BOTY + 7);
+    });
+    ctx.strokeStyle = 'rgba(51,65,85,0.6)';
+    ctx.beginPath();
+    ctx.moveTo(PL, BOTY);
+    ctx.lineTo(PR, BOTY);
+    ctx.stroke();
+
+    hitRef.current = {
+      rows,
+      ends: chartLines.map((s) => ({ symbol: s.symbol, y: yOf(s.changePct) })),
+      labelRight: LBL_R,
+      plotRight: PR,
+    };
+  }, [chartLines, sectors, selectedSector, query, maxSectorAbs]);
+
+  const drawHist = useCallback(() => {
+    const canvas = histRef.current;
+    const wrap = histWrapRef.current;
+    if (!canvas || !wrap) return;
+    const W = wrap.clientWidth;
+    const H = wrap.clientHeight;
+    if (W < 60 || H < 20) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    canvas.style.width = `${W}px`;
+    canvas.style.height = `${H}px`;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    // distribution of every stock's current % change
+    const RANGE = 5;
+    const BIN = 0.25;
+    const nb = Math.round((RANGE * 2) / BIN);
+    const counts = new Array<number>(nb).fill(0);
+    for (const s of liveStocks) {
+      const v = Math.min(RANGE - 0.001, Math.max(-RANGE, s.changePct));
+      counts[Math.min(nb - 1, Math.floor((v + RANGE) / BIN))]++;
+    }
+    const mx = Math.max(1, ...counts);
+    const labelH = 12;
+    const plotH = H - labelH;
+    const bw = W / nb;
+    counts.forEach((cnt, k) => {
+      const center = -RANGE + (k + 0.5) * BIN;
+      const h = (cnt / mx) * (plotH - 2);
+      ctx.fillStyle = center >= 0 ? 'rgba(34,197,94,0.85)' : 'rgba(244,63,94,0.85)';
+      ctx.fillRect(k * bw + 1, plotH - h, Math.max(1, bw - 2), h);
+    });
+    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = 'rgba(203,213,225,0.5)';
+    ctx.beginPath();
+    ctx.moveTo(W / 2, 0);
+    ctx.lineTo(W / 2, plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = '9px ui-monospace, monospace';
+    ctx.fillStyle = '#64748b';
+    ctx.textBaseline = 'bottom';
     ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.fillText(`${max.toFixed(1)}%`, 6, 14);
-    ctx.fillText('0%', 6, y0 - 4);
-    ctx.fillText(`${min.toFixed(1)}%`, 6, rh - 6);
-  }, [chartLines]);
+    ctx.fillText(`-${RANGE}%`, 2, H);
+    ctx.textAlign = 'center';
+    ctx.fillText('0', W / 2, H);
+    ctx.textAlign = 'right';
+    ctx.fillText(`+${RANGE}%`, W - 2, H);
+  }, [liveStocks]);
 
-  // Redraw when data/scope changes (history effect above runs first) and on resize
-  useEffect(() => {
+  const redraw = useCallback(() => {
     drawChart();
-    const wrap = wrapRef.current;
-    if (!wrap || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => drawChart());
-    ro.observe(wrap);
-    return () => ro.disconnect();
-  }, [drawChart]);
+    drawHist();
+  }, [drawChart, drawHist]);
 
-  const selectedName = selectedSector ? sectors.find((s) => s.id === selectedSector)?.name : null;
+  useEffect(() => {
+    redraw();
+    const targets = [wrapRef.current, histWrapRef.current].filter(Boolean) as HTMLElement[];
+    if (typeof ResizeObserver === 'undefined' || targets.length === 0) return;
+    const ro = new ResizeObserver(() => redraw());
+    targets.forEach((t) => ro.observe(t));
+    return () => ro.disconnect();
+  }, [redraw]);
+
+  const onCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const y = e.clientY - r.top;
+    const hit = hitRef.current;
+    if (x <= hit.labelRight + 6) {
+      const row = hit.rows.find((rw) => y >= rw.y0 && y < rw.y1);
+      if (row) setSelectedSector((p) => (p === row.id ? null : row.id));
+      return;
+    }
+    if (x >= hit.plotRight) {
+      let nearest: { symbol: string; d: number } | null = null;
+      for (const en of hit.ends) {
+        const d = Math.abs(en.y - y);
+        if (d <= 6 && (!nearest || d < nearest.d)) nearest = { symbol: en.symbol, d };
+      }
+      if (nearest) {
+        const sym = nearest.symbol;
+        const st = liveStocks.find((s) => s.symbol === sym);
+        if (st) setDetail(st);
+      }
+    }
+  };
 
   return (
-    <div className="flex w-full flex-col gap-1.5 rounded-xl border border-slate-800 bg-[#03070c] p-1.5 text-slate-100 lg:h-[calc(100dvh-96px)] lg:min-h-[560px] lg:overflow-hidden">
+    <div className="flex w-full flex-col gap-1.5 rounded-xl border border-slate-800 bg-[#05080d] p-1.5 text-slate-100 lg:h-[calc(100dvh-96px)] lg:min-h-[560px]">
       {/* TOP BAR */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#070d17] px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <div className="flex items-center gap-2">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-60" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
-            </span>
-            <span className="text-xs font-black tracking-[0.18em] text-white sm:text-sm">MARKET</span>
-            <span className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[9px] font-bold text-slate-400">
-              CAP MKTS
-            </span>
-          </div>
-          <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-black text-emerald-400 shadow-[0_0_12px_rgba(34,197,94,0.25)] sm:text-xs">
-            BULLISH {bullCount}
-          </span>
-          <span className="rounded-md bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-black text-rose-400 shadow-[0_0_12px_rgba(244,63,94,0.25)] sm:text-xs">
-            BEARISH {bearCount}
-          </span>
-          <div className="flex h-1.5 w-24 overflow-hidden rounded-full bg-slate-800" title="Breadth">
-            <div className="h-full bg-emerald-500" style={{ width: `${(bullCount / breadthTotal) * 100}%` }} />
-            <div className="h-full bg-rose-500" style={{ width: `${(bearCount / breadthTotal) * 100}%` }} />
-          </div>
-        </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-[#070c14] px-2.5 py-1.5">
         <div className="relative">
           <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search stocks…"
-            className="w-36 rounded-md border border-slate-700 bg-black/40 py-1 pl-7 pr-2 text-[11px] text-white placeholder:text-slate-500 focus:border-emerald-500/50 focus:outline-none sm:w-52"
+            placeholder={`Search ${liveStocks.length} stocks…`}
+            className="w-44 rounded-md border border-slate-700 bg-black/40 py-1.5 pl-7 pr-2 text-[11px] text-white placeholder:text-slate-500 focus:border-emerald-500/50 focus:outline-none"
           />
+        </div>
+
+        <div ref={histWrapRef} className="relative h-10 min-w-[160px] flex-1">
+          <canvas ref={histRef} className="absolute inset-0 h-full w-full" />
+        </div>
+
+        <div className="flex items-center gap-2 font-mono">
+          <div className="px-2 text-right">
+            <div className="text-[8px] font-black uppercase tracking-wider text-slate-500">Market avg</div>
+            <div className={`text-[12px] font-black ${avgPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {pct(avgPct)}
+            </div>
+          </div>
+          <div className="rounded-md bg-emerald-500/10 px-2.5 py-1 text-right">
+            <div className="text-[8px] font-black uppercase tracking-wider text-emerald-400/80">▲ Bullish</div>
+            <div className="text-lg font-black leading-none text-emerald-400">{bullCount}</div>
+          </div>
+          <div className="rounded-md bg-rose-500/10 px-2.5 py-1 text-right">
+            <div className="text-[8px] font-black uppercase tracking-wider text-rose-400/80">▼ Bearish</div>
+            <div className="text-lg font-black leading-none text-rose-400">{bearCount}</div>
+          </div>
         </div>
       </div>
 
-      {/* BODY: stacks on mobile, 3 columns on desktop */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-1.5 lg:grid-cols-[210px_minmax(0,1fr)_280px]">
-        {/* LEFT: sector heat tiles */}
-        <div className="flex max-h-[320px] min-h-0 flex-col overflow-hidden rounded-lg border border-slate-800 bg-[#070d17] lg:max-h-none">
-          <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-2.5 py-1.5">
-            <span className="text-[9px] font-black uppercase tracking-wider text-slate-500">Sectors</span>
-            <span className="font-mono text-[9px] text-slate-600">{sectors.length}</span>
-          </div>
-          <div className="grid min-h-0 flex-1 grid-cols-2 content-start gap-1.5 overflow-y-auto p-1.5">
-            <button
-              type="button"
-              onClick={() => setSelectedSector(null)}
-              className={`col-span-2 rounded-md border px-2 py-1.5 text-left text-[10px] font-black uppercase tracking-wider ${
-                !selectedSector
-                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
-                  : 'border-slate-700 text-slate-400 hover:bg-white/5'
-              }`}
-            >
-              All sectors · {liveStocks.length} stocks
-            </button>
-            {sectors.map((sec) => (
-              <SectorTile
-                key={sec.id}
-                name={sec.name}
-                value={sec.changePct}
-                up={sec.up}
-                maxAbs={maxSectorAbs}
-                active={selectedSector === sec.id}
-                onClick={() => setSelectedSector((p) => (p === sec.id ? null : sec.id))}
-              />
-            ))}
-          </div>
+      {/* MAIN CHART */}
+      <div className="flex min-h-[460px] min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-800 bg-[#05080d] lg:min-h-0">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/80 px-2.5 py-1">
+          <span className="truncate text-[9px] font-black uppercase tracking-wider text-slate-400">
+            Intraday % · {selectedName ?? 'All sectors'}
+          </span>
+          <span className="hidden font-mono text-[9px] text-slate-600 sm:inline">
+            Click a sector to focus · click a line end for details
+          </span>
         </div>
-
-        {/* CENTER: intraday % chart */}
-        <div className="flex h-[320px] min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-slate-800 bg-[#03070c] lg:h-auto">
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 px-2.5 py-1.5">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-[9px] font-black uppercase tracking-wider text-slate-400">
-                Intraday % · {selectedName ?? 'All'}
-              </span>
-            </div>
-            <div className="flex shrink-0 items-center gap-2 font-mono text-[9px] font-bold">
-              <span className="text-emerald-400">HI {pct(chartExtremes.hi)}</span>
-              <span className="text-rose-400">LO {pct(chartExtremes.lo)}</span>
-            </div>
-          </div>
-          <div ref={wrapRef} className="relative min-h-0 flex-1">
-            <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
-          </div>
-          <div className="flex shrink-0 items-center justify-between border-t border-slate-800 px-2.5 py-1 font-mono text-[9px] text-slate-600">
-            <span>OPEN</span>
-            <span>NOW</span>
-          </div>
-        </div>
-
-        {/* RIGHT: bullish / bearish signal cards */}
-        <div className="grid min-h-0 grid-rows-2 gap-1.5 lg:grid-rows-2">
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-emerald-500/25 bg-[#070d17]">
-            <div className="flex shrink-0 items-center justify-between border-b border-emerald-500/20 bg-[#070d17]/95 px-2.5 py-1.5">
-              <span className="text-[9px] font-black uppercase tracking-wider text-emerald-400">Bullish</span>
-              <span className="font-mono text-[9px] font-bold text-emerald-500/70">{bullCount}</span>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-              {bullCards.map((s) => (
-                <SignalCard
-                  key={s.symbol}
-                  stock={s}
-                  bullish
-                  pick={pickBull?.symbol === s.symbol}
-                  data={historyRef.current[s.symbol] ?? seedPath(s.changePct, s.symbol)}
-                  onOpen={() => setDetail(s)}
-                />
-              ))}
-              {bullCards.length === 0 && <div className="py-6 text-center text-[10px] text-slate-600">No bullish stocks</div>}
-            </div>
-          </div>
-
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-rose-500/25 bg-[#070d17]">
-            <div className="flex shrink-0 items-center justify-between border-b border-rose-500/20 bg-[#070d17]/95 px-2.5 py-1.5">
-              <span className="text-[9px] font-black uppercase tracking-wider text-rose-400">Bearish</span>
-              <span className="font-mono text-[9px] font-bold text-rose-500/70">{bearCount}</span>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-              {bearCards.map((s) => (
-                <SignalCard
-                  key={s.symbol}
-                  stock={s}
-                  bullish={false}
-                  pick={pickBear?.symbol === s.symbol}
-                  data={historyRef.current[s.symbol] ?? seedPath(s.changePct, s.symbol)}
-                  onOpen={() => setDetail(s)}
-                />
-              ))}
-              {bearCards.length === 0 && <div className="py-6 text-center text-[10px] text-slate-600">No bearish stocks</div>}
-            </div>
-          </div>
+        <div ref={wrapRef} className="relative min-h-0 flex-1">
+          <canvas ref={canvasRef} onClick={onCanvasClick} className="absolute inset-0 h-full w-full cursor-pointer" />
         </div>
       </div>
 

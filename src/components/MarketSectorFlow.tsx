@@ -55,8 +55,8 @@ type HitMap = {
 type HoverState = { stock: LiveStock; x: number; y: number };
 
 const HISTORY_MAX = 64;
-const BULL = '#22c55e';
-const BEAR = '#f43f5e';
+const BULL = '#19E58C';
+const BEAR = '#FF4D67';
 const LIST_CAP = 80;
 
 function stockChange(ltp: number, prev: number) {
@@ -101,7 +101,7 @@ function buildupBadge(b: BuildupType) {
 }
 
 const toneClass = (tone: 'bull' | 'bear' | 'neu') =>
-  tone === 'bull' ? 'bg-emerald-500/20 text-emerald-300' : tone === 'bear' ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-500/20 text-slate-300';
+  tone === 'bull' ? 'bg-emerald-500/20 text-emerald-300' : tone === 'bear' ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-500/20 text-[#C5CEDB]';
 
 /** Seeded intraday-looking path used until real history builds up */
 function seedPath(currentPct: number, seed: string, n = HISTORY_MAX): number[] {
@@ -162,70 +162,79 @@ function Spark({ pts, up, className = '' }: { pts: number[]; up: boolean; classN
 
 function Level({ lab, v, tone }: { lab: string; v: number; tone: 'emerald' | 'rose' }) {
   return (
-    <div className={`rounded border px-1 py-0.5 text-center ${tone === 'emerald' ? 'border-emerald-500/25 bg-emerald-500/10' : 'border-rose-500/25 bg-rose-500/10'}`}>
-      <div className={tone === 'emerald' ? 'text-emerald-400' : 'text-rose-400'}>{lab}</div>
-      <div className="font-bold text-white">{fmt(v)}</div>
+    <div
+      className={`rounded-md px-1 py-1 text-center ring-1 ${
+        tone === 'emerald' ? 'bg-[#19E58C]/10 ring-[#19E58C]/20' : 'bg-[#FF4D67]/10 ring-[#FF4D67]/20'
+      }`}
+    >
+      <div className={`text-[8px] font-black ${tone === 'emerald' ? 'text-[#19E58C]' : 'text-[#FF4D67]'}`}>{lab}</div>
+      <div className="font-mono text-[10px] font-bold text-white">{fmt(v)}</div>
     </div>
   );
 }
+
+const cardTone = (up: boolean) =>
+  up
+    ? 'border-[#19E58C]/25 bg-gradient-to-br from-[#0B2E22] via-[#0A1F19] to-[#0D1118] shadow-[0_0_28px_-10px_rgba(25,229,140,0.55)]'
+    : 'border-[#FF4D67]/25 bg-gradient-to-br from-[#2E0F18] via-[#1E0C13] to-[#0D1118] shadow-[0_0_28px_-10px_rgba(255,77,103,0.55)]';
 
 /** Floating details shown while the cursor is over a stock */
 function HoverCard({ stock, pts, x, y }: { stock: LiveStock; pts: number[]; x: number; y: number }) {
   const up = stock.changePct >= 0;
   const badge = buildupBadge(stock.buildup);
-  const W = 288;
-  const H = 330;
+  const W = 296;
+  const H = 360;
   const left = Math.max(8, Math.min(x + 18, window.innerWidth - W - 8));
   const top = Math.max(8, Math.min(y + 18, window.innerHeight - H - 8));
   return (
     <div
-      className="pointer-events-none fixed z-[60] w-72 overflow-hidden rounded-xl border bg-[#0a1018]/95 p-3 font-mono shadow-[0_0_30px_rgba(0,0,0,0.6)] backdrop-blur"
-      style={{ left, top, borderColor: up ? 'rgba(34,197,94,0.45)' : 'rgba(244,63,94,0.45)' }}
+      className={`pointer-events-none fixed z-[60] w-[296px] overflow-hidden rounded-2xl border p-3.5 font-mono backdrop-blur ${cardTone(up)}`}
+      style={{ left, top }}
     >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="text-base font-black text-white">{stock.symbol}</span>
-            <span className={`rounded px-1.5 py-px text-[8px] font-black ${toneClass(badge.tone)}`}>{badge.label}</span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-white/5 text-[11px] font-black text-white ring-1 ring-white/10">
+            {stock.symbol.slice(0, 2)}
           </div>
-          <div className="truncate font-sans text-[10px] text-slate-400">{stock.name} · {stock.sectorName}</div>
+          <div className="min-w-0">
+            <div className="text-[14px] font-black text-white">{stock.symbol}</div>
+            <div className="truncate font-sans text-[10px] text-[#8A96A8]">{stock.name} · {stock.sectorName}</div>
+          </div>
         </div>
-        <span className={`rounded px-1.5 py-px text-[9px] font-black ${up ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>
+        <span className={`rounded-md px-2 py-1 text-[9px] font-black tracking-wider ${up ? 'bg-[#19E58C]/15 text-[#19E58C]' : 'bg-[#FF4D67]/15 text-[#FF4D67]'}`}>
           {up ? 'BULLISH' : 'BEARISH'} {stock.confluence}
         </span>
       </div>
 
-      <div className="mt-2 flex items-end justify-between">
-        <div className="text-xl font-black text-white">₹{fmt(stock.ltp)}</div>
-        <div className={`flex items-center gap-1 text-sm font-black ${up ? 'text-emerald-400' : 'text-rose-400'}`}>
-          {up ? <TrendingUp className="h-3.5 w-3.5" /> : <TrendingDown className="h-3.5 w-3.5" />}
-          {pct(stock.changePct)}
+      <div className="mt-3 flex items-end justify-between">
+        <div className="text-[30px] font-black leading-none" style={{ color: up ? BULL : BEAR }}>{pct(stock.changePct)}</div>
+        <div className="text-right text-[10px] text-[#A2AEC1]">
+          <div>₹{fmt(stock.ltp)}</div>
+          <div className="font-bold text-[#7B9CFF]">{badge.label}</div>
         </div>
       </div>
 
-      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] text-slate-300">
-        <div>VWAP <b className="text-cyan-300">{fmt(stock.vwap || stock.ltp)}</b></div>
-        <div className="text-right">Vol <b className="text-white">{stock.volume ? stock.volume.toLocaleString('en-IN') : '—'}</b></div>
-        <div>
-          OI{' '}
-          <span className={stock.oiChgPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>{pct(stock.oiChgPct)}</span>
-        </div>
-        <div className="text-right">
-          L <b className="text-slate-100">{fmt(stock.low)}</b> · H <b className="text-slate-100">{fmt(stock.high)}</b>
-        </div>
+      <div className="mt-2 grid grid-cols-3 gap-1 text-[9px] text-[#8A96A8]">
+        <div>VWAP <b className="block text-[11px] text-[#60A5FA]">{fmt(stock.vwap || stock.ltp)}</b></div>
+        <div>OI <b className={`block text-[11px] ${stock.oiChgPct >= 0 ? 'text-[#19E58C]' : 'text-[#FF4D67]'}`}>{pct(stock.oiChgPct)}</b></div>
+        <div>Vol <b className="block text-[11px] text-white">{stock.volume ? (stock.volume / 1e5).toFixed(1) + 'L' : '—'}</b></div>
       </div>
 
-      <div className="mt-2 h-12 w-full overflow-hidden rounded border border-white/10 bg-black/30 p-0.5">
+      <div className="mt-2 h-14 w-full overflow-hidden rounded-lg bg-black/30 p-1 ring-1 ring-white/5">
         <Spark pts={pts} up={up} />
       </div>
 
-      <div className="mt-2 grid grid-cols-4 gap-1 text-[9px]">
+      <div className="mt-2 grid grid-cols-4 gap-1">
         <Level lab="S1" v={stock.support1} tone="emerald" />
         <Level lab="S2" v={stock.support2} tone="emerald" />
         <Level lab="R1" v={stock.resist1} tone="rose" />
         <Level lab="R2" v={stock.resist2} tone="rose" />
       </div>
-      <div className="mt-2 text-center font-sans text-[9px] text-slate-500">Click to open live chart</div>
+
+      <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-white/5">
+        <div className="h-1 rounded-full" style={{ width: `${stock.confluence}%`, background: up ? BULL : BEAR }} />
+      </div>
+      <div className="mt-2 text-center font-sans text-[9px] text-[#6A768A]">Click to open live chart</div>
     </div>
   );
 }
@@ -255,24 +264,24 @@ function StockTile({
       onMouseLeave={onLeave}
       onClick={() => onOpen(s)}
       onKeyDown={(e) => e.key === 'Enter' && onOpen(s)}
-      className={`cursor-pointer rounded-md border px-2 py-1.5 transition ${
+      className={`cursor-pointer rounded-lg border px-2 py-1.5 transition duration-200 hover:-translate-y-px ${
         up
-          ? 'border-emerald-500/20 bg-emerald-500/5 hover:border-emerald-400/70 hover:bg-emerald-500/15'
-          : 'border-rose-500/20 bg-rose-500/5 hover:border-rose-400/70 hover:bg-rose-500/15'
+          ? 'border-[#19E58C]/15 bg-gradient-to-br from-[#0B2E22] to-[#0D1118] hover:border-[#19E58C]/60 hover:shadow-[0_0_18px_-6px_rgba(25,229,140,0.6)]'
+          : 'border-[#FF4D67]/15 bg-gradient-to-br from-[#2E0F18] to-[#0D1118] hover:border-[#FF4D67]/60 hover:shadow-[0_0_18px_-6px_rgba(255,77,103,0.6)]'
       }`}
     >
       <div className="flex items-baseline justify-between gap-1">
         <span className="truncate text-[10px] font-black text-white">{s.symbol}</span>
         <span className="font-mono text-[10px] font-bold" style={{ color }}>{pct(s.changePct)}</span>
       </div>
-      <div className="mt-1 h-1 w-full rounded bg-white/5">
-        <div className="h-1 rounded" style={{ width: `${w}%`, background: color, opacity: 0.85 }} />
+      <div className="mt-1 h-1 w-full rounded-full bg-white/5">
+        <div className="h-1 rounded-full" style={{ width: `${w}%`, background: color, opacity: 0.9 }} />
       </div>
     </div>
   );
 }
 
-/** Detailed card in the right column (top 4 gainers / losers) */
+/** Detailed card in the right column (top 4 gainers / losers), styled like the reference phone cards */
 function TopCard({
   s,
   pts,
@@ -297,39 +306,44 @@ function TopCard({
       onMouseLeave={onLeave}
       onClick={() => onOpen(s)}
       onKeyDown={(e) => e.key === 'Enter' && onOpen(s)}
-      className={`flex w-full cursor-pointer flex-col gap-1.5 rounded-lg border p-2 transition ${
-        up
-          ? 'border-emerald-500/25 bg-gradient-to-br from-emerald-500/15 to-transparent hover:border-emerald-400/60'
-          : 'border-rose-500/25 bg-gradient-to-br from-rose-500/15 to-transparent hover:border-rose-400/60'
-      }`}
+      className={`flex w-full cursor-pointer flex-col rounded-2xl border p-3 transition duration-200 hover:-translate-y-0.5 ${cardTone(up)}`}
     >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[13px] font-black text-white">{s.symbol}</span>
-            <span className={`rounded px-1 py-px text-[8px] font-black ${up ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>
-              {up ? 'BULLISH' : 'BEARISH'} {s.confluence}
-            </span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-white/5 text-[10px] font-black text-white ring-1 ring-white/10">
+            {s.symbol.slice(0, 2)}
           </div>
-          <div className="truncate text-[9px] text-slate-400">{s.name}</div>
+          <div className="min-w-0">
+            <div className="truncate text-[13px] font-black text-white">{s.symbol}</div>
+            <div className="truncate text-[9px] text-[#8A96A8]">{s.name}</div>
+          </div>
         </div>
-        <div className="text-right font-mono">
-          <div className="text-[15px] font-black leading-none" style={{ color }}>{pct(s.changePct)}</div>
-          <div className="mt-0.5 text-[9px] text-slate-300">₹{fmt(s.ltp)}</div>
+        <span className={`shrink-0 rounded-md px-2 py-1 font-mono text-[9px] font-black tracking-wider ${up ? 'bg-[#19E58C]/15 text-[#19E58C]' : 'bg-[#FF4D67]/15 text-[#FF4D67]'}`}>
+          {up ? 'BULLISH' : 'BEARISH'} {s.confluence}
+        </span>
+      </div>
+
+      <div className="mt-2 flex items-end justify-between gap-2">
+        <div className="font-mono text-[26px] font-black leading-none" style={{ color }}>{pct(s.changePct)}</div>
+        <div className="text-right font-mono text-[9px] text-[#A2AEC1]">
+          <div>₹{fmt(s.ltp)}</div>
+          <div className="font-bold text-[#7B9CFF]">{badge.label}</div>
         </div>
       </div>
-      <div className="flex items-center justify-between font-mono text-[8px] font-black uppercase tracking-wider">
-        <span className={`rounded px-1 py-px ${toneClass(badge.tone)}`}>{badge.label}</span>
-        <span className="text-slate-400">VWAP <span className="text-cyan-300">{fmt(s.vwap || s.ltp)}</span></span>
-      </div>
-      <div className="h-9 w-full overflow-hidden rounded border border-white/5 bg-black/30 p-0.5">
+
+      <div className="mt-2 h-11 w-full overflow-hidden rounded-lg bg-black/30 p-1 ring-1 ring-white/5">
         <Spark pts={pts} up={up} />
       </div>
-      <div className="grid grid-cols-4 gap-1 font-mono text-[9px]">
+
+      <div className="mt-2 grid grid-cols-4 gap-1">
         <Level lab="S1" v={s.support1} tone="emerald" />
         <Level lab="S2" v={s.support2} tone="emerald" />
         <Level lab="R1" v={s.resist1} tone="rose" />
         <Level lab="R2" v={s.resist2} tone="rose" />
+      </div>
+
+      <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-white/5">
+        <div className="h-1 rounded-full" style={{ width: `${s.confluence}%`, background: color }} />
       </div>
     </div>
   );
@@ -349,10 +363,10 @@ function ListPanel({
   className?: string;
 }) {
   return (
-    <div className={`flex min-h-0 flex-col overflow-hidden rounded-lg border border-slate-800 bg-[#05080d] ${className}`}>
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-800/80 px-2.5 py-1">
+    <div className={`flex min-h-0 flex-col overflow-hidden rounded-lg border border-[#1A212D] bg-[#0D1118] ${className}`}>
+      <div className="flex shrink-0 items-center justify-between border-b border-[#1A212D] px-2.5 py-1">
         <span className={`text-[9px] font-black uppercase tracking-wider ${tone === 'bull' ? 'text-emerald-400' : 'text-rose-400'}`}>{title}</span>
-        <span className="font-mono text-[9px] text-slate-500">{count}</span>
+        <span className="font-mono text-[9px] text-[#6A768A]">{count}</span>
       </div>
       {children}
     </div>
@@ -526,7 +540,7 @@ export const MarketSectorFlow: React.FC = () => {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = '#05080d';
+    ctx.fillStyle = '#0D1118';
     ctx.fillRect(0, 0, W, H);
 
     // Layout: sector labels | +/- scale | plot | right ranking strip
@@ -711,7 +725,7 @@ export const MarketSectorFlow: React.FC = () => {
         name = name.trimEnd() + '…';
       }
       ctx.textAlign = 'left';
-      ctx.fillStyle = active ? '#7dd3fc' : '#e2e8f0';
+      ctx.fillStyle = active ? '#7B7BFF' : '#e2e8f0';
       ctx.fillText(name, LBL_L, cy - 2);
       ctx.font = 'bold 9.5px ui-monospace, monospace';
       ctx.textAlign = 'right';
@@ -876,16 +890,16 @@ export const MarketSectorFlow: React.FC = () => {
   const hoverPts = hover ? histOf(hover.stock) : null;
 
   return (
-    <div className="flex w-full flex-col gap-1.5 rounded-xl border border-slate-800 bg-[#05080d] p-1.5 text-slate-100 lg:h-[calc(100dvh-96px)] lg:min-h-[640px]">
+    <div className="flex w-full flex-col gap-1.5 rounded-xl border border-[#1A212D] bg-[#0D1118] p-1.5 text-[#EDF2F9] lg:h-[calc(100dvh-96px)] lg:min-h-[640px]">
       {/* TOP BAR */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-[#070c14] px-2.5 py-1.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-[#1A212D] bg-[#11161F] px-2.5 py-1.5">
         <div className="relative">
-          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6A768A]" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={`Search ${liveStocks.length} stocks…`}
-            className="w-44 rounded-md border border-slate-700 bg-black/40 py-1.5 pl-7 pr-2 text-[11px] text-white placeholder:text-slate-500 focus:border-emerald-500/50 focus:outline-none"
+            className="w-44 rounded-md border border-slate-700 bg-black/40 py-1.5 pl-7 pr-2 text-[11px] text-white placeholder:text-[#6A768A] focus:border-emerald-500/50 focus:outline-none"
           />
         </div>
 
@@ -895,7 +909,7 @@ export const MarketSectorFlow: React.FC = () => {
 
         <div className="flex items-center gap-2 font-mono">
           <div className="px-2 text-right">
-            <div className="text-[8px] font-black uppercase tracking-wider text-slate-500">Market avg</div>
+            <div className="text-[8px] font-black uppercase tracking-wider text-[#6A768A]">Market avg</div>
             <div className={`text-[12px] font-black ${avgPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
               {pct(avgPct)}
             </div>
@@ -914,12 +928,12 @@ export const MarketSectorFlow: React.FC = () => {
       <div className="grid min-h-0 flex-1 gap-1.5 lg:grid-cols-[minmax(0,1fr)_300px]">
         {/* LEFT: sector lines, then gainers, then losers */}
         <div className="flex min-h-0 min-w-0 flex-col gap-1.5">
-          <div className="flex min-h-[320px] flex-[3] flex-col overflow-hidden rounded-lg border border-slate-800 bg-[#05080d] lg:min-h-0">
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800/80 px-2.5 py-1">
-              <span className="truncate text-[9px] font-black uppercase tracking-wider text-slate-400">
+          <div className="flex min-h-[320px] flex-[3] flex-col overflow-hidden rounded-lg border border-[#1A212D] bg-[#0D1118] lg:min-h-0">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#1A212D] px-2.5 py-1">
+              <span className="truncate text-[9px] font-black uppercase tracking-wider text-[#A2AEC1]">
                 Intraday % · {selectedName ?? 'All sectors'}
               </span>
-              <span className="hidden font-mono text-[9px] text-slate-600 sm:inline">
+              <span className="hidden font-mono text-[9px] text-[#434E61] sm:inline">
                 Click a sector to focus · hover a line for details
               </span>
             </div>
@@ -939,7 +953,7 @@ export const MarketSectorFlow: React.FC = () => {
               {gainers.slice(0, LIST_CAP).map((s) => (
                 <StockTile key={s.symbol} s={s} maxAbs={maxUpAbs} onHover={onHoverStock} onLeave={onLeaveStock} onOpen={openStock} />
               ))}
-              {gainers.length === 0 && <div className="col-span-full p-2 text-[10px] text-slate-500">No gainers right now</div>}
+              {gainers.length === 0 && <div className="col-span-full p-2 text-[10px] text-[#6A768A]">No gainers right now</div>}
             </div>
           </ListPanel>
 
@@ -948,33 +962,33 @@ export const MarketSectorFlow: React.FC = () => {
               {losers.slice(0, LIST_CAP).map((s) => (
                 <StockTile key={s.symbol} s={s} maxAbs={maxDownAbs} onHover={onHoverStock} onLeave={onLeaveStock} onOpen={openStock} />
               ))}
-              {losers.length === 0 && <div className="col-span-full p-2 text-[10px] text-slate-500">No losers right now</div>}
+              {losers.length === 0 && <div className="col-span-full p-2 text-[10px] text-[#6A768A]">No losers right now</div>}
             </div>
           </ListPanel>
         </div>
 
         {/* RIGHT: top 4 gainers and top 4 losers with details */}
         <div className="flex min-h-0 flex-col gap-1.5 overflow-y-auto">
-          <div className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-slate-800 bg-[#05080d] p-1.5">
+          <div className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-[#1A212D] bg-[#0D1118] p-1.5">
             <div className="flex items-center justify-between px-1">
               <span className="text-[9px] font-black uppercase tracking-wider text-emerald-400">Top 4 gainers</span>
-              <span className="font-mono text-[9px] text-slate-500">{topGainers.length}/4</span>
+              <span className="font-mono text-[9px] text-[#6A768A]">{topGainers.length}/4</span>
             </div>
             {topGainers.map((s) => (
               <TopCard key={s.symbol} s={s} pts={histOf(s)} onHover={onHoverStock} onLeave={onLeaveStock} onOpen={openStock} />
             ))}
-            {topGainers.length === 0 && <div className="p-2 text-[10px] text-slate-500">Waiting for live quotes…</div>}
+            {topGainers.length === 0 && <div className="p-2 text-[10px] text-[#6A768A]">Waiting for live quotes…</div>}
           </div>
 
-          <div className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-slate-800 bg-[#05080d] p-1.5">
+          <div className="flex shrink-0 flex-col gap-1.5 rounded-lg border border-[#1A212D] bg-[#0D1118] p-1.5">
             <div className="flex items-center justify-between px-1">
               <span className="text-[9px] font-black uppercase tracking-wider text-rose-400">Top 4 losers</span>
-              <span className="font-mono text-[9px] text-slate-500">{topLosers.length}/4</span>
+              <span className="font-mono text-[9px] text-[#6A768A]">{topLosers.length}/4</span>
             </div>
             {topLosers.map((s) => (
               <TopCard key={s.symbol} s={s} pts={histOf(s)} onHover={onHoverStock} onLeave={onLeaveStock} onOpen={openStock} />
             ))}
-            {topLosers.length === 0 && <div className="p-2 text-[10px] text-slate-500">Waiting for live quotes…</div>}
+            {topLosers.length === 0 && <div className="p-2 text-[10px] text-[#6A768A]">Waiting for live quotes…</div>}
           </div>
         </div>
       </div>

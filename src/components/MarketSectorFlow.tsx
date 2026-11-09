@@ -128,6 +128,11 @@ export const MarketSectorFlow: React.FC = () => {
   const [boxH, setBoxH] = useState<number | null>(null);
   const [size, setSize] = useState({ w: 360, h: 640 });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [paintTick, setPaintTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setPaintTick((t) => t + 1), 140);
+    return () => window.clearInterval(id);
+  }, []);
 
   // fit the screen exactly: container height = what is left below its own top edge
   useLayoutEffect(() => {
@@ -279,6 +284,8 @@ export const MarketSectorFlow: React.FC = () => {
 
     const c = canvasRef.current;
     if (!c) return;
+    // background pulse 0.75–1.0
+    const pulse = 0.75 + 0.25 * (0.5 + 0.5 * Math.sin(Date.now() / 700));
     const cw = Math.max(10, L.xEnd - L.lineX0);
     // cap canvas size so big screens don't get a huge bitmap
     const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2.5e6 / (cw * L.h))));
@@ -330,6 +337,7 @@ export const MarketSectorFlow: React.FC = () => {
           ? 0.22
           : 0.04
         : 0.14;
+      a *= pulse;
       const col = st.pct >= 0 ? `rgba(34,197,94,${a})` : `rgba(244,63,94,${a})`;
       ctx.strokeStyle = col;
       ctx.lineWidth = 3;
@@ -358,7 +366,7 @@ export const MarketSectorFlow: React.FC = () => {
           : 0.08
         : 0.38;
       // boost alpha for bigger movers so heat is visible
-      a = Math.min(0.85, a + Math.abs(st.pct) * 0.06);
+      a = Math.min(0.85, a + Math.abs(st.pct) * 0.06) * pulse;
       ctx.strokeStyle = st.pct >= 0 ? `rgba(34,197,94,${a})` : `rgba(244,63,94,${a})`;
       ctx.beginPath();
       ctx.moveTo(x0, y);
@@ -382,6 +390,7 @@ export const MarketSectorFlow: React.FC = () => {
           ? 0.55
           : 0.06
         : 0.28;
+      a *= pulse;
       ctx.fillStyle = st.pct >= 0 ? `rgba(52,211,153,${a})` : `rgba(251,113,133,${a})`;
       for (let x = x0; x < cw; x += step) {
         ctx.fillRect(x, y - 0.6, 1.4, 1.2);
@@ -416,7 +425,7 @@ export const MarketSectorFlow: React.FC = () => {
     ctx.globalCompositeOperation = 'source-over';
     ctx.shadowBlur = 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stocks, L, selectedId]);
+  }, [stocks, L, selectedId, paintTick]);
 
   // time axis
   const nowMin = Math.min(CLOSE_MIN, Math.max(OPEN_MIN + 30, istMinutes()));
@@ -436,32 +445,97 @@ export const MarketSectorFlow: React.FC = () => {
   const s = L.s;
   const fs = 11.5 * s;
 
+  /**
+   * Travelling white scan (loop ~3.2s):
+   * phase 0.00–0.40 : light from TOP↓ and BOTTOM↑ toward center
+   * phase 0.40–0.55 : meet / bloom at center diamond
+   * phase 0.55–1.00 : combined pulse rides the zero line → right end
+   */
+  const scanT = (Date.now() % 3200) / 3200;
+  const railTop = 8;
+  const railBot = L.h - 14;
+  let scanTopY = railTop;
+  let scanBotY = railBot;
+  let scanRightX = L.xGrey;
+  let showVert = false;
+  let showHoriz = false;
+  let meetBloom = 0;
+  if (scanT < 0.4) {
+    const u = scanT / 0.4;
+    showVert = true;
+    scanTopY = railTop + (L.zeroY - railTop) * u;
+    scanBotY = railBot + (L.zeroY - railBot) * u;
+  } else if (scanT < 0.55) {
+    const u = (scanT - 0.4) / 0.15;
+    showVert = true;
+    scanTopY = L.zeroY;
+    scanBotY = L.zeroY;
+    meetBloom = u;
+  } else {
+    const u = (scanT - 0.55) / 0.45;
+    showHoriz = true;
+    scanRightX = L.xGrey + (L.endX - L.xGrey) * u;
+    meetBloom = 1 - u * 0.5;
+  }
+
   return (
     <div
       ref={outerRef}
       className="relative w-full overflow-hidden rounded-xl bg-[#03060b] text-slate-100"
       style={{ height: boxH ?? 'calc(100dvh - 96px)', minHeight: 440 }}
     >
-      <style>{`@keyframes mfReveal{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}`}</style>
+      <style>{`
+        @keyframes mfReveal{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+        @keyframes mfPulseWhite{
+          0%,100%{opacity:.55; filter:drop-shadow(0 0 2px rgba(248,250,252,.4));}
+          50%{opacity:1; filter:drop-shadow(0 0 8px rgba(248,250,252,.95));}
+        }
+        @keyframes mfPulseGreen{
+          0%,100%{opacity:.7; filter:drop-shadow(0 0 2px rgba(34,197,94,.4));}
+          50%{opacity:1; filter:drop-shadow(0 0 10px rgba(34,197,94,.9));}
+        }
+        @keyframes mfPulseRed{
+          0%,100%{opacity:.7; filter:drop-shadow(0 0 2px rgba(244,63,94,.4));}
+          50%{opacity:1; filter:drop-shadow(0 0 10px rgba(244,63,94,.9));}
+        }
+        @keyframes mfDiamondPulse{
+          0%,100%{transform:rotate(45deg) scale(1); opacity:.85;}
+          50%{transform:rotate(45deg) scale(1.35); opacity:1;}
+        }
+        @keyframes mfDotPulse{
+          0%,100%{opacity:.5; r:6;}
+          50%{opacity:1; r:8;}
+        }
+        .mf-rail-white{animation:mfPulseWhite 2.2s ease-in-out infinite;}
+        .mf-bar-up{animation:mfPulseGreen 2.4s ease-in-out infinite;}
+        .mf-bar-dn{animation:mfPulseRed 2.4s ease-in-out infinite .3s;}
+        .mf-diamond{transform-box:fill-box; transform-origin:center; animation:mfDiamondPulse 2s ease-in-out infinite;}
+        .mf-zero-line{animation:mfPulseWhite 2.6s ease-in-out infinite .4s;}
+      `}</style>
 
-      {/* header */}
-      <div className="absolute left-0 right-0 top-0 z-10 flex items-center gap-2 pr-3 pt-2.5" style={{ paddingLeft: L.xGrey + 14 }}>
-        <span className="font-black tracking-[0.25em] text-white" style={{ fontSize: 17 * Math.min(s, 1.2) }}>FLOW</span>
+      {/* header LEFT: FLOW title */}
+      <div
+        className="pointer-events-none absolute left-0 top-0 z-30 flex items-center gap-2 pt-2.5"
+        style={{ paddingLeft: L.xGrey + 14 }}
+      >
+        <span className="font-black tracking-[0.25em] text-white" style={{ fontSize: 17 * Math.min(s, 1.2) }}>
+          FLOW
+        </span>
         <span className="font-mono text-slate-500" style={{ fontSize: 10 * Math.min(s, 1.15) }}>
           {hhmm(OPEN_MIN)} → {hhmm(nowMin)}
         </span>
-        <div className="h-px flex-1 bg-slate-700/40" />
-        {/* Bullish / Bearish strip */}
-        <div className="flex items-center gap-2 rounded-lg border border-slate-700/60 bg-black/40 px-2 py-1 backdrop-blur-sm">
-          <div className="flex items-center gap-1">
-            <span className="text-[9px] font-black uppercase tracking-wider text-emerald-400">▲ Bullish</span>
-            <span className="font-mono text-sm font-black text-emerald-300 tabular-nums">{bullCount}</span>
-          </div>
-          <div className="h-4 w-px bg-slate-600" />
-          <div className="flex items-center gap-1">
-            <span className="text-[9px] font-black uppercase tracking-wider text-rose-400">▼ Bearish</span>
-            <span className="font-mono text-sm font-black text-rose-300 tabular-nums">{bearCount}</span>
-          </div>
+      </div>
+
+      {/* header RIGHT: Bullish / Bearish — fixed, never clipped */}
+      <div className="absolute right-2 top-2 z-30 flex items-center gap-3 rounded-lg border border-slate-600/70 bg-[#0a1018]/95 px-2.5 py-1.5 shadow-lg backdrop-blur-md">
+        <div className="flex flex-col items-end leading-none">
+          <span className="text-[8px] font-black uppercase tracking-wider text-emerald-400">▲ Bullish</span>
+          <span className="font-mono text-lg font-black text-emerald-300 tabular-nums">{bullCount}</span>
+        </div>
+        <div className="h-8 w-px bg-slate-600" />
+        <div className="flex flex-col items-end leading-none">
+          <span className="text-[8px] font-black uppercase tracking-wider text-rose-400">▼ Bearish</span>
+          <span className="font-mono text-lg font-black text-rose-300 tabular-nums">{bearCount}</span>
         </div>
       </div>
 
@@ -484,14 +558,14 @@ export const MarketSectorFlow: React.FC = () => {
           </defs>
 
           {/* grey scrub line + diamond at zero */}
-          <line x1={L.xGrey} x2={L.xGrey} y1={8} y2={L.h - 14} stroke="rgba(148,163,184,.55)" strokeWidth={2} />
-          <ellipse cx={L.xGrey} cy={8} rx={6} ry={3} fill="#f1f5f9" />
-          <circle cx={L.xGrey} cy={L.h - 14} r={6} fill="#f1f5f9" />
-          <rect x={L.xGrey - 6} y={L.zeroY - 6} width={12} height={12} fill="#f8fafc" transform={`rotate(45 ${L.xGrey} ${L.zeroY})`} />
+          <line className="mf-rail-white" x1={L.xGrey} x2={L.xGrey} y1={8} y2={L.h - 14} stroke="rgba(248,250,252,.75)" strokeWidth={2.2} />
+          <ellipse className="mf-diamond" cx={L.xGrey} cy={8} rx={6} ry={3} fill="#f8fafc" />
+          <circle className="mf-rail-white" cx={L.xGrey} cy={L.h - 14} r={6} fill="#f8fafc" />
+          <rect className="mf-diamond" x={L.xGrey - 6} y={L.zeroY - 6} width={12} height={12} fill="#f8fafc" transform={`rotate(45 ${L.xGrey} ${L.zeroY})`} />
 
           {/* green / red bar */}
-          <rect x={L.xBar - 2} y={L.top} width={4} height={Math.max(0, L.zeroY - L.top)} rx={2} fill="url(#mfUp)" />
-          <rect x={L.xBar - 2} y={L.zeroY} width={4} height={Math.max(0, L.bot - L.zeroY)} rx={2} fill="url(#mfDn)" />
+          <rect className="mf-bar-up" x={L.xBar - 2} y={L.top} width={4} height={Math.max(0, L.zeroY - L.top)} rx={2} fill="url(#mfUp)" />
+          <rect className="mf-bar-dn" x={L.xBar - 2} y={L.zeroY} width={4} height={Math.max(0, L.bot - L.zeroY)} rx={2} fill="url(#mfDn)" />
           <line x1={L.xBar - 6} x2={L.xBar + 6} y1={L.zeroY} y2={L.zeroY} stroke="#e2e8f0" strokeWidth={1.5} />
 
           {/* axis numbers */}
@@ -523,9 +597,68 @@ export const MarketSectorFlow: React.FC = () => {
 
           {/* vertical "now" line + zero line + end dot */}
           <line x1={L.xEnd} x2={L.xEnd} y1={L.top} y2={L.bot} stroke="rgba(248,250,252,.85)" strokeWidth={1.5} />
-          <line x1={L.xGrey} x2={L.endX} y1={L.zeroY} y2={L.zeroY} stroke="#f8fafc" strokeWidth={2} />
-          <rect x={L.xEnd - 5} y={L.zeroY - 5} width={10} height={10} fill="#f8fafc" transform={`rotate(45 ${L.xEnd} ${L.zeroY})`} />
-          <circle cx={L.endX} cy={L.zeroY} r={8} fill="#fff" />
+          <line className="mf-zero-line" x1={L.xGrey} x2={L.endX} y1={L.zeroY} y2={L.zeroY} stroke="#f8fafc" strokeWidth={2} />
+          <rect className="mf-diamond" x={L.xEnd - 5} y={L.zeroY - 5} width={10} height={10} fill="#f8fafc" transform={`rotate(45 ${L.xEnd} ${L.zeroY})`} />
+          <circle className="mf-rail-white" cx={L.endX} cy={L.zeroY} r={8} fill="#fff" />
+
+          {/* Travelling white scan pulse */}
+          <defs>
+            <radialGradient id="mfScanGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="#ffffff" stopOpacity="1" />
+              <stop offset="40%" stopColor="#e2e8f0" stopOpacity="0.85" />
+              <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+            </radialGradient>
+          </defs>
+          {showVert && (
+            <g>
+              <circle cx={L.xGrey} cy={scanTopY} r={7 + meetBloom * 4} fill="url(#mfScanGlow)" opacity={0.95}>
+                <animate attributeName="opacity" values="0.7;1;0.7" dur="0.6s" repeatCount="indefinite" />
+              </circle>
+              <circle cx={L.xGrey} cy={scanTopY} r={2.5} fill="#fff" />
+              <circle cx={L.xGrey} cy={scanBotY} r={7 + meetBloom * 4} fill="url(#mfScanGlow)" opacity={0.95} />
+              <circle cx={L.xGrey} cy={scanBotY} r={2.5} fill="#fff" />
+              {/* trail stubs */}
+              <line
+                x1={L.xGrey}
+                x2={L.xGrey}
+                y1={railTop}
+                y2={scanTopY}
+                stroke="rgba(248,250,252,0.25)"
+                strokeWidth={2}
+              />
+              <line
+                x1={L.xGrey}
+                x2={L.xGrey}
+                y1={railBot}
+                y2={scanBotY}
+                stroke="rgba(248,250,252,0.25)"
+                strokeWidth={2}
+              />
+            </g>
+          )}
+          {scanT >= 0.4 && scanT < 0.55 && (
+            <circle
+              cx={L.xGrey}
+              cy={L.zeroY}
+              r={10 + meetBloom * 14}
+              fill="url(#mfScanGlow)"
+              opacity={0.9}
+            />
+          )}
+          {showHoriz && (
+            <g>
+              <circle cx={scanRightX} cy={L.zeroY} r={8} fill="url(#mfScanGlow)" opacity={0.95} />
+              <circle cx={scanRightX} cy={L.zeroY} r={2.8} fill="#fff" />
+              <line
+                x1={L.xGrey}
+                x2={scanRightX}
+                y1={L.zeroY}
+                y2={L.zeroY}
+                stroke="rgba(248,250,252,0.35)"
+                strokeWidth={2.5}
+              />
+            </g>
+          )}
         </svg>
 
         {/* sector labels */}

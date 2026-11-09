@@ -12,7 +12,8 @@ const UP = '#22c55e';
 const DOWN = '#f43f5e';
 const PAD_T = 70;
 const PAD_B = 34;
-const HIST = 64;
+const HIST = 96;
+const GAMMA = 0.55; // non-linear axis: outliers get compressed, small moves stay readable
 const OPEN_MIN = 9 * 60 + 15;
 const CLOSE_MIN = 15 * 60 + 30;
 
@@ -36,19 +37,39 @@ function placeSide(targets: number[], zeroY: number, rowH: number, dir: -1 | 1, 
 }
 
 /** Starting shape of a stock line until real ticks build up. Always ends at the real current %. */
+function mulberry(seed: number) {
+  let a = seed | 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Starting shape of a stock line until real ticks build up: quick rise, then plateau, with intraday wiggle.
+ *  Always starts at 0 and ends at the real current %. */
 function seedPath(end: number, seed: string, n = HIST): number[] {
-  let h = 0;
-  for (let i = 0; i < seed.length; i++) h = (h * 33 + seed.charCodeAt(i)) % 1009;
-  const a = Math.abs(end);
-  const p = 1.3 + (h % 5) * 0.35; // how fast the line rises early on
+  let h = 7;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
+  const r = mulberry(h);
+  const vol = Math.max(0.06, Math.abs(end) * 0.22);
+  const w: number[] = [0];
+  for (let i = 1; i < n; i++) w.push(w[i - 1] + (r() - 0.5) * 2 * vol * 0.3);
+  const q = 1.6 + r() * 1.8;
   const pts: number[] = [];
   for (let i = 0; i < n; i++) {
     const t = i / (n - 1);
-    const base = end * (1 - Math.pow(1 - t, p));
-    const env = Math.sin(Math.PI * t); // 0 at both ends, so it starts at 0 and ends at the real %
-    const wob = Math.sin(t * 7 + h) * a * 0.08 + Math.sin(t * 19 + h * 0.3) * a * 0.04;
-    pts.push(base + wob * env);
+    const g = 1 - Math.pow(1 - t, q); // quick rise, then plateau
+    const bridge = w[i] - t * w[n - 1];
+    // wiggle grows with the fan, so lines leave the origin tightly bundled and never flip sign early
+    const noise = bridge * Math.pow(g, 0.9) * 0.55;
+    let v = end * g + noise;
+    if (end >= 0 && v < 0) v = 0;
+    if (end < 0 && v > 0) v = 0;
+    pts.push(v);
   }
+  pts[0] = 0;
   pts[n - 1] = end;
   return pts;
 }
@@ -114,8 +135,11 @@ export const MarketSectorFlow: React.FC = () => {
 
   const stocks = useMemo(() => {
     const out: { symbol: string; sectorId: string; pct: number }[] = [];
+    const seen = new Set<string>();
     for (const sec of INITIAL_SECTORS_DATA) {
       for (const st of sec.stocks) {
+        if (seen.has(st.symbol)) continue;
+        seen.add(st.symbol);
         const p = stockPct(st.symbol);
         if (p !== null) out.push({ symbol: st.symbol, sectorId: sec.id, pct: p });
       }
@@ -151,41 +175,55 @@ export const MarketSectorFlow: React.FC = () => {
     const bot = h - PAD_B;
     const avail = bot - top;
     const rowH = Math.max(15, Math.min(24 * s, avail / (sectors.length + 1.3)));
-    const maxUp = Math.max(0.25, ...ups.map((x) => x.pct));
-    const maxDn = Math.max(0.25, ...downs.map((x) => -x.pct));
-    let zeroY = top + (avail * maxUp) / (maxUp + maxDn);
+    const q = (arr: number[], f: number) => {
+      if (!arr.length) return 0;
+      const a2 = [...arr].sort((x, y) => x - y);
+      return a2[Math.min(a2.length - 1, Math.floor(a2.length * f))];
+    };
+    const stUp = q(stocks.filter((x) => x.pct > 0).map((x) => x.pct), 0.98);
+    const stDn = q(stocks.filter((x) => x.pct < 0).map((x) => -x.pct), 0.98);
+    const maxUp = Math.max(0.25, stUp, ...ups.map((x) => x.pct));
+    const maxDn = Math.max(0.25, stDn, ...downs.map((x) => -x.pct));
+    const gUp = Math.pow(maxUp, GAMMA);
+    const gDn = Math.pow(maxDn, GAMMA);
+    let zeroY = top + (avail * gUp) / (gUp + gDn);
     const lo = top + ups.length * rowH + rowH * 0.65;
     const hi = bot - downs.length * rowH - rowH * 0.65;
     if (lo <= hi) zeroY = Math.min(hi, Math.max(lo, zeroY));
-    const upScale = (zeroY - top) / maxUp;
-    const dnScale = (bot - zeroY) / maxDn;
-    const upT = ups.map((x) => zeroY - x.pct * upScale);
-    const dnT = downs.map((x) => zeroY - x.pct * dnScale);
+    const yOf = (v: number) =>
+      v >= 0
+        ? zeroY - Math.pow(Math.min(v, maxUp) / maxUp, GAMMA) * (zeroY - top)
+        : zeroY + Math.pow(Math.min(-v, maxDn) / maxDn, GAMMA) * (bot - zeroY);
+    const upT = ups.map((x) => yOf(x.pct));
+    const dnT = downs.map((x) => yOf(x.pct));
     const upL = placeSide(upT, zeroY, rowH, -1, top + rowH / 2);
     const dnL = placeSide(dnT, zeroY, rowH, 1, bot - rowH / 2);
+    const maxAbsSec = Math.max(0.25, ...sectors.map((x) => Math.abs(x.pct)));
+    const niceVals = [0.25, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10];
+    const axis = [
+      ...niceVals.filter((v) => v <= maxUp).map((v) => ({ v, y: yOf(v) })),
+      ...niceVals.filter((v) => v <= maxDn).map((v) => ({ v: -v, y: yOf(-v) })),
+    ];
 
     const xGrey = 14 * s;
     const xBar = 32 * s;
-    const xLabelL = 42 * s;
-    const xLabelR = 172 * s;
-    const xTick1 = 176 * s;
-    const originX = 190 * s;
+    const xLabelL = 58 * s;
+    const xLabelR = 184 * s;
+    const xTick1 = 188 * s;
+    const originX = 202 * s;
     const xEnd = Math.max(originX + 90, w * 0.84);
     const endX = Math.max(xEnd + 24, w - Math.max(16, w * 0.04));
     return {
-      w, h, s, top, bot, zeroY, rowH, upScale, dnScale,
+      w, h, s, top, bot, zeroY, rowH, yOf, axis, maxAbsSec,
       xGrey, xBar, xLabelL, xLabelR, xTick1, originX, xEnd, endX,
       items: [
         ...ups.map((x, i) => ({ s: x, tickY: upT[i], labelY: upL[i], up: true })),
         ...downs.map((x, i) => ({ s: x, tickY: dnT[i], labelY: dnL[i], up: false })),
       ],
     };
-  }, [sectors, size]);
+  }, [sectors, stocks, size]);
 
-  const yOf = (v: number) => {
-    const y = v >= 0 ? L.zeroY - v * L.upScale : L.zeroY - v * L.dnScale;
-    return Math.min(L.bot, Math.max(L.top, y));
-  };
+  const yOf = L.yOf;
 
   // keep per-stock history + draw the flow lines
   useEffect(() => {
@@ -219,20 +257,44 @@ export const MarketSectorFlow: React.FC = () => {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, L.h);
 
-    // highlight line of the selected sector
-    const sel = selectedId ? L.items.find((i) => i.s.id === selectedId) : null;
-    if (sel) {
+    // blue glow rows (biggest sectors) + the selected sector
+    const bigIds = [...INITIAL_SECTORS_DATA].sort((a2, b2) => b2.stocks.length - a2.stocks.length).slice(0, 4).map((x) => x.id);
+    const blueRows = L.items.filter((i) => bigIds.includes(i.s.id) || i.s.id === selectedId);
+    for (const row of blueRows) {
+      const isSel = row.s.id === selectedId;
       const g = ctx.createLinearGradient(0, 0, cw, 0);
       g.addColorStop(0, 'rgba(59,130,246,0)');
-      g.addColorStop(0.5, 'rgba(59,130,246,0.75)');
-      g.addColorStop(1, 'rgba(59,130,246,0.2)');
+      g.addColorStop(0.45, `rgba(59,130,246,${isSel ? 0.9 : 0.6})`);
+      g.addColorStop(1, `rgba(59,130,246,${isSel ? 0.3 : 0.12})`);
       ctx.strokeStyle = g;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = isSel ? 2.6 : 2.2;
+      ctx.shadowColor = '#3b82f6';
+      ctx.shadowBlur = isSel ? 8 : 5;
       ctx.beginPath();
-      ctx.moveTo(0, sel.tickY);
-      ctx.lineTo(cw, sel.tickY);
+      ctx.moveTo(0, row.tickY);
+      ctx.lineTo(cw, row.tickY);
       ctx.stroke();
     }
+    ctx.shadowBlur = 0;
+
+    // dotted "heat rows": each stock's level held from where it settled to now
+    ctx.setLineDash([1.5, 2.5]);
+    ctx.lineWidth = 1;
+    for (const st of stocks) {
+      const path = hist[st.symbol];
+      if (!path) continue;
+      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.6);
+      if (k < 0) k = 0;
+      const y = yOf(st.pct);
+      let a = 0.1;
+      if (selectedId) a = st.sectorId === selectedId ? 0.35 : 0.03;
+      ctx.strokeStyle = st.pct >= 0 ? `rgba(34,197,94,${a})` : `rgba(244,63,94,${a})`;
+      ctx.beginPath();
+      ctx.moveTo((k / (path.length - 1)) * cw, y);
+      ctx.lineTo(cw, y);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
 
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineJoin = 'round';
@@ -242,7 +304,7 @@ export const MarketSectorFlow: React.FC = () => {
         const path = hist[st.symbol];
         if (!path) continue;
         const up = st.pct >= 0;
-        let alpha = 0.16 + Math.min(0.5, Math.abs(st.pct) * 0.12);
+        let alpha = 0.2 + Math.min(0.45, Math.abs(st.pct) * 0.12);
         if (selectedId) alpha = inSel ? Math.min(0.95, alpha * 1.8) : alpha * 0.28;
         ctx.strokeStyle = up ? `rgba(34,197,94,${alpha})` : `rgba(244,63,94,${alpha})`;
         ctx.lineWidth = selectedId && inSel ? 1.6 : 1;
@@ -326,6 +388,13 @@ export const MarketSectorFlow: React.FC = () => {
           <rect x={L.xBar - 2} y={L.zeroY} width={4} height={Math.max(0, L.bot - L.zeroY)} rx={2} fill="url(#mfDn)" />
           <line x1={L.xBar - 6} x2={L.xBar + 6} y1={L.zeroY} y2={L.zeroY} stroke="#e2e8f0" strokeWidth={1.5} />
 
+          {/* axis numbers */}
+          {L.axis.map((a2) => (
+            <text key={a2.v} x={L.xBar + 6} y={a2.y + 2.5} fontSize={7 * s} fill="#475569" fontFamily="ui-monospace, monospace">
+              {a2.v > 0 ? `+${a2.v}` : a2.v}
+            </text>
+          ))}
+
           {/* ticks */}
           {L.items.map(({ s: sec, tickY, labelY, up }) => (
             <g key={sec.id} opacity={sec.live ? (selectedId && selectedId !== sec.id ? 0.35 : 0.9) : 0.25}>
@@ -360,7 +429,7 @@ export const MarketSectorFlow: React.FC = () => {
             key={sec.id}
             type="button"
             onClick={() => setSelectedId((p) => (p === sec.id ? null : sec.id))}
-            className={`absolute flex items-center justify-between gap-1 rounded-sm text-left ${
+            className={`absolute flex items-center justify-between gap-1 rounded-sm pb-[3px] text-left ${
               selectedId === sec.id ? 'bg-white/10' : ''
             } ${sec.live ? '' : 'opacity-35'}`}
             style={{
@@ -377,6 +446,15 @@ export const MarketSectorFlow: React.FC = () => {
             <span className="shrink-0 font-mono font-bold" style={{ fontSize: fs, color: up ? UP : DOWN }}>
               {sec.live ? fmt(sec.pct) : '--'}
             </span>
+            {L.rowH >= 19 && (
+              <span
+                className="absolute bottom-[2px] left-0 h-[2px] rounded-full"
+                style={{
+                  width: `${sec.live ? Math.max(6, Math.min(100, (Math.abs(sec.pct) / L.maxAbsSec) * 100)) : 0}%`,
+                  background: `linear-gradient(90deg, ${up ? UP : DOWN}, ${up ? UP : DOWN}22)`,
+                }}
+              />
+            )}
           </button>
         ))}
       </div>

@@ -89,7 +89,16 @@ function istMinutes(): number {
 const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 
 export const MarketSectorFlow: React.FC = () => {
-  const quotes = useMarketStore((s) => s.quotes);
+  // snapshot of quotes, refreshed every 1.5s (not on every tick) and paused when the tab is hidden
+  const [quotes, setQuotes] = useState(() => useMarketStore.getState().quotes);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      const q = useMarketStore.getState().quotes;
+      setQuotes((prev) => (prev === q ? prev : q));
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, []);
   const outerRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -104,7 +113,8 @@ export const MarketSectorFlow: React.FC = () => {
       const el = outerRef.current;
       if (!el) return;
       const top = el.getBoundingClientRect().top + window.scrollY;
-      setBoxH(Math.max(440, Math.floor(window.innerHeight - top - 8)));
+      const next = Math.max(440, Math.floor(window.innerHeight - top - 8));
+      setBoxH((p) => (p !== null && Math.abs(p - next) < 4 ? p : next));
     };
     fit();
     window.addEventListener('resize', fit);
@@ -210,12 +220,13 @@ export const MarketSectorFlow: React.FC = () => {
     const xLabelL = 58 * s;
     const xLabelR = 184 * s;
     const xTick1 = 188 * s;
-    const originX = 202 * s;
+    const originX = 202 * s; // where the sector ticks end
+    const lineX0 = xGrey; // flow lines start from the diamond on the left white line
     const xEnd = Math.max(originX + 90, w * 0.84);
     const endX = Math.max(xEnd + 24, w - Math.max(16, w * 0.04));
     return {
       w, h, s, top, bot, zeroY, rowH, yOf, axis, maxAbsSec,
-      xGrey, xBar, xLabelL, xLabelR, xTick1, originX, xEnd, endX,
+      xGrey, xBar, xLabelL, xLabelR, xTick1, originX, lineX0, xEnd, endX,
       items: [
         ...ups.map((x, i) => ({ s: x, tickY: upT[i], labelY: upL[i], up: true })),
         ...downs.map((x, i) => ({ s: x, tickY: dnT[i], labelY: dnL[i], up: false })),
@@ -246,8 +257,10 @@ export const MarketSectorFlow: React.FC = () => {
 
     const c = canvasRef.current;
     if (!c) return;
-    const cw = Math.max(10, L.xEnd - L.originX);
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = Math.max(10, L.xEnd - L.lineX0);
+    // cap canvas size so big screens don't get a huge bitmap
+    const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2.5e6 / (cw * L.h))));
+    const fx = Math.max(0, L.originX - L.lineX0); // blue/heat rows start after the label zone
     c.width = cw * dpr;
     c.height = L.h * dpr;
     c.style.width = `${cw}px`;
@@ -262,7 +275,7 @@ export const MarketSectorFlow: React.FC = () => {
     const blueRows = L.items.filter((i) => bigIds.includes(i.s.id) || i.s.id === selectedId);
     for (const row of blueRows) {
       const isSel = row.s.id === selectedId;
-      const g = ctx.createLinearGradient(0, 0, cw, 0);
+      const g = ctx.createLinearGradient(fx, 0, cw, 0);
       g.addColorStop(0, 'rgba(59,130,246,0)');
       g.addColorStop(0.45, `rgba(59,130,246,${isSel ? 0.9 : 0.6})`);
       g.addColorStop(1, `rgba(59,130,246,${isSel ? 0.3 : 0.12})`);
@@ -271,7 +284,7 @@ export const MarketSectorFlow: React.FC = () => {
       ctx.shadowColor = '#3b82f6';
       ctx.shadowBlur = isSel ? 8 : 5;
       ctx.beginPath();
-      ctx.moveTo(0, row.tickY);
+      ctx.moveTo(fx, row.tickY);
       ctx.lineTo(cw, row.tickY);
       ctx.stroke();
     }
@@ -290,7 +303,7 @@ export const MarketSectorFlow: React.FC = () => {
       if (selectedId) a = st.sectorId === selectedId ? 0.35 : 0.03;
       ctx.strokeStyle = st.pct >= 0 ? `rgba(34,197,94,${a})` : `rgba(244,63,94,${a})`;
       ctx.beginPath();
-      ctx.moveTo((k / (path.length - 1)) * cw, y);
+      ctx.moveTo(Math.max(fx, (k / (path.length - 1)) * cw), y);
       ctx.lineTo(cw, y);
       ctx.stroke();
     }
@@ -308,8 +321,6 @@ export const MarketSectorFlow: React.FC = () => {
         if (selectedId) alpha = inSel ? Math.min(0.95, alpha * 1.8) : alpha * 0.28;
         ctx.strokeStyle = up ? `rgba(34,197,94,${alpha})` : `rgba(244,63,94,${alpha})`;
         ctx.lineWidth = selectedId && inSel ? 1.6 : 1;
-        ctx.shadowColor = up ? UP : DOWN;
-        ctx.shadowBlur = selectedId && !inSel ? 0 : 3;
         ctx.beginPath();
         path.forEach((v, i) => {
           const x = (i / (path.length - 1)) * cw;
@@ -331,13 +342,13 @@ export const MarketSectorFlow: React.FC = () => {
   const nowMin = Math.min(CLOSE_MIN, Math.max(OPEN_MIN + 30, istMinutes()));
   const span = nowMin - OPEN_MIN;
   const timeTicks = useMemo(() => {
-    const ticks: { x: number; label: string }[] = [{ x: L.originX, label: hhmm(OPEN_MIN) }];
+    const ticks: { x: number; label: string }[] = [{ x: L.lineX0, label: hhmm(OPEN_MIN) }];
     for (const m of [11 * 60, 13 * 60, 15 * 60]) {
-      if (m < nowMin - 25) ticks.push({ x: L.originX + ((m - OPEN_MIN) / span) * (L.xEnd - L.originX), label: hhmm(m) });
+      if (m < nowMin - 25) ticks.push({ x: L.lineX0 + ((m - OPEN_MIN) / span) * (L.xEnd - L.lineX0), label: hhmm(m) });
     }
     ticks.push({ x: L.xEnd, label: hhmm(nowMin) });
     return ticks;
-  }, [L.originX, L.xEnd, nowMin, span]);
+  }, [L.lineX0, L.xEnd, nowMin, span]);
 
   const s = L.s;
   const fs = 9 * s;
@@ -364,7 +375,7 @@ export const MarketSectorFlow: React.FC = () => {
         <canvas
           ref={canvasRef}
           className="absolute top-0"
-          style={{ left: L.originX, animation: 'mfReveal 1.1s ease-out' }}
+          style={{ left: L.lineX0, animation: 'mfReveal 1.1s ease-out' }}
         />
 
         <svg width={L.w} height={L.h} className="absolute inset-0 pointer-events-none">
@@ -409,7 +420,7 @@ export const MarketSectorFlow: React.FC = () => {
           {timeTicks.map((t) => (
             <g key={t.label}>
               <line x1={t.x} x2={t.x} y1={L.bot + 4} y2={L.bot + 9} stroke="rgba(148,163,184,.6)" />
-              <text x={t.x} y={L.bot + 21} textAnchor="middle" fontSize={8 * s} fill="#64748b" fontFamily="ui-monospace, monospace">
+              <text x={t.x + (t.x === L.lineX0 ? 10 : 0)} y={L.bot + 21} textAnchor={t.x === L.lineX0 ? 'start' : 'middle'} fontSize={8 * s} fill="#64748b" fontFamily="ui-monospace, monospace">
                 {t.label}
               </text>
             </g>
@@ -417,8 +428,7 @@ export const MarketSectorFlow: React.FC = () => {
 
           {/* vertical "now" line + zero line + end dot */}
           <line x1={L.xEnd} x2={L.xEnd} y1={L.top} y2={L.bot} stroke="rgba(248,250,252,.85)" strokeWidth={1.5} />
-          <line x1={L.originX} x2={L.endX} y1={L.zeroY} y2={L.zeroY} stroke="#f8fafc" strokeWidth={2} />
-          <circle cx={L.originX} cy={L.zeroY} r={5} fill="#fff" />
+          <line x1={L.xGrey} x2={L.endX} y1={L.zeroY} y2={L.zeroY} stroke="#f8fafc" strokeWidth={2} />
           <rect x={L.xEnd - 5} y={L.zeroY - 5} width={10} height={10} fill="#f8fafc" transform={`rotate(45 ${L.xEnd} ${L.zeroY})`} />
           <circle cx={L.endX} cy={L.zeroY} r={8} fill="#fff" />
         </svg>

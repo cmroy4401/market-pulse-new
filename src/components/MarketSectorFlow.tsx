@@ -430,6 +430,9 @@ export const MarketSectorFlow: React.FC = () => {
     return ticks;
   }, [L.lineX0, L.xEnd, nowMin, span]);
 
+  const bullCount = stocks.filter((x) => x.pct >= 0).length;
+  const bearCount = stocks.filter((x) => x.pct < 0).length;
+  const selectedSector = selectedId ? sectors.find((x) => x.id === selectedId) : null;
   const s = L.s;
   const fs = 11.5 * s;
 
@@ -442,12 +445,24 @@ export const MarketSectorFlow: React.FC = () => {
       <style>{`@keyframes mfReveal{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}`}</style>
 
       {/* header */}
-      <div className="absolute left-0 right-0 top-0 z-10 flex items-center pr-4 pt-3" style={{ paddingLeft: L.xGrey + 14 }}>
-        <span className="font-black tracking-[0.25em] text-white" style={{ fontSize: 18 * Math.min(s, 1.2) }}>FLOW</span>
-        <span className="ml-3 font-mono text-slate-500" style={{ fontSize: 10 * Math.min(s, 1.2) }}>
+      <div className="absolute left-0 right-0 top-0 z-10 flex items-center gap-2 pr-3 pt-2.5" style={{ paddingLeft: L.xGrey + 14 }}>
+        <span className="font-black tracking-[0.25em] text-white" style={{ fontSize: 17 * Math.min(s, 1.2) }}>FLOW</span>
+        <span className="font-mono text-slate-500" style={{ fontSize: 10 * Math.min(s, 1.15) }}>
           {hhmm(OPEN_MIN)} → {hhmm(nowMin)}
         </span>
-        <div className="ml-3 h-px flex-1 bg-slate-700/50" />
+        <div className="h-px flex-1 bg-slate-700/40" />
+        {/* Bullish / Bearish strip */}
+        <div className="flex items-center gap-2 rounded-lg border border-slate-700/60 bg-black/40 px-2 py-1 backdrop-blur-sm">
+          <div className="flex items-center gap-1">
+            <span className="text-[9px] font-black uppercase tracking-wider text-emerald-400">▲ Bullish</span>
+            <span className="font-mono text-sm font-black text-emerald-300 tabular-nums">{bullCount}</span>
+          </div>
+          <div className="h-4 w-px bg-slate-600" />
+          <div className="flex items-center gap-1">
+            <span className="text-[9px] font-black uppercase tracking-wider text-rose-400">▼ Bearish</span>
+            <span className="font-mono text-sm font-black text-rose-300 tabular-nums">{bearCount}</span>
+          </div>
+        </div>
       </div>
 
       <div ref={wrapRef} className="absolute inset-0">
@@ -547,6 +562,27 @@ export const MarketSectorFlow: React.FC = () => {
             )}
           </button>
         ))}
+        {/* Selected sector name on the flow (right side of blue rail) */}
+        {selectedSector && (
+          <div
+            className="pointer-events-none absolute z-20 flex items-center gap-2 rounded-md border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 shadow-[0_0_20px_rgba(34,211,238,0.25)] backdrop-blur-md"
+            style={{
+              left: Math.min(L.w - 160, L.originX + 12),
+              top: Math.max(48, (L.items.find((i) => i.s.id === selectedId)?.tickY ?? L.zeroY) - 14),
+            }}
+          >
+            <span className="text-[11px] font-black uppercase tracking-wide text-cyan-100">
+              {selectedSector.name}
+            </span>
+            <span
+              className="font-mono text-[11px] font-bold"
+              style={{ color: selectedSector.pct >= 0 ? UP : DOWN }}
+            >
+              {fmt(selectedSector.pct)}
+            </span>
+          </div>
+        )}
+
       </div>
     </div>
   );

@@ -2,6 +2,7 @@
  * MARKET TAB (MarketSectorFlow) — Order-Block style FLOW
  * Left sector rail + spaghetti % paths + heat rows + scan pulse + bull/bear counts
  * Enhanced with Institutional Order Block (OB) boxes and FVG imbalance zones
+ * Open-area click-to-reset feature enabled
  */
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
@@ -280,7 +281,7 @@ export const MarketSectorFlow: React.FC = () => {
 
   const yOf = L.yOf;
 
-  // history + canvas draw (paths + heat + order blocks + fvgs + pulse alpha)
+  // history + canvas draw (paths + heat + order block boxes + fvg boxes + pulse alpha)
   useEffect(() => {
     const hist = histRef.current;
     for (const st of stocks) {
@@ -539,7 +540,13 @@ export const MarketSectorFlow: React.FC = () => {
   return (
     <div
       ref={outerRef}
-      className="relative w-full overflow-hidden rounded-xl bg-[#03060b] text-slate-100"
+      onClick={() => {
+        // Open/empty area click resets selection and brings back all lines
+        if (selectedId !== null) setSelectedId(null);
+      }}
+      className={`relative w-full overflow-hidden rounded-xl bg-[#03060b] text-slate-100 ${
+        selectedId ? 'cursor-pointer' : ''
+      }`}
       style={{ height: boxH ?? 'calc(100dvh - 96px)', minHeight: 440 }}
     >
       {/* FLOW title */}
@@ -556,7 +563,10 @@ export const MarketSectorFlow: React.FC = () => {
       </div>
 
       {/* Bullish / Bearish — fixed top-right */}
-      <div className="absolute right-2 top-2 z-30 flex items-center gap-3 rounded-lg border border-slate-600/80 bg-[#0a1018] px-2.5 py-1.5 shadow-lg">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="absolute right-2 top-2 z-30 flex items-center gap-3 rounded-lg border border-slate-600/80 bg-[#0a1018] px-2.5 py-1.5 shadow-lg pointer-events-auto"
+      >
         <div className="flex flex-col items-end leading-none">
           <span className="text-[8px] font-black uppercase tracking-wider text-emerald-400">▲ Bullish</span>
           <span className="font-mono text-lg font-black text-emerald-300 tabular-nums">{bullCount}</span>
@@ -569,7 +579,7 @@ export const MarketSectorFlow: React.FC = () => {
       </div>
 
       <div ref={wrapRef} className="absolute inset-0">
-        <canvas ref={canvasRef} className="absolute top-0" style={{ left: L.lineX0 }} />
+        <canvas ref={canvasRef} className="absolute top-0 pointer-events-none" style={{ left: L.lineX0 }} />
 
         <svg width={L.w} height={L.h} className="absolute inset-0 pointer-events-none">
           <defs>
@@ -741,8 +751,12 @@ export const MarketSectorFlow: React.FC = () => {
           <button
             key={sec.id}
             type="button"
-            onClick={() => setSelectedId((p) => (p === sec.id ? null : sec.id))}
-            className={`absolute flex items-center justify-between gap-1 rounded-sm pb-[3px] text-left ${
+            onClick={(e) => {
+              // Stop propagation so clicking sector button doesn't trigger outer container reset
+              e.stopPropagation();
+              setSelectedId((p) => (p === sec.id ? null : sec.id));
+            }}
+            className={`absolute flex items-center justify-between gap-1 rounded-sm pb-[3px] text-left pointer-events-auto ${
               selectedId === sec.id ? 'bg-white/10' : ''
             } ${sec.live ? '' : 'opacity-35'}`}
             style={{

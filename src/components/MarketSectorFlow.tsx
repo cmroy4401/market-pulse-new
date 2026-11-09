@@ -54,38 +54,44 @@ function mulberry(seed: number) {
  * - Then slowly fans out to the real current %
  * - Never flips sign early
  */
+/**
+ * Tight origin bundle, then realistic intraday wiggle (not ruler-straight).
+ * Always starts at 0 and ends at the real current %.
+ */
 function seedPath(end: number, seed: string, n = HIST): number[] {
   let h = 7;
   for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
   const r = mulberry(h);
-  const vol = Math.max(0.04, Math.abs(end) * 0.18);
-  // random walk for late wiggle only
-  const w: number[] = [0];
-  for (let i = 1; i < n; i++) w.push(w[i - 1] + (r() - 0.5) * 2 * vol * 0.22);
-  // slow start power: low early growth → tight origin, fan later
-  // q < 1 → slow start; higher later acceleration
-  const q = 0.42 + r() * 0.28; // ~0.42–0.70  (slow start)
-  const hold = 0.14 + r() * 0.08; // first 14–22% of path stays ~0
+  const vol = Math.max(0.08, Math.abs(end) * 0.28);
+  // two random walks: slow drift + fast jitter
+  const slow: number[] = [0];
+  const fast: number[] = [0];
+  for (let i = 1; i < n; i++) {
+    slow.push(slow[i - 1] + (r() - 0.5) * 2 * vol * 0.35);
+    fast.push(fast[i - 1] + (r() - 0.5) * 2 * vol * 0.7);
+  }
+  const hold = 0.12 + r() * 0.06; // ~12–18% stay near 0
+  const q = 0.55 + r() * 0.35; // moderate start, not linear
   const pts: number[] = [];
   for (let i = 0; i < n; i++) {
     const t = i / (n - 1);
-    // hold near zero at the start (tight bundle from diamond)
     const t2 = t <= hold ? 0 : (t - hold) / (1 - hold);
-    // slow-start ease: pow(t, 1/q) with q<1 grows slowly then accelerates
-    const g = Math.pow(t2, 1 / q);
-    const bridge = w[i] - t * w[n - 1];
-    // noise only after the hold zone, scaled by how far we've fanned
-    const noise = t2 <= 0 ? 0 : bridge * Math.pow(g, 1.1) * 0.4;
+    const g = Math.pow(t2, 1 / q); // ease out of origin
+    // bridge so walks end at 0 contribution
+    const sBridge = slow[i] - t * slow[n - 1];
+    const fBridge = fast[i] - t * fast[n - 1];
+    // wiggle grows with fan — more chaos in the middle of the day
+    const mid = Math.sin(Math.PI * t2); // peak mid-path
+    const noise = t2 <= 0 ? 0 : (sBridge * 0.55 + fBridge * 0.35) * (0.35 + mid * 0.65);
     let v = end * g + noise;
     if (end >= 0 && v < 0) v = 0;
     if (end < 0 && v > 0) v = 0;
-    // extra clamp: first 3 points forced to 0 so every line shares the origin pixel
     if (i <= 2) v = 0;
     pts.push(v);
   }
   pts[0] = 0;
   pts[1] = 0;
-  pts[2] = end * 0.002; // almost zero
+  pts[2] = end * 0.003;
   pts[n - 1] = end;
   return pts;
 }
@@ -234,9 +240,9 @@ export const MarketSectorFlow: React.FC = () => {
     const xGrey = 14 * s;
     const xBar = 32 * s;
     const xLabelL = 58 * s;
-    const xLabelR = 184 * s;
-    const xTick1 = 188 * s;
-    const originX = 202 * s; // where the sector ticks end
+    const xLabelR = 200 * s;
+    const xTick1 = 204 * s;
+    const originX = 218 * s; // where the sector ticks end
     const lineX0 = xGrey; // flow lines start from the diamond on the left white line
     const xEnd = Math.max(originX + 90, w * 0.84);
     const endX = Math.max(xEnd + 24, w - Math.max(16, w * 0.04));
@@ -315,8 +321,8 @@ export const MarketSectorFlow: React.FC = () => {
     for (const st of stocks) {
       const path = hist[st.symbol];
       if (!path || path.length < 2) continue;
-      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.55);
-      if (k < 0) k = Math.floor(path.length * 0.35);
+      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.25);
+      if (k < 0) k = Math.floor(path.length * 0.15);
       const y = yOf(st.pct);
       const x0 = Math.max(fx, (k / (path.length - 1)) * cw);
       let a = selectedId
@@ -342,8 +348,8 @@ export const MarketSectorFlow: React.FC = () => {
     for (const st of stocks) {
       const path = hist[st.symbol];
       if (!path || path.length < 2) continue;
-      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.55);
-      if (k < 0) k = Math.floor(path.length * 0.35);
+      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.25);
+      if (k < 0) k = Math.floor(path.length * 0.15);
       const y = yOf(st.pct);
       const x0 = Math.max(fx, (k / (path.length - 1)) * cw);
       let a = selectedId
@@ -366,8 +372,8 @@ export const MarketSectorFlow: React.FC = () => {
       if (Math.abs(st.pct) < 0.15) continue;
       const path = hist[st.symbol];
       if (!path || path.length < 2) continue;
-      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.55);
-      if (k < 0) k = Math.floor(path.length * 0.35);
+      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.25);
+      if (k < 0) k = Math.floor(path.length * 0.15);
       const y = yOf(st.pct);
       const x0 = Math.max(fx, (k / (path.length - 1)) * cw);
       const step = 5;
@@ -425,7 +431,7 @@ export const MarketSectorFlow: React.FC = () => {
   }, [L.lineX0, L.xEnd, nowMin, span]);
 
   const s = L.s;
-  const fs = 9 * s;
+  const fs = 11.5 * s;
 
   return (
     <div

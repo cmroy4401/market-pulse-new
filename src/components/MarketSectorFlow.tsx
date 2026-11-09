@@ -47,29 +47,45 @@ function mulberry(seed: number) {
   };
 }
 
-/** Starting shape of a stock line until real ticks build up: quick rise, then plateau, with intraday wiggle.
- *  Always starts at 0 and ends at the real current %. */
+/**
+ * Order-Block style path:
+ * - ALL lines leave the origin as ONE tight bundle (no C-curve)
+ * - First ~18% of the day stays near 0
+ * - Then slowly fans out to the real current %
+ * - Never flips sign early
+ */
 function seedPath(end: number, seed: string, n = HIST): number[] {
   let h = 7;
   for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
   const r = mulberry(h);
-  const vol = Math.max(0.06, Math.abs(end) * 0.22);
+  const vol = Math.max(0.04, Math.abs(end) * 0.18);
+  // random walk for late wiggle only
   const w: number[] = [0];
-  for (let i = 1; i < n; i++) w.push(w[i - 1] + (r() - 0.5) * 2 * vol * 0.3);
-  const q = 1.6 + r() * 1.8;
+  for (let i = 1; i < n; i++) w.push(w[i - 1] + (r() - 0.5) * 2 * vol * 0.22);
+  // slow start power: low early growth → tight origin, fan later
+  // q < 1 → slow start; higher later acceleration
+  const q = 0.42 + r() * 0.28; // ~0.42–0.70  (slow start)
+  const hold = 0.14 + r() * 0.08; // first 14–22% of path stays ~0
   const pts: number[] = [];
   for (let i = 0; i < n; i++) {
     const t = i / (n - 1);
-    const g = 1 - Math.pow(1 - t, q); // quick rise, then plateau
+    // hold near zero at the start (tight bundle from diamond)
+    const t2 = t <= hold ? 0 : (t - hold) / (1 - hold);
+    // slow-start ease: pow(t, 1/q) with q<1 grows slowly then accelerates
+    const g = Math.pow(t2, 1 / q);
     const bridge = w[i] - t * w[n - 1];
-    // wiggle grows with the fan, so lines leave the origin tightly bundled and never flip sign early
-    const noise = bridge * Math.pow(g, 0.9) * 0.55;
+    // noise only after the hold zone, scaled by how far we've fanned
+    const noise = t2 <= 0 ? 0 : bridge * Math.pow(g, 1.1) * 0.4;
     let v = end * g + noise;
     if (end >= 0 && v < 0) v = 0;
     if (end < 0 && v > 0) v = 0;
+    // extra clamp: first 3 points forced to 0 so every line shares the origin pixel
+    if (i <= 2) v = 0;
     pts.push(v);
   }
   pts[0] = 0;
+  pts[1] = 0;
+  pts[2] = end * 0.002; // almost zero
   pts[n - 1] = end;
   return pts;
 }
@@ -270,19 +286,22 @@ export const MarketSectorFlow: React.FC = () => {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, L.h);
 
-    // blue glow rows (biggest sectors) + the selected sector
-    const bigIds = [...INITIAL_SECTORS_DATA].sort((a2, b2) => b2.stocks.length - a2.stocks.length).slice(0, 4).map((x) => x.id);
+    // ── Blue glow sector rails (big sectors + selected) ──
+    const bigIds = [...INITIAL_SECTORS_DATA]
+      .sort((a2, b2) => b2.stocks.length - a2.stocks.length)
+      .slice(0, 5)
+      .map((x) => x.id);
     const blueRows = L.items.filter((i) => bigIds.includes(i.s.id) || i.s.id === selectedId);
     for (const row of blueRows) {
       const isSel = row.s.id === selectedId;
       const g = ctx.createLinearGradient(fx, 0, cw, 0);
       g.addColorStop(0, 'rgba(59,130,246,0)');
-      g.addColorStop(0.45, `rgba(59,130,246,${isSel ? 0.9 : 0.6})`);
-      g.addColorStop(1, `rgba(59,130,246,${isSel ? 0.3 : 0.12})`);
+      g.addColorStop(0.35, `rgba(59,130,246,${isSel ? 0.95 : 0.55})`);
+      g.addColorStop(1, `rgba(59,130,246,${isSel ? 0.35 : 0.14})`);
       ctx.strokeStyle = g;
-      ctx.lineWidth = isSel ? 2.6 : 2.2;
+      ctx.lineWidth = isSel ? 2.8 : 2.0;
       ctx.shadowColor = '#3b82f6';
-      ctx.shadowBlur = isSel ? 8 : 5;
+      ctx.shadowBlur = isSel ? 10 : 6;
       ctx.beginPath();
       ctx.moveTo(fx, row.tickY);
       ctx.lineTo(cw, row.tickY);
@@ -290,24 +309,78 @@ export const MarketSectorFlow: React.FC = () => {
     }
     ctx.shadowBlur = 0;
 
-    // dotted "heat rows": each stock's level held from where it settled to now
-    ctx.setLineDash([1.5, 2.5]);
-    ctx.lineWidth = 1;
+    // ── Dense dotted HEAT ROWS (pulse trail) — Order-Block style ──
+    // Each stock paints a horizontal dotted band from settle-point → now
+    // Layer 1: soft wide glow under the dots
     for (const st of stocks) {
       const path = hist[st.symbol];
-      if (!path) continue;
-      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.6);
-      if (k < 0) k = 0;
+      if (!path || path.length < 2) continue;
+      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.55);
+      if (k < 0) k = Math.floor(path.length * 0.35);
       const y = yOf(st.pct);
-      let a = 0.1;
-      if (selectedId) a = st.sectorId === selectedId ? 0.35 : 0.03;
+      const x0 = Math.max(fx, (k / (path.length - 1)) * cw);
+      let a = selectedId
+        ? st.sectorId === selectedId
+          ? 0.22
+          : 0.04
+        : 0.14;
+      const col = st.pct >= 0 ? `rgba(34,197,94,${a})` : `rgba(244,63,94,${a})`;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 3;
+      ctx.shadowColor = st.pct >= 0 ? '#22c55e' : '#f43f5e';
+      ctx.shadowBlur = 4;
+      ctx.beginPath();
+      ctx.moveTo(x0, y);
+      ctx.lineTo(cw, y);
+      ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+
+    // Layer 2: sharp dotted pulse (dense dash)
+    ctx.setLineDash([1.2, 2.2]);
+    ctx.lineWidth = 1.15;
+    for (const st of stocks) {
+      const path = hist[st.symbol];
+      if (!path || path.length < 2) continue;
+      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.55);
+      if (k < 0) k = Math.floor(path.length * 0.35);
+      const y = yOf(st.pct);
+      const x0 = Math.max(fx, (k / (path.length - 1)) * cw);
+      let a = selectedId
+        ? st.sectorId === selectedId
+          ? 0.72
+          : 0.08
+        : 0.38;
+      // boost alpha for bigger movers so heat is visible
+      a = Math.min(0.85, a + Math.abs(st.pct) * 0.06);
       ctx.strokeStyle = st.pct >= 0 ? `rgba(34,197,94,${a})` : `rgba(244,63,94,${a})`;
       ctx.beginPath();
-      ctx.moveTo(Math.max(fx, (k / (path.length - 1)) * cw), y);
+      ctx.moveTo(x0, y);
       ctx.lineTo(cw, y);
       ctx.stroke();
     }
     ctx.setLineDash([]);
+
+    // Layer 3: tiny pixel ticks along the heat row (matrix / pulse feel)
+    for (const st of stocks) {
+      if (Math.abs(st.pct) < 0.15) continue;
+      const path = hist[st.symbol];
+      if (!path || path.length < 2) continue;
+      let k = path.findIndex((v) => Math.abs(v) >= Math.abs(st.pct) * 0.55);
+      if (k < 0) k = Math.floor(path.length * 0.35);
+      const y = yOf(st.pct);
+      const x0 = Math.max(fx, (k / (path.length - 1)) * cw);
+      const step = 5;
+      let a = selectedId
+        ? st.sectorId === selectedId
+          ? 0.55
+          : 0.06
+        : 0.28;
+      ctx.fillStyle = st.pct >= 0 ? `rgba(52,211,153,${a})` : `rgba(251,113,133,${a})`;
+      for (let x = x0; x < cw; x += step) {
+        ctx.fillRect(x, y - 0.6, 1.4, 1.2);
+      }
+    }
 
     ctx.globalCompositeOperation = 'lighter';
     ctx.lineJoin = 'round';
@@ -324,7 +397,8 @@ export const MarketSectorFlow: React.FC = () => {
         ctx.beginPath();
         path.forEach((v, i) => {
           const x = (i / (path.length - 1)) * cw;
-          const y = yOf(v);
+          // first points pin to zeroY so every line exits the same origin
+          const y = i <= 2 ? yOf(0) : yOf(v);
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         });

@@ -48,7 +48,6 @@ const getIndexTvUrl = (id: string, name: string): string => {
 };
 
 const INDICES_CONFIG: TickerConfigItem[] = [
-  { id: 'gift_nifty', name: 'GIFT NIFTY' },
   { id: 'nifty_50', name: 'NIFTY 50', symbolKey: 'NIFTY' },
   { id: 'sensex', name: 'SENSEX', symbolKey: 'SENSEX' },
   { id: 'bank_nifty', name: 'BANK NIFTY', symbolKey: 'BANKNIFTY' },

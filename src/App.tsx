@@ -875,10 +875,10 @@ const Profile = () => {
 // -------------------------------------------------------------
 const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
-    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.12em] transition-all ${
+    `flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-[0.12em] transition-all whitespace-nowrap ${
       isActive
-        ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/40 shadow-[0_0_20px_-6px_rgba(16,185,129,0.45)]'
-        : 'text-slate-500 hover:text-emerald-300 hover:bg-slate-900/50 border border-transparent'
+        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/50 shadow-[0_0_20px_-6px_rgba(16,185,129,0.5)]'
+        : 'text-slate-200 hover:text-white hover:bg-slate-800/70 border border-transparent'
     }`;
 
   return (
@@ -914,7 +914,7 @@ const DesktopNav = () => {
 const MobileNav = () => {
   const mobileNavClass = ({ isActive }: { isActive: boolean }) =>
     `flex-col min-w-[56px] flex-1 py-2 text-[9px] transition-colors font-bold uppercase tracking-tight flex items-center justify-center gap-1 whitespace-nowrap shrink-0 ${
-      isActive ? 'text-emerald-400' : 'text-slate-400 hover:text-emerald-400'
+      isActive ? 'text-emerald-400' : 'text-slate-200 hover:text-white'
     }`;
 
   return (

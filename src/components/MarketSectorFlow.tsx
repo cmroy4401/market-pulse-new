@@ -97,8 +97,6 @@ export const MarketSectorFlow: React.FC = () => {
   const histRef = useRef<Record<string, number[]>>({});
   const frameRef = useRef(0);
   const lastDrawRef = useRef(0);
-  // burst: after meet, run line packets for BURST_FRAMES then stop
-  const burstUntilRef = useRef(0);
 
   const [boxH, setBoxH] = useState<number | null>(null);
   const [size, setSize] = useState({ w: 360, h: 640 });
@@ -196,8 +194,6 @@ export const MarketSectorFlow: React.FC = () => {
 
     let animId = 0;
     let stopped = false;
-    let prevPhase = -1;
-
     const render = (now: number) => {
       if (stopped) return;
       animId = requestAnimationFrame(render);
@@ -296,23 +292,12 @@ export const MarketSectorFlow: React.FC = () => {
       ctx.arc(colorRailX, zeroY, 3, 0, Math.PI * 2);
       ctx.fill();
 
-      // ── Scan phases (cycle ~100 frames @14fps ≈ 7s) ──
-      // 0–24: top↓ bottom↑ toward center
-      // 25: MEET → trigger burst
-      // 26–70: white rides right (no continuous line pulses except burst)
-      // 71–99: idle
-      const CYCLE = 100;
+      // White T-scan: top+bottom → center → right (loop ~5s)
+      const CYCLE = 70; // ~5s at 14fps
       const t = frameRef.current % CYCLE;
-      const phase = t < 25 ? 0 : t === 25 ? 1 : t < 71 ? 2 : 3;
-      if (phase === 1 && prevPhase !== 1) {
-        // fire one burst: packets travel along lines for ~18 frames
-        burstUntilRef.current = frameRef.current + 18;
-      }
-      prevPhase = phase;
-
       ctx.fillStyle = '#ffffff';
-      if (phase === 0) {
-        const progress = t / 25;
+      if (t < 18) {
+        const progress = t / 18;
         const curTopY = 18 + (zeroY - 18) * progress;
         const curBotY = H - 22 - (H - 22 - zeroY) * progress;
         ctx.beginPath();
@@ -321,12 +306,12 @@ export const MarketSectorFlow: React.FC = () => {
         ctx.beginPath();
         ctx.arc(whiteRailX, curBotY, 3, 0, Math.PI * 2);
         ctx.fill();
-      } else if (phase === 1) {
+      } else if (t < 22) {
         ctx.beginPath();
-        ctx.arc(whiteRailX, zeroY, 6, 0, Math.PI * 2);
+        ctx.arc(whiteRailX, zeroY, 5, 0, Math.PI * 2);
         ctx.fill();
-      } else if (phase === 2) {
-        const progress = (t - 26) / 44;
+      } else if (t < 55) {
+        const progress = (t - 22) / 33;
         const curX = whiteRailX + (chartRight - whiteRailX) * progress;
         ctx.beginPath();
         ctx.arc(curX, zeroY, 3.5, 0, Math.PI * 2);
@@ -352,35 +337,32 @@ export const MarketSectorFlow: React.FC = () => {
         ctx.stroke();
       }
 
-      // ONE-SHOT data packet burst after meet (not continuous)
-      const bursting = frameRef.current <= burstUntilRef.current;
-      if (bursting) {
-        const burstAge = 18 - (burstUntilRef.current - frameRef.current);
-        const prog = Math.max(0, Math.min(1, burstAge / 18));
-        const list = currentSelected
-          ? currentStocks.filter((s) => s.sectorId === currentSelected).slice(0, 30)
-          : currentStocks
-              .slice()
-              .sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct))
-              .slice(0, 30);
-        for (const st of list) {
-          const path = hist[st.symbol];
-          if (!path) continue;
-          const exactIdx = prog * (HIST - 1);
-          const i1 = Math.floor(exactIdx);
-          const i2 = Math.min(HIST - 1, i1 + 1);
-          const fract = exactIdx - i1;
-          const y1 = i1 === 0 ? zeroY : yOf(path[i1]);
-          const y2 = i2 === 0 ? zeroY : yOf(path[i2] ?? path[i1]);
-          const curY = y1 + (y2 - y1) * fract;
-          const x1 = chartLeft + (i1 / (HIST - 1)) * cw;
-          const x2 = chartLeft + (i2 / (HIST - 1)) * cw;
-          const curX = x1 + (x2 - x1) * fract;
-          ctx.fillStyle = st.pct >= 0 ? UP : DOWN;
-          ctx.beginPath();
-          ctx.arc(curX, curY, 2.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
+      // Data pulse on ALL lines — staggered, full cycle ~5s
+      // each stock has fixed phase offset from symbol hash so they don't sync-ugly
+      for (const st of currentStocks) {
+        const inSel = !currentSelected || st.sectorId === currentSelected;
+        if (currentSelected && !inSel) continue;
+        const path = hist[st.symbol];
+        if (!path) continue;
+        let h = 7;
+        for (let i = 0; i < st.symbol.length; i++) h = (h * 31 + st.symbol.charCodeAt(i)) | 0;
+        const offset = Math.abs(h) % 70;
+        const speed = 0.85 + (Math.abs(h) % 30) / 100; // slight speed variance
+        const prog = ((frameRef.current * speed + offset) % 70) / 70;
+        const exactIdx = prog * (HIST - 1);
+        const i1 = Math.floor(exactIdx);
+        const i2 = Math.min(HIST - 1, i1 + 1);
+        const fract = exactIdx - i1;
+        const y1 = i1 === 0 ? zeroY : yOf(path[i1]);
+        const y2 = i2 === 0 ? zeroY : yOf(path[i2] ?? path[i1]);
+        const curY = y1 + (y2 - y1) * fract;
+        const x1 = chartLeft + (i1 / (HIST - 1)) * cw;
+        const x2 = chartLeft + (i2 / (HIST - 1)) * cw;
+        const curX = x1 + (x2 - x1) * fract;
+        ctx.fillStyle = st.pct >= 0 ? UP : DOWN;
+        ctx.beginPath();
+        ctx.arc(curX, curY, 1.8, 0, Math.PI * 2);
+        ctx.fill();
       }
 
       // right diamond

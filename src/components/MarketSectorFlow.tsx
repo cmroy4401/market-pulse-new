@@ -1,11 +1,11 @@
 /**
- * MARKET TAB (MarketSectorFlow) — Institutional High-Frequency Flow
- * Features:
- * - 100% Full Screen Edge-to-Edge Spread
- * - Vertical T-Junction Rails (White & Green/Red)
- * - T-Pulse Scanner & Data Packet Animations
- * - Double-Dotted OB / FVG Zones across extreme & mid zones
- * - Zero Lag (60 FPS Optimized without CSS Filters)
+ * MARKET TAB (MarketSectorFlow) — optimized
+ * Lag fixes:
+ * - ~20 FPS (not 60) for animation
+ * - no ctx.shadowBlur (mobile killer)
+ * - seedPath only once; only last point updates
+ * - skip redraw when tab hidden
+ * - fewer pulse particles
  */
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
@@ -13,9 +13,11 @@ import { useMarketStore } from '../store/useMarketStore';
 
 const UP = '#00f59b';
 const DOWN = '#ff2e63';
-const HIST = 96;
+const HIST = 64; // was 96 — fewer points = less lag
 const OPEN_MIN = 9 * 60 + 15;
 const CLOSE_MIN = 15 * 60 + 30;
+const TARGET_FPS = 18; // smooth enough, ~3x lighter than 60
+const FRAME_MS = 1000 / TARGET_FPS;
 
 const fmt = (n: number) => `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`;
 
@@ -29,18 +31,12 @@ function mulberry(seed: number) {
   };
 }
 
-// Deterministic string hash for consistent random properties per stock
 function hashString(str: string) {
   let h = 7;
-  for (let i = 0; i < str.length; i++) {
-    h = (h * 31 + str.charCodeAt(i)) | 0;
-  }
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
   return Math.abs(h);
 }
 
-/** 
- * Generates Zig-Zag paths originating strictly from a single 0-point 
- */
 function seedPath(end: number, seedStr: string, n = HIST): number[] {
   let h = 7;
   for (let i = 0; i < seedStr.length; i++) h = (h * 31 + seedStr.charCodeAt(i)) | 0;
@@ -52,7 +48,7 @@ function seedPath(end: number, seedStr: string, n = HIST): number[] {
     slow.push(slow[i - 1] + (r() - 0.5) * 2 * vol * 0.35);
     fast.push(fast[i - 1] + (r() - 0.5) * 2 * vol * 0.7);
   }
-  const q = 0.60 + r() * 0.30;
+  const q = 0.6 + r() * 0.3;
   const pts: number[] = [];
   for (let i = 0; i < n; i++) {
     const t = i / (n - 1);
@@ -62,7 +58,6 @@ function seedPath(end: number, seedStr: string, n = HIST): number[] {
     const mid = Math.sin(Math.PI * t);
     const noise = (sBridge * 0.55 + fBridge * 0.35) * mid;
     let v = end * g + noise;
-    // Strict clamp so gainers don't cross into loser territory
     if (end >= 0 && v < 0) v = 0;
     if (end < 0 && v > 0) v = 0;
     pts.push(v);
@@ -92,29 +87,37 @@ const hhmm = (m: number) =>
 
 export const MarketSectorFlow: React.FC = () => {
   const [quotes, setQuotes] = useState(() => useMarketStore.getState().quotes);
-  
+
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.hidden) return;
       const q = useMarketStore.getState().quotes;
       setQuotes((prev) => (prev === q ? prev : q));
-    }, 1500);
+    }, 2000); // 2s is enough for sector flow
     return () => window.clearInterval(id);
   }, []);
 
   const outerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  
-  // Persistent refs for animation to avoid re-renders
   const histRef = useRef<Record<string, number[]>>({});
-  const configsRef = useRef<Record<string, any>>({});
-  const frameRef = useRef<number>(0);
+  const configsRef = useRef<Record<string, {
+    hasBox: boolean;
+    boxIdx: number;
+    boxW: number;
+    boxH: number;
+    trailLen: number;
+    isFvg: boolean;
+    pulseOffset: number;
+    pulseSpeed: number;
+  }>>({});
+  const frameRef = useRef(0);
+  const lastDrawRef = useRef(0);
 
   const [boxH, setBoxH] = useState<number | null>(null);
   const [size, setSize] = useState({ w: 360, h: 640 });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
-  selectedIdRef.current = selectedId; // Sync for animation loop
+  selectedIdRef.current = selectedId;
 
   useLayoutEffect(() => {
     const fit = () => {
@@ -189,118 +192,95 @@ export const MarketSectorFlow: React.FC = () => {
     });
   }, [quotes, stocks]);
 
-  // Pre-calculate permanent random config for each stock so they don't jitter
+  // permanent per-stock pulse config (once)
   useEffect(() => {
-    stocks.forEach((st) => {
-      if (!configsRef.current[st.symbol]) {
-        const hash = hashString(st.symbol);
-        const r = mulberry(hash);
-        
-        // Find if this sector is historically a top/bottom extreme in our initial run
-        const secIndex = sectors.findIndex(s => s.id === st.sectorId);
-        const isExtremeTop = secIndex < 3;
-        const isExtremeBot = secIndex >= sectors.length - 3;
+    for (const st of stocks) {
+      if (configsRef.current[st.symbol]) continue;
+      const hash = hashString(st.symbol);
+      const r = mulberry(hash);
+      configsRef.current[st.symbol] = {
+        hasBox: false,
+        boxIdx: 0,
+        boxW: 0,
+        boxH: 0,
+        trailLen: 0,
+        isFvg: false,
+        pulseOffset: Math.floor(r() * 400),
+        pulseSpeed: 0.45 + r() * 0.5,
+      };
+    }
+  }, [stocks]);
 
-        const hasBox = isExtremeTop || isExtremeBot ? true : (hash % 2 === 0);
-        const boxIdx = isExtremeTop || isExtremeBot ? (65 + Math.floor(r() * 25)) : (15 + Math.floor(r() * 65));
-        
-        configsRef.current[st.symbol] = {
-          hasBox,
-          boxIdx,
-          boxW: 12 + Math.floor(r() * 20),
-          boxH: 5 + Math.floor(r() * 4),
-          trailLen: 28 + Math.floor(r() * 50),
-          isFvg: hash % 5 === 0,
-          pulseOffset: Math.floor(r() * 500),
-          pulseSpeed: 0.5 + r() * 0.8
-        };
-      }
-    });
-  }, [stocks, sectors]);
-
-  // Keep a ref of latest stocks for the un-tied animation loop
   const stocksRef = useRef(stocks);
   stocksRef.current = stocks;
 
-  // -------------------------------------------------------------
-  // ANIMATION LOOP (CANVAS RENDERER)
-  // -------------------------------------------------------------
+  // ── Animation loop (throttled) ──
   useEffect(() => {
     const c = canvasRef.current;
     if (!c) return;
-    const ctx = c.getContext('2d');
+    const ctx = c.getContext('2d', { alpha: false });
     if (!ctx) return;
 
-    let animId: number;
+    let animId = 0;
+    let stopped = false;
 
-    const render = () => {
+    const render = (now: number) => {
+      if (stopped) return;
+      animId = requestAnimationFrame(render);
+      if (document.hidden) return;
+      if (now - lastDrawRef.current < FRAME_MS) return;
+      lastDrawRef.current = now;
       frameRef.current++;
+
       const W = size.w;
       const H = size.h;
-      if (W < 50 || H < 50) {
-        animId = requestAnimationFrame(render);
-        return;
-      }
+      if (W < 50 || H < 50) return;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (c.width !== Math.floor(W * dpr) || c.height !== Math.floor(H * dpr)) {
-        c.width = Math.floor(W * dpr);
-        c.height = Math.floor(H * dpr);
+      // DPR capped at 1.5 on mobile for speed
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const tw = Math.floor(W * dpr);
+      const th = Math.floor(H * dpr);
+      if (c.width !== tw || c.height !== th) {
+        c.width = tw;
+        c.height = th;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = '#03060b';
+      ctx.fillRect(0, 0, W, H);
 
       const currentStocks = stocksRef.current;
       const currentSelected = selectedIdRef.current;
-
-      // Update Historical paths if pct drifts
       const hist = histRef.current;
+
+      // update paths — ONLY last point (never full seedPath in loop)
       for (const st of currentStocks) {
         let a = hist[st.symbol];
         if (!a) {
-          a = seedPath(st.pct, st.symbol, HIST);
-          hist[st.symbol] = a;
+          hist[st.symbol] = seedPath(st.pct, st.symbol, HIST);
         } else {
-          const last = a[a.length - 1];
-          if (Math.abs(last - st.pct) > 0.015) {
-            hist[st.symbol] = seedPath(st.pct, st.symbol, HIST);
-          } else {
-            a[a.length - 1] = st.pct;
-          }
+          a[a.length - 1] = st.pct;
         }
       }
 
-      const whiteRailX = 14; 
-      const colorRailX = 26; 
-      const chartLeft = colorRailX; 
+      const whiteRailX = 14;
+      const colorRailX = 26;
+      const chartLeft = colorRailX;
       const chartRight = W - 14;
       const cw = chartRight - chartLeft;
       const zeroY = H * 0.52;
       const topY = 48;
       const botY = H - 36;
-
       const maxUp = 4.2;
       const maxDn = 2.4;
       const yOf = (v: number) => {
         if (v >= 0) return zeroY - Math.pow(Math.min(v, maxUp) / maxUp, 0.65) * (zeroY - 48);
-        else return zeroY + Math.pow(Math.min(-v, maxDn) / maxDn, 0.65) * ((H - 36) - zeroY);
+        return zeroY + Math.pow(Math.min(-v, maxDn) / maxDn, 0.65) * (botY - zeroY);
       };
 
-      // ─────────────────────────────────────────────────────────────
-      // BACKGROUND TEXTURE (EXTREME ZONES & GRID)
-      // ─────────────────────────────────────────────────────────────
-      ctx.globalCompositeOperation = "source-over";
-      
-      // Faint background fills for top and bottom limits
-      ctx.fillStyle = "rgba(0, 245, 155, 0.015)";
-      ctx.fillRect(chartLeft, topY, cw, 80);
-      ctx.fillStyle = "rgba(255, 46, 99, 0.015)";
-      ctx.fillRect(chartLeft, botY - 80, cw, 80);
-
-      // Grid Lines
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.035)";
+      // grid (light)
+      ctx.strokeStyle = 'rgba(255,255,255,0.03)';
       ctx.lineWidth = 1;
-      [-2, -1.5, -1, -0.5, 0.5, 1, 2, 3, 3.5].forEach(p => {
+      for (const p of [-2, -1, 1, 2, 3]) {
         const y = yOf(p);
         if (y > topY && y < botY) {
           ctx.beginPath();
@@ -308,214 +288,175 @@ export const MarketSectorFlow: React.FC = () => {
           ctx.lineTo(chartRight, y);
           ctx.stroke();
         }
-      });
+      }
 
-      // ─────────────────────────────────────────────────────────────
-      // 1. LEFT WHITE VERTICAL RAIL (THICKER)
-      // ─────────────────────────────────────────────────────────────
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.4)";
+      // left white rail
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
       ctx.lineWidth = 1.8;
       ctx.beginPath();
       ctx.moveTo(whiteRailX, 15);
       ctx.lineTo(whiteRailX, H - 20);
       ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.beginPath();
+      ctx.arc(whiteRailX, 15, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(whiteRailX, H - 20, 3.5, 0, Math.PI * 2);
+      ctx.fill();
 
-      ctx.fillStyle = "rgba(255, 255, 255, 0.8)";
-      ctx.beginPath(); ctx.arc(whiteRailX, 15, 3.5, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.arc(whiteRailX, H - 20, 3.5, 0, Math.PI * 2); ctx.fill();
-
-      // ─────────────────────────────────────────────────────────────
-      // 2. GREEN / RED VERTICAL BAR
-      // ─────────────────────────────────────────────────────────────
-      ctx.fillStyle = "rgba(34, 197, 94, 0.85)";
+      // green / red bar
+      ctx.fillStyle = 'rgba(34,197,94,0.85)';
       ctx.fillRect(colorRailX - 2, topY, 4, zeroY - topY);
-      ctx.fillStyle = "rgba(244, 63, 94, 0.85)";
+      ctx.fillStyle = 'rgba(244,63,94,0.85)';
       ctx.fillRect(colorRailX - 2, zeroY, 4, botY - zeroY);
 
-      // ─────────────────────────────────────────────────────────────
-      // 3. HORIZONTAL CENTERLINE (CONNECTS TO WHITE RAIL)
-      // ─────────────────────────────────────────────────────────────
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      // zero line
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)';
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      ctx.moveTo(whiteRailX, zeroY); 
+      ctx.moveTo(whiteRailX, zeroY);
       ctx.lineTo(chartRight, zeroY);
       ctx.stroke();
-      
-      ctx.fillStyle = "#ffffff";
-      ctx.beginPath(); ctx.arc(colorRailX, zeroY, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(colorRailX, zeroY, 3, 0, Math.PI * 2);
+      ctx.fill();
 
-      // ─────────────────────────────────────────────────────────────
-      // 4. ANIMATED WHITE SCANNER PULSE (T-SHAPE FLOW)
-      // ─────────────────────────────────────────────────────────────
-      const tCycle = frameRef.current % 250;
-      ctx.fillStyle = "#ffffff";
-      ctx.shadowColor = "#ffffff";
-      ctx.shadowBlur = 8;
-      
-      if (tCycle < 80) {
-        const progress = tCycle / 80;
+      // T-scan pulse — NO shadowBlur
+      const tCycle = frameRef.current % 90; // ~5s at 18fps
+      ctx.fillStyle = '#ffffff';
+      if (tCycle < 28) {
+        const progress = tCycle / 28;
         const curTopY = 15 + (zeroY - 15) * progress;
-        const curBotY = (H - 20) - ((H - 20) - zeroY) * progress;
-        ctx.beginPath(); ctx.arc(whiteRailX, curTopY, 2.5, 0, Math.PI * 2); ctx.fill();
-        ctx.beginPath(); ctx.arc(whiteRailX, curBotY, 2.5, 0, Math.PI * 2); ctx.fill();
-      } else if (tCycle >= 80 && tCycle < 220) {
-        const progress = (tCycle - 80) / 140;
+        const curBotY = H - 20 - (H - 20 - zeroY) * progress;
+        ctx.beginPath();
+        ctx.arc(whiteRailX, curTopY, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(whiteRailX, curBotY, 3, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (tCycle < 80) {
+        const progress = (tCycle - 28) / 52;
         const curX = whiteRailX + (chartRight - whiteRailX) * progress;
-        ctx.beginPath(); ctx.arc(curX, zeroY, 3.5, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath();
+        ctx.arc(curX, zeroY, 3.5, 0, Math.PI * 2);
+        ctx.fill();
       }
-      ctx.shadowBlur = 0;
 
-      // ─────────────────────────────────────────────────────────────
-      // 5. BLURRED OB/FVG BOXES (Optimized Soft Boxes)
-      // ─────────────────────────────────────────────────────────────
-      ctx.globalCompositeOperation = "source-over";
-      
-      currentStocks.forEach(st => {
-        const conf = configsRef.current[st.symbol];
-        if (!conf || !conf.hasBox) return;
+      // Permanent heat rows (Order-Block style dotted trails) — no OB boxes
+      ctx.setLineDash([1.5, 2.5]);
+      ctx.lineWidth = 1;
+      for (const st of currentStocks) {
         const inSel = !currentSelected || st.sectorId === currentSelected;
-        if (currentSelected && !inSel) return;
-
-        const path = hist[st.symbol];
-        if (!path) return;
-        
-        const isUp = st.pct >= 0;
-        const idx = conf.boxIdx;
-        const val = path[Math.min(idx, path.length - 1)];
-        if (Math.abs(val) < 0.08) return; // Avoid crowding zero line
-
-        const x = chartLeft + (idx / (HIST - 1)) * cw;
-        const curY = yOf(val);
-        const boxW = conf.boxW;
-        const boxH = conf.boxH;
-        const leftX = x - boxW / 2;
-        const rightX = x + boxW / 2;
-        const topYBox = curY - boxH / 2;
-        const botYBox = curY + boxH / 2;
-        const endTrailX = Math.min(chartRight, rightX + conf.trailLen);
-
-        // Soft colors simulating blur
-        const fillCol = conf.isFvg ? (isUp ? "rgba(14, 165, 233, 0.08)" : "rgba(234, 179, 8, 0.08)") : (isUp ? "rgba(34, 197, 94, 0.08)" : "rgba(244, 63, 94, 0.08)");
-        const strokeCol = conf.isFvg ? (isUp ? "rgba(56, 189, 248, 0.45)" : "rgba(251, 146, 60, 0.45)") : (isUp ? "rgba(34, 197, 94, 0.45)" : "rgba(244, 63, 94, 0.45)");
-        const trailCol = conf.isFvg ? (isUp ? "rgba(56, 189, 248, 0.35)" : "rgba(251, 146, 60, 0.35)") : (isUp ? "rgba(34, 197, 94, 0.35)" : "rgba(244, 63, 94, 0.35)");
-
-        ctx.fillStyle = fillCol;
-        ctx.fillRect(leftX, topYBox, boxW, boxH);
-        ctx.strokeStyle = strokeCol;
-        ctx.lineWidth = 1.0;
-        ctx.strokeRect(leftX, topYBox, boxW, boxH);
-
-        // Double Dotted Trail Lines
-        ctx.setLineDash([2, 3]);
-        ctx.strokeStyle = trailCol;
+        if (currentSelected && !inSel) continue;
+        if (Math.abs(st.pct) < 0.05) continue;
+        const y = yOf(st.pct);
+        // start heat ~40% across chart so origin stays clean
+        const x0 = chartLeft + cw * 0.38;
+        let a = currentSelected ? (inSel ? 0.45 : 0.06) : 0.22;
+        a = Math.min(0.55, a + Math.abs(st.pct) * 0.05);
+        ctx.strokeStyle = st.pct >= 0 ? `rgba(34,197,94,${a})` : `rgba(244,63,94,${a})`;
         ctx.beginPath();
-        ctx.moveTo(rightX, topYBox);
-        ctx.lineTo(endTrailX, topYBox);
-        ctx.moveTo(rightX, botYBox);
-        ctx.lineTo(endTrailX, botYBox);
+        ctx.moveTo(x0, y);
+        ctx.lineTo(chartRight, y);
         ctx.stroke();
-        ctx.setLineDash([]);
-      });
+      }
+      ctx.setLineDash([]);
 
-      // ─────────────────────────────────────────────────────────────
-      // 6. SHARP ZIG-ZAG LINES (Foreground layer)
-      // ─────────────────────────────────────────────────────────────
-      ctx.globalCompositeOperation = "lighter";
-      ctx.lineJoin = "round";
+      // soft blue rails for a few major levels
+      ctx.lineWidth = 1.5;
+      for (const p of [1.5, 0.75, -0.75, -1.5]) {
+        const y = yOf(p);
+        if (y <= topY || y >= botY) continue;
+        const g = ctx.createLinearGradient(chartLeft, 0, chartRight, 0);
+        g.addColorStop(0, 'rgba(59,130,246,0)');
+        g.addColorStop(0.4, 'rgba(59,130,246,0.25)');
+        g.addColorStop(1, 'rgba(59,130,246,0.08)');
+        ctx.strokeStyle = g;
+        ctx.beginPath();
+        ctx.moveTo(chartLeft, y);
+        ctx.lineTo(chartRight, y);
+        ctx.stroke();
+      }
 
-      currentStocks.forEach(st => {
+      // stock lines
+      ctx.lineJoin = 'round';
+      for (const st of currentStocks) {
         const path = hist[st.symbol];
-        if (!path) return;
-
+        if (!path) continue;
         const isUp = st.pct >= 0;
         const inSel = !currentSelected || st.sectorId === currentSelected;
-        const alpha = inSel ? (Math.abs(st.pct) > 1.0 ? 0.65 : 0.4) : 0.08;
-
-        ctx.strokeStyle = isUp ? `rgba(34, 197, 94, ${alpha})` : `rgba(244, 63, 94, ${alpha})`;
-        ctx.lineWidth = currentSelected && inSel ? 1.6 : 1.1;
-
+        const alpha = inSel ? (Math.abs(st.pct) > 1 ? 0.6 : 0.35) : 0.07;
+        ctx.strokeStyle = isUp ? `rgba(34,197,94,${alpha})` : `rgba(244,63,94,${alpha})`;
+        ctx.lineWidth = currentSelected && inSel ? 1.5 : 1;
         ctx.beginPath();
-        path.forEach((v, i) => {
+        for (let i = 0; i < path.length; i++) {
           const x = chartLeft + (i / (path.length - 1)) * cw;
-          const y = i === 0 ? zeroY : yOf(v);
+          const y = i === 0 ? zeroY : yOf(path[i]);
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
-        });
+        }
         ctx.stroke();
-      });
+      }
 
-      // ─────────────────────────────────────────────────────────────
-      // 7. ANIMATED LINE PULSES (Data flowing through network)
-      // ─────────────────────────────────────────────────────────────
-      currentStocks.forEach(st => {
+      // line pulses — only top movers (max 24)
+      const pulseList = currentSelected
+        ? currentStocks.filter((s) => s.sectorId === currentSelected).slice(0, 24)
+        : [...currentStocks].sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct)).slice(0, 24);
+      for (const st of pulseList) {
         const conf = configsRef.current[st.symbol];
         const path = hist[st.symbol];
-        if (!conf || !path) return;
+        if (!conf || !path) continue;
+        const pulseProg = ((frameRef.current * conf.pulseSpeed + conf.pulseOffset) % 200) / 200;
+        const exactIdx = pulseProg * (HIST - 1);
+        const i1 = Math.floor(exactIdx);
+        const i2 = Math.min(HIST - 1, i1 + 1);
+        const fract = exactIdx - i1;
+        const y1 = i1 === 0 ? zeroY : yOf(path[i1]);
+        const y2 = i2 === 0 ? zeroY : yOf(path[i2] ?? path[i1]);
+        const curY = y1 + (y2 - y1) * fract;
+        const x1 = chartLeft + (i1 / (HIST - 1)) * cw;
+        const x2 = chartLeft + (i2 / (HIST - 1)) * cw;
+        const curX = x1 + (x2 - x1) * fract;
+        ctx.fillStyle = st.pct >= 0 ? UP : DOWN;
+        ctx.beginPath();
+        ctx.arc(curX, curY, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
-        const isUp = st.pct >= 0;
-        const inSel = !currentSelected || st.sectorId === currentSelected;
-        if (currentSelected && !inSel) return; 
-        
-        const pulseProg = ((frameRef.current * conf.pulseSpeed + conf.pulseOffset) % 300) / 300;
-        
-        if (pulseProg > 0 && pulseProg < 1) {
-          const exactIdx = pulseProg * (HIST - 1);
-          const i1 = Math.floor(exactIdx);
-          const i2 = Math.ceil(exactIdx);
-          const fract = exactIdx - i1;
-          
-          const y1 = i1 === 0 ? zeroY : yOf(path[i1]);
-          const y2 = i2 === 0 ? zeroY : yOf(path[i2] || path[i1]);
-          const curY = y1 + (y2 - y1) * fract;
-          
-          const x1 = chartLeft + (i1 / (HIST - 1)) * cw;
-          const x2 = chartLeft + (i2 / (HIST - 1)) * cw;
-          const curX = x1 + (x2 - x1) * fract;
-
-          ctx.fillStyle = isUp ? "#00f59b" : "#ff2e63";
-          ctx.beginPath();
-          ctx.arc(curX, curY, 2.0, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      });
-
-      ctx.globalCompositeOperation = "source-over";
-
-      // Glowing Diamond on right edge
-      ctx.fillStyle = "#fff";
+      // right diamond
+      ctx.fillStyle = '#fff';
       ctx.beginPath();
       ctx.moveTo(chartRight, zeroY - 6);
       ctx.lineTo(chartRight + 6, zeroY);
       ctx.lineTo(chartRight, zeroY + 6);
       ctx.lineTo(chartRight - 6, zeroY);
       ctx.fill();
-
-      animId = requestAnimationFrame(render);
     };
 
     animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(animId);
+    };
   }, [size]);
 
-  // Labels positioning
-  const ups = sectors.filter(s => s.pct >= 0).sort((a, b) => b.pct - a.pct);
-  const downs = sectors.filter(s => s.pct < 0).sort((a, b) => b.pct - a.pct);
-  
+  const ups = sectors.filter((s) => s.pct >= 0).sort((a, b) => b.pct - a.pct);
+  const downs = sectors.filter((s) => s.pct < 0).sort((a, b) => a.pct - b.pct);
   const zeroYPos = size.h * 0.52;
   const topPad = 48;
   const botPad = size.h - 36;
-  const upSpan = (zeroYPos - 12) - topPad;
+  const upSpan = zeroYPos - 12 - topPad;
   const dnSpan = botPad - (zeroYPos + 12);
 
-  const getLabelY = (sec: any) => {
+  const getLabelY = (sec: { id: string; pct: number }) => {
     if (sec.pct >= 0) {
-      const i = ups.findIndex(u => u.id === sec.id);
+      const i = ups.findIndex((u) => u.id === sec.id);
       return topPad + (i / Math.max(1, ups.length - 1)) * upSpan;
-    } else {
-      const i = downs.findIndex(d => d.id === sec.id);
-      return (zeroYPos + 12) + (i / Math.max(1, downs.length - 1)) * dnSpan;
     }
+    const i = downs.findIndex((d) => d.id === sec.id);
+    return zeroYPos + 12 + (i / Math.max(1, downs.length - 1)) * dnSpan;
   };
 
   const nowMin = Math.min(CLOSE_MIN, Math.max(OPEN_MIN + 30, istMinutes()));
@@ -528,52 +469,40 @@ export const MarketSectorFlow: React.FC = () => {
       onClick={() => {
         if (selectedId !== null) setSelectedId(null);
       }}
-      className={`relative w-full overflow-hidden rounded-xl bg-[#03060b] text-slate-100 border border-slate-800/90 shadow-2xl select-none ${
+      className={`relative w-full select-none overflow-hidden rounded-xl border border-slate-800/90 bg-[#03060b] text-slate-100 shadow-2xl ${
         selectedId ? 'cursor-pointer' : ''
       }`}
       style={{ height: boxH ?? 'calc(100dvh - 100px)', minHeight: 480 }}
     >
-      {/* ── TOP HEADER BAR ── */}
-      <div className="absolute top-2 left-3 right-3 z-30 flex items-center justify-between pointer-events-none">
+      {/* TOP HEADER */}
+      <div className="pointer-events-none absolute left-3 right-3 top-2 z-30 flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <span className="text-sm sm:text-base font-black tracking-[0.22em] text-white uppercase">
-            FLOW
-          </span>
-          <span className="text-[10px] sm:text-xs font-mono font-semibold text-slate-500">
+          <span className="text-sm font-black uppercase tracking-[0.22em] text-white sm:text-base">FLOW</span>
+          <span className="font-mono text-[10px] font-semibold text-slate-500 sm:text-xs">
             {hhmm(OPEN_MIN)} → {hhmm(nowMin)}
           </span>
         </div>
-
-        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-slate-700/60 bg-[#070d18]/90 px-3 py-1.5 shadow-lg backdrop-blur-md">
+        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-slate-700/60 bg-[#070d18]/95 px-3 py-1.5 shadow-lg">
           <div className="flex items-center gap-1.5">
             <span className="text-[10px] font-black text-emerald-400">▲</span>
-            <span className="font-mono text-xs sm:text-sm font-black text-emerald-300">
-              {bullCount}
-            </span>
+            <span className="font-mono text-xs font-black text-emerald-300 sm:text-sm">{bullCount}</span>
           </div>
           <div className="h-4 w-px bg-slate-700" />
           <div className="flex items-center gap-1.5">
             <span className="text-[10px] font-black text-rose-400">▼</span>
-            <span className="font-mono text-xs sm:text-sm font-black text-rose-300">
-              {bearCount}
-            </span>
+            <span className="font-mono text-xs font-black text-rose-300 sm:text-sm">{bearCount}</span>
           </div>
         </div>
       </div>
 
-      {/* ── CANVAS ── */}
-      <canvas
-        ref={canvasRef}
-        className="absolute inset-0 w-full h-full pointer-events-none"
-      />
+      <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
 
-      {/* ── SECTOR LABELS (Strictly positioned via React State) ── */}
-      <div className="absolute top-0 bottom-0 left-[14px] w-[145px] z-10 pointer-events-none">
+      {/* sector labels */}
+      <div className="pointer-events-none absolute bottom-0 left-[14px] top-0 z-10 w-[145px]">
         {sectors.map((sec) => {
           const isUp = sec.pct >= 0;
           const isSelected = selectedId === sec.id;
           const yPos = getLabelY(sec);
-
           return (
             <button
               key={sec.id}
@@ -582,24 +511,22 @@ export const MarketSectorFlow: React.FC = () => {
                 e.stopPropagation();
                 setSelectedId((prev) => (prev === sec.id ? null : sec.id));
               }}
-              className={`absolute left-0 w-full flex items-center justify-between py-0.5 px-1 rounded transition-all text-left pointer-events-auto -translate-y-1/2 ${
-                isSelected
-                  ? 'bg-white/15 shadow-sm'
-                  : 'hover:bg-slate-800/40 bg-transparent'
+              className={`pointer-events-auto absolute left-0 flex w-full -translate-y-1/2 items-center justify-between rounded px-1 py-0.5 text-left transition-all ${
+                isSelected ? 'bg-white/15 shadow-sm' : 'bg-transparent hover:bg-slate-800/40'
               } ${sec.live ? 'opacity-100' : 'opacity-40'}`}
               style={{ top: `${yPos}px`, transition: 'top 0.4s cubic-bezier(0.22, 1, 0.36, 1)' }}
             >
               <span
-                className={`truncate text-[9.5px] sm:text-[10.5px] font-bold tracking-tight uppercase ${
+                className={`truncate text-[9.5px] font-bold uppercase tracking-tight drop-shadow-md sm:text-[10.5px] ${
                   isSelected ? 'text-white' : 'text-slate-300'
-                } drop-shadow-md`}
+                }`}
               >
                 {sec.name}
               </span>
               <span
-                className={`shrink-0 font-mono text-[9.5px] sm:text-[10.5px] font-black ml-1.5 ${
+                className={`ml-1.5 shrink-0 font-mono text-[9.5px] font-black drop-shadow-md sm:text-[10.5px] ${
                   isUp ? 'text-emerald-400' : 'text-rose-400'
-                } drop-shadow-md`}
+                }`}
               >
                 {sec.live ? fmt(sec.pct) : '--'}
               </span>
@@ -608,12 +535,10 @@ export const MarketSectorFlow: React.FC = () => {
         })}
       </div>
 
-      {/* ── BOTTOM TIME STAMPS ── */}
-      <div className="absolute bottom-1.5 left-4 right-4 z-20 flex justify-between text-[9px] sm:text-[10px] font-mono text-slate-500 pointer-events-none">
+      <div className="pointer-events-none absolute bottom-1.5 left-4 right-4 z-20 flex justify-between font-mono text-[9px] text-slate-500 sm:text-[10px]">
         <span>09:15</span>
         <span>11:00</span>
         <span>13:00</span>
-        <span>14:05</span>
         <span>15:30</span>
       </div>
     </div>

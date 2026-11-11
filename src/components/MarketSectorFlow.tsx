@@ -227,12 +227,14 @@ export const MarketSectorFlow: React.FC = () => {
         else a[a.length - 1] = st.pct;
       }
 
-      // layout: labels area 0..labelW, rails, then chart
+      // layout: labels | rails | chart | right density box
       const labelW = Math.min(132, W * 0.34);
       const whiteRailX = labelW + 8;
       const colorRailX = whiteRailX + 12;
       const chartLeft = colorRailX + 6;
-      const chartRight = W - 12;
+      const panelW = Math.max(36, Math.min(56, W * 0.12)); // right white density box
+      const panelLeft = W - panelW - 6;
+      const chartRight = panelLeft - 4;
       const cw = Math.max(40, chartRight - chartLeft);
       const zeroY = H * 0.52;
       const topY = 52;
@@ -365,7 +367,71 @@ export const MarketSectorFlow: React.FC = () => {
         ctx.fill();
       }
 
-      // right diamond
+      // ── RIGHT density box (Order-Block style vertical panel) ──
+      // Build histogram of current stock % levels into bins
+      const bins = 48;
+      const binH = (botY - topY) / bins;
+      const counts = new Array(bins).fill(0);
+      let bullN = 0;
+      let bearN = 0;
+      for (const st of currentStocks) {
+        const inSel = !currentSelected || st.sectorId === currentSelected;
+        if (currentSelected && !inSel) continue;
+        const y = yOf(st.pct);
+        const bi = Math.max(0, Math.min(bins - 1, Math.floor((y - topY) / binH)));
+        counts[bi]++;
+        if (st.pct >= 0) bullN++;
+        else bearN++;
+      }
+      const maxC = Math.max(1, ...counts);
+
+      // panel background
+      ctx.fillStyle = 'rgba(8,12,20,0.55)';
+      ctx.fillRect(panelLeft, topY, panelW, botY - topY);
+
+      // soft density bars (green above zero, red below)
+      for (let bi = 0; bi < bins; bi++) {
+        const c = counts[bi];
+        if (c <= 0) continue;
+        const y = topY + bi * binH;
+        const midY = y + binH / 2;
+        const wBar = 4 + (c / maxC) * (panelW - 10);
+        const isUp = midY <= zeroY;
+        ctx.fillStyle = isUp
+          ? `rgba(0,245,155,${0.25 + (c / maxC) * 0.55})`
+          : `rgba(255,46,99,${0.25 + (c / maxC) * 0.55})`;
+        ctx.fillRect(panelLeft + 4, y + 0.5, wBar, Math.max(1.2, binH - 1));
+      }
+
+      // top solid glow block (bullish cluster)
+      ctx.fillStyle = 'rgba(0,245,155,0.12)';
+      ctx.fillRect(panelLeft, topY, panelW, Math.max(8, zeroY - topY) * 0.22);
+      // bottom solid glow block (bearish cluster)
+      ctx.fillStyle = 'rgba(255,46,99,0.12)';
+      ctx.fillRect(panelLeft, botY - Math.max(8, (botY - zeroY) * 0.22), panelW, Math.max(8, (botY - zeroY) * 0.22));
+
+      // white frame around panel
+      ctx.strokeStyle = 'rgba(248,250,252,0.75)';
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(panelLeft + 0.5, topY + 0.5, panelW - 1, botY - topY - 1);
+
+      // zero crosshair through panel
+      ctx.strokeStyle = 'rgba(248,250,252,0.9)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(panelLeft, zeroY);
+      ctx.lineTo(panelLeft + panelW, zeroY);
+      ctx.stroke();
+
+      // counts near zero
+      ctx.font = 'bold 9px ui-monospace, monospace';
+      ctx.fillStyle = 'rgba(0,245,155,0.95)';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(bullN), panelLeft + panelW / 2, zeroY - 6);
+      ctx.fillStyle = 'rgba(255,46,99,0.95)';
+      ctx.fillText(String(bearN), panelLeft + panelW / 2, zeroY + 12);
+
+      // diamond at chart→panel join
       ctx.fillStyle = '#fff';
       ctx.beginPath();
       ctx.moveTo(chartRight, zeroY - 5);

@@ -408,19 +408,14 @@ export const MarketSectorFlow: React.FC = () => {
   const bearCount = stocks.filter((x) => x.pct < 0).length;
   const labelW = Math.min(132, size.w * 0.34);
 
-  // sparkline polyline for header
-  const sparkPts = useMemo(() => {
-    if (!spark.length) return '';
-    const w = 88;
-    const h = 22;
-    const max = Math.max(0.5, ...spark.map(Math.abs));
-    return spark
-      .map((v, i) => {
-        const x = (i / Math.max(1, spark.length - 1)) * w;
-        const y = h / 2 - (v / max) * (h / 2 - 1);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
+  // histogram bars for header (sorted bearish → bullish)
+  const sparkBars = useMemo(() => {
+    if (!spark.length) return [];
+    const max = Math.max(0.4, ...spark.map((v) => Math.abs(v)));
+    return spark.map((v) => ({
+      h: Math.max(8, (Math.abs(v) / max) * 100),
+      up: v >= 0,
+    }));
   }, [spark]);
 
   return (
@@ -434,34 +429,39 @@ export const MarketSectorFlow: React.FC = () => {
       }`}
       style={{ height: boxH ?? 'calc(100dvh - 100px)', minHeight: 480 }}
     >
-      {/* TOP: FLOW + spark + BULLISH/BEARISH (Order-Block style) */}
-      <div className="pointer-events-none absolute left-2 right-2 top-1.5 z-30 flex items-center gap-2">
-        <div className="flex shrink-0 items-center gap-1.5">
-          <span className="text-sm font-black uppercase tracking-[0.2em] text-white">FLOW</span>
-          <span className="font-mono text-[9px] text-slate-500">{hhmm(OPEN_MIN)} → {hhmm(nowMin)}</span>
+      {/* TOP: FLOW + histogram + stacked BULLISH / BEARISH */}
+      <div className="pointer-events-none absolute left-2 right-2 top-1 z-30 flex items-center gap-2">
+        <div className="flex shrink-0 flex-col leading-none">
+          <span className="text-sm font-black uppercase tracking-[0.22em] text-white">FLOW</span>
+          <span className="mt-0.5 font-mono text-[8px] text-slate-500">
+            {hhmm(OPEN_MIN)} → {hhmm(nowMin)}
+          </span>
         </div>
 
-        {/* mini market pulse sparkline */}
-        <div className="relative mx-1 hidden h-[22px] min-w-[72px] flex-1 sm:block">
-          <svg width="100%" height="22" viewBox="0 0 88 22" preserveAspectRatio="none" className="overflow-visible">
-            <polyline
-              fill="none"
-              stroke="rgba(0,245,155,0.85)"
-              strokeWidth="1.2"
-              points={sparkPts}
+        <div className="mx-1 flex h-[28px] min-w-0 flex-1 items-end gap-[1px] overflow-hidden rounded border border-white/5 bg-black/30 px-1 py-0.5">
+          {sparkBars.map((b, i) => (
+            <div
+              key={i}
+              className="min-w-[2px] flex-1 rounded-[1px]"
+              style={{
+                height: `${b.h}%`,
+                background: b.up ? '#00f59b' : '#ff2e63',
+                opacity: 0.55 + (b.h / 100) * 0.45,
+                boxShadow: b.up ? '0 0 4px rgba(0,245,155,0.45)' : '0 0 4px rgba(255,46,99,0.4)',
+              }}
             />
-          </svg>
+          ))}
         </div>
 
-        <div className="ml-auto flex items-center gap-2 rounded-lg border border-slate-700/70 bg-[#070d18]/95 px-2 py-1">
+        <div className="flex shrink-0 items-stretch gap-2 rounded-md border border-slate-700/60 bg-[#070d18]/90 px-2 py-1">
           <div className="flex flex-col items-end leading-none">
-            <span className="text-[8px] font-black uppercase tracking-wide text-emerald-400">▲ Bullish</span>
-            <span className="font-mono text-base font-black text-emerald-300 tabular-nums">{bullCount}</span>
+            <span className="text-[8px] font-black uppercase tracking-[0.14em] text-emerald-400">▲ Bullish</span>
+            <span className="font-mono text-xl font-black leading-none text-emerald-300 tabular-nums">{bullCount}</span>
           </div>
-          <div className="h-7 w-px bg-slate-600" />
+          <div className="w-px self-stretch bg-slate-700" />
           <div className="flex flex-col items-end leading-none">
-            <span className="text-[8px] font-black uppercase tracking-wide text-rose-400">▼ Bearish</span>
-            <span className="font-mono text-base font-black text-rose-300 tabular-nums">{bearCount}</span>
+            <span className="text-[8px] font-black uppercase tracking-[0.14em] text-rose-400">▼ Bearish</span>
+            <span className="font-mono text-xl font-black leading-none text-rose-300 tabular-nums">{bearCount}</span>
           </div>
         </div>
       </div>

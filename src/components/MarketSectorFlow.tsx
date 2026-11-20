@@ -1,631 +1,574 @@
 /**
- * MARKET TAB (MarketSectorFlow) — Institutional High-Frequency Flow
- * - Full-screen edge-to-edge canvas
- * - Vertical T-junction rails, T-pulse scanner, data-packet pulses
- * - Double-dotted OB / FVG zones
- *
- * PERFORMANCE: the heavy static picture (grid, rails, ~200 zig-zag lines, boxes) is painted ONCE into an
- * off-screen canvas and re-painted only when data / size / selection change. Each animation frame then only
- * copies that bitmap and draws the moving dots (scanner + pulses). Frames are capped at ~30fps.
+ * Order Flow style Market Board for Market Pulse
+ * Desktop layout: left = sectors rail + multi-line chart from 0%
+ * Right = Bullish (top) / Bearish (bottom) ranked tiles + featured cards
+ * Uses live quotes from useMarketStore + sector data.
  */
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
+import React, { useMemo, useState, useCallback, useRef, useEffect } from 'react';
 import { useMarketStore } from '../store/useMarketStore';
+import { TRACKED_STOCKS } from '../data/instruments';
+import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
+import { TrendingUp, TrendingDown, RefreshCw, Activity } from 'lucide-react';
 
-const HIST = 96;
-const OPEN_MIN = 9 * 60 + 15;
-const CLOSE_MIN = 15 * 60 + 30;
-const FRAME_MS = 1000 / 30;
+const FLOOR_PCT = 0.5; // day floor — below this is rangebound
+const FEATURED_COUNT = 2;
 
-const fmt = (n: number) => `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`;
+type Side = 'bullish' | 'bearish' | 'rangebound';
 
-function mulberry(seed: number) {
-  let a = seed | 0;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+interface FlowItem {
+  symbol: string;
+  name: string;
+  changePct: number;
+  ltp: number;
+  buildup?: string;
+  oiChangePct?: number;
+  volume?: number;
+  side: Side;
+  sector?: string;
 }
 
-function hashString(str: string) {
-  let h = 7;
-  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
-  return Math.abs(h);
+function tone(side: Side) {
+  if (side === 'bullish') return 'text-emerald-400';
+  if (side === 'bearish') return 'text-rose-400';
+  return 'text-slate-400';
 }
 
-/** Zig-zag path starting strictly from the 0-point, always ending at the real %. */
-function seedPath(end: number, seedStr: string, n = HIST): number[] {
-  let h = 7;
-  for (let i = 0; i < seedStr.length; i++) h = (h * 31 + seedStr.charCodeAt(i)) | 0;
-  const r = mulberry(h);
-  const vol = Math.max(0.08, Math.abs(end) * 0.28);
-  const slow: number[] = [0];
-  const fast: number[] = [0];
-  for (let i = 1; i < n; i++) {
-    slow.push(slow[i - 1] + (r() - 0.5) * 2 * vol * 0.35);
-    fast.push(fast[i - 1] + (r() - 0.5) * 2 * vol * 0.7);
-  }
-  const q = 0.6 + r() * 0.3;
-  const pts: number[] = [];
+function bgTone(side: Side) {
+  if (side === 'bullish') return 'bg-emerald-500/10 border-emerald-500/25';
+  if (side === 'bearish') return 'bg-rose-500/10 border-rose-500/25';
+  return 'bg-slate-500/10 border-slate-600/30';
+}
+
+function sideOf(pct: number): Side {
+  if (pct >= FLOOR_PCT) return 'bullish';
+  if (pct <= -FLOOR_PCT) return 'bearish';
+  return 'rangebound';
+}
+
+function fmtPct(n: number) {
+  const s = n >= 0 ? '+' : '';
+  return `${s}${n.toFixed(2)}%`;
+}
+
+function buildupLabel(b?: string) {
+  if (!b || b === 'Neutral') return null;
+  return b;
+}
+
+/* ── Mini spark path for tiles ── */
+function MiniSpark({ pct, side }: { pct: number; side: Side }) {
+  const color = side === 'bullish' ? '#34d399' : side === 'bearish' ? '#fb7185' : '#94a3b8';
+  // simple deterministic zig from 0 to pct
+  const pts: string[] = [];
+  const n = 12;
   for (let i = 0; i < n; i++) {
     const t = i / (n - 1);
-    const g = Math.pow(t, 1 / q);
-    const sBridge = slow[i] - t * slow[n - 1];
-    const fBridge = fast[i] - t * fast[n - 1];
-    const mid = Math.sin(Math.PI * t);
-    const noise = (sBridge * 0.55 + fBridge * 0.35) * mid;
-    let v = end * g + noise;
-    if (end >= 0 && v < 0) v = 0;
-    if (end < 0 && v > 0) v = 0;
-    pts.push(v);
+    const noise = Math.sin(i * 2.1 + pct) * 0.15 * Math.abs(pct);
+    const v = pct * t + noise * (1 - t);
+    const x = (i / (n - 1)) * 48;
+    const y = 14 - (v / Math.max(Math.abs(pct), 1)) * 11;
+    pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
   }
-  pts[0] = 0;
-  pts[n - 1] = end;
-  return pts;
+  return (
+    <svg width="48" height="16" className="shrink-0 opacity-80">
+      <polyline fill="none" stroke={color} strokeWidth="1.4" points={pts.join(' ')} />
+    </svg>
+  );
 }
 
-function istMinutes(): number {
-  try {
-    const parts = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(new Date());
-    const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24;
-    const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
-    return hh * 60 + mm;
-  } catch {
-    return CLOSE_MIN;
-  }
-}
-const hhmm = (m: number) =>
-  `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+/* ── Chart: many lines from zero ── */
+function FlowChart({
+  items,
+  width,
+  height,
+  highlight,
+  onHover,
+}: {
+  items: FlowItem[];
+  width: number;
+  height: number;
+  highlight: string | null;
+  onHover: (sym: string | null) => void;
+}) {
+  const padL = 8;
+  const padR = 8;
+  const padT = 28;
+  const padB = 22;
+  const cw = width - padL - padR;
+  const ch = height - padT - padB;
+  const zeroY = padT + ch * 0.52;
 
-/* ---------- geometry shared by the static painter and the animated overlay ---------- */
-function geom(W: number, H: number) {
-  const whiteRailX = 14;
-  const colorRailX = 26;
-  const chartLeft = colorRailX;
-  const chartRight = W - 14;
-  const cw = chartRight - chartLeft;
-  const zeroY = H * 0.52;
-  const topY = 48;
-  const botY = H - 36;
-  const maxUp = 4.2;
-  const maxDn = 2.4;
+  const maxUp = Math.max(2.5, ...items.filter((i) => i.changePct > 0).map((i) => i.changePct), 1);
+  const maxDn = Math.max(2.0, ...items.filter((i) => i.changePct < 0).map((i) => -i.changePct), 1);
+
   const yOf = (v: number) => {
-    if (v >= 0) return zeroY - Math.pow(Math.min(v, maxUp) / maxUp, 0.65) * (zeroY - 48);
-    return zeroY + Math.pow(Math.min(-v, maxDn) / maxDn, 0.65) * (H - 36 - zeroY);
-  };
-  return { whiteRailX, colorRailX, chartLeft, chartRight, cw, zeroY, topY, botY, yOf };
-}
-
-type StockRow = { symbol: string; sectorId: string; pct: number };
-
-/* ---------- STATIC LAYER: painted once per data/size/selection change ---------- */
-function paintStatic(
-  ctx: CanvasRenderingContext2D,
-  W: number,
-  H: number,
-  stocks: StockRow[],
-  hist: Record<string, number[]>,
-  configs: Record<string, any>,
-  selected: string | null
-) {
-  const { whiteRailX, colorRailX, chartLeft, chartRight, cw, zeroY, topY, botY, yOf } = geom(W, H);
-  ctx.clearRect(0, 0, W, H);
-  ctx.globalCompositeOperation = 'source-over';
-
-  // faint zones at the extremes
-  ctx.fillStyle = 'rgba(0, 245, 155, 0.015)';
-  ctx.fillRect(chartLeft, topY, cw, 80);
-  ctx.fillStyle = 'rgba(255, 46, 99, 0.015)';
-  ctx.fillRect(chartLeft, botY - 80, cw, 80);
-
-  // grid
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.035)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  [-2, -1.5, -1, -0.5, 0.5, 1, 2, 3, 3.5].forEach((p) => {
-    const y = yOf(p);
-    if (y > topY && y < botY) {
-      ctx.moveTo(chartLeft, y);
-      ctx.lineTo(chartRight, y);
-    }
-  });
-  ctx.stroke();
-
-  // left white rail
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  ctx.moveTo(whiteRailX, 15);
-  ctx.lineTo(whiteRailX, H - 20);
-  ctx.stroke();
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
-  ctx.beginPath();
-  ctx.arc(whiteRailX, 15, 3.5, 0, Math.PI * 2);
-  ctx.arc(whiteRailX, H - 20, 3.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // green / red bar
-  ctx.fillStyle = 'rgba(34, 197, 94, 0.85)';
-  ctx.fillRect(colorRailX - 2, topY, 4, zeroY - topY);
-  ctx.fillStyle = 'rgba(244, 63, 94, 0.85)';
-  ctx.fillRect(colorRailX - 2, zeroY, 4, botY - zeroY);
-
-  // horizontal centreline
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  ctx.moveTo(whiteRailX, zeroY);
-  ctx.lineTo(chartRight, zeroY);
-  ctx.stroke();
-  ctx.fillStyle = '#ffffff';
-  ctx.beginPath();
-  ctx.arc(colorRailX, zeroY, 3, 0, Math.PI * 2);
-  ctx.fill();
-
-  // OB / FVG boxes
-  stocks.forEach((st) => {
-    const conf = configs[st.symbol];
-    if (!conf || !conf.hasBox) return;
-    if (selected && st.sectorId !== selected) return;
-    const path = hist[st.symbol];
-    if (!path) return;
-
-    const isUp = st.pct >= 0;
-    const idx = conf.boxIdx;
-    const val = path[Math.min(idx, path.length - 1)];
-    if (Math.abs(val) < 0.08) return;
-
-    const x = chartLeft + (idx / (HIST - 1)) * cw;
-    const curY = yOf(val);
-    const bw = conf.boxW;
-    const bh = conf.boxH;
-    const leftX = x - bw / 2;
-    const rightX = x + bw / 2;
-    const topYBox = curY - bh / 2;
-    const botYBox = curY + bh / 2;
-    const endTrailX = Math.min(chartRight, rightX + conf.trailLen);
-
-    const fillCol = conf.isFvg
-      ? isUp ? 'rgba(14, 165, 233, 0.08)' : 'rgba(234, 179, 8, 0.08)'
-      : isUp ? 'rgba(34, 197, 94, 0.08)' : 'rgba(244, 63, 94, 0.08)';
-    const strokeCol = conf.isFvg
-      ? isUp ? 'rgba(56, 189, 248, 0.45)' : 'rgba(251, 146, 60, 0.45)'
-      : isUp ? 'rgba(34, 197, 94, 0.45)' : 'rgba(244, 63, 94, 0.45)';
-    const trailCol = conf.isFvg
-      ? isUp ? 'rgba(56, 189, 248, 0.35)' : 'rgba(251, 146, 60, 0.35)'
-      : isUp ? 'rgba(34, 197, 94, 0.35)' : 'rgba(244, 63, 94, 0.35)';
-
-    ctx.fillStyle = fillCol;
-    ctx.fillRect(leftX, topYBox, bw, bh);
-    ctx.strokeStyle = strokeCol;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(leftX, topYBox, bw, bh);
-
-    ctx.setLineDash([2, 3]);
-    ctx.strokeStyle = trailCol;
-    ctx.beginPath();
-    ctx.moveTo(rightX, topYBox);
-    ctx.lineTo(endTrailX, topYBox);
-    ctx.moveTo(rightX, botYBox);
-    ctx.lineTo(endTrailX, botYBox);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  });
-
-  // zig-zag lines (foreground)
-  ctx.globalCompositeOperation = 'lighter';
-  ctx.lineJoin = 'round';
-  stocks.forEach((st) => {
-    const path = hist[st.symbol];
-    if (!path) return;
-    const isUp = st.pct >= 0;
-    const inSel = !selected || st.sectorId === selected;
-    const alpha = inSel ? (Math.abs(st.pct) > 1.0 ? 0.65 : 0.4) : 0.08;
-    ctx.strokeStyle = isUp ? `rgba(34, 197, 94, ${alpha})` : `rgba(244, 63, 94, ${alpha})`;
-    ctx.lineWidth = selected && inSel ? 1.6 : 1.1;
-    ctx.beginPath();
-    path.forEach((v, i) => {
-      const x = chartLeft + (i / (path.length - 1)) * cw;
-      const y = i === 0 ? zeroY : yOf(v);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-  });
-  ctx.globalCompositeOperation = 'source-over';
-
-  // glowing diamond on the right edge
-  ctx.fillStyle = '#fff';
-  ctx.beginPath();
-  ctx.moveTo(chartRight, zeroY - 6);
-  ctx.lineTo(chartRight + 6, zeroY);
-  ctx.lineTo(chartRight, zeroY + 6);
-  ctx.lineTo(chartRight - 6, zeroY);
-  ctx.fill();
-}
-
-export const MarketSectorFlow: React.FC = () => {
-  const [quotes, setQuotes] = useState(() => useMarketStore.getState().quotes);
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      if (document.hidden) return;
-      const q = useMarketStore.getState().quotes;
-      setQuotes((prev) => (prev === q ? prev : q));
-    }, 1500);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const outerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const cacheRef = useRef<HTMLCanvasElement | null>(null);
-  const dirtyRef = useRef(true);
-
-  const histRef = useRef<Record<string, number[]>>({});
-  const configsRef = useRef<Record<string, any>>({});
-
-  const [boxH, setBoxH] = useState<number | null>(null);
-  const [size, setSize] = useState({ w: 360, h: 640 });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selectedIdRef = useRef<string | null>(null);
-  selectedIdRef.current = selectedId;
-
-  useLayoutEffect(() => {
-    const fit = () => {
-      const el = outerRef.current;
-      if (!el) return;
-      const top = el.getBoundingClientRect().top;
-      const next = Math.max(440, Math.floor(window.innerHeight - top - 8));
-      setBoxH((p) => (p !== null && Math.abs(p - next) < 4 ? p : next));
-    };
-    fit();
-    window.addEventListener('resize', fit);
-    const t = window.setTimeout(fit, 300);
-    return () => {
-      window.removeEventListener('resize', fit);
-      window.clearTimeout(t);
-    };
-  }, []);
-
-  useEffect(() => {
-    const el = outerRef.current;
-    if (!el) return;
-    const m = () => setSize({ w: el.clientWidth || 360, h: el.clientHeight || 640 });
-    m();
-    const ro = new ResizeObserver(m);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [boxH]);
-
-  const stockPct = (sym: string): number | null => {
-    const q = quotes[sym];
-    if (!q || !(q.ltp > 0)) return null;
-    const prev = q.prevClose > 0 ? q.prevClose : q.ltp;
-    const v =
-      typeof q.changePct === 'number' && q.changePct !== 0
-        ? q.changePct
-        : ((q.ltp - prev) / prev) * 100;
-    return Number.isFinite(v) ? v : null;
+    if (v >= 0) return zeroY - (Math.min(v, maxUp) / maxUp) * (zeroY - padT);
+    return zeroY + (Math.min(-v, maxDn) / maxDn) * (padT + ch - zeroY);
   };
 
-  const stocks = useMemo(() => {
-    const out: StockRow[] = [];
-    const seen = new Set<string>();
-    for (const sec of INITIAL_SECTORS_DATA) {
-      for (const st of sec.stocks) {
-        if (seen.has(st.symbol)) continue;
-        seen.add(st.symbol);
-        const p = stockPct(st.symbol);
-        if (p !== null) out.push({ symbol: st.symbol, sectorId: sec.id, pct: p });
-      }
-    }
-    return out;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [quotes]);
+  // named lines (biggest movers)
+  const named = useMemo(() => {
+    const sorted = [...items].sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct));
+    return sorted.slice(0, 8);
+  }, [items]);
 
-  const sectors = useMemo(() => {
-    return INITIAL_SECTORS_DATA.map((sec) => {
-      const idx = sec.indexSymbol ? quotes[sec.indexSymbol] : undefined;
-      let pct: number | null = null;
-      if (idx && idx.ltp > 0) {
-        pct =
-          typeof idx.changePct === 'number' && idx.changePct !== 0
-            ? idx.changePct
-            : idx.prevClose > 0
-              ? ((idx.ltp - idx.prevClose) / idx.prevClose) * 100
-              : 0;
-      } else {
-        const vals = stocks.filter((s) => s.sectorId === sec.id).map((s) => s.pct);
-        if (vals.length) pct = vals.reduce((a, b) => a + b, 0) / vals.length;
-      }
-      const ok = pct !== null && Number.isFinite(pct);
-      return { id: sec.id, name: sec.name, pct: ok ? (pct as number) : 0, live: ok };
-    });
-  }, [quotes, stocks]);
-
-  // permanent random config per stock (so shapes never jitter)
-  useEffect(() => {
-    stocks.forEach((st) => {
-      if (!configsRef.current[st.symbol]) {
-        const hash = hashString(st.symbol);
-        const r = mulberry(hash);
-        const secIndex = sectors.findIndex((s) => s.id === st.sectorId);
-        const isExtremeTop = secIndex < 3;
-        const isExtremeBot = secIndex >= sectors.length - 3;
-        const hasBox = isExtremeTop || isExtremeBot ? true : hash % 2 === 0;
-        const boxIdx = isExtremeTop || isExtremeBot ? 65 + Math.floor(r() * 25) : 15 + Math.floor(r() * 65);
-        configsRef.current[st.symbol] = {
-          hasBox,
-          boxIdx,
-          boxW: 12 + Math.floor(r() * 20),
-          boxH: 5 + Math.floor(r() * 4),
-          trailLen: 28 + Math.floor(r() * 50),
-          isFvg: hash % 5 === 0,
-          pulseOffset: Math.floor(r() * 500),
-          pulseSpeed: 0.5 + r() * 0.8,
-        };
-      }
-    });
-    dirtyRef.current = true;
-  }, [stocks, sectors]);
-
-  // history is updated when DATA changes (every ~1.5s), not inside the animation loop
-  const stocksRef = useRef(stocks);
-  stocksRef.current = stocks;
-  useEffect(() => {
-    const hist = histRef.current;
-    for (const st of stocks) {
-      const a = hist[st.symbol];
-      if (!a) {
-        hist[st.symbol] = seedPath(st.pct, st.symbol, HIST);
-      } else if (Math.abs(a[a.length - 1] - st.pct) > 0.015) {
-        hist[st.symbol] = seedPath(st.pct, st.symbol, HIST);
-      } else {
-        a[a.length - 1] = st.pct;
-      }
-    }
-    dirtyRef.current = true;
-  }, [stocks]);
-
-  useEffect(() => {
-    dirtyRef.current = true;
-  }, [size, selectedId]);
-
-  // -------------------------------------------------------------
-  // ANIMATION LOOP — copies the cached bitmap + draws moving dots
-  // -------------------------------------------------------------
-  useEffect(() => {
-    const c = canvasRef.current;
-    if (!c) return;
-    const ctx = c.getContext('2d');
-    if (!ctx) return;
-    if (!cacheRef.current) cacheRef.current = document.createElement('canvas');
-    const cache = cacheRef.current;
-    const cctx = cache.getContext('2d');
-    if (!cctx) return;
-
-    let animId = 0;
-    let last = 0;
-
-    const render = (now: number) => {
-      animId = requestAnimationFrame(render);
-      if (now - last < FRAME_MS) return; // ~30fps cap
-      last = now;
-
-      const W = size.w;
-      const H = size.h;
-      if (W < 50 || H < 50) return;
-
-      // cap bitmap size so big screens never get a huge canvas
-      const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2.4e6 / (W * H))));
-      const pw = Math.floor(W * dpr);
-      const ph = Math.floor(H * dpr);
-      if (c.width !== pw || c.height !== ph) {
-        c.width = pw;
-        c.height = ph;
-        dirtyRef.current = true;
-      }
-      if (cache.width !== pw || cache.height !== ph) {
-        cache.width = pw;
-        cache.height = ph;
-        dirtyRef.current = true;
-      }
-
-      const stocksNow = stocksRef.current;
-      const selected = selectedIdRef.current;
-      const hist = histRef.current;
-
-      // 1) rebuild the heavy static picture only when something changed
-      if (dirtyRef.current) {
-        cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        paintStatic(cctx, W, H, stocksNow, hist, configsRef.current, selected);
-        dirtyRef.current = false;
-      }
-
-      // 2) cheap: blit cached bitmap
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalCompositeOperation = 'copy';
-      ctx.drawImage(cache, 0, 0);
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      const { whiteRailX, chartLeft, chartRight, cw, zeroY, yOf } = geom(W, H);
-      const f = now / 16.667; // time-based "frame" so speed is the same at any fps
-
-      // 3) T-scanner (soft halo instead of shadowBlur)
-      const tCycle = f % 250;
-      const dot = (x: number, y: number, r: number) => {
-        ctx.fillStyle = 'rgba(255,255,255,0.22)';
-        ctx.beginPath();
-        ctx.arc(x, y, r * 2.4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(x, y, r, 0, Math.PI * 2);
-        ctx.fill();
-      };
-      if (tCycle < 80) {
-        const p = tCycle / 80;
-        dot(whiteRailX, 15 + (zeroY - 15) * p, 2.5);
-        dot(whiteRailX, H - 20 - (H - 20 - zeroY) * p, 2.5);
-      } else if (tCycle < 220) {
-        const p = (tCycle - 80) / 140;
-        dot(whiteRailX + (chartRight - whiteRailX) * p, zeroY, 3.5);
-      }
-
-      // 4) data pulses travelling along the lines — batched into 2 fills
-      ctx.globalCompositeOperation = 'lighter';
-      const upPath = new Path2D();
-      const dnPath = new Path2D();
-      for (const st of stocksNow) {
-        const conf = configsRef.current[st.symbol];
-        const path = hist[st.symbol];
-        if (!conf || !path) continue;
-        if (selected && st.sectorId !== selected) continue;
-
-        const prog = ((f * conf.pulseSpeed + conf.pulseOffset) % 300) / 300;
-        if (prog <= 0 || prog >= 1) continue;
-        const exact = prog * (HIST - 1);
-        const i1 = Math.floor(exact);
-        const i2 = Math.min(HIST - 1, Math.ceil(exact));
-        const fr = exact - i1;
-        const y1 = i1 === 0 ? zeroY : yOf(path[i1]);
-        const y2 = i2 === 0 ? zeroY : yOf(path[i2] ?? path[i1]);
-        const cy = y1 + (y2 - y1) * fr;
-        const cx = chartLeft + (i1 / (HIST - 1)) * cw + ((i2 - i1) / (HIST - 1)) * cw * fr;
-        const target = st.pct >= 0 ? upPath : dnPath;
-        target.moveTo(cx + 2, cy);
-        target.arc(cx, cy, 2, 0, Math.PI * 2);
-      }
-      ctx.fillStyle = '#00f59b';
-      ctx.fill(upPath);
-      ctx.fillStyle = '#ff2e63';
-      ctx.fill(dnPath);
-      ctx.globalCompositeOperation = 'source-over';
-    };
-
-    animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
-  }, [size]);
-
-  // labels
-  const ups = sectors.filter((s) => s.pct >= 0).sort((a, b) => b.pct - a.pct);
-  const downs = sectors.filter((s) => s.pct < 0).sort((a, b) => b.pct - a.pct);
-
-  const zeroYPos = size.h * 0.52;
-  const topPad = 48;
-  const botPad = size.h - 36;
-  const upSpan = zeroYPos - 12 - topPad;
-  const dnSpan = botPad - (zeroYPos + 12);
-
-  const getLabelY = (sec: { id: string; pct: number }) => {
-    if (sec.pct >= 0) {
-      const i = ups.findIndex((u) => u.id === sec.id);
-      return topPad + (i / Math.max(1, ups.length - 1)) * upSpan;
-    }
-    const i = downs.findIndex((d) => d.id === sec.id);
-    return zeroYPos + 12 + (i / Math.max(1, downs.length - 1)) * dnSpan;
-  };
-
-  const nowMin = Math.min(CLOSE_MIN, Math.max(OPEN_MIN + 30, istMinutes()));
-  const bullCount = stocks.filter((x) => x.pct >= 0).length;
-  const bearCount = stocks.filter((x) => x.pct < 0).length;
-  const txtShadow = '0 1px 3px rgba(0,0,0,.9)'; // cheap replacement for CSS drop-shadow filter
+  const namedSet = useMemo(() => new Set(named.map((n) => n.symbol)), [named]);
 
   return (
-    <div
-      ref={outerRef}
-      onClick={() => {
-        if (selectedId !== null) setSelectedId(null);
-      }}
-      className={`relative w-full overflow-hidden rounded-xl bg-[#03060b] text-slate-100 border border-slate-800/90 select-none ${
-        selectedId ? 'cursor-pointer' : ''
-      }`}
-      style={{ height: boxH ?? 'calc(100dvh - 100px)', minHeight: 480 }}
+    <svg width={width} height={height} className="block select-none">
+      {/* zero rule */}
+      <line x1={padL} y1={zeroY} x2={width - padR} y2={zeroY} stroke="#334155" strokeWidth="1" strokeDasharray="4 3" />
+      <text x={padL + 4} y={zeroY - 5} fill="#64748b" fontSize="10" fontWeight="600">
+        0%
+      </text>
+
+      {/* faint grid */}
+      {[0.25, 0.5, 0.75].map((t) => (
+        <line
+          key={`g${t}`}
+          x1={padL}
+          y1={padT + ch * t}
+          x2={width - padR}
+          y2={padT + ch * t}
+          stroke="#1e293b"
+          strokeWidth="0.5"
+        />
+      ))}
+
+      {/* all lines */}
+      {items.map((it) => {
+        const isNamed = namedSet.has(it.symbol);
+        const isHi = highlight === it.symbol;
+        const endY = yOf(it.changePct);
+        const color =
+          it.side === 'bullish' ? '#34d399' : it.side === 'bearish' ? '#fb7185' : '#64748b';
+        // simple curve from open (0) to end
+        const midX = padL + cw * 0.55;
+        const path = `M ${padL} ${zeroY} Q ${midX} ${zeroY * 0.7 + endY * 0.3} ${padL + cw} ${endY}`;
+        return (
+          <g
+            key={it.symbol}
+            onMouseEnter={() => onHover(it.symbol)}
+            onMouseLeave={() => onHover(null)}
+            className="cursor-pointer"
+          >
+            <path
+              d={path}
+              fill="none"
+              stroke={color}
+              strokeWidth={isHi ? 2.4 : isNamed ? 1.4 : 0.7}
+              opacity={isHi ? 1 : isNamed ? 0.85 : highlight ? 0.12 : 0.35}
+              strokeLinecap="round"
+            />
+            {isNamed && (
+              <>
+                <circle cx={padL + cw} cy={endY} r={isHi ? 3.5 : 2.2} fill={color} opacity={isHi ? 1 : 0.9} />
+                <text
+                  x={padL + cw - 6}
+                  y={endY - 6}
+                  fill={color}
+                  fontSize="10"
+                  fontWeight="700"
+                  textAnchor="end"
+                  opacity={isHi ? 1 : 0.9}
+                >
+                  {it.symbol}
+                </text>
+              </>
+            )}
+          </g>
+        );
+      })}
+
+      {/* axis labels */}
+      <text x={width - padR} y={padT + 10} fill="#64748b" fontSize="9" textAnchor="end">
+        +{maxUp.toFixed(1)}%
+      </text>
+      <text x={width - padR} y={height - 8} fill="#64748b" fontSize="9" textAnchor="end">
+        -{maxDn.toFixed(1)}%
+      </text>
+      <text x={padL + 4} y={height - 6} fill="#475569" fontSize="9">
+        Open → Now
+      </text>
+    </svg>
+  );
+}
+
+/* ── Tile ── */
+function FlowTile({
+  item,
+  rank,
+  total,
+  active,
+  onHover,
+  onClick,
+}: {
+  item: FlowItem;
+  rank: number;
+  total: number;
+  active: boolean;
+  onHover: (s: string | null) => void;
+  onClick: (s: string) => void;
+}) {
+  const bu = buildupLabel(item.buildup);
+  return (
+    <button
+      type="button"
+      data-sym={item.symbol}
+      onMouseEnter={() => onHover(item.symbol)}
+      onMouseLeave={() => onHover(null)}
+      onClick={() => onClick(item.symbol)}
+      className={`
+        group relative flex flex-col gap-0.5 rounded-lg border px-2 py-1.5 text-left transition-all
+        ${active ? 'ring-2 ring-emerald-400/60 border-emerald-400/50 bg-[#0c1524]' : 'border-slate-800/80 bg-[#0a101c] hover:border-slate-600 hover:bg-[#0c1524]'}
+      `}
     >
-      {/* TOP HEADER BAR */}
-      <div className="absolute top-2 left-3 right-3 z-30 flex items-center justify-between pointer-events-none">
-        <div className="flex items-center gap-2">
-          <span className="text-sm sm:text-base font-black tracking-[0.22em] text-white uppercase">FLOW</span>
-          <span className="text-[10px] sm:text-xs font-mono font-semibold text-slate-500">
-            {hhmm(OPEN_MIN)} → {hhmm(nowMin)}
-          </span>
-        </div>
-
-        {/* solid background (no backdrop-blur: blur over a moving canvas is very costly on phones) */}
-        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-slate-700/60 bg-[#070d18] px-3 py-1.5">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[10px] font-black text-emerald-400">▲</span>
-            <span className="font-mono text-xs sm:text-sm font-black text-emerald-300">{bullCount}</span>
-          </div>
-          <div className="h-4 w-px bg-slate-700" />
-          <div className="flex items-center gap-1.5">
-            <span className="text-[10px] font-black text-rose-400">▼</span>
-            <span className="font-mono text-xs sm:text-sm font-black text-rose-300">{bearCount}</span>
-          </div>
-        </div>
+      <div className="flex items-center justify-between gap-1 min-w-0">
+        <span className="text-[11px] font-bold text-slate-100 truncate tracking-tight">{item.symbol}</span>
+        <span className={`text-[11px] font-semibold tabular-nums ${tone(item.side)}`}>{fmtPct(item.changePct)}</span>
       </div>
-
-      {/* CANVAS */}
-      <canvas ref={canvasRef} className="absolute inset-0 w-full h-full pointer-events-none" />
-
-      {/* SECTOR LABELS */}
-      <div className="absolute top-0 bottom-0 left-[14px] w-[145px] z-10 pointer-events-none">
-        {sectors.map((sec) => {
-          const isUp = sec.pct >= 0;
-          const isSelected = selectedId === sec.id;
-          const yPos = getLabelY(sec);
-          return (
-            <button
-              key={sec.id}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setSelectedId((prev) => (prev === sec.id ? null : sec.id));
-              }}
-              className={`absolute left-0 w-full flex items-center justify-between py-0.5 px-1 rounded text-left pointer-events-auto -translate-y-1/2 ${
-                isSelected ? 'bg-white/15' : 'hover:bg-slate-800/40 bg-transparent'
-              } ${sec.live ? 'opacity-100' : 'opacity-40'}`}
-              style={{ top: `${yPos}px`, transition: 'top 0.4s cubic-bezier(0.22, 1, 0.36, 1)' }}
-            >
-              <span
-                className={`truncate text-[9.5px] sm:text-[10.5px] font-bold tracking-tight uppercase ${
-                  isSelected ? 'text-white' : 'text-slate-300'
-                }`}
-                style={{ textShadow: txtShadow }}
-              >
-                {sec.name}
-              </span>
-              <span
-                className={`shrink-0 font-mono text-[9.5px] sm:text-[10.5px] font-black ml-1.5 ${
-                  isUp ? 'text-emerald-400' : 'text-rose-400'
-                }`}
-                style={{ textShadow: txtShadow }}
-              >
-                {sec.live ? fmt(sec.pct) : '--'}
-              </span>
-            </button>
-          );
-        })}
+      <div className="flex items-center justify-between gap-1">
+        <span className="text-[10px] text-slate-500 tabular-nums">#{rank}/{total}</span>
+        <MiniSpark pct={item.changePct} side={item.side} />
       </div>
+      {bu && (
+        <span className="text-[9px] text-slate-400 truncate leading-tight">{bu}</span>
+      )}
+    </button>
+  );
+}
 
-      {/* BOTTOM TIME STAMPS */}
-      <div className="absolute bottom-1.5 left-4 right-4 z-20 flex justify-between text-[9px] sm:text-[10px] font-mono text-slate-500 pointer-events-none">
-        <span>09:15</span>
-        <span>11:00</span>
-        <span>13:00</span>
-        <span>14:05</span>
-        <span>15:30</span>
+/* ── Featured card ── */
+function FlowCard({ item, side }: { item: FlowItem; side: Side }) {
+  const bu = buildupLabel(item.buildup);
+  return (
+    <div className={`rounded-xl border p-3 ${bgTone(side)}`}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-sm font-bold text-white truncate">{item.symbol}</div>
+          <div className="text-[11px] text-slate-400 truncate">{item.name}</div>
+        </div>
+        <div className={`text-lg font-black tabular-nums ${tone(side)}`}>{fmtPct(item.changePct)}</div>
+      </div>
+      <div className="mt-2 flex items-center gap-3 text-[11px] text-slate-400">
+        <span className="tabular-nums">₹{item.ltp.toFixed(2)}</span>
+        {bu && <span className={`font-medium ${tone(side)}`}>{bu}</span>}
+        {item.oiChangePct != null && (
+          <span className="tabular-nums">OI {item.oiChangePct >= 0 ? '+' : ''}{item.oiChangePct.toFixed(1)}%</span>
+        )}
       </div>
     </div>
   );
-};
+}
+
+/* ── Sector rail item ── */
+function SectorChip({
+  name,
+  pct,
+  active,
+  onClick,
+}: {
+  name: string;
+  pct: number | null;
+  active: boolean;
+  onClick: () => void;
+}) {
+  const side = pct == null ? 'rangebound' : sideOf(pct);
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`
+        w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors
+        ${active ? 'bg-emerald-500/15 border border-emerald-500/40' : 'hover:bg-slate-800/60 border border-transparent'}
+      `}
+    >
+      <span className="text-[11px] font-semibold text-slate-200 truncate">{name}</span>
+      <span className={`text-[11px] font-bold tabular-nums shrink-0 ${pct == null ? 'text-slate-500' : tone(side)}`}>
+        {pct == null ? '—' : fmtPct(pct)}
+      </span>
+    </button>
+  );
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   MAIN BOARD
+═══════════════════════════════════════════════════════════════ */
+export function MarketSectorFlow() {
+  const quotes = useMarketStore((s) => s.quotes);
+  const openChart = useMarketStore((s) => s.openChart);
+  const connectionStatus = useMarketStore((s) => s.connectionStatus);
+  const lastTickAt = useMarketStore((s) => s.lastTickAt);
+
+  const [highlight, setHighlight] = useState<string | null>(null);
+  const [scope, setScope] = useState<'all' | 'nifty50'>('all');
+  const chartWrapRef = useRef<HTMLDivElement>(null);
+  const [chartSize, setChartSize] = useState({ w: 420, h: 380 });
+
+  useEffect(() => {
+    const el = chartWrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      const r = el.getBoundingClientRect();
+      setChartSize({ w: Math.max(280, r.width), h: Math.max(260, r.height) });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Build flow items from tracked stocks + live quotes
+  const flowItems: FlowItem[] = useMemo(() => {
+    const sectorOf: Record<string, string> = {};
+    for (const sec of INITIAL_SECTORS_DATA) {
+      for (const st of sec.stocks) sectorOf[st.symbol] = sec.name;
+    }
+
+    return TRACKED_STOCKS.map((inst) => {
+      const q = quotes[inst.symbol];
+      const changePct = q?.changePct ?? 0;
+      const ltp = q?.ltp ?? 0;
+      return {
+        symbol: inst.symbol,
+        name: inst.name,
+        changePct,
+        ltp,
+        buildup: q?.buildup,
+        oiChangePct: q?.oiChangePct,
+        volume: q?.volume,
+        side: sideOf(changePct),
+        sector: sectorOf[inst.symbol],
+      };
+    }).filter((it) => it.ltp > 0 || it.changePct !== 0); // prefer those with data
+  }, [quotes]);
+
+  const bullish = useMemo(
+    () => flowItems.filter((i) => i.side === 'bullish').sort((a, b) => b.changePct - a.changePct),
+    [flowItems]
+  );
+  const bearish = useMemo(
+    () => flowItems.filter((i) => i.side === 'bearish').sort((a, b) => a.changePct - b.changePct),
+    [flowItems]
+  );
+
+  const featuredBull = bullish.slice(0, FEATURED_COUNT);
+  const featuredBear = bearish.slice(0, FEATURED_COUNT);
+
+  // Sector % from index symbols or average of members
+  const sectorRows = useMemo(() => {
+    return INITIAL_SECTORS_DATA.map((sec) => {
+      let pct: number | null = sec.changePercent;
+      if (pct == null && sec.indexSymbol) {
+        const q = quotes[sec.indexSymbol] || quotes[sec.indexSymbol.replace('NIFTY_', 'NIFTY')];
+        if (q) pct = q.changePct;
+      }
+      if (pct == null) {
+        const members = sec.stocks
+          .map((s) => quotes[s.symbol]?.changePct)
+          .filter((v): v is number => typeof v === 'number');
+        if (members.length) pct = members.reduce((a, b) => a + b, 0) / members.length;
+      }
+      return { id: sec.id, name: sec.name, pct };
+    }).sort((a, b) => (b.pct ?? -999) - (a.pct ?? -999));
+  }, [quotes]);
+
+  const upSectors = sectorRows.filter((s) => (s.pct ?? 0) >= 0);
+  const dnSectors = sectorRows.filter((s) => (s.pct ?? 0) < 0);
+
+  const onTileClick = useCallback(
+    (sym: string) => {
+      const inst = TRACKED_STOCKS.find((t) => t.symbol === sym);
+      openChart({
+        name: inst?.name ?? sym,
+        symbol: sym,
+        instrumentKey: inst?.instrumentKey,
+      });
+    },
+    [openChart]
+  );
+
+  const lastAge = lastTickAt ? Math.round((Date.now() - lastTickAt) / 1000) : null;
+  const live = connectionStatus === 'connected';
+
+  return (
+    <div className="flex flex-col h-full min-h-[calc(100vh-140px)] text-slate-200 -mx-1 md:-mx-2">
+      {/* Header bar */}
+      <div className="flex flex-wrap items-center gap-3 px-1 pb-3 border-b border-slate-800/80 mb-3">
+        <div className="flex items-center gap-2">
+          <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
+          <h1 className="text-base font-bold tracking-tight text-white">
+            Order <em className="not-italic text-emerald-400">Flow</em>
+          </h1>
+          <span className="text-[11px] text-slate-500 font-medium hidden sm:inline">Market Board</span>
+        </div>
+
+        <div className="flex items-center gap-1.5 ml-auto text-[11px] text-slate-400">
+          <span className="tabular-nums">
+            <b className="text-emerald-400">{bullish.length}</b> up
+            <span className="mx-1.5 text-slate-600">·</span>
+            <b className="text-rose-400">{bearish.length}</b> down
+          </span>
+          {live ? (
+            <span className="inline-flex items-center gap-1 text-emerald-400/90">
+              <Activity className="w-3 h-3" /> Live
+              {lastAge != null && lastAge < 120 && <span className="text-slate-500">· {lastAge}s</span>}
+            </span>
+          ) : (
+            <span className="text-amber-400/90">Offline / demo</span>
+          )}
+        </div>
+      </div>
+
+      {/* Board grid */}
+      <div className="flex-1 grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_minmax(320px,42%)] gap-3 min-h-0">
+        {/* LEFT: sectors + chart */}
+        <div className="flex flex-col sm:flex-row gap-3 min-h-0 min-w-0">
+          {/* Sectors rail */}
+          <aside className="w-full sm:w-[168px] shrink-0 flex flex-col border border-slate-800/80 rounded-xl bg-[#080d16] overflow-hidden">
+            <div className="px-2.5 py-2 border-b border-slate-800/80">
+              <div className="text-[11px] font-bold text-slate-300">Sectors</div>
+              <div className="text-[10px] text-slate-500">by day move</div>
+            </div>
+            <div className="flex-1 overflow-y-auto overscroll-contain max-h-[220px] sm:max-h-none">
+              <div className="px-1.5 pt-1.5">
+                <div className="text-[10px] font-bold text-emerald-400/90 px-1 mb-0.5 sticky top-0 bg-[#080d16] py-1">
+                  Bullish <span className="text-slate-500 font-medium">{upSectors.length}</span>
+                </div>
+                {upSectors.map((s) => (
+                  <SectorChip key={s.id} name={s.name} pct={s.pct} active={false} onClick={() => {}} />
+                ))}
+              </div>
+              <div className="px-1.5 pb-2 mt-1 border-t border-slate-800/60 pt-1">
+                <div className="text-[10px] font-bold text-rose-400/90 px-1 mb-0.5 sticky top-0 bg-[#080d16] py-1">
+                  Bearish <span className="text-slate-500 font-medium">{dnSectors.length}</span>
+                </div>
+                {dnSectors.map((s) => (
+                  <SectorChip key={s.id} name={s.name} pct={s.pct} active={false} onClick={() => {}} />
+                ))}
+              </div>
+            </div>
+          </aside>
+
+          {/* Chart cell */}
+          <div className="flex-1 min-w-0 min-h-[280px] sm:min-h-0 border border-slate-800/80 rounded-xl bg-[#080d16] flex flex-col overflow-hidden">
+            <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-800/80 shrink-0">
+              <span className="text-[12px] font-bold text-slate-200">Through the day</span>
+              <span className="text-[10px] text-slate-500">lines from open · zero rule</span>
+              <span className="ml-auto text-[10px] text-slate-500 tabular-nums">{flowItems.length} names</span>
+            </div>
+            <div ref={chartWrapRef} className="flex-1 min-h-0 relative">
+              {flowItems.length > 0 ? (
+                <FlowChart
+                  items={flowItems}
+                  width={chartSize.w}
+                  height={chartSize.h}
+                  highlight={highlight}
+                  onHover={setHighlight}
+                />
+              ) : (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-500 text-sm">
+                  <RefreshCw className="w-5 h-5 animate-spin opacity-50" />
+                  Waiting for quotes…
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT: Bullish / Bearish halves */}
+        <div className="grid grid-rows-2 gap-3 min-h-0 min-w-0">
+          {/* Bullish */}
+          <section className="border border-slate-800/80 rounded-xl bg-[#080d16] flex flex-col min-h-0 overflow-hidden">
+            <header className="flex items-center gap-3 px-3 py-2 border-b border-slate-800/80 shrink-0">
+              <h2 className="text-[13px] font-bold">
+                <span className="text-emerald-400">Bullish</span>{' '}
+                <b className="text-white tabular-nums">{bullish.length}</b>
+              </h2>
+              <span className="text-[10px] text-slate-500">Ranked by move</span>
+              <div className="ml-auto hidden sm:flex items-center gap-3 text-[10px] text-slate-500">
+                <span className="inline-flex items-center gap-1">
+                  <i className="w-2 h-2 rounded-full bg-emerald-500/80 inline-block" /> Long build-up
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <i className="w-2 h-2 rounded-full bg-emerald-500/40 inline-block" /> Short covering
+                </span>
+              </div>
+            </header>
+            <div className="flex-1 overflow-y-auto overscroll-contain p-2">
+              {bullish.length === 0 ? (
+                <p className="text-[12px] text-slate-500 px-1 py-3">None up more than {FLOOR_PCT}%</p>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 gap-1.5">
+                  {bullish.map((it, i) => (
+                    <FlowTile
+                      key={it.symbol}
+                      item={it}
+                      rank={i + 1}
+                      total={bullish.length}
+                      active={highlight === it.symbol}
+                      onHover={setHighlight}
+                      onClick={onTileClick}
+                    />
+                  ))}
+                </div>
+              )}
+              {featuredBull.length > 0 && (
+                <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {featuredBull.map((it) => (
+                    <FlowCard key={it.symbol} item={it} side="bullish" />
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Bearish */}
+          <section className="border border-slate-800/80 rounded-xl bg-[#080d16] flex flex-col min-h-0 overflow-hidden">
+            <header className="flex items-center gap-3 px-3 py-2 border-b border-slate-800/80 shrink-0">
+              <h2 className="text-[13px] font-bold">
+                <span className="text-rose-400">Bearish</span>{' '}
+                <b className="text-white tabular-nums">{bearish.length}</b>
+              </h2>
+              <span className="text-[10px] text-slate-500">Ranked by move</span>
+              <div className="ml-auto hidden sm:flex items-center gap-3 text-[10px] text-slate-500">
+                <span className="inline-flex items-center gap-1">
+                  <i className="w-2 h-2 rounded-full bg-rose-500/80 inline-block" /> Short build-up
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <i className="w-2 h-2 rounded-full bg-rose-500/40 inline-block" /> Long unwinding
+                </span>
+              </div>
+            </header>
+            <div className="flex-1 overflow-y-auto overscroll-contain p-2">
+              {bearish.length === 0 ? (
+                <p className="text-[12px] text-slate-500 px-1 py-3">None down more than {FLOOR_PCT}%</p>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 gap-1.5">
+                  {bearish.map((it, i) => (
+                    <FlowTile
+                      key={it.symbol}
+                      item={it}
+                      rank={i + 1}
+                      total={bearish.length}
+                      active={highlight === it.symbol}
+                      onHover={setHighlight}
+                      onClick={onTileClick}
+                    />
+                  ))}
+                </div>
+              )}
+              {featuredBear.length > 0 && (
+                <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {featuredBear.map((it) => (
+                    <FlowCard key={it.symbol} item={it} side="bearish" />
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default MarketSectorFlow;

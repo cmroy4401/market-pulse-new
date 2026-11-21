@@ -471,7 +471,7 @@ const AlertNotificationCenter = () => {
     alerts.push({
       id: 'ws-connecting',
       title: 'Connecting to Upstox',
-      detail: 'Live feed handshake chal raha hai...',
+      detail: connectionError || 'Backend se live feed handshake chal raha hai...',
       severity: 'warning',
     });
   }

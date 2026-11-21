@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import { useMarketStore } from "../store/useMarketStore";
+import { fetchHistoryCandles, fetchIntradayCandles } from "../services/candleApi";
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from "../data/instruments";
 
 export type Timeframe = "1m" | "3m" | "5m" | "15m" | "1h" | "D";
@@ -419,8 +420,6 @@ export function InstitutionalChart({
         else past.setDate(past.getDate() - 5);
         const fromDate = istYmd(past);
 
-        const encodedKey = encodeURIComponent(instrumentKey);
-
         // Historical intervals: 1minute | 30minute | day
         // 3m/5m/15m → fetch 1m then aggregate
         let histInterval = "1minute";
@@ -432,21 +431,6 @@ export function InstitutionalChart({
           histInterval = "30minute";
           intraInterval = "30minute";
         }
-
-        const token =
-          useMarketStore.getState().settings?.accessToken ||
-          (import.meta as any).env?.VITE_UPSTOX_ACCESS_TOKEN ||
-          "";
-
-        if (!token) {
-          throw new Error("Upstox token missing (Cloudflare env VITE_UPSTOX_ACCESS_TOKEN)");
-        }
-
-        const headers: Record<string, string> = {
-          Accept: "application/json",
-          "Api-Version": "2.0",
-          Authorization: `Bearer ${token}`,
-        };
 
         const mapRaw = (raw: any[]): Candle[] =>
           (raw || [])
@@ -474,37 +458,21 @@ export function InstitutionalChart({
             })
             .filter((c: Candle) => c.o > 0 && c.h > 0 && c.l > 0 && c.c > 0);
 
-        // 1) Past days — historical endpoint (often EXCLUDES today)
-        const histUrl = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${histInterval}/${toDate}/${fromDate}`;
-        const histRes = await fetch(histUrl, { headers });
-        let histRaw: any[] = [];
-        if (histRes.ok) {
-          const histJson = await histRes.json();
-          histRaw = histJson?.data?.candles || [];
-        } else {
-          const body = await histRes.text().catch(() => "");
-          console.warn("Upstox historical HTTP", histRes.status, body.slice(0, 120));
-        }
+        // 1) Past days — backend historical endpoint
+        const hist = await fetchHistoryCandles(instrumentKey, histInterval, toDate, fromDate);
+        const histRaw: any[] = hist.candles;
+        if (!hist.ok) console.warn("Backend historical", hist.status, hist.error);
 
-        // 2) TODAY session — intraday endpoint (this is what Zerodha/Upstox apps use for live day)
-        // GET /v2/historical-candle/intraday/{instrument_key}/{interval}
+        // 2) TODAY session — backend intraday endpoint
         let intraRaw: any[] = [];
         if (tf !== "D") {
-          const intraUrl = `https://api.upstox.com/v2/historical-candle/intraday/${encodedKey}/${intraInterval}`;
-          const intraRes = await fetch(intraUrl, { headers });
-          if (intraRes.ok) {
-            const intraJson = await intraRes.json();
-            intraRaw = intraJson?.data?.candles || [];
+          const intra = await fetchIntradayCandles(instrumentKey, intraInterval);
+          if (intra.ok) {
+            intraRaw = intra.candles;
           } else {
-            const body = await intraRes.text().catch(() => "");
-            console.warn("Upstox intraday HTTP", intraRes.status, body.slice(0, 120));
-            // Fallback: try historical with only today as from=to
-            const todayUrl = `https://api.upstox.com/v2/historical-candle/${encodedKey}/${histInterval}/${toDate}/${toDate}`;
-            const todayRes = await fetch(todayUrl, { headers });
-            if (todayRes.ok) {
-              const tj = await todayRes.json();
-              intraRaw = tj?.data?.candles || [];
-            }
+            console.warn("Backend intraday", intra.status, intra.error);
+            const today = await fetchHistoryCandles(instrumentKey, histInterval, toDate, toDate);
+            if (today.ok) intraRaw = today.candles;
           }
         }
 

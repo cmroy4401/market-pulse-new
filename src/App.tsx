@@ -440,25 +440,24 @@ const AlertNotificationCenter = () => {
   const quotesCount = [...TRACKED_STOCKS, ...TRACKED_INDICES].filter(
     (item) => Boolean(quotes[item.symbol] && quotes[item.symbol].ltp > 0)
   ).length;
-  const hasToken = Boolean(
-    settings?.accessToken || import.meta.env.VITE_UPSTOX_ACCESS_TOKEN
-  );
+  // Token ab backend (Render) me hai; browser ko token nahi chahiye
+  const hasToken = connectionStatus !== 'no-token';
 
   const alerts: SystemAlert[] = [];
   const now = Date.now();
 
   // Market hours IST rough check (09:00–15:40 weekdays)
-  const ist = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  const ist = new Date(new Date(now).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
   const day = ist.getDay(); // 0 Sun
   const mins = ist.getHours() * 60 + ist.getMinutes();
   const inSession = day >= 1 && day <= 5 && mins >= 9 * 60 && mins <= 15 * 60 + 40;
 
   // ── 1. Token / WebSocket ──
-  if (!hasToken || connectionStatus === 'no-token') {
+  if (connectionStatus === 'no-token') {
     alerts.push({
       id: 'token-missing',
       title: 'Upstox Token Missing',
-      detail: 'Access token nahi mila. Cloudflare env / .env me VITE_UPSTOX_ACCESS_TOKEN set karein.',
+      detail: 'Upstox token nahi mila. Render me UPSTOX_ACCESS_TOKEN set karein.',
       severity: 'error',
     });
   } else if (connectionStatus === 'error' || connectionStatus === 'disconnected') {

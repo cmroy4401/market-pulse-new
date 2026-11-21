@@ -167,6 +167,7 @@ class UpstoxLiveFeedEngine {
   private subTimers: number[] = [];
   private isDestroyed: boolean = false;
   private isBackendMode: boolean = false;
+  private backendFailReason: string = '';
 
   private atmPremiumBySymbol: Map<string, AtmOptionPremium> = new Map();
   private atmPollTimer: number | null = null;
@@ -185,8 +186,12 @@ class UpstoxLiveFeedEngine {
       useMarketStore.getState().setConnectionStatus('connecting', null);
 
       // A. Verify backend is reachable
-      const statusRes = await fetch(`${BACKEND_URL}/api/status`, { signal: AbortSignal.timeout(4000) });
-      if (!statusRes.ok) return false;
+      // Render free plan sleep se jaagne me 30-60s leta hai, isliye lamba timeout
+      const statusRes = await fetch(`${BACKEND_URL}/api/status`, { signal: AbortSignal.timeout(60_000) });
+      if (!statusRes.ok) {
+        this.backendFailReason = `Backend status HTTP ${statusRes.status}`;
+        return false;
+      }
 
       // B. Fetch initial quotes snapshot
       const quotesRes = await fetch(`${BACKEND_URL}/api/quotes`, { signal: AbortSignal.timeout(6000) });
@@ -241,7 +246,8 @@ class UpstoxLiveFeedEngine {
 
       return true;
     } catch (err: any) {
-      console.warn('[UpstoxFeed] Backend server unavailable:', err?.message || err);
+      this.backendFailReason = err?.message || String(err);
+      console.warn('[UpstoxFeed] Backend server unavailable:', this.backendFailReason);
       return false;
     }
   }
@@ -489,9 +495,21 @@ class UpstoxLiveFeedEngine {
     const backendConnected = await this.connectToBackend();
     if (backendConnected) return;
 
-    // B. Fallback to Direct Upstox if Backend is not available
-    console.log('[UpstoxFeed] Backend not active. Falling back to direct Upstox connection.');
     this.isBackendMode = false;
+
+    // B. Backend URL set hai par juda nahi: browser token nahi hai to retry karte raho
+    const browserToken =
+      useMarketStore.getState().settings?.accessToken || import.meta.env.VITE_UPSTOX_ACCESS_TOKEN;
+    if (BACKEND_URL && !browserToken) {
+      useMarketStore
+        .getState()
+        .setConnectionStatus('connecting', `Backend se connect nahi ho paya (${this.backendFailReason || 'unknown'}). Dobara try ho raha hai...`);
+      this.scheduleReconnect();
+      return;
+    }
+
+    // C. Fallback to Direct Upstox (sirf jab backend URL na ho ya browser token ho)
+    console.log('[UpstoxFeed] Backend not active. Falling back to direct Upstox connection.');
     await this.connectDirectUpstox();
   }
 

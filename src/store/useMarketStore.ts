@@ -108,8 +108,8 @@ export const useMarketStore = create<MarketState>()(
       focus: 'NIFTY',
       source: envToken ? 'real' : 'disconnected',
 
-      connectionStatus: envToken ? 'connecting' : 'no-token',
-      connectionError: envToken ? null : 'Access token missing in .env or settings',
+      connectionStatus: 'connecting',
+      connectionError: null,
       lastTickAt: null,
 
       activeChart: null,

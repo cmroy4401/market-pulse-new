@@ -4,6 +4,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMarketStore } from "../store/useMarketStore";
+import { fetchHistoryCandles, fetchIntradayCandles } from "../services/candleApi";
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from "../data/instruments";
 
 export interface Candle {
@@ -1424,33 +1425,21 @@ export function NovaQuantChart({
   const olderBusy = useRef(false);
   const noMore = useRef(false);
 
-  const getHeaders = () => {
-    const token =
-      useMarketStore.getState().settings?.accessToken || (import.meta as any).env?.VITE_UPSTOX_ACCESS_TOKEN || "";
-    return { Accept: "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) } as Record<string, string>;
-  };
-
   /** [fromMs, toMs] ko chunks me tod kar parallel fetch */
   const fetchSpan = async (src: string, toMs: number, fromMs: number, signal: AbortSignal) => {
-    const headers = getHeaders();
     const chunk = (CHUNK_DAYS[src] || 28) * 864e5;
     const wins: [number, number][] = [];
     for (let to = toMs; to > fromMs; to -= chunk) wins.push([to, Math.max(fromMs, to - chunk)]);
     let status = 0;
-    const key = encodeURIComponent(instrumentKey);
     const parts = await Promise.all(
       wins.map(async ([to, from]) => {
         try {
-          const res = await fetch(
-            `https://api.upstox.com/v2/historical-candle/${key}/${src}/${istYmdOf(to)}/${istYmdOf(from)}`,
-            { headers, signal }
-          );
-          if (!res.ok) {
-            if (!status) status = res.status;
+          const r = await fetchHistoryCandles(instrumentKey, src, istYmdOf(to), istYmdOf(from), signal);
+          if (!r.ok) {
+            if (!status) status = r.status || 500;
             return [] as Candle[];
           }
-          const j = await res.json();
-          return mapRawCandles(j?.data?.candles || []);
+          return mapRawCandles(r.candles);
         } catch (e: any) {
           if (e?.name === "AbortError") throw e;
           return [] as Candle[];
@@ -1509,14 +1498,9 @@ export function NovaQuantChart({
         let failI = "";
         try {
           const iv = srcOf(timeframe) === "day" ? "1minute" : src;
-          const res = await fetch(
-            `https://api.upstox.com/v2/historical-candle/intraday/${encodeURIComponent(instrumentKey)}/${iv}`,
-            { headers: getHeaders(), signal: ac.signal }
-          );
-          if (res.ok) {
-            const j = await res.json();
-            intra = mapRawCandles(j?.data?.candles || []);
-          } else failI = failMsg(res.status);
+          const r = await fetchIntradayCandles(instrumentKey, iv, ac.signal);
+          if (r.ok) intra = mapRawCandles(r.candles);
+          else failI = failMsg(r.status || 500);
         } catch (e: any) {
           if (e?.name === "AbortError") return;
         }

@@ -83,7 +83,8 @@ interface MarketState {
   closeIndexModal: () => void;
 }
 
-const envToken = import.meta.env.VITE_UPSTOX_ACCESS_TOKEN || null;
+// Token ab sirf backend (Render) me hai; browser ko token nahi milta
+const envToken: string | null = null;
 
 const getRedirectUri = (): string => {
   if (typeof window !== 'undefined' && window.location?.origin) {

@@ -1,26 +1,22 @@
-import InstitutionalChart from "./components/InstitutionalChart";
-import NovaQuantChart from "./components/NovaQuantChart";
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';
-import { 
-  Activity, 
-  Zap, 
-  BarChart2, 
-  TrendingUp, 
-  Crosshair, 
-  User, 
-  AlertTriangle, 
-  CheckCircle2, 
-  X, 
+import {
+  Activity,
+  Zap,
+  BarChart2,
+  TrendingUp,
+  Crosshair,
+  User,
+  AlertTriangle,
+  CheckCircle2,
+  X,
   RefreshCw,
-  Bot,
 } from 'lucide-react';
+import NovaQuantChart from './components/NovaQuantChart';
 import { MarketSectorFlow } from './components/MarketSectorFlow';
-import { StockChartDrawer } from './components/StockChartDrawer';
 import { StocksTab } from './components/StocksTab';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 import { SignalEngineTab } from './components/SignalEngineTab';
-import TradingBotPanel from './components/TradingBotPanel';
 import { StockJournal } from './components/StockJournal';
 import { getStoredJournal } from './services/signalEngine';
 import { useMarketStore } from './store/useMarketStore';
@@ -33,19 +29,6 @@ interface TickerConfigItem {
   name: string;
   symbolKey?: string;
 }
-
-
-const getIndexTvUrl = (id: string, name: string): string => {
-  switch (id) {
-    case 'nifty_50': return 'https://in.tradingview.com/chart/?symbol=NSE:NIFTY';
-    case 'sensex': return 'https://in.tradingview.com/chart/?symbol=BSE:SENSEX';
-    case 'bank_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:BANKNIFTY';
-    case 'finnifty': return 'https://in.tradingview.com/chart/?symbol=NSE:CNXFINANCE';
-    case 'midcap_nifty': return 'https://in.tradingview.com/chart/?symbol=NSE:NIFTY_MID_SELECT';
-    case 'india_vix': return 'https://in.tradingview.com/chart/?symbol=NSE:INDIAVIX';
-    default: return `https://in.tradingview.com/chart/?symbol=NSE:${encodeURIComponent(name.replace(/\s+/g, ''))}`;
-  }
-};
 
 const INDICES_CONFIG: TickerConfigItem[] = [
   { id: 'nifty_50', name: 'NIFTY 50', symbolKey: 'NIFTY' },
@@ -114,7 +97,6 @@ const MobileDateTimeBar = ({ formattedTime }: { formattedTime: string }) => {
   );
 };
 
-
 // -------------------------------------------------------------
 // INDICES GRID (FOR INTRADAY BOOSTER TAB)
 // -------------------------------------------------------------
@@ -130,10 +112,7 @@ const GRID_INDICES: TickerConfigItem[] = [
 const IndicesGrid = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
-  const indexModal = useMarketStore((state) => state.indexModal);
-  const openIndexModal = useMarketStore((state) => state.openIndexModal);
   const openChart = useMarketStore((state) => state.openChart);
-  const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -145,11 +124,9 @@ const IndicesGrid = () => {
   return (
     <div className="bg-[#080d1a] border-b border-emerald-500/60 px-2 py-1.5 md:py-2.5 md:px-4 lg:px-6 shrink-0 select-none overflow-x-auto">
       <div className="max-w-7xl mx-auto">
-        {/* Mobile: 2×3 | Desktop: all 6 boxes always visible (scroll if narrow) */}
         <div className="grid grid-cols-3 md:grid-cols-6 gap-1.5 sm:gap-2 md:gap-2 lg:gap-3 w-full">
           {GRID_INDICES.map((item) => {
             const isOpen = isDomesticSessionOpen(istTime);
-            // Robust quote key for FINNIFTY / indices (WS may use alternate keys)
             const quote = item.symbolKey
               ? quotes[item.symbolKey] ||
                 quotes[item.symbolKey.toUpperCase()] ||
@@ -198,15 +175,15 @@ const IndicesGrid = () => {
               ? 'text-rose-400'
               : 'text-slate-300';
 
-            const isSelected = Boolean(indexModal && indexModal.name === item.name);
-
             return (
               <div
                 key={item.id}
                 onClick={(e) => {
                   e.stopPropagation();
                   const matched = TRACKED_INDICES.find(
-                    (idx) => idx.symbol === item.symbolKey || idx.name.toLowerCase() === item.name.toLowerCase()
+                    (idx) =>
+                      idx.symbol === item.symbolKey ||
+                      idx.name.toLowerCase() === item.name.toLowerCase()
                   );
                   openChart({
                     name: item.name,
@@ -214,54 +191,21 @@ const IndicesGrid = () => {
                     instrumentKey: matched?.instrumentKey,
                     isIndex: true,
                   });
-                }} 
-                className={`relative min-w-0 overflow-visible ${isSelected ? 'z-50' : 'z-0'} bg-[#080d16] border ${isSelected ? 'border-emerald-500/50 ring-2 ring-emerald-500/40' : 'border-slate-800/90 hover:border-emerald-500/50'} rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm min-w-0 text-center cursor-pointer active:scale-95`}
+                }}
+                className="relative min-w-0 bg-[#080d16] border border-slate-800/90 hover:border-emerald-500/50 rounded-lg py-2 px-1.5 md:py-3 md:px-2 flex flex-col items-center justify-center transition-all shadow-sm text-center cursor-pointer active:scale-95"
               >
-                {/* Popover anchored directly to the clicked index card */}
-                {isSelected && (
-                  <div 
-                    className="absolute top-full mt-2 left-1/2 -translate-x-1/2 z-50 whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#181c27] border border-emerald-500/50 shadow-2xl shadow-black text-xs text-white"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <a
-                      href={indexModal?.url || "#"}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setTimeout(() => closeIndexModal(), 150);
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-600 hover:bg-blue-500 active:bg-blue-700 font-semibold text-white text-[11px] transition-colors cursor-pointer"
-                    >
-                      <span>Full Chart</span>
-                      <span className="text-[9px]">↗</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        closeIndexModal();
-                      }}
-                      className="p-0.5 rounded-full text-slate-400 hover:text-white hover:bg-gray-700/60 transition-colors"
-                      aria-label="Close"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-                {/* Line 1: Center Aligned Pulsing Dot + Index Name */}
                 <div className="flex items-center justify-center gap-1.5 w-full">
                   <div className="relative flex items-center justify-center h-2.5 w-2.5 md:h-3 md:w-3 shrink-0">
                     <span
                       className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
                         isOpen ? 'bg-emerald-500' : 'bg-red-500'
                       }`}
-                    ></span>
+                    />
                     <span
                       className={`relative inline-flex rounded-full h-1.5 w-1.5 md:h-2 md:w-2 ${
                         isOpen ? 'bg-emerald-400' : 'bg-red-400'
                       }`}
-                    ></span>
+                    />
                   </div>
 
                   <span className="text-[10px] sm:text-[11px] md:text-xs font-bold uppercase text-slate-100 tracking-tight whitespace-nowrap">
@@ -269,12 +213,10 @@ const IndicesGrid = () => {
                   </span>
                 </div>
 
-                {/* Line 2: Center Aligned Price (larger on desktop) */}
                 <div className="font-mono text-xs sm:text-sm md:text-base font-bold text-white mt-1 leading-tight tracking-tight">
                   {priceDisplay}
                 </div>
 
-                {/* Line 3: Center Aligned Change & Percentage */}
                 <div
                   className={`flex items-center justify-center gap-1 text-[9px] sm:text-[10px] md:text-[11.5px] font-mono font-semibold mt-0.5 leading-tight ${changeColor}`}
                 >
@@ -286,14 +228,6 @@ const IndicesGrid = () => {
           })}
         </div>
       </div>
-
-      {/* Transparent backdrop for outside-click dismiss without blacking out screen */}
-      {indexModal && (
-        <div 
-          className="fixed inset-0 z-40 bg-transparent"
-          onClick={() => closeIndexModal()}
-        />
-      )}
     </div>
   );
 };
@@ -304,8 +238,6 @@ const IndicesGrid = () => {
 const IndicesTicker = () => {
   const [istTime, setIstTime] = useState(getISTDateObject);
   const quotes = useMarketStore((state) => state.quotes);
-  const openIndexModal = useMarketStore((state) => state.openIndexModal);
-  const openChart = useMarketStore((state) => state.openChart);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -378,29 +310,23 @@ const IndicesTicker = () => {
                   className={`animate-sonar absolute inline-flex h-full w-full rounded-full ${
                     isOpen ? 'bg-emerald-500' : 'bg-red-500'
                   }`}
-                ></span>
+                />
                 <span
                   className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
                     isOpen ? 'bg-emerald-400' : 'bg-red-400'
                   }`}
-                ></span>
+                />
               </div>
 
               <span className="text-white font-bold uppercase mr-2 tracking-wider">
                 {item.name}
               </span>
 
-              <span className="text-slate-100 font-mono mr-2">
-                {priceDisplay}
-              </span>
+              <span className="text-slate-100 font-mono mr-2">{priceDisplay}</span>
 
-              <span className={`font-mono mr-1.5 ${changeColor}`}>
-                {changePtsDisplay}
-              </span>
+              <span className={`font-mono mr-1.5 ${changeColor}`}>{changePtsDisplay}</span>
 
-              <span className={`font-mono ${changeColor}`}>
-                {changePctDisplay}
-              </span>
+              <span className={`font-mono ${changeColor}`}>{changePctDisplay}</span>
             </div>
           );
         })}
@@ -423,36 +349,33 @@ const AlertNotificationCenter = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [healthTick, setHealthTick] = useState(0);
+
   useEffect(() => {
     const id = setInterval(() => setHealthTick((t) => t + 1), 15000);
     return () => clearInterval(id);
   }, []);
-  void healthTick; // force periodic re-scan
+  void healthTick;
 
-  const settings = useMarketStore((state) => state.settings);
   const quotes = useMarketStore((state) => state.quotes);
-  const openIndexModal = useMarketStore((state) => state.openIndexModal);
-  const openChart = useMarketStore((state) => state.openChart);
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
   const connectionError = useMarketStore((state) => state.connectionError);
   const lastTickAt = useMarketStore((state) => state.lastTickAt);
 
-  const quotesCount = [...TRACKED_STOCKS, ...TRACKED_INDICES].filter(
-    (item) => Boolean(quotes[item.symbol] && quotes[item.symbol].ltp > 0)
+  const allTracked = [...TRACKED_STOCKS, ...TRACKED_INDICES];
+  const validQuotesCount = allTracked.filter(
+    (s) => (quotes[s.symbol]?.ltp ?? 0) > 0
   ).length;
-  // Token ab backend (Render) me hai; browser ko token nahi chahiye
+  const totalExpected = allTracked.length;
   const hasToken = connectionStatus !== 'no-token';
 
   const alerts: SystemAlert[] = [];
   const now = Date.now();
 
-  // Market hours IST rough check (09:00–15:40 weekdays)
-  const ist = new Date(new Date(now).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  const day = ist.getDay(); // 0 Sun
+  const ist = getISTDateObject();
+  const day = ist.getDay();
   const mins = ist.getHours() * 60 + ist.getMinutes();
   const inSession = day >= 1 && day <= 5 && mins >= 9 * 60 && mins <= 15 * 60 + 40;
 
-  // ── 1. Token / WebSocket ──
   if (connectionStatus === 'no-token') {
     alerts.push({
       id: 'token-missing',
@@ -476,13 +399,6 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  const allTracked = [...TRACKED_STOCKS, ...TRACKED_INDICES];
-  const validQuotesCount = allTracked.filter(
-    (s) => Boolean(quotes[s.symbol] && quotes[s.symbol].ltp > 0)
-  ).length;
-  const totalExpected = allTracked.length;
-
-  // ── 2. Feed volume ──
   if (hasToken && connectionStatus === 'connected' && validQuotesCount === 0) {
     alerts.push({
       id: 'no-quotes',
@@ -491,6 +407,7 @@ const AlertNotificationCenter = () => {
       severity: 'error',
     });
   }
+
   if (
     hasToken &&
     connectionStatus === 'connected' &&
@@ -505,7 +422,6 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  // ── 3. Stale ticks (session ke dauran) ──
   if (
     hasToken &&
     connectionStatus === 'connected' &&
@@ -522,7 +438,6 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  // ── 4. Core indices (Intraday Booster boxes) ──
   const coreIdx: { sym: string; label: string }[] = [
     { sym: 'NIFTY', label: 'Nifty 50' },
     { sym: 'BANKNIFTY', label: 'Bank Nifty' },
@@ -531,7 +446,7 @@ const AlertNotificationCenter = () => {
     { sym: 'MIDCPNIFTY', label: 'Midcap Nifty' },
     { sym: 'INDIAVIX', label: 'India VIX' },
   ];
-  const missingCore = coreIdx.filter((x) => !(quotes[x.sym]?.ltp > 0));
+  const missingCore = coreIdx.filter((x) => !((quotes[x.sym]?.ltp ?? 0) > 0));
   if (hasToken && connectionStatus === 'connected' && validQuotesCount > 0 && missingCore.length) {
     alerts.push({
       id: 'core-indices-missing',
@@ -543,11 +458,10 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  // ── 5. Sector indices (Market / sector flow) ──
   const sectorIndexStatus = INITIAL_SECTORS_DATA.filter((s) => s.indexSymbol).map((s) => ({
     name: s.name,
     symbol: s.indexSymbol!,
-    ok: Boolean(quotes[s.indexSymbol!] && quotes[s.indexSymbol!].ltp > 0),
+    ok: (quotes[s.indexSymbol!]?.ltp ?? 0) > 0,
   }));
   const missingSectors = sectorIndexStatus.filter((s) => !s.ok);
   const totalSectors = sectorIndexStatus.length || 1;
@@ -571,8 +485,7 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  // ── 6. Stocks tab coverage ──
-  const stockLive = TRACKED_STOCKS.filter((s) => quotes[s.symbol]?.ltp > 0).length;
+  const stockLive = TRACKED_STOCKS.filter((s) => (quotes[s.symbol]?.ltp ?? 0) > 0).length;
   const stockTotal = TRACKED_STOCKS.length;
   if (
     hasToken &&
@@ -580,7 +493,7 @@ const AlertNotificationCenter = () => {
     stockLive > 0 &&
     stockLive < stockTotal * 0.7
   ) {
-    const dead = TRACKED_STOCKS.filter((s) => !(quotes[s.symbol]?.ltp > 0))
+    const dead = TRACKED_STOCKS.filter((s) => !((quotes[s.symbol]?.ltp ?? 0) > 0))
       .slice(0, 8)
       .map((s) => s.symbol);
     alerts.push({
@@ -593,7 +506,6 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  // ── 7. Chart readiness (instrument keys present for tracked list) ──
   const noKey = TRACKED_STOCKS.filter((s) => !s.instrumentKey).length;
   if (noKey > 0) {
     alerts.push({
@@ -604,9 +516,8 @@ const AlertNotificationCenter = () => {
     });
   }
 
-  // ── 8. Signal / Booster data health (need LTP + prevClose for % ) ──
   const withPrev = allTracked.filter(
-    (s) => quotes[s.symbol]?.ltp > 0 && (quotes[s.symbol]?.prevClose || 0) > 0
+    (s) => (quotes[s.symbol]?.ltp ?? 0) > 0 && (quotes[s.symbol]?.prevClose ?? 0) > 0
   ).length;
   if (
     hasToken &&
@@ -617,12 +528,11 @@ const AlertNotificationCenter = () => {
     alerts.push({
       id: 'prevclose-missing',
       title: 'Change% / Signals Weak',
-      detail: `Bohot se quotes me prevClose nahi — Top gainers/losers aur signal % galat/empty dikh sakte hain.`,
+      detail: 'Bohot se quotes me prevClose nahi — Top gainers/losers aur signal % galat/empty dikh sakte hain.',
       severity: 'warning',
     });
   }
 
-  // ── 9. Off-session note (info as warning soft) ──
   if (hasToken && connectionStatus === 'connected' && !inSession && validQuotesCount === 0) {
     alerts.push({
       id: 'off-session',
@@ -744,7 +654,7 @@ const AlertNotificationCenter = () => {
 
             <div className="px-3.5 py-2.5 bg-[#0a0f1d] border-t border-slate-800 flex items-center justify-between text-[11px]">
               <span className="text-slate-400 font-mono">
-                Quotes: <b className="text-emerald-400">{quotesCount}</b>
+                Quotes: <b className="text-emerald-400">{validQuotesCount}</b>
               </span>
               <button
                 type="button"
@@ -772,7 +682,6 @@ const IntradayBooster = () => (
   </div>
 );
 
-
 const Market = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
     <MarketSectorFlow />
@@ -785,15 +694,7 @@ const Stocks = () => (
   </div>
 );
 
-const SignalEngine = () => (
-  <SignalEngineTab />
-);
-
-const BotDesk = () => (
-  <div className="p-3 md:p-6 text-white max-w-6xl mx-auto space-y-4 pb-24">
-    <TradingBotPanel />
-  </div>
-);
+const SignalEngine = () => <SignalEngineTab />;
 
 const Profile = () => {
   const [showJournal, setShowJournal] = useState(false);
@@ -801,7 +702,6 @@ const Profile = () => {
 
   return (
     <div className="p-4 md:p-6 text-white max-w-4xl mx-auto space-y-5 pb-24">
-      {/* Profile Header */}
       <div className="bg-[#0a0f1a] border border-slate-800 rounded-3xl p-5 shadow-xl flex items-center justify-between">
         <div className="flex items-center gap-3.5">
           <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center font-black text-lg text-white shadow-lg">
@@ -821,7 +721,6 @@ const Profile = () => {
         </span>
       </div>
 
-      {/* 1. STOCK JOURNAL CARD */}
       <div className="space-y-3">
         <h3 className="text-xs font-bold uppercase text-slate-400 tracking-wider">
           Account & Trading Tools
@@ -856,7 +755,6 @@ const Profile = () => {
         </div>
       </div>
 
-      {/* Stock Journal Modal */}
       {showJournal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-200">
           <div className="w-full max-w-4xl">
@@ -897,10 +795,6 @@ const DesktopNav = () => {
         <Crosshair size={15} />
         <span>SIGNAL ENGINE</span>
       </NavLink>
-      <NavLink to="/bot" className={navClass}>
-        <Bot size={15} />
-        <span>BOT</span>
-      </NavLink>
       <NavLink to="/profile" className={navClass}>
         <User size={15} />
         <span>PROFILE</span>
@@ -933,10 +827,6 @@ const MobileNav = () => {
         <Crosshair size={16} />
         SIGNAL
       </NavLink>
-      <NavLink to="/bot" className={mobileNavClass}>
-        <Bot size={16} />
-        BOT
-      </NavLink>
       <NavLink to="/profile" className={mobileNavClass}>
         <User size={16} />
         PROFILE
@@ -944,7 +834,6 @@ const MobileNav = () => {
     </nav>
   );
 };
-
 
 // -------------------------------------------------------------
 // LIVE TICK DELAY ICON (ROUND)
@@ -979,8 +868,7 @@ const LiveDelayBadge = ({ at }: LiveDelayBadgeProps) => {
 
   const diffSec = Math.max(0, (now - tickTime) / 1000);
 
-  // Compact display for circular icon (e.g. 1.2s, 9s, 45s, 5m, 1h)
-  let displayTime = "";
+  let displayTime = '';
   if (diffSec < 10) {
     displayTime = `${diffSec.toFixed(1)}s`;
   } else if (diffSec < 60) {
@@ -991,19 +879,18 @@ const LiveDelayBadge = ({ at }: LiveDelayBadgeProps) => {
     displayTime = `${Math.floor(diffSec / 3600)}h`;
   }
 
-  // colour: <2s green, 2–5s amber, >5s red
-  let colorClasses = "";
+  let colorClasses = '';
   if (diffSec < 2) {
-    colorClasses = "bg-emerald-500/15 border-emerald-500/50 text-emerald-400 shadow-sm shadow-emerald-500/20";
+    colorClasses = 'bg-emerald-500/15 border-emerald-500/50 text-emerald-400 shadow-sm shadow-emerald-500/20';
   } else if (diffSec <= 5) {
-    colorClasses = "bg-amber-500/15 border-amber-500/50 text-amber-400 shadow-sm shadow-amber-500/20";
+    colorClasses = 'bg-amber-500/15 border-amber-500/50 text-amber-400 shadow-sm shadow-amber-500/20';
   } else {
-    colorClasses = "bg-red-500/15 border-red-500/50 text-rose-400 shadow-sm shadow-red-500/20";
+    colorClasses = 'bg-red-500/15 border-red-500/50 text-rose-400 shadow-sm shadow-red-500/20';
   }
 
   return (
     <div
-      title={`Live feed latency: ${diffSec < 60 ? diffSec.toFixed(1) + "s" : Math.floor(diffSec) + "s"} (Last tick: ${new Date(tickTime).toLocaleTimeString()})`}
+      title={`Live feed latency: ${diffSec < 60 ? diffSec.toFixed(1) + 's' : Math.floor(diffSec) + 's'} (Last tick: ${new Date(tickTime).toLocaleTimeString()})`}
       className={`w-8 h-8 rounded-full flex items-center justify-center text-[10px] font-black tracking-tight border transition-colors select-none ${colorClasses}`}
     >
       <span>{displayTime}</span>
@@ -1016,7 +903,7 @@ const LiveDelayBadge = ({ at }: LiveDelayBadgeProps) => {
 // -------------------------------------------------------------
 const WebSocketStatusBadge = () => {
   const connectionStatus = useMarketStore((state) => state.connectionStatus);
-  const isConnected = connectionStatus === "connected";
+  const isConnected = connectionStatus === 'connected';
 
   const handleReconnect = () => {
     if (!isConnected) {
@@ -1031,17 +918,17 @@ const WebSocketStatusBadge = () => {
     <button
       type="button"
       onClick={handleReconnect}
-      title={isConnected ? "WebSocket Connected" : "WebSocket Disconnected (Click to reconnect)"}
+      title={isConnected ? 'WebSocket Connected' : 'WebSocket Disconnected (Click to reconnect)'}
       className={`relative flex items-center justify-center w-8 h-8 rounded-full text-[11px] font-black tracking-tight transition-all focus:outline-none cursor-pointer ${
         isConnected
-          ? "bg-emerald-500/15 border border-emerald-500/50 text-emerald-400 hover:bg-emerald-500/25 shadow-sm shadow-emerald-500/20"
-          : "bg-red-500/15 border border-red-500/50 text-rose-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20"
+          ? 'bg-emerald-500/15 border border-emerald-500/50 text-emerald-400 hover:bg-emerald-500/25 shadow-sm shadow-emerald-500/20'
+          : 'bg-red-500/15 border border-red-500/50 text-rose-400 hover:bg-red-500/25 shadow-sm shadow-red-500/20'
       }`}
     >
       <span>WS</span>
       <span
         className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#0b0f19] ${
-          isConnected ? "bg-emerald-400 animate-pulse" : "bg-red-500"
+          isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'
         }`}
       />
     </button>
@@ -1117,7 +1004,6 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       <MobileDateTimeBar formattedTime={formattedTime} />
       <DesktopNav />
 
-      {/* Intraday Booster tab me 2x3 Grid boxes, baaki tabs me continuous ticker */}
       {isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
 
       <main className="flex-1 overflow-y-auto sp-scroll">
@@ -1127,8 +1013,8 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
           <Route path="/market" element={<Market />} />
           <Route path="/stocks" element={<Stocks />} />
           <Route path="/signal" element={<SignalEngine />} />
-          <Route path="/bot" element={<BotDesk />} />
           <Route path="/profile" element={<Profile />} />
+          <Route path="*" element={<Navigate to="/intraday" replace />} />
         </Routes>
       </main>
 
@@ -1137,8 +1023,46 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
   );
 }
 
+function ChartApp({ symbol, name }: { symbol: string; name: string }) {
+  return (
+    <div className="box-border flex h-[100dvh] w-screen flex-col overflow-hidden bg-slate-50">
+      <div className="min-h-0 flex-1">
+        <NovaQuantChart
+          symbol={symbol}
+          name={name}
+          onClose={() => {
+            if (window.opener) {
+              window.close();
+            } else {
+              window.location.href = window.location.pathname;
+            }
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function DashboardApp() {
+  const [formattedTime, setFormattedTime] = useState(getISTDateTime);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setFormattedTime(getISTDateTime());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return (
+    <Router>
+      <AppContent formattedTime={formattedTime} />
+    </Router>
+  );
+}
+
 export default function App() {
-  const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const searchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
   const chartSymbol = searchParams?.get('chart');
   const chartName = searchParams?.get('name');
 
@@ -1150,82 +1074,8 @@ export default function App() {
   }, []);
 
   if (chartSymbol) {
-    return (
-      <div className="box-border flex h-[100dvh] w-screen flex-col overflow-hidden bg-slate-50">
-        <div className="min-h-0 flex-1">
-        <NovaQuantChart
-          symbol={chartSymbol}
-          name={chartName || chartSymbol}
-          onClose={() => {
-            if (window.opener) {
-              window.close();
-            } else {
-              window.location.href = window.location.pathname;
-            }
-          }}
-        />
-        </div>
-      </div>
-    );
+    return <ChartApp symbol={chartSymbol} name={chartName || chartSymbol} />;
   }
 
-  const [formattedTime, setFormattedTime] = useState(getISTDateTime);
-  const indexModal = useMarketStore((state) => state.indexModal);
-  const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setFormattedTime(getISTDateTime());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    upstoxFeed.start();
-    return () => {
-      upstoxFeed.disconnect();
-    };
-  }, []);
-
-  return (
-    <Router>
-      <AppContent formattedTime={formattedTime} />
-    
-      {/* Index & Sector Chart Modal (Popup with Full Chart and Cancel/X button) */}
-      {indexModal && !['NIFTY 50', 'SENSEX', 'BANK NIFTY', 'FINNIFTY', 'MIDCAP NIFTY', 'INDIA VIX'].includes(indexModal.name) && (
-        <div 
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-transparent"
-          onClick={() => closeIndexModal()}
-        >
-          <div 
-            className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#181c27] border border-emerald-500/40 shadow-2xl text-xs text-white"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <span className="font-semibold text-slate-100">{indexModal.name}:</span>
-            <a
-              href={indexModal?.url || "#"}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={() => closeIndexModal()}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-600 hover:bg-blue-500 font-semibold text-white transition-colors"
-            >
-              <span>Full Chart</span>
-              <span className="text-[10px]">↗</span>
-            </a>
-            <button
-              onClick={() => closeIndexModal()}
-              className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-gray-800 transition-colors"
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* In-App Stock Chart Drawer (BSE Stocks) */}
-      <StockChartDrawer />
-
-    </Router>
-  );
+  return <DashboardApp />;
 }

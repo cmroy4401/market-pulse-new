@@ -3,7 +3,7 @@
  * 
  * Endpoints:
  *   GET /api/status             - Provider health & WebSocket feed status
- *   GET /api/quotes             - Live quotes for all 241 tracked instruments
+ *   GET /api/quotes             - Live quotes for all tracked instruments
  *   GET /api/quotes/:symbol     - Single instrument quote
  *   GET /api/options/atm        - Live ATM CE/PE option premiums
  *   GET /api/candles/history    - Historical candle data for charts
@@ -46,6 +46,21 @@ function broadcastToClients(batch) {
     }
   }
 }
+
+// Small TTL cache for candle requests (charts re-request the same ranges a lot)
+const candleCache = new Map();
+async function cachedCandles(key, ttlMs, loader) {
+  const hit = candleCache.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.value;
+  const value = await loader();
+  candleCache.set(key, { at: Date.now(), value });
+  if (candleCache.size > 400) {
+    const oldest = [...candleCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 100);
+    for (const [k] of oldest) candleCache.delete(k);
+  }
+  return value;
+}
+const upstreamStatus = (err) => ([401, 403, 429].includes(err?.status) ? err.status : 502);
 
 // 3. Security & CORS Headers
 const getHeaders = (extra = {}) => ({
@@ -166,10 +181,11 @@ async function handleRequest(req, res) {
     }
 
     try {
-      const candles = await provider.historicalCandles(symbol, interval, toDate, fromDate);
+      const candles = await cachedCandles(`h|${symbol}|${interval}|${fromDate}|${toDate}`, 5 * 60_000, () =>
+        provider.historicalCandles(symbol, interval, toDate, fromDate));
       return sendJson(res, 200, { success: true, symbol, interval, count: candles.length, candles });
     } catch (err) {
-      return sendJson(res, 502, { success: false, error: err?.message || 'Failed to fetch historical candles' });
+      return sendJson(res, upstreamStatus(err), { success: false, error: err?.message || 'Failed to fetch historical candles' });
     }
   }
 
@@ -183,10 +199,11 @@ async function handleRequest(req, res) {
     }
 
     try {
-      const candles = await provider.intradayCandles(symbol, interval);
+      const candles = await cachedCandles(`i|${symbol}|${interval}`, 3_000, () =>
+        provider.intradayCandles(symbol, interval));
       return sendJson(res, 200, { success: true, symbol, interval, count: candles.length, candles });
     } catch (err) {
-      return sendJson(res, 502, { success: false, error: err?.message || 'Failed to fetch intraday candles' });
+      return sendJson(res, upstreamStatus(err), { success: false, error: err?.message || 'Failed to fetch intraday candles' });
     }
   }
 

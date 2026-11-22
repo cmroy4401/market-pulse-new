@@ -1,41 +1,39 @@
 /**
- * Diagram geometry — columns + gate slots (Order Block style).
- * Gate: vertical ranked barcode where every line ends before tiles.
+ * Diagram geometry — fan chart + gate + connector band (Order Block style).
  */
 export interface DiagramLayout {
   W: number;
   H: number;
   pad: number;
-  sectorsW: number;
   chartL: number;
-  chartR: number; // left edge of gate
+  chartR: number;
   gateL: number;
   gateR: number;
   gateW: number;
-  tilesL: number;
-  midY: number;
+  connL: number;
+  connR: number;
+  connW: number;
   plotTop: number;
   plotBottom: number;
   zeroY: number;
   axisH: number;
-  /** Compressed y for a % change */
   yOf: (changePct: number, maxAbs: number) => number;
 }
 
 export function computeLayout(W: number, H: number): DiagramLayout {
-  const pad = 8;
-  const axisH = 22;
-  const sectorsW = 0; // sectors drawn in HTML rail outside canvas
-  const gateW = Math.round(Math.min(56, Math.max(40, W * 0.07)));
-  // Right side reserved in parent HTML; canvas is chart+gate only
-  const chartL = pad + 36; // room for % labels
-  const gateR = W - pad;
+  const pad = 6;
+  const axisH = 20;
+  const gateW = Math.round(Math.min(48, Math.max(34, W * 0.065)));
+  const connW = Math.round(Math.min(70, Math.max(46, W * 0.1)));
+  const chartL = pad + 32;
+  const connR = W - pad;
+  const connL = connR - connW;
+  const gateR = connL - 2;
   const gateL = gateR - gateW;
   const chartR = gateL - 4;
-  const plotTop = pad + 4;
+  const plotTop = pad + 2;
   const plotBottom = H - pad - axisH;
   const zeroY = (plotTop + plotBottom) / 2;
-  const midY = H / 2;
 
   const yOf = (changePct: number, maxAbs: number) => {
     const reach = Math.max(maxAbs, 1.5);
@@ -48,14 +46,14 @@ export function computeLayout(W: number, H: number): DiagramLayout {
     W,
     H,
     pad,
-    sectorsW,
     chartL,
     chartR,
     gateL,
     gateR,
     gateW,
-    tilesL: gateR,
-    midY,
+    connL,
+    connR,
+    connW,
     plotTop,
     plotBottom,
     zeroY,
@@ -64,41 +62,31 @@ export function computeLayout(W: number, H: number): DiagramLayout {
   };
 }
 
-/** Gate slot Y positions: bullish from top downward, bearish from bottom upward */
+/** Gate slot Y: bullish top→down, bearish bottom zone */
 export function gateSlots(
   layout: DiagramLayout,
   bullCount: number,
   bearCount: number
 ): { bullYs: number[]; bearYs: number[] } {
   const { plotTop, plotBottom, zeroY } = layout;
-  const gap = 3;
-  const bullZoneH = zeroY - plotTop - 6;
-  const bearZoneH = plotBottom - zeroY - 6;
+  const gap = 1.15;
 
-  const bullYs: number[] = [];
-  const bearYs: number[] = [];
-
-  if (bullCount > 0) {
-    const h = Math.min(4, bullZoneH / bullCount - 0.5);
-    const totalH = bullCount * h + (bullCount - 1) * gap;
-    let y = plotTop + 4 + Math.max(0, (bullZoneH - totalH) / 2);
-    for (let i = 0; i < bullCount; i++) {
-      bullYs.push(y + h / 2);
+  const fill = (count: number, top: number, bot: number) => {
+    const ys: number[] = [];
+    if (count <= 0) return ys;
+    const h = Math.min(3.2, (bot - top - 4) / Math.max(count, 1));
+    let y = top + 2;
+    for (let i = 0; i < count; i++) {
+      ys.push(y + h / 2);
       y += h + gap;
     }
-  }
+    return ys;
+  };
 
-  if (bearCount > 0) {
-    const h = Math.min(4, bearZoneH / bearCount - 0.5);
-    const totalH = bearCount * h + (bearCount - 1) * gap;
-    let y = zeroY + 6 + Math.max(0, (bearZoneH - totalH) / 2);
-    for (let i = 0; i < bearCount; i++) {
-      bearYs.push(y + h / 2);
-      y += h + gap;
-    }
-  }
-
-  return { bullYs, bearYs };
+  return {
+    bullYs: fill(bullCount, plotTop, zeroY - 3),
+    bearYs: fill(bearCount, zeroY + 3, plotBottom),
+  };
 }
 
 export const TIME_TICKS = [

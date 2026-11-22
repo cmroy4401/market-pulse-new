@@ -1222,12 +1222,75 @@ function windowOf(v: View, n: number, chartW: number) {
 
 const defaultBarW = (chartW: number) => (chartW > 0 ? Math.max(4, Math.min(12, chartW / 70)) : 7);
 
-function layoutOf(H: number, nPanes: number) {
+const AXIS_H = 22; // neeche time axis strip (canvas ke andar, candle se exact aligned)
+
+/** override = user ne drag karke pane block ki total height set ki ho (px) */
+function layoutOf(H: number, nPanes: number, override?: number | null) {
   if (!nPanes) return { mainH: H, paneH: 0 };
   let paneH = Math.max(64, Math.min(140, H * 0.17));
-  const total = Math.min(nPanes * paneH, H * 0.55);
+  let total = Math.min(nPanes * paneH, H * 0.55);
+  if (override != null && override > 0) {
+    total = Math.max(48 * nPanes, Math.min(H * 0.75, override));
+  }
   paneH = total / nPanes;
   return { mainH: H - total, paneH };
+}
+
+type TimeTick = { i: number; text: string; day: boolean };
+
+/** time axis ke ticks — hamesha asli candle ke upar (index i), isliye label aur candle exact match */
+export function timeTicks(cs: Candle[], tf: string, start: number, end: number, barW: number): TimeTick[] {
+  const out: TimeTick[] = [];
+  if (!cs.length || end < start) return out;
+  const minPx = 64;
+  const minBars = Math.max(1, Math.ceil(minPx / barW));
+  const push = (i: number, text: string, force: boolean) => {
+    const last = out[out.length - 1];
+    if (last && i - last.i < minBars) {
+      if (!force || last.day) return;
+      out.pop();
+    }
+    out.push({ i, text, day: force });
+  };
+  const tfSec = TF_SEC[tf];
+  if (tfSec) {
+    const STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600];
+    const target = minBars * tfSec;
+    const step = STEPS.find((x) => x >= target && x >= tfSec) ?? 21600;
+    let prevDay = start > 0 && cs[start - 1] ? fmtDay(cs[start - 1].t) : "";
+    for (let i = start; i <= end; i++) {
+      const c = cs[i];
+      if (!c) continue;
+      const d = fmtDay(c.t);
+      if (d && d !== prevDay) {
+        push(i, d, true); // nayi trading day ki pehli candle
+        prevDay = d;
+        continue;
+      }
+      const ts = c.t > 1e12 ? Math.floor(c.t / 1000) : c.t;
+      const sod = (((ts + IST_S) % 86400) + 86400) % 86400;
+      if (sod % step === 0 || (sod - 33300 + 86400) % step === 0) push(i, fmtHM(c.t), false);
+    }
+  } else {
+    let prevM = -1;
+    if (start > 0 && cs[start - 1]) {
+      const pd = istDate(cs[start - 1].t);
+      if (pd) prevM = pd.getUTCFullYear() * 12 + pd.getUTCMonth();
+    }
+    for (let i = start; i <= end; i++) {
+      const c = cs[i];
+      const d = c ? istDate(c.t) : null;
+      if (!c || !d) continue;
+      const m = d.getUTCFullYear() * 12 + d.getUTCMonth();
+      if (m !== prevM) {
+        push(i, d.getUTCMonth() === 0 ? String(d.getUTCFullYear()) : MON3[d.getUTCMonth()], true);
+        prevM = m;
+      } else if (tf === "D" && i % minBars === 0) {
+        push(i, fmtDay(c.t), false);
+      }
+    }
+  }
+  return out;
 }
 
 function toHA(cs: Candle[]): Candle[] {
@@ -1361,6 +1424,10 @@ export function NovaQuantChart({
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [cross, setCross] = useState<{ x: number; y: number } | null>(null);
   const [yZoom, setYZoom] = useState(1);
+  const yShiftRef = useRef(0); // price offset: chart ko upar/niche drag karne ke liye
+  const [hasYShift, setHasYShift] = useState(false);
+  const rangeRef = useRef({ span: 1, chartH: 1 }); // last draw ki price range (drag px -> price)
+  const paneTotalRef = useRef<number | null>(null); // indicator panes ki total height (drag se)
   const [activeRange, setActiveRange] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
 
@@ -1690,42 +1757,6 @@ export function NovaQuantChart({
     return Math.max(0, Math.min(n - 1, Math.round(rightIdx + 0.5 - (chartW - cross.x) / view.barW)));
   }, [cross, view, candles.length, size.w]);
 
-  const timeLabels = useMemo(() => {
-    if (!candles.length) return [] as { text: string; sub?: string }[];
-    const n = candles.length;
-    const chartW = size.w - priceWOf(size.w);
-    const { start, end } = windowOf(view, n, chartW > 0 ? chartW : 300);
-    const vis = candles.slice(start, end + 1);
-    if (!vis.length) return [];
-    const tf = series.tf;
-    const isDay = tf === "D" || tf === "W" || tf === "M";
-    const yearOf = (t: number) =>
-      String(istDate(t)?.getUTCFullYear() ?? "");
-    const monOf = (t: number) =>
-      istDate(t) ? MON3[istDate(t)!.getUTCMonth()] : "";
-    const slots = Math.min(8, Math.max(4, Math.min(vis.length, 8)));
-    const labs: { text: string; sub?: string }[] = [];
-    let prevDay = "";
-    let prevYear = "";
-    for (let s = 0; s < slots; s++) {
-      const vi = Math.min(vis.length - 1, Math.round((s / Math.max(1, slots - 1)) * (vis.length - 1)));
-      const c = vis[vi];
-      if (!c) continue;
-      if (isDay) {
-        const yr = c.t ? yearOf(c.t) : "";
-        const main = tf === "M" ? monOf(c.t) : fmtDay(c.t) || `#${start + vi + 1}`;
-        labs.push({ text: main, sub: yr && yr !== prevYear ? yr : undefined });
-        if (yr) prevYear = yr;
-      } else {
-        const day = c.t ? fmtDay(c.t) : "";
-        let main = c.t ? fmtHM(c.t) : "";
-        if (!main) main = `#${start + vi + 1}`;
-        labs.push({ text: main, sub: day && day !== prevDay ? day : undefined });
-        if (day) prevDay = day;
-      }
-    }
-    return labs;
-  }, [candles, view, size.w, series.tf]);
 
   const hud = useMemo(() => {
     const closes = candles.map((c) => c.c);
@@ -1781,7 +1812,8 @@ export function NovaQuantChart({
     const priceW = priceWOf(W);
     const chartW = W - priceW;
     const panes = indOuts.filter((x) => x.pane);
-    const { mainH, paneH } = layoutOf(H, panes.length);
+    const plotH = H - AXIS_H;
+    const { mainH, paneH } = layoutOf(plotH, panes.length, paneTotalRef.current);
     const chartH = mainH;
 
     const n = candles.length;
@@ -1797,6 +1829,7 @@ export function NovaQuantChart({
     }
     const barW = view.barW;
     const X = (i: number) => chartW - (rightIdx - i + 0.5) * barW;
+    const ticks = timeTicks(candles, series.tf, start, end, barW);
 
     /* shared line helpers */
     const strokeSeries = (v: number[], Yf: (p: number) => number, color: string, w: number, dash?: boolean) => {
@@ -1871,6 +1904,12 @@ export function NovaQuantChart({
       maxP = mm + hh;
     }
 
+    rangeRef.current = { span: maxP - minP, chartH };
+    if (yShiftRef.current) {
+      minP += yShiftRef.current;
+      maxP += yShiftRef.current;
+    }
+
     const Y = (p: number) => ((maxP - p) / (maxP - minP)) * chartH;
 
     const pStep = niceStep(maxP - minP, Math.max(8, Math.floor(chartH / 32)));
@@ -1891,6 +1930,15 @@ export function NovaQuantChart({
       ctx.beginPath();
       ctx.moveTo(chartW, y);
       ctx.lineTo(chartW + 5, y);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = TH.grid;
+    for (const tk of ticks) {
+      const gx = Math.round(X(tk.i)) + 0.5;
+      if (gx < 0 || gx > chartW) continue;
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, chartH);
       ctx.stroke();
     }
     ctx.strokeStyle = TH.paneSep;
@@ -2138,6 +2186,30 @@ export function NovaQuantChart({
         ctx.textAlign = "right";
         ctx.fillText(fmtPrice(ltp, pStep), chartW + priceW - 8, y + 4);
         ctx.textAlign = "left";
+
+        /* candle close countdown (price tag ke neeche) */
+        const tfSecC = TF_SEC[series.tf];
+        if (tfSecC && n) {
+          const nowS = Date.now() / 1000;
+          const bs = bucketStart(nowS, series.tf);
+          const sessionClose = bucketStart(nowS, "D") + 15 * 3600 + 30 * 60;
+          const lastT = candles[n - 1].t > 1e12 ? candles[n - 1].t / 1000 : candles[n - 1].t;
+          const rem = Math.floor(Math.min(bs + tfSecC, sessionClose) - nowS);
+          if (rem > 0 && nowS < sessionClose && bucketStart(lastT, series.tf) === bs) {
+            const hh = Math.floor(rem / 3600);
+            const mm = Math.floor((rem % 3600) / 60);
+            const ss = rem % 60;
+            const txt = hh > 0 ? `${hh}:${p2(mm)}:${p2(ss)}` : `${p2(mm)}:${p2(ss)}`;
+            const by = y + 13 + 16 <= chartH ? y + 13 : y - 29;
+            ctx.fillStyle = "#334155";
+            ctx.fillRect(chartW + 1, by, priceW - 2, 16);
+            ctx.fillStyle = "#fff";
+            ctx.font = "bold 10px monospace";
+            ctx.textAlign = "center";
+            ctx.fillText(txt, chartW + priceW / 2, by + 12);
+            ctx.textAlign = "left";
+          }
+        }
       }
     }
 
@@ -2164,6 +2236,15 @@ export function NovaQuantChart({
       ctx.moveTo(chartW + 0.5, y0);
       ctx.lineTo(chartW + 0.5, y0 + paneH);
       ctx.stroke();
+      ctx.strokeStyle = TH.grid;
+      for (const tk of ticks) {
+        const gx = Math.round(X(tk.i)) + 0.5;
+        if (gx < 0 || gx > chartW) continue;
+        ctx.beginPath();
+        ctx.moveTo(gx, y0);
+        ctx.lineTo(gx, y0 + paneH);
+        ctx.stroke();
+      }
 
       let lo = Infinity;
       let hi = -Infinity;
@@ -2246,6 +2327,43 @@ export function NovaQuantChart({
       ctx.restore();
     });
 
+    /* pane resize grip (separator ke beech me) */
+    if (panes.length) {
+      ctx.fillStyle = TH.axisTxt;
+      ctx.globalAlpha = 0.55;
+      ctx.fillRect(Math.round(chartW / 2) - 18, Math.round(mainH) - 2, 36, 4);
+      ctx.globalAlpha = 1;
+    }
+
+    /* time axis strip: label candle ke exact x par */
+    {
+      const ay = H - AXIS_H;
+      ctx.fillStyle = TH.bg;
+      ctx.fillRect(0, ay, W, AXIS_H);
+      ctx.strokeStyle = TH.axisLine;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, ay + 0.5);
+      ctx.lineTo(W, ay + 0.5);
+      ctx.stroke();
+      ctx.fillStyle = TH.axisTxt;
+      ctx.textAlign = "center";
+      for (const tk of ticks) {
+        const tx = Math.round(X(tk.i)) + 0.5;
+        if (tx < 16 || tx > chartW - 16) continue;
+        ctx.strokeStyle = TH.axisLine;
+        ctx.beginPath();
+        ctx.moveTo(tx, ay);
+        ctx.lineTo(tx, ay + 4);
+        ctx.stroke();
+        ctx.font = tk.day ? "bold 11px ui-monospace, monospace" : "11px ui-monospace, monospace";
+        ctx.fillText(tk.text, tx, ay + 16);
+      }
+      ctx.font = "bold 10px ui-monospace, monospace";
+      ctx.fillText("IST", chartW + priceW / 2, ay + 15);
+      ctx.textAlign = "left";
+    }
+
     /* crosshair + OHLC readout */
     if (cross) {
       const fi = Math.round(rightIdx + 0.5 - (chartW - cross.x) / barW);
@@ -2305,6 +2423,11 @@ export function NovaQuantChart({
   useEffect(() => {
     scheduleDraw(); // data / indicator / size badla to ek draw
   });
+  useEffect(() => {
+    if (!TF_SEC[series.tf]) return; // countdown sirf intraday me
+    const id = window.setInterval(() => scheduleDraw(), 1000);
+    return () => window.clearInterval(id);
+  }, [series.tf, scheduleDraw]);
 
   /* ── resize ── */
   useEffect(() => {
@@ -2347,7 +2470,10 @@ export function NovaQuantChart({
   /* ── touch / mouse: pan (inertia), pinch zoom, price-axis zoom, crosshair ── */
   const ptrs = useRef(new Map<number, { x: number; y: number }>());
   const g = useRef({
-    mode: "none" as "none" | "pan" | "pinch" | "yzoom",
+    mode: "none" as "none" | "pan" | "pinch" | "yzoom" | "resize",
+    startShift: 0,
+    startInMain: true,
+    startPane: 0,
     startX: 0,
     startY: 0,
     startOff: 0,
@@ -2393,6 +2519,13 @@ export function NovaQuantChart({
     inertia.current = requestAnimationFrame(step);
   };
 
+  /** canvas ki current geometry (pane handle hit-test ke liye) */
+  const geomOf = () => {
+    const H = (canvasRef.current?.clientHeight || 0) - AXIS_H;
+    const nP = indOuts.filter((x) => x.pane).length;
+    return { H, nP, ...layoutOf(H, nP, paneTotalRef.current) };
+  };
+
   const localPt = (e: React.PointerEvent) => {
     const r = (e.currentTarget as HTMLCanvasElement).getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
@@ -2410,8 +2543,19 @@ export function NovaQuantChart({
     const st = g.current;
     const chartW = chartWOf();
     if (ptrs.current.size === 1) {
+      const gm = geomOf();
       st.startX = e.clientX;
       st.startY = p.y;
+      if (gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14) {
+        // indicator section ka upar wala border pakda: height badlo
+        st.mode = "resize";
+        st.startPane = gm.H - gm.mainH;
+        st.moved = true;
+        setCross(null);
+        return;
+      }
+      st.startShift = yShiftRef.current;
+      st.startInMain = p.y < gm.mainH;
       st.startOff = v.off;
       st.moved = false;
       st.lastX = e.clientX;
@@ -2439,14 +2583,22 @@ export function NovaQuantChart({
     const p = localPt(e);
     const st = g.current;
     if (!ptrs.current.has(e.pointerId)) {
-      if (e.pointerType === "mouse" && ptrs.current.size === 0) setCross(p); // hover crosshair
+      if (e.pointerType === "mouse" && ptrs.current.size === 0) {
+        setCross(p); // hover crosshair
+        const gm = geomOf();
+        (e.currentTarget as HTMLCanvasElement).style.cursor = gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14 ? "row-resize" : "";
+      }
       return;
     }
     ptrs.current.set(e.pointerId, p);
     const n = seriesRef.current.list.length;
     if (!n) return;
     const v = viewRef.current;
-    if (st.mode === "yzoom") {
+    if (st.mode === "resize") {
+      const gm = geomOf();
+      paneTotalRef.current = Math.max(48 * gm.nP, Math.min(gm.H * 0.75, st.startPane - (p.y - st.startY)));
+      scheduleDraw();
+    } else if (st.mode === "yzoom") {
       setYZoom(Math.max(0.15, Math.min(8, st.startZoom * Math.exp((p.y - st.startY) / 160))));
     } else if (st.mode === "pinch" && ptrs.current.size >= 2) {
       const [a, b] = Array.from(ptrs.current.values());
@@ -2458,12 +2610,20 @@ export function NovaQuantChart({
       commitView({ barW, off: newRight - (n - 1) });
     } else if (st.mode === "pan") {
       const dx = e.clientX - st.startX;
-      if (!st.moved && Math.abs(dx) > 4) {
+      const dy = p.y - st.startY;
+      if (!st.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
         st.moved = true;
         setCross(null);
       }
       if (st.moved) {
         commitView({ ...v, off: st.startOff - dx / v.barW });
+        if (st.startInMain) {
+          // broker jaisa: khali jagah pakad ke chart upar/niche
+          const rg = rangeRef.current;
+          yShiftRef.current = st.startShift + (dy / Math.max(1, rg.chartH)) * rg.span;
+          setHasYShift(true);
+          scheduleDraw();
+        }
         const now = performance.now();
         const dt = now - st.lastT;
         if (dt > 0) {
@@ -2497,7 +2657,16 @@ export function NovaQuantChart({
     }
   };
 
+  const resetY = () => {
+    yShiftRef.current = 0;
+    setHasYShift(false);
+    setYZoom(1);
+    scheduleDraw();
+  };
+
   const resetView = () => {
+    yShiftRef.current = 0;
+    setHasYShift(false);
     commitView({ barW: defaultBarW(chartWOf()), off: 4 });
     setCross(null);
   };
@@ -2506,13 +2675,13 @@ export function NovaQuantChart({
     setActiveRange(r.k);
     rangeReq.current = { k: r.k, span: r.span };
     depthOverride.current = r.days;
-    setYZoom(1);
+    resetY();
     if (r.tf === timeframe) setNonce((x) => x + 1);
     else setTimeframe(r.tf);
   };
   const pickTf = (tf: string) => {
     setActiveRange(null);
-    setYZoom(1);
+    resetY();
     setTimeframe(tf);
   };
 
@@ -2684,7 +2853,7 @@ export function NovaQuantChart({
           }}
           onDoubleClick={(e) => {
             const r = (e.currentTarget as HTMLCanvasElement).getBoundingClientRect();
-            if (e.clientX - r.left > chartWOf()) setYZoom(1);
+            if (e.clientX - r.left > chartWOf()) resetY();
             else resetView();
           }}
         />
@@ -2737,17 +2906,17 @@ export function NovaQuantChart({
           </div>
         )}
         {showNova && (
-          <div className="pointer-events-none absolute bottom-6 left-1/2 z-10 flex -translate-x-1/2 gap-2 rounded bg-[#0d1424]/90 px-2 py-1 text-[10px] text-white">
+          <div className="pointer-events-none absolute bottom-7 left-1/2 z-10 flex -translate-x-1/2 gap-2 rounded bg-[#0d1424]/90 px-2 py-1 text-[10px] text-white">
             <span>RSI {hud.rsi}</span>
             <span className={hud.up ? "text-emerald-400" : "text-rose-400"}>{hud.up ? "BULL" : "BEAR"}</span>
             <span className="text-amber-400">VOL {hud.vol.toLocaleString()}</span>
           </div>
         )}
-        <div className="absolute bottom-2 right-24 z-10 flex flex-col items-end gap-1">
-          {yZoom !== 1 && (
+        <div className="absolute bottom-7 right-24 z-10 flex flex-col items-end gap-1">
+          {(yZoom !== 1 || hasYShift) && (
             <button
               type="button"
-              onClick={() => setYZoom(1)}
+              onClick={resetY}
               className="rounded bg-slate-800/90 px-2 py-0.5 text-[10px] font-bold text-white"
             >
               AUTO
@@ -2782,28 +2951,6 @@ export function NovaQuantChart({
         ))}
         <span className="ml-auto shrink-0 pl-2 text-[10px] text-slate-400">{candles.length} bars</span>
       </div>
-
-      <footer
-        className="flex shrink-0 items-center border-t-2 border-slate-700 bg-slate-200 px-2"
-        style={{ height: 56, minHeight: 56 }}
-      >
-        <div className="flex h-full min-w-0 flex-1">
-          {(timeLabels.length ? timeLabels : [{ text: candles.length ? "…" : "no data" }]).map((lab, i) => (
-            <div
-              key={`tl-${i}-${lab.text}`}
-              className="flex min-w-0 flex-1 flex-col items-center justify-center border-l border-slate-400 first:border-l-0 px-1"
-            >
-              <span className="truncate font-mono text-sm font-bold text-black">{lab.text}</span>
-              {"sub" in lab && (lab as any).sub ? (
-                <span className="truncate font-mono text-[11px] text-slate-700">{(lab as any).sub}</span>
-              ) : null}
-            </div>
-          ))}
-        </div>
-        <div className="ml-2 flex h-9 w-14 shrink-0 items-center justify-center rounded bg-slate-800 font-mono text-xs font-bold text-white">
-          IST
-        </div>
-      </footer>
 
       {/* ───────── Indicators panel ───────── */}
       {panelOpen && (

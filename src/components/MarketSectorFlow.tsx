@@ -1,2 +1,2 @@
-/** Re-export — Market tab entry stays MarketSectorFlow.tsx */
+/** Re-export — Market tab keeps this path */
 export { MarketSectorFlow, default } from './market-flow/MarketSectorFlow';

@@ -210,11 +210,25 @@ export const useMarketStore = create<MarketState>()(
     }),
     {
       name: 'stockpulse-market-settings',
+      // clientSecret / accessToken browser (localStorage) me save nahi hote
       partialize: (state) => ({
-        settings: state.settings,
+        settings: { ...state.settings, clientSecret: '', accessToken: null },
         quotes: state.quotes,
         lastTickAt: state.lastTickAt,
       }),
+      merge: (persisted, current) => {
+        const p = (persisted || {}) as Partial<MarketState>;
+        return {
+          ...current,
+          ...p,
+          settings: {
+            ...DEFAULT_SETTINGS,
+            ...(p.settings || {}),
+            clientSecret: '',
+            accessToken: (p.settings && p.settings.accessToken) || envToken,
+          },
+        };
+      },
     }
   )
 );

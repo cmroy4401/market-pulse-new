@@ -219,7 +219,9 @@ export function createUpstoxProvider(universe = []) {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`Upstox ${res.status} ${reqPath}: ${text.slice(0, 200)}`);
+      const err = new Error(`Upstox ${res.status} ${reqPath}: ${text.slice(0, 200)}`);
+      err.status = res.status;
+      throw err;
     }
     const body = await res.json();
     if (body.status && body.status !== 'success') {

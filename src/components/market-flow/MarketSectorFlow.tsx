@@ -10,6 +10,7 @@ import { FlowCanvas } from './FlowCanvas';
 import { TileGrid } from './FlowTiles';
 import { CardStack } from './FlowCards';
 import { loadIntradayPaths, type PathPoint } from './flowPaths';
+import { FlowMobile } from './FlowMobile';
 
 export function MarketSectorFlow() {
   const quotes = useMarketStore((s) => s.quotes);
@@ -89,7 +90,46 @@ export function MarketSectorFlow() {
   const lastAge = lastTickAt ? Math.round((Date.now() - lastTickAt) / 1000) : null;
   const live = connectionStatus === 'connected';
 
-  return (
+
+  // P6 mobile: Order Block style TOP / setups (separate design)
+  if (isMobile) {
+    const flowSlot = (
+      <div className="h-full flex flex-col min-h-0">
+        <div ref={chartRef} className="flex-1 min-h-[240px] relative">
+          {model.stocks.length > 0 ? (
+            <FlowCanvas
+              width={size.w}
+              height={size.h}
+              stocks={model.stocks}
+              bullish={model.bullish}
+              bearish={model.bearish}
+              named={model.named}
+              highlight={highlight}
+              onHover={setHighlight}
+              onSelect={onTileClick}
+              pathMap={pathMap}
+              maxLines={maxLines}
+            />
+          ) : (
+            <div className="absolute inset-0 flex items-center justify-center text-slate-500 text-sm">Waiting…</div>
+          )}
+        </div>
+      </div>
+    );
+    return (
+      <div className="h-full min-h-[calc(100vh-130px)] -mx-1">
+        <FlowMobile
+          bullish={model.bullish}
+          bearish={model.bearish}
+          sectors={model.sectors}
+          onOpenChart={onTileClick}
+          flowSlot={flowSlot}
+        />
+      </div>
+    );
+  }
+
+  const desktopBoard = (
     <div className="flex flex-col h-full min-h-[calc(100vh-130px)] text-slate-200 -mx-1">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 pb-2 border-b border-slate-800/70 mb-2 shrink-0">
         <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
@@ -248,6 +288,7 @@ export function MarketSectorFlow() {
       </div>
     </div>
   );
+  return desktopBoard;
 }
 
 export default MarketSectorFlow;

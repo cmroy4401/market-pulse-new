@@ -1,9 +1,10 @@
 /**
- * FlowCanvas — P4: dense fan + gate + curves + strong hover sync.
- * Paths drift across the session (not empty triangle).
+ * FlowCanvas — P5 paths (candle or synthetic) + P4 hover + gate + connectors.
  */
 import React, { useMemo } from 'react';
 import type { FlowStock } from './flowModel';
+import type { PathPoint } from './flowPaths';
+import { syntheticPath } from './flowPaths';
 import { computeLayout, gateSlots, TIME_TICKS } from './flowLayout';
 
 interface FlowCanvasProps {
@@ -16,25 +17,35 @@ interface FlowCanvasProps {
   highlight: string | null;
   onHover: (symbol: string | null) => void;
   onSelect?: (symbol: string) => void;
+  /** P5: optional real intraday paths */
+  pathMap?: Record<string, PathPoint[]>;
+  /** P6: draw fewer lines on small screens */
+  maxLines?: number;
 }
 
-/** Multi-point path: open → mid drift → gate Y (fills chart, less empty wedge) */
-function pathToGate(
+function buildSvgPath(
+  pts: PathPoint[],
   chartL: number,
   chartR: number,
   gateL: number,
   zeroY: number,
-  endY: number,
-  seed: number
+  yOf: (v: number, maxAbs: number) => number,
+  maxAbs: number,
+  endY: number
 ) {
+  if (!pts.length) {
+    return `M ${chartL} ${zeroY} L ${gateL} ${endY}`;
+  }
   const cw = chartR - chartL;
-  // mid % progress toward final move (Order Block paths already moved by midday)
-  const midX = chartL + cw * 0.42;
-  const lateX = chartL + cw * 0.78;
-  const wobble = Math.sin(seed * 2.1) * (endY - zeroY) * 0.08;
-  const midY = zeroY + (endY - zeroY) * 0.45 + wobble;
-  const lateY = zeroY + (endY - zeroY) * 0.82 - wobble * 0.5;
-  return `M ${chartL} ${zeroY} C ${chartL + cw * 0.18} ${zeroY} ${midX - 20} ${midY} ${midX} ${midY} S ${lateX} ${lateY} ${gateL} ${endY}`;
+  let d = '';
+  pts.forEach((p, i) => {
+    const x = chartL + Math.min(1, Math.max(0, p.t)) * cw;
+    const y = i === pts.length - 1 ? endY : yOf(p.yPct, maxAbs);
+    d += i === 0 ? `M ${x} ${y}` : ` L ${x} ${y}`;
+  });
+  // ensure ends at gate
+  d += ` L ${gateL} ${endY}`;
+  return d;
 }
 
 export function FlowCanvas({
@@ -47,6 +58,8 @@ export function FlowCanvas({
   highlight,
   onHover,
   onSelect,
+  pathMap = {},
+  maxLines = 180,
 }: FlowCanvasProps) {
   const layout = useMemo(() => computeLayout(width, height), [width, height]);
   const {
@@ -58,6 +71,12 @@ export function FlowCanvas({
     () => Math.max(2.2, ...stocks.map((s) => Math.abs(s.changePct)), 1),
     [stocks]
   );
+
+  const drawStocks = useMemo(() => {
+    // prefer larger moves when capping
+    const sorted = [...stocks].sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct));
+    return sorted.slice(0, maxLines);
+  }, [stocks, maxLines]);
 
   const gateBull = useMemo(() => bullish.slice(0, 100), [bullish]);
   const gateBear = useMemo(() => bearish.slice(0, 100), [bearish]);
@@ -95,7 +114,6 @@ export function FlowCanvas({
 
   return (
     <svg width={width} height={height} className="block select-none">
-      {/* subtle horizontal bands */}
       {[-0.75, -0.5, -0.25, 0.25, 0.5, 0.75].map((f) => (
         <line
           key={f}
@@ -125,60 +143,39 @@ export function FlowCanvas({
         </g>
       ))}
 
-      {/* GATE panels — stronger fill */}
       <rect x={gateL} y={plotTop} width={gateR - gateL} height={zeroY - plotTop - 1} fill="#22c55e" opacity="0.12" />
       <rect x={gateL} y={zeroY + 1} width={gateR - gateL} height={plotBottom - zeroY - 1} fill="#f43f5e" opacity="0.12" />
       <rect x={gateL} y={plotTop} width={gateR - gateL} height={plotBottom - plotTop} fill="none" stroke="#64748b" strokeWidth="1.2" />
 
-      {stocks.map((st, idx) => {
+      {drawStocks.map((st, idx) => {
         const gy = gateYBySym.get(st.symbol) ?? yOf(st.changePct, maxAbs);
         const ty = connTargetY.get(st.symbol) ?? gy;
         const isNamed = namedSet.has(st.symbol);
         const isHi = highlight === st.symbol;
         const color = st.side === 'bullish' ? '#22c55e' : st.side === 'bearish' ? '#f43f5e' : '#64748b';
         const inGate = gateYBySym.has(st.symbol);
-        const seed = st.symbol.length * 17 + idx;
-        const fan = pathToGate(chartL, chartR, gateL, zeroY, gy, seed);
+        const pts = pathMap[st.symbol] ?? syntheticPath(st.changePct, st.symbol.length * 17 + idx);
+        const fan = buildSvgPath(pts, chartL, chartR, gateL, zeroY, yOf, maxAbs, gy);
         const cx1 = gateR + connW * 0.3;
         const cx2 = gateR + connW * 0.65;
         const conn = `M ${gateR} ${gy} C ${cx1} ${gy} ${cx2} ${ty} ${connR} ${ty}`;
-        // P4 hover: active line full, others heavily dimmed
         const baseOp = highlight ? (isHi ? 1 : 0.04) : isNamed ? 0.9 : 0.32;
-        const gateOp = highlight ? (isHi ? 1 : 0.05) : isHi ? 1 : 0.85;
+        const gateOp = highlight ? (isHi ? 1 : 0.05) : 0.85;
         const connOp = highlight ? (isHi ? 1 : 0.03) : isNamed ? 0.5 : 0.2;
         return (
-          <g key={st.symbol} onMouseEnter={() => onHover(st.symbol)} onMouseLeave={() => onHover(null)} className="cursor-pointer" onClick={() => onSelect?.(st.symbol)}>
-            {isHi && (
-              <path d={fan} fill="none" stroke={color} strokeWidth={5} opacity={0.15} strokeLinecap="round" />
-            )}
-            <path
-              d={fan}
-              fill="none"
-              stroke={color}
-              strokeWidth={isHi ? 2.6 : isNamed ? 1.35 : 0.7}
-              opacity={baseOp}
-              strokeLinecap="round"
-            />
+          <g
+            key={st.symbol}
+            onMouseEnter={() => onHover(st.symbol)}
+            onMouseLeave={() => onHover(null)}
+            onClick={() => onSelect?.(st.symbol)}
+            className="cursor-pointer"
+          >
+            {isHi && <path d={fan} fill="none" stroke={color} strokeWidth={5} opacity={0.15} strokeLinecap="round" />}
+            <path d={fan} fill="none" stroke={color} strokeWidth={isHi ? 2.6 : isNamed ? 1.35 : 0.7} opacity={baseOp} strokeLinecap="round" strokeLinejoin="round" />
             {inGate && (
               <>
-                <line
-                  x1={gateL + 1}
-                  y1={gy}
-                  x2={gateR - 1}
-                  y2={gy}
-                  stroke={color}
-                  strokeWidth={isHi ? 2.8 : 1.35}
-                  opacity={gateOp}
-                  strokeLinecap="butt"
-                />
-                <path
-                  d={conn}
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={isHi ? 2 : isNamed ? 0.95 : 0.5}
-                  opacity={connOp}
-                  strokeLinecap="round"
-                />
+                <line x1={gateL + 1} y1={gy} x2={gateR - 1} y2={gy} stroke={color} strokeWidth={isHi ? 2.8 : 1.35} opacity={gateOp} />
+                <path d={conn} fill="none" stroke={color} strokeWidth={isHi ? 2 : isNamed ? 0.95 : 0.5} opacity={connOp} strokeLinecap="round" />
               </>
             )}
             {isNamed && (

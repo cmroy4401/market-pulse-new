@@ -55,7 +55,7 @@ export function MarketSectorFlow() {
         <span className="text-[13px] font-bold text-white">
           Order <span className="text-emerald-400">Flow</span>
         </span>
-        <span className="text-[10px] text-slate-500">P2 modular</span>
+        <span className="text-[10px] text-slate-500">P3 dense + cards</span>
         <span className="text-[11px] text-emerald-400 font-semibold tabular-nums">▲ {model.bullish.length}</span>
         <span className="text-[11px] text-rose-400 font-semibold tabular-nums">▼ {model.bearish.length}</span>
         <span className="text-[11px] text-slate-500 tabular-nums">{model.stocks.length} names</span>

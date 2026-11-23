@@ -29,6 +29,10 @@ export function SmallTile({
   onClick: (s: string) => void;
 }) {
   const color = item.side === 'bullish' ? '#22c55e' : '#f43f5e';
+  const ring =
+    item.side === 'bullish'
+      ? 'ring-2 ring-emerald-400/60 border-emerald-400/50'
+      : 'ring-2 ring-rose-400/60 border-rose-400/50';
   return (
     <button
       type="button"
@@ -37,7 +41,7 @@ export function SmallTile({
       onClick={() => onClick(item.symbol)}
       className={`
         flex flex-col gap-0.5 rounded-md border px-1.5 py-1 text-left transition-all min-w-0
-        ${active ? 'ring-2 ring-emerald-400/50 border-emerald-400/40 bg-[#0c1524]' : 'border-slate-700/70 bg-[#0a101c] hover:border-slate-500'}
+        ${active ? `${ring} bg-[#0c1524] scale-[1.02]` : 'border-slate-700/70 bg-[#0a101c] hover:border-slate-500'}
       `}
     >
       <div className="flex items-center justify-between gap-1 min-w-0">

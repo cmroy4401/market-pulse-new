@@ -55,7 +55,7 @@ export function MarketSectorFlow() {
         <span className="text-[13px] font-bold text-white">
           Order <span className="text-emerald-400">Flow</span>
         </span>
-        <span className="text-[10px] text-slate-500">P3 dense + cards</span>
+        <span className="text-[10px] text-slate-500">P4 hover + click</span>
         <span className="text-[11px] text-emerald-400 font-semibold tabular-nums">▲ {model.bullish.length}</span>
         <span className="text-[11px] text-rose-400 font-semibold tabular-nums">▼ {model.bearish.length}</span>
         <span className="text-[11px] text-slate-500 tabular-nums">{model.stocks.length} names</span>
@@ -115,6 +115,7 @@ export function MarketSectorFlow() {
                 named={model.named}
                 highlight={highlight}
                 onHover={setHighlight}
+                onSelect={onTileClick}
               />
             ) : (
               <div className="absolute inset-0 flex items-center justify-center text-slate-500 text-sm">

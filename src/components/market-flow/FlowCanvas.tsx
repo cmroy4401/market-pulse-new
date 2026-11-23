@@ -1,5 +1,5 @@
 /**
- * FlowCanvas — denser Order-Block-like fan + GATE barcode + connector curves.
+ * FlowCanvas — P4: dense fan + gate + curves + strong hover sync.
  * Paths drift across the session (not empty triangle).
  */
 import React, { useMemo } from 'react';
@@ -15,6 +15,7 @@ interface FlowCanvasProps {
   named: FlowStock[];
   highlight: string | null;
   onHover: (symbol: string | null) => void;
+  onSelect?: (symbol: string) => void;
 }
 
 /** Multi-point path: open → mid drift → gate Y (fills chart, less empty wedge) */
@@ -45,6 +46,7 @@ export function FlowCanvas({
   named,
   highlight,
   onHover,
+  onSelect,
 }: FlowCanvasProps) {
   const layout = useMemo(() => computeLayout(width, height), [width, height]);
   const {
@@ -140,37 +142,41 @@ export function FlowCanvas({
         const cx1 = gateR + connW * 0.3;
         const cx2 = gateR + connW * 0.65;
         const conn = `M ${gateR} ${gy} C ${cx1} ${gy} ${cx2} ${ty} ${connR} ${ty}`;
-        // denser: higher base opacity for all lines
-        const baseOp = highlight ? (isHi ? 1 : 0.06) : isNamed ? 0.9 : 0.32;
+        // P4 hover: active line full, others heavily dimmed
+        const baseOp = highlight ? (isHi ? 1 : 0.04) : isNamed ? 0.9 : 0.32;
+        const gateOp = highlight ? (isHi ? 1 : 0.05) : isHi ? 1 : 0.85;
+        const connOp = highlight ? (isHi ? 1 : 0.03) : isNamed ? 0.5 : 0.2;
         return (
-          <g key={st.symbol} onMouseEnter={() => onHover(st.symbol)} onMouseLeave={() => onHover(null)} className="cursor-pointer">
+          <g key={st.symbol} onMouseEnter={() => onHover(st.symbol)} onMouseLeave={() => onHover(null)} className="cursor-pointer" onClick={() => onSelect?.(st.symbol)}>
+            {isHi && (
+              <path d={fan} fill="none" stroke={color} strokeWidth={5} opacity={0.15} strokeLinecap="round" />
+            )}
             <path
               d={fan}
               fill="none"
               stroke={color}
-              strokeWidth={isHi ? 2.3 : isNamed ? 1.35 : 0.7}
+              strokeWidth={isHi ? 2.6 : isNamed ? 1.35 : 0.7}
               opacity={baseOp}
               strokeLinecap="round"
             />
             {inGate && (
               <>
-                {/* thick barcode tick inside gate */}
                 <line
                   x1={gateL + 1}
                   y1={gy}
                   x2={gateR - 1}
                   y2={gy}
                   stroke={color}
-                  strokeWidth={isHi ? 2.4 : 1.35}
-                  opacity={isHi ? 1 : 0.85}
+                  strokeWidth={isHi ? 2.8 : 1.35}
+                  opacity={gateOp}
                   strokeLinecap="butt"
                 />
                 <path
                   d={conn}
                   fill="none"
                   stroke={color}
-                  strokeWidth={isHi ? 1.7 : isNamed ? 0.95 : 0.5}
-                  opacity={isHi ? 0.9 : isNamed ? 0.5 : 0.2}
+                  strokeWidth={isHi ? 2 : isNamed ? 0.95 : 0.5}
+                  opacity={connOp}
                   strokeLinecap="round"
                 />
               </>

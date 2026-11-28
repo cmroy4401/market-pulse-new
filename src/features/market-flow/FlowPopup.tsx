@@ -155,38 +155,37 @@ function MiniChart({ stock, window: win }: { stock: FlowStock; window: MarketFlo
     const x = (t: number) => pad.left + ((t - t0) / Math.max(1, t1 - t0)) * (w - pad.left - pad.right);
     const y = (price: number) => pad.top + (1 - (price - low) / (high - low)) * (h - pad.top - pad.bottom);
     const last = candles[candles.length - 1];
-const span = candles.length > 120 ? 5 : candles.length > 30 ? 2 : 1;
-const bars = candlesFromCloses(candles, span);
-const bw = Math.max(1.2, ((w - pad.left - pad.right) / Math.max(1, bars.length)) * 0.62);
+    const span = candles.length > 120 ? 5 : candles.length > 30 ? 2 : 1;
+    const bars = candlesFromCloses(candles, span);
+    const bw = Math.max(1.2, ((w - pad.left - pad.right) / Math.max(1, bars.length)) * 0.62);
     const tags = [
-  ...levels.map(([name, level]) => ({ name: name + ' ' + levelText(level.strike), y: y(level.strike), cls: name.startsWith('S') ? 'is-put' : 'is-call' })),
-  ...(base != null ? [{ name: (win === 'day' ? 'Prev ' : 'From ') + fmtPrice(base), y: y(base), cls: 'is-base' }] : []),
-].sort((a, b) => a.y - b.y);
-
-for (let i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 14) tags[i].y = tags[i - 1].y + 14;
-const ticks = [t0, t0 + (t1 - t0) / 2, t1];
-body = (
+      ...levels.map(([name, level]) => ({ name: name + ' ' + levelText(level.strike), y: y(level.strike), cls: name.startsWith('S') ? 'is-put' : 'is-call' })),
+      ...(base != null ? [{ name: (win === 'day' ? 'Prev ' : 'From ') + fmtPrice(base), y: y(base), cls: 'is-base' }] : []),
+    ].sort((a, b) => a.y - b.y);
+    for (let i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 14) tags[i].y = tags[i - 1].y + 14;
+    const ticks = [t0, t0 + (t1 - t0) / 2, t1];
+    body = (
       <svg width={w} height={h} viewBox={'0 0 ' + w + ' ' + h} role="img" aria-label={stock.symbol + ' future chart'}>
-{stock.zone && stock.zone.to > t0 && (
-<rect className="mf-mini__zone" x={x(Math.max(t0, stock.zone.from))} width={Math.max(3, x(Math.min(t1, stock.zone.to)) - x(Math.max(t0, stock.zone.from)))}
-y={y(stock.zone.high)} height={Math.max(3, y(stock.zone.low) - y(stock.zone.high))} rx="2" />
-)}
-{levels.map(([name, level]) => <line key={name} className={mf-mini__level ${name.startsWith('S') ? 'is-put' : 'is-call'}} x1={pad.left} x2={w - pad.right + 4} y1={y(level.strike)} y2={y(level.strike)} />)}
-{base != null && <line className="mf-mini__base" x1={pad.left} x2={w - pad.right + 4} y1={y(base)} y2={y(base)} />}
-{bars.map(bar => {
-const cx = x(bar.at + (span * MINUTE) / 2);
-return (
-= bar.open ? 'is-up' : 'is-down'}>
-
-<rect className="mf-mini__body" x={cx - bw / 2} width={bw} y={y(Math.max(bar.open, bar.close))} height={Math.max(1, Math.abs(y(bar.open) - y(bar.close)))} />
-
-);
-})}
-<circle className="mf-mini__dot" cx={x(last.at + MINUTE)} cy={y(last.close)} r="3" />
-{tags.map(tag => <text key={tag.name} className={mf-mini__tag ${tag.cls}} x={w - pad.right + 8} y={tag.y + 3.5}>{tag.name})}
-{ticks.map((t, i) => <text key={i} className="mf-mini__time" x={x(t)} y={h - 4} textAnchor={i === 0 ? 'start' : i === 2 ? 'end' : 'middle'}>{clockOf(t)})}
-
-);
-}
-return {note ? {note} : body};
+        {stock.zone && stock.zone.to > t0 && (
+          <rect className="mf-mini__zone" x={x(Math.max(t0, stock.zone.from))} width={Math.max(3, x(Math.min(t1, stock.zone.to)) - x(Math.max(t0, stock.zone.from)))}
+            y={y(stock.zone.high)} height={Math.max(3, y(stock.zone.low) - y(stock.zone.high))} rx="2" />
+        )}
+        {levels.map(([name, level]) => <line key={name} className={'mf-mini__level ' + (name.startsWith('S') ? 'is-put' : 'is-call')} x1={pad.left} x2={w - pad.right + 4} y1={y(level.strike)} y2={y(level.strike)} />)}
+        {base != null && <line className="mf-mini__base" x1={pad.left} x2={w - pad.right + 4} y1={y(base)} y2={y(base)} />}
+        {bars.map(bar => {
+          const cx = x(bar.at + (span * MINUTE) / 2);
+          return (
+            <g key={bar.at} className={bar.close >= bar.open ? 'is-up' : 'is-down'}>
+              <line className="mf-mini__wick" x1={cx} x2={cx} y1={y(bar.high)} y2={y(bar.low)} />
+              <rect className="mf-mini__body" x={cx - bw / 2} width={bw} y={y(Math.max(bar.open, bar.close))} height={Math.max(1, Math.abs(y(bar.open) - y(bar.close)))} />
+            </g>
+          );
+        })}
+        <circle className="mf-mini__dot" cx={x(last.at + MINUTE)} cy={y(last.close)} r="3" />
+        {tags.map(tag => <text key={tag.name} className={'mf-mini__tag ' + tag.cls} x={w - pad.right + 8} y={tag.y + 3.5}>{tag.name}</text>)}
+        {ticks.map((t, i) => <text key={i} className="mf-mini__time" x={x(t)} y={h - 4} textAnchor={i === 0 ? 'start' : i === 2 ? 'end' : 'middle'}>{clockOf(t)}</text>)}
+      </svg>
+    );
+  }
+  return <div className="mf-mini" ref={ref}>{note ? <p className="mf-mini__note">{note}</p> : body}</div>;
 }

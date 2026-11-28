@@ -476,9 +476,6 @@ export function flowWhy(stock: FlowStock, window: FlowWindow): string[] {
   }
   return lines;
 }
-
- ${stock.futures === 'failed' ? 'its future could not be loaded' : stock.futures === 'unavailable' ? 'no future is listed for it' : 'its future is still loading'}.);
-}
 if (stock.zone) lines.push(Open interest was added fastest between ${stock.zone.low.toFixed(2)} and ${stock.zone.high.toFixed(2)}, ${clockOf(stock.zone.from)}–${clockOf(stock.zone.to)}.);
 else if (stock.zoneNote) lines.push(No zone: ${stock.zoneNote}.);
 const levels: string[] = [];

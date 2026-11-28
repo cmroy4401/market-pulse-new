@@ -472,9 +472,8 @@ export function flowWhy(stock: FlowStock, window: FlowWindow): string[] {
 
 
 
-if (stock.zone) lines.push(Open interest was added fastest between ${stock.zone.low.toFixed(2)} and ${stock.zone.high.toFixed(2)}, ${clockOf(stock.zone.from)}–${clockOf(stock.zone.to)}.);
-else if (stock.zoneNote) lines.push(No zone: ${stock.zoneNote}.);
-const levels: string[] = [];
+if (stock.zone) lines.push(Open interest was added fastest between ...);
+
 if (stock.support) levels.push(the heaviest put open interest at or below spot sits at ${levelText(stock.support.strike)} (${Math.abs(stock.support.distancePct).toFixed(1)}% below));
 if (stock.resistance) levels.push(the heaviest call open interest at or above spot at ${levelText(stock.resistance.strike)} (${stock.resistance.distancePct.toFixed(1)}% above));
 if (levels.length) lines.push(${levels.join(', and ')}..replace(/^./, c => c.toUpperCase()));

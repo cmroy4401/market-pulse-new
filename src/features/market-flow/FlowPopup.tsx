@@ -79,9 +79,9 @@ export function FlowPopup({ flow, mode }: FlowPopupProps) {
           <span className="mf-popup__tools">
             {list && (
               <>
-                <button type="button" className="mf-popup__tool" aria-label={prev ? `Previous: ${prev.symbol}` : 'No previous stock'} aria-keyshortcuts="ArrowLeft" title={prev ? `Previous: ${prev.symbol}` : undefined} disabled={!prev} onClick={() => step.current(-1)}><CaretLeft size={16} /></button>
+                <button type="button" className="mf-popup__tool" aria-label={prev ? `Previous: ${prev.symbol}` : 'No previous stock'} aria-keyshortcuts="ArrowLeft" title={prev ? `Previous: ${prev.symbol}` : undefined} disabled={!prev} onClick={() => step.current(-1)}><ChevronLeft size={16} /></button>
                 <span className="mf-popup__count" aria-hidden="true">{at + 1}/{list.length}</span>
-                <button type="button" className="mf-popup__tool" aria-label={next ? `Next: ${next.symbol}` : 'No next stock'} aria-keyshortcuts="ArrowRight" title={next ? `Next: ${next.symbol}` : undefined} disabled={!next} onClick={() => step.current(1)}><CaretRight size={16} /></button>
+                <button type="button" className="mf-popup__tool" aria-label={next ? `Next: ${next.symbol}` : 'No next stock'} aria-keyshortcuts="ArrowRight" title={next ? `Next: ${next.symbol}` : undefined} disabled={!next} onClick={() => step.current(1)}><ChevronRight size={16} /></button>
               </>
             )}
             <button type="button" className="mf-popup__tool mf-popup__close" aria-label="Close the detail" aria-keyshortcuts="Escape" title="Close" onClick={() => focus.clear()}><X size={16} /></button>

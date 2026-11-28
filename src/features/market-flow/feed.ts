@@ -155,7 +155,7 @@ export function useMarketFeed() {
         spot: q.ltp,
         spotPrevClose: prevClose,
         atm: null,
-        contracts: [],
+        quotes: [],
         ladder: [],
         idle: [],
       });

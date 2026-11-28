@@ -811,7 +811,7 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       <DesktopNav />
 {isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
 
-        <Routes>
+                <Routes>
           <Route path="/" element={<Navigate to="/intraday" replace />} />
           <Route path="/intraday" element={<IntradayBooster />} />
           <Route path="/market" element={<Market />} />
@@ -819,59 +819,66 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
           <Route path="/signal" element={<SignalEngine />} />
           <Route path="/profile" element={<Profile />} />
         </Routes>
-
-
-);
+      </main>
+      <MobileNav />
+    </div>
+  );
 }
+
 export default function App() {
-const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-const chartSymbol = searchParams?.get('chart');
-const chartName = searchParams?.get('name');
-const [formattedTime, setFormattedTime] = useState(getISTDateTime);
-const indexModal = useMarketStore((state) => state.indexModal);
-const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
-useEffect(() => {
-const timer = setInterval(() => setFormattedTime(getISTDateTime()), 1000);
-return () => clearInterval(timer);
-}, []);
-useEffect(() => {
-upstoxFeed.start();
-return () => upstoxFeed.disconnect();
-}, []);
-if (chartSymbol) {
-return (
+  const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const chartSymbol = searchParams?.get('chart');
+  const chartName = searchParams?.get('name');
 
+  const [formattedTime, setFormattedTime] = useState(getISTDateTime);
+  const indexModal = useMarketStore((state) => state.indexModal);
+  const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
 
+  useEffect(() => {
+    const timer = setInterval(() => setFormattedTime(getISTDateTime()), 1000);
+    return () => clearInterval(timer);
+  }, []);
 
-<NovaQuantChart
-symbol={chartSymbol}
-name={chartName || chartSymbol}
-onClose={() => {
-if (window.opener) window.close();
-else window.location.href = window.location.pathname;
-}}
-/>
+  useEffect(() => {
+    upstoxFeed.start();
+    return () => upstoxFeed.disconnect();
+  }, []);
 
+  if (chartSymbol) {
+    return (
+      <div className="box-border flex h-[100dvh] w-screen flex-col overflow-hidden bg-slate-50">
+        <OfflineBanner />
+        <div className="min-h-0 flex-1">
+          <NovaQuantChart
+            symbol={chartSymbol}
+            name={chartName || chartSymbol}
+            onClose={() => {
+              if (window.opener) window.close();
+              else window.location.href = window.location.pathname;
+            }}
+          />
+        </div>
+      </div>
+    );
+  }
 
-);
-}
-return (
-
-
-{indexModal && !['NIFTY 50', 'SENSEX', 'BANK NIFTY', 'FINNIFTY', 'MIDCAP NIFTY', 'INDIA VIX'].includes(indexModal.name) && (
-<div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-transparent" onClick={() => closeIndexModal()}>
-<div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#181c27] border border-emerald-500/40 shadow-2xl text-xs text-white" onClick={(e) => e.stopPropagation()}>
-{indexModal.name}:
-<a href={indexModal?.url || "#"} target="_blank" rel="noopener noreferrer" onClick={() => closeIndexModal()} className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-600 hover:bg-blue-500 font-semibold text-white transition-colors">
-Full Chart
-↗
-
-<button onClick={() => closeIndexModal()} className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-gray-800 transition-colors" aria-label="Close">
-
-
-
-
-)}
-
-);
+  return (
+    <Router>
+      <AppContent formattedTime={formattedTime} />
+      {indexModal && !['NIFTY 50', 'SENSEX', 'BANK NIFTY', 'FINNIFTY', 'MIDCAP NIFTY', 'INDIA VIX'].includes(indexModal.name) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-transparent" onClick={() => closeIndexModal()}>
+          <div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#181c27] border border-emerald-500/40 shadow-2xl text-xs text-white" onClick={(e) => e.stopPropagation()}>
+            <span className="font-semibold text-slate-100">{indexModal.name}:</span>
+            <a href={indexModal?.url || "#"} target="_blank" rel="noopener noreferrer" onClick={() => closeIndexModal()} className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-600 hover:bg-blue-500 font-semibold text-white transition-colors">
+              <span>Full Chart</span>
+              <span className="text-[10px]">↗</span>
+            </a>
+            <button onClick={() => closeIndexModal()} className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-gray-800 transition-colors" aria-label="Close">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+    </Router>
+  );
 }

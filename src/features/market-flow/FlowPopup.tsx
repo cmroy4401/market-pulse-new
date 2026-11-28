@@ -158,7 +158,8 @@ function MiniChart({ stock, window: win }: { stock: FlowStock; window: MarketFlo
 const span = candles.length > 120 ? 5 : candles.length > 30 ? 2 : 1;
 const bars = candlesFromCloses(candles, span);
 const bw = Math.max(1.2, ((w - pad.left - pad.right) / Math.max(1, bars.length)) * 0.62);
-const tags = [...levels.map(([name, level]) => ({ name: ${name} ${levelText(level.strike)}, y: y(level.strike), cls: name.startsWith('S') ? 'is-put' : 'is-call' })),
+    const tags = [...levels.map(([name, level]) => ({ name: name + ' ' + levelText(level.strike), y: y(level.strike), cls: name.startsWith('S') ? 'is-put' : 'is-call' })),
+
 ...(base != null ? [{ name: win === 'day' ? Prev ${fmtPrice(base)} : From ${fmtPrice(base)}, y: y(base), cls: 'is-base' }] : [])].sort((a, b) => a.y - b.y);
 for (let i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 14) tags[i].y = tags[i - 1].y + 14;
 const ticks = [t0, t0 + (t1 - t0) / 2, t1];

@@ -467,11 +467,21 @@ export const levelText = (level: number) => (Number.isInteger(level) ? String(le
 const articleFor = (code: FlowBucket) => ({ LONG_BUILD: 'a long build-up', SHORT_BUILD: 'a short build-up', SHORT_COVER: 'short covering', LONG_UNWIND: 'long unwinding' })[code];
 
 export function flowWhy(stock: FlowStock, window: FlowWindow): string[] {
-  return stock.fut ? [stock.symbol + ' ' + WINDOW_SCOPE[window]] : [];
-}
-
-if (stock.support) levels.push(the heaviest put open interest at or below spot sits at ${levelText(stock.support.strike)} (${Math.abs(stock.support.distancePct).toFixed(1)}% below));
-if (stock.resistance) levels.push(the heaviest call open interest at or above spot at ${levelText(stock.resistance.strike)} (${stock.resistance.distancePct.toFixed(1)}% above));
-if (levels.length) lines.push(${levels.join(', and ')}..replace(/^./, c => c.toUpperCase()));
-return lines;
+  const lines: string[] = [];
+  const scope = WINDOW_SCOPE[window];
+  if (stock.fut) {
+    lines.push(stock.symbol + ' future is ' + signedPct(stock.fut.priceChangePct) + ' ' + scope + ' with OI ' + signedPct(stock.oiChangePct) + '.');
+  } else if (stock.spotChangePct != null) {
+    lines.push(stock.symbol + ' spot is ' + signedPct(stock.spotChangePct) + ' since previous close.');
+  }
+  if (stock.zone) {
+    lines.push('Open interest added fastest between ' + stock.zone.low.toFixed(2) + ' and ' + stock.zone.high.toFixed(2) + '.');
+  }
+  if (stock.support) {
+    lines.push('Put OI support sits at ' + levelText(stock.support.strike) + '.');
+  }
+  if (stock.resistance) {
+    lines.push('Call OI resistance sits at ' + levelText(stock.resistance.strike) + '.');
+  }
+  return lines;
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SymbolMark } from '../../components/common/SymbolMark';
-import { CaretLeft, CaretRight, Check, Minus, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Check, Minus, X } from "lucide-react";
+
 import { expiryDisplay } from '../../components/common/expiryDisplay';
 import { fmtPrice } from '../../utils/formatters';
 import { candlesFromCloses } from './diagramModel';

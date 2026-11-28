@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CapsuleSegmented } from '../../components/common/CapsuleSegmented';
+import { TRACKED_INDICES, TRACKED_STOCKS } from '../../data/instruments';
 import { loadUnderlyings, type Underlying } from '../../lib/underlyings';
 import { FlowBoard, type FlowLayout } from './FlowBoard';
 import { FlowStatus } from './FlowStatus';
@@ -22,6 +23,29 @@ const UNIVERSES: Array<{ value: FlowUniverse; label: string; title: string }> = 
   { value: 'fno', label: 'All F&O', title: 'Every F&O underlying: stocks and indices' },
 ];
 
+function buildFallbackUniverse(): Underlying[] {
+  return [
+    ...TRACKED_INDICES.map(i => ({
+      symbol: i.symbol,
+      name: i.name,
+      apiKey: i.instrumentKey || 'NSE_INDEX:' + i.symbol,
+      lot: 1,
+      kind: 'index' as const,
+      exch: 'NSE',
+      sector: 'index',
+    })),
+    ...TRACKED_STOCKS.map(s => ({
+      symbol: s.symbol,
+      name: s.name || s.symbol,
+      apiKey: s.instrumentKey || 'NSE_EQ:' + s.symbol,
+      lot: 1,
+      kind: 'stock' as const,
+      exch: 'NSE',
+      sector: (s.sector || 'other').toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+    })),
+  ];
+}
+
 function useSimpleMedia(query: string): boolean {
   const [matches, setMatches] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia(query).matches : false
@@ -37,14 +61,16 @@ function useSimpleMedia(query: string): boolean {
 }
 
 export function MarketFlowPage({ universe: propUniverse }: MarketFlowPageProps) {
-  const [loadedUniverse, setLoadedUniverse] = useState<Underlying[]>([]);
+  const [loadedUniverse, setLoadedUniverse] = useState<Underlying[]>(buildFallbackUniverse);
   const [scope, setScope] = useState<FlowUniverse>(loadUniverse);
   const [dark, setDark] = useState(true);
   const pageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!propUniverse || propUniverse.length === 0) {
-      void loadUnderlyings().then(setLoadedUniverse);
+      void loadUnderlyings().then(list => {
+        if (list.length > 0) setLoadedUniverse(list);
+      });
     }
   }, [propUniverse]);
 

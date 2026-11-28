@@ -811,12 +811,15 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       <DesktopNav />
 {isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
 
-<Route path="/" element={} />
-<Route path="/intraday" element={} />
-<Route path="/market" element={} />
-<Route path="/stocks" element={} />
-<Route path="/signal" element={} />
-<Route path="/profile" element={} />
+        <Routes>
+          <Route path="/" element={<Navigate to="/intraday" replace />} />
+          <Route path="/intraday" element={<IntradayBooster />} />
+          <Route path="/market" element={<Market />} />
+          <Route path="/stocks" element={<Stocks />} />
+          <Route path="/signal" element={<SignalEngine />} />
+          <Route path="/profile" element={<Profile />} />
+        </Routes>
+
 
 );
 }

@@ -82,7 +82,8 @@ export function changeTicks(reach: number, halfPx: number, window: FlowWindow, m
 export function timeTicks(t0: number, t1: number, plotPx: number, window: FlowWindow): number[] {
   if (window === 'day') {
     const pxPerMin = plotPx / Math.max(1, (t1 - t0) / MINUTE);
-    const step = (.find(minutes => pxPerMin * minutes >= 46) ?? 120) * MINUTE;
+        const step = ([15, 30, 60, 120].find(minutes => pxPerMin * minutes >= 46) ?? 120) * MINUTE;
+
     const clear = 58 / Math.max(0.01, pxPerMin) * MINUTE;
     const out = [t0];
     for (let t = Math.ceil((t0 + IST_OFFSET + 1) / step) * step - IST_OFFSET; t < t1; t += step) {

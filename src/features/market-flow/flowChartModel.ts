@@ -37,7 +37,8 @@ export function lineOf(stock: Pick<FlowStock, 'symbol' | 'fut' | 'candles'>, t0:
 export function provisionalLine(symbol: string, changePct: number, t0: number, t1: number): FlowLine {
   const steps = 24;
   const t: number[] = [];
-  const v: number[] = [];
+    const v: number[] =;
+
   for (let i = 0; i <= steps; i++) {
     const k = i / steps;
     t.push(t0 + (t1 - t0) * k);

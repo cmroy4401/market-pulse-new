@@ -467,21 +467,9 @@ export const levelText = (level: number) => (Number.isInteger(level) ? String(le
 const articleFor = (code: FlowBucket) => ({ LONG_BUILD: 'a long build-up', SHORT_BUILD: 'a short build-up', SHORT_COVER: 'short covering', LONG_UNWIND: 'long unwinding' })[code];
 
 export function flowWhy(stock: FlowStock, window: FlowWindow): string[] {
-  const lines: string[] = [];
-  const scope = WINDOW_SCOPE[window];
-  if (stock.fut) {
-    const bu = stock.buildUp && stock.buildUp !== 'NEUTRAL' ? ': ' + articleFor(stock.buildUp) : '';
-    lines.push(stock.symbol + ' future is ' + signedPct(stock.fut.priceChangePct) + ' ' + scope + ' with OI ' + signedPct(stock.oiChangePct) + bu + '.');
-  } else if (stock.spotChangePct != null) {
-    lines.push(stock.symbol + ' spot is ' + signedPct(stock.spotChangePct) + ' since the previous close.');
-  }
-  if (stock.zone) {
-    lines.push('Open interest added fastest between ' + stock.zone.low.toFixed(2) + ' and ' + stock.zone.high.toFixed(2) + ', ' + clockOf(stock.zone.from) + '–' + clockOf(stock.zone.to) + '.');
-  } else if (stock.zoneNote) {
-    lines.push('No zone: ' + stock.zoneNote + '.');
-  }
-  return lines;
+  return stock.fut ? [stock.symbol + ' ' + WINDOW_SCOPE[window]] : [];
 }
+
 
 
 if (stock.zone) lines.push(Open interest was added fastest between ${stock.zone.low.toFixed(2)} and ${stock.zone.high.toFixed(2)}, ${clockOf(stock.zone.from)}–${clockOf(stock.zone.to)}.);

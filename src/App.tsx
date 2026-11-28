@@ -810,6 +810,7 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       <MobileDateTimeBar formattedTime={formattedTime} />
       <DesktopNav />
 {isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
+<main className="flex-1 overflow-y-auto sp-scroll">
 
                 <Routes>
           <Route path="/" element={<Navigate to="/intraday" replace />} />

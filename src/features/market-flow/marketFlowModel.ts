@@ -468,14 +468,10 @@ const articleFor = (code: FlowBucket) => ({ LONG_BUILD: 'a long build-up', SHORT
 
 export function flowWhy(stock: FlowStock, window: FlowWindow): string[] {
   const lines: string[] = [];
-  const scope = WINDOW_SCOPE[window];
-  if (stock.fut) {
-    lines.push(stock.symbol + ' future is ' + signedPct(stock.fut.priceChangePct) + ' ' + scope);
-  } else if (stock.spotChangePct != null) {
-    lines.push(stock.symbol + ' spot is ' + signedPct(stock.spotChangePct) + ' since previous close');
-  }
+  if (stock.fut) lines.push(stock.symbol + ' ' + WINDOW_SCOPE[window]);
   return lines;
 }
+
 if (stock.zone) lines.push(Open interest was added fastest between ${stock.zone.low.toFixed(2)} and ${stock.zone.high.toFixed(2)}, ${clockOf(stock.zone.from)}–${clockOf(stock.zone.to)}.);
 else if (stock.zoneNote) lines.push(No zone: ${stock.zoneNote}.);
 const levels: string[] = [];

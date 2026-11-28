@@ -24,7 +24,8 @@ export function lineOf(stock: Pick<FlowStock, 'symbol' | 'fut' | 'candles'>, t0:
   if (!fut || !(fut.priceFrom > 0)) return null;
   const start = fut.from ?? t0;
   const t: number[] = [Math.max(t0, start)];
-  const v: number[] = new Array(1).fill(0);
+    const v: number[] = new Array(0);
+
 
   for (const candle of stock.candles) {
     const end = candle.at + MINUTE;

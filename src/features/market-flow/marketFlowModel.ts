@@ -470,10 +470,13 @@ export function flowWhy(stock: FlowStock, window: FlowWindow): string[] {
   const lines: string[] = [];
   const scope = WINDOW_SCOPE[window];
   if (stock.fut) {
-    const bu = stock.buildUp && stock.buildUp !== 'NEUTRAL' ? `: ${articleFor(stock.buildUp)}` : '';
-    lines.push(`${stock.symbol}'s future is ${signedPct(stock.fut.priceChangePct)} ${scope} with open interest ${signedPct(stock.oiChangePct)}${bu}.`);
+    lines.push(stock.symbol + ' future is ' + signedPct(stock.fut.priceChangePct) + ' ' + scope);
   } else if (stock.spotChangePct != null) {
-    lines.push(stock.symbol + "'s spot is " + signedPct(stock.spotChangePct) + " since the previous close.");
+    lines.push(stock.symbol + ' spot is ' + signedPct(stock.spotChangePct) + ' since previous close');
+  }
+  return lines;
+}
+
  ${stock.futures === 'failed' ? 'its future could not be loaded' : stock.futures === 'unavailable' ? 'no future is listed for it' : 'its future is still loading'}.);
 }
 if (stock.zone) lines.push(Open interest was added fastest between ${stock.zone.low.toFixed(2)} and ${stock.zone.high.toFixed(2)}, ${clockOf(stock.zone.from)}–${clockOf(stock.zone.to)}.);

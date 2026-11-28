@@ -167,7 +167,6 @@ for (let i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 14) tags[i
 const ticks = [t0, t0 + (t1 - t0) / 2, t1];
 body = (
       <svg width={w} height={h} viewBox={'0 0 ' + w + ' ' + h} role="img" aria-label={stock.symbol + ' future chart'}>
- ${candles.length} minutes, from ${fmtPrice(candles.close)} to ${fmtPrice(last.close)}}>
 {stock.zone && stock.zone.to > t0 && (
 <rect className="mf-mini__zone" x={x(Math.max(t0, stock.zone.from))} width={Math.max(3, x(Math.min(t1, stock.zone.to)) - x(Math.max(t0, stock.zone.from)))}
 y={y(stock.zone.high)} height={Math.max(3, y(stock.zone.low) - y(stock.zone.high))} rx="2" />

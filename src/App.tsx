@@ -809,7 +809,8 @@ function AppContent({ formattedTime }: { formattedTime: string }) {
       <OfflineBanner />
       <MobileDateTimeBar formattedTime={formattedTime} />
       <DesktopNav />
-{isIntradayTab ?  : }
+{isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
+
 <Route path="/" element={} />
 <Route path="/intraday" element={} />
 <Route path="/market" element={} />

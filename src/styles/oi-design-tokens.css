@@ -1,0 +1,109 @@
+.oi-design {
+  --capital-purple: #66033c;
+  --capital-black: #0f0f0f;
+  --capital-white: #ffffff;
+  --capital-spring-wood: #f9f6f1;
+
+  --brand-50: #fef1fa;
+  --brand-100: #fde6f7;
+  --brand-300: #fea3e5;
+  --brand-500: #e61c9a;
+  --brand-600: #c80e7d;
+  --brand-700: #a50f66;
+  --brand-800: #8a1157;
+
+  --warm-100: #ede5d8;
+  --warm-300: #c5aa84;
+  --warm-400: #b89367;
+  --warm-600: #976448;
+  --warm-950: #301c18;
+
+  --error-100: #fce5e4;
+  --error-400: #ee807b;
+  --error-500: #e35650;
+  --error-600: #c4342e;
+  --error-700: #ae2c27;
+  --error-800: #902824;
+  --error-950: #41100e;
+
+  --success-100: #dafeec;
+  --success-400: #40e897;
+  --success-500: #1fbf74;
+  --success-600: #08955a;
+  --success-700: #116a40;
+  --success-800: #0d5634;
+  --success-950: #02311d;
+
+  --neutral-50: #fafafa;
+  --neutral-100: #f5f5f5;
+  --neutral-200: #e6e6e6;
+  --neutral-300: #d3d3d3;
+  --neutral-400: #a3a3a3;
+  --neutral-600: #535353;
+  --neutral-700: #404040;
+  --neutral-800: #272727;
+  --neutral-850: #1f1f1f;
+  --neutral-900: #1a1a1a;
+  --neutral-950: #0f0f0f;
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-accent: Georgia, serif;
+  --font-figures: 'JetBrains Mono', 'Inter', monospace;
+
+  --up: var(--success-500);
+  --down: var(--error-500);
+  --flat: var(--neutral-500);
+  --up-text: var(--success-800);
+  --down-text: var(--error-800);
+  --warn: var(--warm-400);
+  --warn-text: var(--warm-600);
+  --dash-put: var(--success-600);
+  --dash-call: var(--error-600);
+  --dash-put-text: var(--success-800);
+  --dash-call-text: var(--error-700);
+
+  --bg: var(--capital-white);
+  --surface: var(--capital-white);
+  --surface-card: var(--capital-white);
+  --surface-raised: var(--capital-white);
+  --surface-sunken: var(--capital-spring-wood);
+  --surface-hover: var(--neutral-100);
+  --surface-active: var(--neutral-200);
+  --text: var(--capital-black);
+  --text-muted: var(--neutral-600);
+  --line: var(--neutral-200);
+  --line-strong: var(--neutral-300);
+  --hairline: var(--neutral-200);
+  --accent: var(--capital-purple);
+  --accent-ring: var(--brand-500);
+  --box-radius: 12px;
+  --dur-tap: 120ms;
+  --ease-ios-out: cubic-bezier(.2, 0, .2, 1);
+}
+.oi-design[data-theme='dark'],
+:root[data-theme='dark'] .oi-design {
+  --up-text: var(--success-400);
+  --down-text: var(--error-400);
+  --warn-text: var(--warm-300);
+  --dash-put: var(--success-500);
+  --dash-call: var(--error-400);
+  --dash-put-text: var(--success-400);
+  --dash-call-text: var(--error-400);
+  --flat: var(--neutral-400);
+
+  --bg: #000000;
+  --surface: var(--neutral-900);
+  --surface-card: var(--neutral-900);
+  --surface-raised: var(--neutral-800);
+  --surface-sunken: color-mix(in srgb, var(--neutral-900) 55%, var(--neutral-950));
+  --surface-hover: var(--neutral-850);
+  --surface-active: var(--neutral-800);
+  --text: var(--neutral-50);
+  --text-muted: var(--neutral-400);
+  --line: var(--neutral-700);
+  --line-strong: var(--neutral-600);
+  --hairline: var(--neutral-700);
+  --accent: var(--brand-600);
+  --accent-ring: var(--brand-300);
+}

@@ -11,10 +11,13 @@
  *   GET /api/instruments        - Tracked universe list
  *   GET /api/stream             - Real-time Server-Sent Events (SSE) live ticks
  */
+
+ 
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createProvider } from './providers/index.mjs';
+import { createFlowEngine } from './flowEngine.mjs';
 import { ALL_INSTRUMENTS, TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../src/data/instruments.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,16 +27,14 @@ const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
 const log = (...args) => console.log(new Date().toISOString(), '[Server]', ...args);
 
-// 1. Initialize Universe & Provider
 const universe = Array.isArray(ALL_INSTRUMENTS) && ALL_INSTRUMENTS.length > 0
   ? ALL_INSTRUMENTS
   : [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...TRACKED_STOCKS];
 
 const provider = createProvider(universe);
-
-// 2. Real-time In-memory Store & SSE Listeners
 const quoteCache = new Map();
 const sseClients = new Set();
+const flowEngine = createFlowEngine({ rootDir: ROOT, getQuoteCache: () => quoteCache });
 
 function broadcastToClients(batch) {
   if (sseClients.size === 0) return;
@@ -47,7 +48,6 @@ function broadcastToClients(batch) {
   }
 }
 
-// Small TTL cache for candle requests (charts re-request the same ranges a lot)
 const candleCache = new Map();
 async function cachedCandles(key, ttlMs, loader) {
   const hit = candleCache.get(key);
@@ -55,14 +55,13 @@ async function cachedCandles(key, ttlMs, loader) {
   const value = await loader();
   candleCache.set(key, { at: Date.now(), value });
   if (candleCache.size > 400) {
-    const oldest = [...candleCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 100);
+    const oldest = [...candleCache.entries()].sort((a, b) => a.at - b.at).slice(0, 100);
     for (const [k] of oldest) candleCache.delete(k);
   }
   return value;
 }
 const upstreamStatus = (err) => ([401, 403, 429].includes(err?.status) ? err.status : 502);
 
-// 3. Security & CORS Headers
 const getHeaders = (extra = {}) => ({
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
@@ -82,7 +81,6 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(body);
 }
 
-// 4. HTTP Request Router
 const server = http.createServer((req, res) => {
   handleRequest(req, res).catch(err => {
     log('Unhandled Request Error:', req.method, req.url, err?.message || err);
@@ -99,7 +97,6 @@ server.requestTimeout = 30_000;
 server.keepAliveTimeout = 5_000;
 
 async function handleRequest(req, res) {
-  // CORS Preflight
   if (req.method === 'OPTIONS') {
     res.writeHead(204, getHeaders({ 'Access-Control-Max-Age': '86400' }));
     return res.end();
@@ -118,14 +115,18 @@ async function handleRequest(req, res) {
     return sendJson(res, 400, { success: false, error: 'Malformed URL' });
   }
 
-  // --- API Routes ---
-
-  // Health / Status
   if (pathname === '/api/status' || pathname === '/api/health') {
     const status = provider.getStatus ? provider.getStatus() : {};
     return sendJson(res, 200, {
       success: true,
-      provider: status,
+      ready: true,
+      lastError: status.connectionError ? { message: status.connectionError } : null,
+      provider: {
+        ...status,
+        id: status.id || 'upstox',
+        label: status.label || 'Upstox',
+        alwaysLive: false,
+      },
       universeCount: universe.length,
       cachedQuotesCount: quoteCache.size,
       connectedClients: sseClients.size,
@@ -133,7 +134,29 @@ async function handleRequest(req, res) {
     });
   }
 
-  // All Quotes Snapshot
+  // Order Flow: Market Snapshot (/api/market)
+  if (pathname === '/api/market') {
+    try {
+      const market = await flowEngine.getMarket();
+      return sendJson(res, 200, market);
+    } catch (err) {
+      return sendJson(res, 503, { error: err?.message || 'Market loading' });
+    }
+  }
+
+  // Order Flow: Futures Candles (/api/futures/:symbol)
+  const futMatch = pathname.match(/^\/api\/futures\/([A-Za-z0-9&._%-]+)$/);
+  if (futMatch) {
+    const symbol = futMatch[1].toUpperCase().trim();
+    const session = url.searchParams.get('session') || new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+    try {
+      const data = await flowEngine.getFutures(symbol, session);
+      return sendJson(res, 200, data);
+    } catch (err) {
+      return sendJson(res, 502, { error: err?.message || 'Futures error' });
+    }
+  }
+
   if (pathname === '/api/quotes') {
     const quotes = Object.fromEntries(quoteCache);
     return sendJson(res, 200, {
@@ -144,7 +167,6 @@ async function handleRequest(req, res) {
     });
   }
 
-  // Single Quote: /api/quotes/:symbol
   const quoteMatch = pathname.match(/^\/api\/quotes\/([A-Za-z0-9&._%-]+)$/);
   if (quoteMatch) {
     const symbol = quoteMatch[1].toUpperCase().trim();
@@ -154,8 +176,6 @@ async function handleRequest(req, res) {
     }
     return sendJson(res, 200, { success: true, quote });
   }
-
-  // ATM Option Premiums: /api/options/atm
   if (pathname === '/api/options/atm') {
     const premiums = provider.getAtmPremiums ? provider.getAtmPremiums() : {};
     return sendJson(res, 200, {
@@ -166,7 +186,6 @@ async function handleRequest(req, res) {
     });
   }
 
-  // Historical Candles: /api/candles/history?symbol=NIFTY&interval=1minute&toDate=2026-11-20&fromDate=2026-11-15
   if (pathname === '/api/candles/history') {
     const symbol = url.searchParams.get('symbol') || url.searchParams.get('instrumentKey');
     const interval = url.searchParams.get('interval') || '1minute';
@@ -189,7 +208,6 @@ async function handleRequest(req, res) {
     }
   }
 
-  // Intraday Candles: /api/candles/intraday?symbol=NIFTY&interval=1minute
   if (pathname === '/api/candles/intraday') {
     const symbol = url.searchParams.get('symbol') || url.searchParams.get('instrumentKey');
     const interval = url.searchParams.get('interval') || '1minute';
@@ -207,7 +225,6 @@ async function handleRequest(req, res) {
     }
   }
 
-  // Tracked Instruments List
   if (pathname === '/api/instruments') {
     return sendJson(res, 200, {
       success: true,
@@ -218,7 +235,6 @@ async function handleRequest(req, res) {
     });
   }
 
-  // Real-time SSE Stream: GET /api/stream
   if (pathname === '/api/stream') {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -230,7 +246,6 @@ async function handleRequest(req, res) {
 
     sseClients.add(res);
 
-    // Initial snapshot burst to newly connected client
     if (quoteCache.size > 0) {
       res.write(`data: ${JSON.stringify(Object.fromEntries(quoteCache))}\n\n`);
     }
@@ -241,7 +256,6 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // Root Welcome / Fallback
   if (pathname === '/' || pathname === '/api') {
     return sendJson(res, 200, {
       name: 'Market Pulse Backend Server',
@@ -249,6 +263,8 @@ async function handleRequest(req, res) {
       provider: provider.id,
       endpoints: [
         '/api/status',
+        '/api/market',
+        '/api/futures/:symbol',
         '/api/quotes',
         '/api/quotes/:symbol',
         '/api/options/atm',
@@ -263,7 +279,6 @@ async function handleRequest(req, res) {
   return sendJson(res, 404, { success: false, error: 'Route Not Found' });
 }
 
-// 5. Server Startup & Feed Lifecycle
 server.listen(PORT, HOST, async () => {
   log(`Listening on http://${HOST}:${PORT}`);
   log(`Instruments loaded: ${universe.length} (${TRACKED_INDICES.length} indices, ${TRACKED_SECTOR_INDICES.length} sector indices, ${TRACKED_STOCKS.length} stocks)`);
@@ -271,9 +286,9 @@ server.listen(PORT, HOST, async () => {
   try {
     log('Initializing Upstox provider...');
     await provider.init?.();
+    flowEngine.init().catch(() => {});
     log('Provider initialized. Loading initial REST snapshot...');
 
-    // 1. Initial REST snapshot
     const initialQuotes = await provider.fetchSnapshotQuotes?.();
     if (initialQuotes) {
       for (const [sym, q] of Object.entries(initialQuotes)) {
@@ -282,7 +297,6 @@ server.listen(PORT, HOST, async () => {
       log(`Initial snapshot seeded with ${quoteCache.size} quotes.`);
     }
 
-    // 2. Start WebSocket live feed
     provider.startFeed?.(batch => {
       for (const [sym, q] of Object.entries(batch)) {
         quoteCache.set(sym, q);
@@ -291,7 +305,6 @@ server.listen(PORT, HOST, async () => {
     });
     log('Upstox WebSocket V3 live feed started.');
 
-    // 3. Periodic REST backup during market hours (every 60s for VWAP / ATM premiums)
     setInterval(async () => {
       try {
         await provider.fetchSnapshotQuotes?.();
@@ -306,7 +319,6 @@ server.listen(PORT, HOST, async () => {
   }
 });
 
-// Graceful Shutdown
 function handleShutdown() {
   log('Shutting down server gracefully...');
   try {

@@ -72,33 +72,7 @@ export function useMarketFeed() {
   statusRef.current = status;
 
   useEffect(() => {
-    void loadUnderlyings().then(list => {
-      if (list.length > 0) {
-        setUniverse(list);
-      } else {
-        const fallbackList: Underlying[] = [
-          ...TRACKED_INDICES.map(i => ({
-            symbol: i.symbol,
-            name: i.name,
-            apiKey: i.instrumentKey || 'NSE_INDEX|' + i.symbol,
-            lot: 1,
-            kind: 'index' as const,
-            exch: 'NSE',
-            sector: 'index',
-          })),
-          ...TRACKED_STOCKS.map(s => ({
-            symbol: s.symbol,
-            name: s.name || s.symbol,
-            apiKey: s.instrumentKey || 'NSE_EQ|' + s.symbol,
-            lot: 1,
-            kind: 'stock' as const,
-            exch: 'NSE',
-            sector: (s.sector || 'other').toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-          })),
-        ];
-        setUniverse(fallbackList);
-      }
-    });
+    void loadUnderlyings().then(setUniverse);
   }, []);
 
   useEffect(() => {
@@ -125,31 +99,24 @@ export function useMarketFeed() {
   }, [remoteMarket]);
 
   const fallbackMarket = useMemo<ContractMarket | null>(() => {
-    const list = universe.length > 0
-      ? universe
-      : [...TRACKED_INDICES, ...TRACKED_STOCKS].map(item => ({
-          symbol: item.symbol,
-          name: item.name || item.symbol,
-          apiKey: item.instrumentKey || item.symbol,
-          lot: 1,
-          kind: ('isIndex' in item && item.isIndex ? 'index' : 'stock') as 'index' | 'stock',
-          exch: 'NSE',
-          sector: 'sector' in item && item.sector ? String(item.sector).toLowerCase() : 'other',
-        }));
+    const allQuotes = Object.values(quotes || {});
+    if (allQuotes.length === 0) return null;
 
-        const date = status?.session ?? getLatestTradingSessionDate(new Date());
+    const indexSet = new Set(TRACKED_INDICES.map(i => i.symbol.toUpperCase()));
+    const lotMap = new Map(universe.map(u => [u.symbol.toUpperCase(), u.lot]));
+    const date = status?.session ?? getLatestTradingSessionDate(new Date());
     const now = Date.now();
     const seriesList: any[] = [];
 
-    for (const u of list) {
-      const q = quotes[u.symbol] || quotes[u.symbol.toUpperCase()];
-      if (!q || !(q.ltp > 0)) continue;
+    for (const q of allQuotes) {
+      if (!q || !q.symbol || !(q.ltp > 0)) continue;
+      const sym = q.symbol.toUpperCase().trim();
       const prevClose = q.prevClose > 0 ? q.prevClose : q.changePct !== 0 ? q.ltp / (1 + q.changePct / 100) : q.ltp;
       seriesList.push({
-        symbol: u.symbol,
-        kind: u.kind,
-        expiry: date,
-        lot: u.lot || 1,
+        symbol: sym,
+        kind: indexSet.has(sym) ? 'index' : 'stock',
+        expiry: '2099-12-31',
+        lot: lotMap.get(sym) || 1,
         lotSource: 'catalogue',
         readAt: now,
         spot: q.ltp,
@@ -170,7 +137,6 @@ export function useMarketFeed() {
       minutes: [],
       ladders: {},
     } as unknown as ContractMarket;
-
   }, [universe, quotes, status?.session]);
 
   const market = remoteMarket ?? fallbackMarket;

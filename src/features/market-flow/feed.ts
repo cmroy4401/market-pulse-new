@@ -137,15 +137,15 @@ export function useMarketFeed() {
           sector: 'sector' in item && item.sector ? String(item.sector).toLowerCase() : 'other',
         }));
 
-    const date = status?.session ?? getLatestTradingSessionDate(new Date());
+        const date = status?.session ?? getLatestTradingSessionDate(new Date());
     const now = Date.now();
-    const seriesMap = new Map<string, any>();
+    const seriesList: any[] = [];
 
     for (const u of list) {
       const q = quotes[u.symbol] || quotes[u.symbol.toUpperCase()];
       if (!q || !(q.ltp > 0)) continue;
       const prevClose = q.prevClose > 0 ? q.prevClose : q.changePct !== 0 ? q.ltp / (1 + q.changePct / 100) : q.ltp;
-      seriesMap.set(u.symbol + '|' + date, {
+      seriesList.push({
         symbol: u.symbol,
         kind: u.kind,
         expiry: date,
@@ -161,15 +161,16 @@ export function useMarketFeed() {
       });
     }
 
-    if (seriesMap.size === 0) return null;
+    if (seriesList.length === 0) return null;
     return {
       schema: 1,
       at: now,
       date,
-      series: seriesMap,
+      series: seriesList,
       minutes: [],
       ladders: {},
     } as unknown as ContractMarket;
+
   }, [universe, quotes, status?.session]);
 
   const market = remoteMarket ?? fallbackMarket;

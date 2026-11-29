@@ -38,7 +38,7 @@ function legRow(strike, side, leg, keepIdle = false) {
   ];
 }
 
-const byStrikeThenSide = (a, b) => a[0] - b[0] || a[1] - b[1];
+const byStrikeThenSide = (a, b) => a.at(0) - b.at(0) || a.at(1) - b.at(1);
 
 function encodeSeries(underlying, chain, readAt) {
   const spot = num(chain?.spot);
@@ -100,15 +100,15 @@ export function createFlowEngine({ rootDir, getQuoteCache }) {
         slots.push(now);
         break;
       }
-      await new Promise(r => setTimeout(r, 1000 - (now - slots) + 5));
+      await new Promise(r => setTimeout(r, 1000 - (now - slots.at(0)) + 5));
     }
-    const res = await fetch(`${API}${reqPath}`, {
-      headers: { Accept: 'application/json', 'Api-Version': '2.0', Authorization: `Bearer ${token}` },
+    const res = await fetch(API + reqPath, {
+      headers: { Accept: 'application/json', 'Api-Version': '2.0', Authorization: 'Bearer ' + token },
       signal: AbortSignal.timeout(20_000),
     });
-    if (!res.ok) throw new Error(`Upstox ${res.status} ${reqPath}`);
+    if (!res.ok) throw new Error('Upstox ' + res.status + ' ' + reqPath);
     const body = await res.json();
-    if (body.status && body.status !== 'success') throw new Error(`Upstox ${reqPath} error`);
+    if (body.status && body.status !== 'success') throw new Error('Upstox ' + reqPath + ' error');
     return body.data;
   }
 
@@ -154,14 +154,14 @@ export function createFlowEngine({ rootDir, getQuoteCache }) {
     if (!held?.key) return null;
     const q = encodeURIComponent(held.key);
     const liveQ = getQuoteCache?.().get(u.symbol);
-    const rows = await apiGet(`/v2/option/chain?instrument_key=${q}&expiry_date=${expiry}`).catch(() => null);
+    const rows = await apiGet('/v2/option/chain?instrument_key=' + q + '&expiry_date=' + expiry).catch(() => null);
     if (!rows || !Array.isArray(rows) || rows.length === 0) {
       if (liveQ?.ltp > 0) {
         return { expiry, at: Date.now(), spot: liveQ.ltp, prevClose: liveQ.prevClose || null, atm: null, strikes: [] };
       }
       return null;
     }
-    const spot = Number(rows?.underlying_spot_price ?? liveQ?.ltp) || 0;
+    const spot = Number(rows.at(0)?.underlying_spot_price ?? liveQ?.ltp) || 0;
     const prevClose = liveQ?.prevClose > 0 ? liveQ.prevClose : null;
     const leg = side => {
       if (!side?.market_data) return undefined;
@@ -209,7 +209,7 @@ export function createFlowEngine({ rootDir, getQuoteCache }) {
           const held = map.get(u.symbol);
           const allExp = [...(held?.expiries ?? [])].filter(e => e >= date).sort();
           if (allExp.length) ladders[u.symbol] = allExp;
-          const nearest = allExp || date;
+          const nearest = allExp.length > 0 ? allExp.at(0) : date;
           const chain = await fetchOptionChain(u, nearest);
           if (chain) {
             const encoded = encodeSeries(u, chain, Date.now());
@@ -242,7 +242,7 @@ export function createFlowEngine({ rootDir, getQuoteCache }) {
   async function getFutures(symbol, session) {
     await init();
     const sym = symbol.toUpperCase().trim();
-    const cacheKey = `${sym}|${session}`;
+    const cacheKey = sym + '|' + session;
     const hit = futuresCache.get(cacheKey);
     if (hit && Date.now() - hit.at < 55_000) return hit.data;
 
@@ -251,20 +251,20 @@ export function createFlowEngine({ rootDir, getQuoteCache }) {
     const today = ymdIst(Date.now());
     const result = await Promise.all(months.map(async ({ key, expiry }) => {
       const q = encodeURIComponent(key);
-      const before = ymdIst(Date.parse(`${session}T00:00:00+05:30`) - DAY_MS);
-      const from = ymdIst(Date.parse(`${session}T00:00:00+05:30`) - 15 * DAY_MS);
+      const before = ymdIst(Date.parse(session + 'T00:00:00+05:30') - DAY_MS);
+      const from = ymdIst(Date.parse(session + 'T00:00:00+05:30') - 15 * DAY_MS);
       const [daily, minute] = await Promise.all([
-        apiGet(`/v3/historical-candle/${q}/days/1/${before}/${from}`).catch(() => ({ candles: [] })),
+        apiGet('/v3/historical-candle/' + q + '/days/1/' + before + '/' + from).catch(() => ({ candles: [] })),
         session === today
-          ? apiGet(`/v3/historical-candle/intraday/${q}/minutes/1`).catch(() => ({ candles: [] }))
-          : apiGet(`/v3/historical-candle/${q}/minutes/1/${session}/${session}`).catch(() => ({ candles: [] })),
+          ? apiGet('/v3/historical-candle/intraday/' + q + '/minutes/1').catch(() => ({ candles: [] }))
+          : apiGet('/v3/historical-candle/' + q + '/minutes/1/' + session + '/' + session).catch(() => ({ candles: [] })),
       ]);
-      const last = (daily?.candles ?? []);
-      const candles = (minute?.candles ?? [])
-        .map(c => ({ at: Date.parse(c), close: Number(c), oi: Number(c) }))
+      const last = Array.isArray(daily?.candles) ? daily.candles.at(0) : null;
+      const candles = (Array.isArray(minute?.candles) ? minute.candles : [])
+        .map(c => ({ at: Date.parse(c.at(0)), close: Number(c.at(4)), oi: Number(c.at(6)) }))
         .filter(c => Number.isFinite(c.at) && c.close > 0 && Number.isFinite(c.oi))
         .sort((a, b) => a.at - b.at);
-      return { date: expiry, prevClose: last ? Number(last) : null, prevOi: last ? Number(last) : null, candles };
+      return { date: expiry, prevClose: last ? Number(last.at(4)) : null, prevOi: last ? Number(last.at(6)) : null, candles };
     }));
     const payload = { months: result };
     futuresCache.set(cacheKey, { at: Date.now(), data: payload });

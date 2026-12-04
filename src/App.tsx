@@ -592,7 +592,7 @@ const IntradayBooster = () => (
 );
 
 const Market = () => (
-  <div className="w-full h-full">
+  <div className="w-full h-full overflow-hidden">
     <MarketSectorFlow />
   </div>
 );

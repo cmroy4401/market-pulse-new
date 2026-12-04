@@ -1,5 +1,14 @@
 @import "tailwindcss";
-
+@import "./styles/ui-colour-system.css";
+@import "./styles/ui-theme.css";
+@import "./styles/ui-typography.css";
+@import "./styles/ui-motion.css";
+@import "./styles/ui-gaps.css";
+@import "./styles/ui-grid.css";
+@import "./styles/ui-insight-cards.css";
+@import "./styles/ui-market-levels.css";
+@import "./styles/ui-data-surface-finish.css";
+@import "./styles/ui-pixel-clean.css";
 @theme {
   --color-dark: #03060c;
   --color-card: #0a0f1a;

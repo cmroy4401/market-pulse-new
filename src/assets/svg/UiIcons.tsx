@@ -1,26 +1,44 @@
-import type { ComponentType, SVGProps } from 'react';
 import {
-  Crosshair,
-  ChevronDown,
-  ChevronUp,
-  Search,
-  Equal,
-  PlusCircle,
-  MinusCircle,
-  RotateCcw,
-  X,
-  Settings,
-  AlertTriangle,
-  Waves,
-  BarChart2,
-} from 'lucide-react';
+  ArrowCounterClockwiseIcon,
+  CaretDownIcon,
+  CaretUpIcon,
+  ChartBarIcon as PhosphorChartBarIcon,
+  CrosshairSimpleIcon,
+  EqualsIcon,
+  GearSixIcon,
+  MagnifyingGlassIcon,
+  MinusCircleIcon,
+  PlusCircleIcon,
+  WarningIcon,
+  WavesIcon as PhosphorWavesIcon,
+  XIcon,
+  type Icon as PhosphorGlyph,
+  type IconProps as PhosphorIconProps,
+} from '@/assets/svg/icons';
 
-type IconProps = Omit<SVGProps<SVGSVGElement>, 'color'> & {
+/*
+ * the app's named icons.
+ * --------------------------------------------------------------------------
+ * Icons come from ./icons: the reference design's own drawings (its DlsIcons font,
+ * see dls/dlsGlyphs.ts) wherever the app has one, Phosphor for the rest. The
+ * names below exist so the same meaning is spelled the same way on every
+ * page (Close, Reset, Settings, …); they are not a second drawing. The only
+ * hand-drawn glyphs are the route marks in UiTerminalIcons.tsx.
+ *
+ * Phosphor glyphs that remain step to the bold cut below 16px; the app's glyphs
+ * have one cut and ignore the weight.
+ */
+
+type IconProps = Omit<PhosphorIconProps, 'size' | 'color' | 'weight' | 'alt' | 'mirrored'> & {
   size?: number;
+  /** Accessible name for an icon that stands alone. Decorative icons omit it. */
   title?: string;
 };
 
-function uiGlyph(Glyph: ComponentType<any>, name: string) {
+/** Below this box size a glyph is drawn in Phosphor's bold cut. */
+const BOLD_BELOW_PX = 16;
+
+function uiGlyph(Glyph: PhosphorGlyph, name: string) {
   function UiGlyph({ size = 20, title, className, ...props }: IconProps) {
     const labelled = Boolean(title || props['aria-label']);
     return (
@@ -28,11 +46,13 @@ function uiGlyph(Glyph: ComponentType<any>, name: string) {
         {...props}
         className={['ui-icon', className].filter(Boolean).join(' ')}
         size={size}
-        strokeWidth={size < 16 ? 2.25 : 1.85}
+        color="currentColor"
+        weight={size < BOLD_BELOW_PX ? 'bold' : 'regular'}
         focusable="false"
         role={labelled ? 'img' : undefined}
         aria-hidden={labelled ? undefined : true}
         aria-label={title || props['aria-label']}
+        alt={title}
       />
     );
   }
@@ -40,16 +60,22 @@ function uiGlyph(Glyph: ComponentType<any>, name: string) {
   return UiGlyph;
 }
 
-export const GammaIcon = uiGlyph(Crosshair, 'GammaIcon');
-export const ChevronDownIcon = uiGlyph(ChevronDown, 'ChevronDownIcon');
-export const ChevronUpIcon = uiGlyph(ChevronUp, 'ChevronUpIcon');
-export const SearchIcon = uiGlyph(Search, 'SearchIcon');
-export const DragHandleIcon = uiGlyph(Equal, 'DragHandleIcon');
-export const AddCircleIcon = uiGlyph(PlusCircle, 'AddCircleIcon');
-export const RemoveCircleIcon = uiGlyph(MinusCircle, 'RemoveCircleIcon');
-export const ResetIcon = uiGlyph(RotateCcw, 'ResetIcon');
-export const CloseIcon = uiGlyph(X, 'CloseIcon');
-export const GearIcon = uiGlyph(Settings, 'GearIcon');
-export const AlertTriangleIcon = uiGlyph(AlertTriangle, 'AlertTriangleIcon');
-export const WavesIcon = uiGlyph(Waves, 'WavesIcon');
-export const ChartBarIcon = uiGlyph(BarChart2, 'ChartBarIcon');
+/**
+ * Dealer gamma, for the GEX workspace: a crosshair reads as hedging converging
+ * on a level, which is what the flip and the walls are.
+ */
+export const GammaIcon = uiGlyph(CrosshairSimpleIcon, 'GammaIcon');
+export const ChevronDownIcon = uiGlyph(CaretDownIcon, 'ChevronDownIcon');
+export const ChevronUpIcon = uiGlyph(CaretUpIcon, 'ChevronUpIcon');
+export const SearchIcon = uiGlyph(MagnifyingGlassIcon, 'SearchIcon');
+/** Reorder grip: two rails, calmer than a six-dot grip beside column labels. */
+export const DragHandleIcon = uiGlyph(EqualsIcon, 'DragHandleIcon');
+export const AddCircleIcon = uiGlyph(PlusCircleIcon, 'AddCircleIcon');
+export const RemoveCircleIcon = uiGlyph(MinusCircleIcon, 'RemoveCircleIcon');
+export const ResetIcon = uiGlyph(ArrowCounterClockwiseIcon, 'ResetIcon');
+export const CloseIcon = uiGlyph(XIcon, 'CloseIcon');
+/** The one settings glyph; every page's Customise / Settings control uses it. */
+export const GearIcon = uiGlyph(GearSixIcon, 'GearIcon');
+export const AlertTriangleIcon = uiGlyph(WarningIcon, 'AlertTriangleIcon');
+export const WavesIcon = uiGlyph(PhosphorWavesIcon, 'WavesIcon');
+export const ChartBarIcon = uiGlyph(PhosphorChartBarIcon, 'ChartBarIcon');

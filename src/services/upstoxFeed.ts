@@ -1,10 +1,11 @@
+// src/services/upstoxFeed.ts
 import { useMarketStore } from '../store/useMarketStore';
+import type { Quote } from '../types/market.types';
 
 if (typeof window !== 'undefined') {
   (window as any).useMarketStore = useMarketStore;
 }
 
-// Backend Server URL (Vite env / fallback to localhost:8787 in local dev)
 const BACKEND_URL = (
   import.meta.env.VITE_API_BASE ||
   import.meta.env.VITE_BACKEND_URL ||
@@ -21,6 +22,8 @@ export interface AtmOptionPremium {
   updatedAt: number;
 }
 
+type QuoteBatchListener = (batch: Record<string, Quote>) => void;
+
 class UpstoxLiveFeedEngine {
   private sse: EventSource | null = null;
   private reconnectTimeout: number | null = null;
@@ -30,41 +33,54 @@ class UpstoxLiveFeedEngine {
 
   private atmPremiumBySymbol: Map<string, AtmOptionPremium> = new Map();
   private atmPollTimer: number | null = null;
+  private quoteListeners: Set<QuoteBatchListener> = new Set();
 
   public getAtmPremium(symbol: string): AtmOptionPremium | null {
     return this.atmPremiumBySymbol.get(symbol.toUpperCase()) || null;
   }
 
-  // ------------------------------------------------------------------------
-  // 1. PRIMARY: BACKEND SERVER CONNECTION (SSE + REST)
-  // ------------------------------------------------------------------------
+  /** Background services (jaise signalEngine) yahan subscribe kar sakti hain — bina circular import ke */
+  public onQuotes(listener: QuoteBatchListener): () => void {
+    this.quoteListeners.add(listener);
+    return () => {
+      this.quoteListeners.delete(listener);
+    };
+  }
+
+  private emitQuotes(batch: Record<string, Quote>) {
+    if (!batch || Object.keys(batch).length === 0) return;
+    useMarketStore.getState().updateBatchQuotes(batch);
+    this.quoteListeners.forEach((fn) => {
+      try {
+        fn(batch);
+      } catch (e) {
+        console.warn('[UpstoxFeed] quote listener error:', e);
+      }
+    });
+  }
+
   private async connectToBackend(): Promise<boolean> {
     if (!BACKEND_URL) return false;
 
     try {
       useMarketStore.getState().setConnectionStatus('connecting', null);
 
-      // A. Verify backend is reachable
-      // Render free plan sleep se jaagne me 30-60s leta hai, isliye lamba timeout
       const statusRes = await fetch(`${BACKEND_URL}/api/status`, { signal: AbortSignal.timeout(60_000) });
       if (!statusRes.ok) {
         this.backendFailReason = `Backend status HTTP ${statusRes.status}`;
         return false;
       }
 
-      // B. Fetch initial quotes snapshot
       const quotesRes = await fetch(`${BACKEND_URL}/api/quotes`, { signal: AbortSignal.timeout(6000) });
       if (quotesRes.ok) {
         const json = await quotesRes.json();
         if (json?.quotes && Object.keys(json.quotes).length > 0) {
-          useMarketStore.getState().updateBatchQuotes(json.quotes);
+          this.emitQuotes(json.quotes);
         }
       }
 
-      // C. Fetch initial ATM premiums
       await this.fetchBackendAtmPremiums();
 
-      // D. Connect to Real-time Server-Sent Events (SSE) stream
       if (this.sse) {
         this.sse.close();
         this.sse = null;
@@ -83,9 +99,11 @@ class UpstoxLiveFeedEngine {
           const data = JSON.parse(event.data);
           if (data?.type === 'connected') return;
           if (data && typeof data === 'object') {
-            useMarketStore.getState().updateBatchQuotes(data);
+            this.emitQuotes(data);
           }
-        } catch {}
+        } catch {
+          // ignore malformed tick
+        }
       };
 
       this.sse.onerror = () => {
@@ -95,7 +113,6 @@ class UpstoxLiveFeedEngine {
         }
       };
 
-      // Periodic ATM premiums poll from backend
       if (this.atmPollTimer) clearInterval(this.atmPollTimer);
       this.atmPollTimer = window.setInterval(() => {
         if (!this.isDestroyed && this.isBackendMode) {
@@ -121,12 +138,11 @@ class UpstoxLiveFeedEngine {
           this.atmPremiumBySymbol.set(sym.toUpperCase(), prem as AtmOptionPremium);
         }
       }
-    } catch {}
+    } catch {
+      // ignore
+    }
   }
 
-  // ------------------------------------------------------------------------
-  // 2. RECONNECT (backend na mile to 5 sec baad dobara)
-  // ------------------------------------------------------------------------
   private scheduleReconnect() {
     if (this.reconnectTimeout !== null || this.isDestroyed) return;
     this.reconnectTimeout = window.setTimeout(() => {
@@ -135,20 +151,16 @@ class UpstoxLiveFeedEngine {
     }, 5000);
   }
 
-  // ------------------------------------------------------------------------
-  // 3. LIFECYCLE
-  // ------------------------------------------------------------------------
   public async connect() {
     this.isDestroyed = false;
 
     if (!BACKEND_URL) {
       useMarketStore
         .getState()
-        .setConnectionStatus('error', 'Backend URL set nahi hai. Cloudflare me VITE_API_BASE (Render URL) daalein.');
+        .setConnectionStatus('error', 'Backend URL set nahi hai. .env me VITE_API_BASE daalein.');
       return;
     }
 
-    // Data sirf backend (Render) se aata hai; browser se Upstox ko koi seedha connection nahi
     const ok = await this.connectToBackend();
     if (ok) return;
 
@@ -173,12 +185,10 @@ class UpstoxLiveFeedEngine {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
-
     if (this.atmPollTimer !== null) {
       clearInterval(this.atmPollTimer);
       this.atmPollTimer = null;
     }
-
     if (this.sse) {
       this.sse.close();
       this.sse = null;

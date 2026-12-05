@@ -1,5 +1,15 @@
+// src/store/useMarketStore.ts
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import type {
+  Quote,
+  BuildupType,
+  ConnectionStatus,
+  ActiveChartItem,
+} from '../types/market.types';
+
+// Re-export taaki purani files jo yahan se import karti hain, bina error chalti rahein
+export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
 
 export interface UpstoxSettings {
   clientId: string;
@@ -9,47 +19,7 @@ export interface UpstoxSettings {
   connectedAt: number | null;
 }
 
-export type BuildupType =
-  | 'Long Buildup'
-  | 'Short Buildup'
-  | 'Short Covering'
-  | 'Long Unwinding'
-  | 'Neutral';
-
-export interface Quote {
-  symbol: string;
-  ltp: number;
-  open: number;
-  high: number;
-  low: number;
-  prevClose: number;
-  changePct: number;
-  volume: number;
-  vwap?: number;
-  oi?: number;
-  prevOi?: number;
-  oiChangePct?: number;
-  avgVolume?: number;
-  volumeSurgeRatio?: number;
-  buildup?: BuildupType;
-}
-
 export type MarketSource = 'real' | 'disconnected';
-export type ConnectionStatus =
-  | 'connected'
-  | 'connecting'
-  | 'disconnected'
-  | 'error'
-  | 'no-token';
-
-export interface ActiveChartItem {
-  name: string;
-  symbol: string;
-  exchange?: string;
-  instrumentKey?: string;
-  isIndex?: boolean;
-
-}
 
 export interface IndexModalItem {
   name: string;
@@ -83,7 +53,6 @@ interface MarketState {
   closeIndexModal: () => void;
 }
 
-// Token ab sirf backend (Render) me hai; browser ko token nahi milta
 const envToken: string | null = null;
 
 const getRedirectUri = (): string => {
@@ -146,28 +115,32 @@ export const useMarketStore = create<MarketState>()(
         })),
 
       updateBatchQuotes: (newQuotes) =>
-        set((state) => ({
-          quotes: {
-            ...state.quotes,
-            ...newQuotes,
-          },
-          lastTickAt: Date.now(),
-        })),
+        set((state) => {
+          if (!newQuotes || Object.keys(newQuotes).length === 0) return state;
+          return {
+            quotes: {
+              ...state.quotes,
+              ...newQuotes,
+            },
+            lastTickAt: Date.now(),
+          };
+        }),
 
       setConnectionStatus: (status, error = null) =>
-        set(() => ({
-          connectionStatus: status,
-          connectionError: error,
-          source: status === 'connected' ? 'real' : 'disconnected',
-        })),
+        set((state) => {
+          if (state.connectionStatus === status && state.connectionError === error) {
+            return state;
+          }
+          return {
+            connectionStatus: status,
+            connectionError: error,
+            source: status === 'connected' ? 'real' : 'disconnected',
+          };
+        }),
 
-      setLastTickAt: (time) =>
-        set(() => ({
-          lastTickAt: time,
-        })),
+      setLastTickAt: (time) => set(() => ({ lastTickAt: time })),
 
       openChart: (item) => {
-        // Own NovaQuant chart — new tab only (TradingView removed)
         if (typeof window === 'undefined') return;
         const now = Date.now();
         if ((window as any).__lastChartOpen && now - (window as any).__lastChartOpen < 400) return;
@@ -194,24 +167,12 @@ export const useMarketStore = create<MarketState>()(
         window.open(ownUrl, '_blank', 'noopener,noreferrer');
       },
 
-      closeChart: () =>
-        set(() => ({
-          activeChart: null,
-        })),
-
-      openIndexModal: (item) =>
-        set(() => ({
-          indexModal: item,
-        })),
-
-      closeIndexModal: () =>
-        set(() => ({
-          indexModal: null,
-        })),
+      closeChart: () => set(() => ({ activeChart: null })),
+      openIndexModal: (item) => set(() => ({ indexModal: item })),
+      closeIndexModal: () => set(() => ({ indexModal: null })),
     }),
     {
       name: 'stockpulse-market-settings',
-      // clientSecret / accessToken browser (localStorage) me save nahi hote
       partialize: (state) => ({
         settings: { ...state.settings, clientSecret: '', accessToken: null },
         quotes: state.quotes,
@@ -234,5 +195,9 @@ export const useMarketStore = create<MarketState>()(
   )
 );
 
+/** Granular selector: sirf wahi component re-render hoga jiska symbol badla hai */
 export const useQuote = (symbol: string) =>
   useMarketStore((state) => state.quotes[symbol]);
+
+export const useQuoteLtp = (symbol: string) =>
+  useMarketStore((state) => state.quotes[symbol]?.ltp ?? 0);

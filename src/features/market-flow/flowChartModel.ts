@@ -1,27 +1,16 @@
 import { quantile } from './flowLayout';
 import { sessionEndOf, SCAN_MINUTES, type FlowStock, type FlowWindow, type MarketFlow } from './marketFlowModel';
 
-/**
- * The flow chart's arithmetic, apart from React and the DOM so it can be
- * tested: the time span, each underlying's line as points (change % by
- * minute), the y reach, the ticks, the middle-80% band and the named lines.
- */
-
 export const MINUTE = 60_000;
-/** India Standard Time is UTC+5:30, with no daylight saving. */
 const IST_OFFSET = 330 * MINUTE;
 const OPEN_MINUTE = 9 * 60 + 15;
 
-/** One underlying's line: the window's start at 0%, then one point per 1-minute candle, at the candle's close. */
 export interface FlowLine {
   symbol: string;
-  /** Epoch ms of each point; the first is the window's start. */
   t: number[];
-  /** Change %, from the window's base, at each point. */
   v: number[];
 }
 
-/** The span the chart's time axis covers: the whole session for the day; the last hour or 15 minutes read, ending no later than 15:30. */
 export function chartSpan(flow: Pick<MarketFlow, 'date' | 'window' | 'futures'>): [number, number] {
   const open = Date.parse(`${flow.date}T00:00:00+05:30`) + OPEN_MINUTE * MINUTE;
   const close = sessionEndOf(flow.date);
@@ -30,13 +19,6 @@ export function chartSpan(flow: Pick<MarketFlow, 'date' | 'window' | 'futures'>)
   return [end - SCAN_MINUTES[flow.window] * MINUTE, end];
 }
 
-/**
- * An underlying's line over the window: it starts at 0% at the window's start
- * (the previous close for the day, the candle the reading starts from for 1h
- * and 15m) and takes every minute's close to its LAST candle, never beyond:
- * a line is never stretched to the right edge, so a stale future stops where
- * its prints stop. Null without a futures reading.
- */
 export function lineOf(stock: Pick<FlowStock, 'symbol' | 'fut' | 'candles'>, t0: number, t1: number): FlowLine | null {
   const fut = stock.fut;
   if (!fut || !(fut.priceFrom > 0)) return null;
@@ -52,12 +34,6 @@ export function lineOf(stock: Pick<FlowStock, 'symbol' | 'fut' | 'candles'>, t0:
   return t.length >= 2 ? { symbol: stock.symbol, t, v } : null;
 }
 
-/**
- * A provisional line for a stock whose future has not been read: from nought at
- * the open to the spot's move now, eased (most of a day's move comes early),
- * in 24 steps so it curves like the lines around it. It says only where the
- * stock stands, not how it got there; the board draws it dashed.
- */
 export function provisionalLine(symbol: string, changePct: number, t0: number, t1: number): FlowLine {
   const steps = 24;
   const t: number[] = [];
@@ -70,18 +46,12 @@ export function provisionalLine(symbol: string, changePct: number, t0: number, t
   return { symbol, t, v };
 }
 
-/** The SVG path of a line, every point drawn. */
 export function pathOf(line: FlowLine, xOf: (ms: number) => number, yOf: (pct: number) => number): string {
   let d = '';
   for (let i = 0; i < line.t.length; i++) d += `${i ? 'L' : 'M'}${xOf(line.t[i]).toFixed(1)},${yOf(line.v[i]).toFixed(1)}`;
   return d;
 }
 
-/**
- * How far the change axis reaches either side of nought: the farthest point of
- * any named line or the index (never clamped), or the 98th percentile of every
- * point, whichever is larger, with 8% headroom; never under twice the floor.
- */
 export function chartReach(lines: readonly FlowLine[], keep: ReadonlySet<string>, floorPct: number): number {
   let kept = 0;
   const all: number[] = [];
@@ -97,11 +67,9 @@ export function chartReach(lines: readonly FlowLine[], keep: ReadonlySet<string>
   return Math.max(kept, quantile(all, 0.98), floorPct * 2, 0.2) * 1.08;
 }
 
-/** Change ticks either side of nought: whole 1% for the day, 0.25% for an hour, 0.1% for 15 minutes, widened to keep `minPx` apart. */
 export function changeTicks(reach: number, halfPx: number, window: FlowWindow, minPx = 26): number[] {
   const steps = [0.05, 0.1, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20];
   let step = window === 'day' ? 1 : window === '1h' ? 0.25 : 0.1;
-  // Too few ticks on a quiet tape: step down to keep at least one each side.
   while (step > 0.05 && reach / step < 1.2) step = steps[Math.max(0, steps.indexOf(step) - 1)];
   while ((step / reach) * halfPx < minPx && steps.indexOf(step) < steps.length - 1) step = steps[steps.indexOf(step) + 1];
   const out: number[] = [];
@@ -109,14 +77,8 @@ export function changeTicks(reach: number, halfPx: number, window: FlowWindow, m
   return out;
 }
 
-/**
- * Time ticks. The day: 09:15, every half hour, and 15:30 (hours only when the
- * chart is narrow). An hour: every 10 minutes; 15 minutes: every 5. Counted on
- * the IST clock.
- */
 export function timeTicks(t0: number, t1: number, plotPx: number, window: FlowWindow): number[] {
   if (window === 'day') {
-    // Labels need about 46px each: half hours when they fit, hours when not; none crowding the ends.
     const pxPerMin = plotPx / Math.max(1, (t1 - t0) / MINUTE);
     const step = ([30, 60, 120].find(minutes => pxPerMin * minutes >= 46) ?? 120) * MINUTE;
     const clear = 58 / Math.max(0.01, pxPerMin) * MINUTE;
@@ -131,21 +93,11 @@ export function timeTicks(t0: number, t1: number, plotPx: number, window: FlowWi
   return out;
 }
 
-/**
- * The lines each side names: the largest moves up and down by the window's
- * change, futures readings only (the same order as the tiles), N per side;
- * `except` (the index, drawn as the reference line) is never one of them.
- */
 export function namedLines(flow: Pick<MarketFlow, 'bullish' | 'bearish'>, perSide: number, drawn: ReadonlySet<string>, except: string | null = null): { up: FlowStock[]; down: FlowStock[] } {
-  const pick = (list: readonly FlowStock[]) => list.filter(stock => stock.source === 'futures' && stock.symbol !== except && drawn.has(stock.symbol)).slice(0, perSide);
+  const pick = (list: readonly FlowStock[]) => list.filter(stock => stock.symbol !== except && drawn.has(stock.symbol)).slice(0, perSide);
   return { up: pick(flow.bullish), down: pick(flow.bearish) };
 }
 
-/**
- * The middle 80% and the median of every line, minute by minute: each line
- * holds its last value until its next print, and a minute counts only the
- * lines that have started. Arrays are by minute from t0.
- */
 export function bandOf(lines: readonly FlowLine[], t0: number, t1: number): { t: number[]; lo: number[]; mid: number[]; hi: number[] } {
   const minutes = Math.max(0, Math.round((t1 - t0) / MINUTE));
   const out = { t: [] as number[], lo: [] as number[], mid: [] as number[], hi: [] as number[] };
@@ -168,7 +120,6 @@ export function bandOf(lines: readonly FlowLine[], t0: number, t1: number): { t:
   return out;
 }
 
-/** A label for a line's end: "PNB +5.21%". */
 export const endLabel = (symbol: string, pct: number | null | undefined) => {
   if (pct == null || !Number.isFinite(pct)) return symbol;
   return `${symbol} ${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct).toFixed(2)}%`;

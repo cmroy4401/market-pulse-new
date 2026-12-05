@@ -9,29 +9,16 @@ export type HalfSide = 'bullish' | 'bearish';
 
 interface FlowHalfProps {
   side: HalfSide;
-  /** Every underlying on the side, by the size of the move (the model's order). */
   stocks: readonly FlowStock[];
   featured: readonly FlowStock[];
-  /** The futures are still loading: the large cards are held, their room kept. */
   holding: boolean;
   floorPct: number;
-  /** The count read across the whole board, for the rank's "of". */
   total: number;
 }
 
 const TITLE: Record<HalfSide, string> = { bullish: 'Bullish', bearish: 'Bearish' };
 const WORD: Record<HalfSide, string> = { bullish: 'up', bearish: 'down' };
 
-/**
- * One half of the right column: the side's heading and count, every
- * underlying as a small tile ranked by its move (the order the chart's line
- * ends stand in), then the side's one or two large cards. Tiles keep their
- * slot as the futures arrive (the slot, not the stock, is the element), so
- * the grid never shifts while it fills in.
- *
- * Hover, focus and click go through the board's focus by delegation: one set
- * of listeners for the grid, none per tile.
- */
 export const FlowHalf = memo(function FlowHalf({ side, stocks, featured, holding, floorPct, total }: FlowHalfProps) {
   const focus = useFlowFocus();
   const gridRef = useRef<HTMLDivElement>(null);
@@ -80,7 +67,6 @@ export const FlowHalf = memo(function FlowHalf({ side, stocks, featured, holding
           onFocus={event => { const symbol = symbolAt(event.target); if (symbol) focus.hoverSymbol(symbol, 'key'); }}
           onBlur={event => { if (!symbolAt(event.relatedTarget)) focus.hoverSymbol(null, 'key'); }}
           onClick={event => { const symbol = symbolAt(event.target); if (symbol) focus.togglePin(symbol, 'tile'); }}>
-          {/* Keyed by slot: a slot keeps its element while the ranking fills in. */}
           {stocks.map((stock, slot) => <FlowTile key={slot} stock={stock} first={slot === 0} side={side} total={total} />)}
         </div>
       )}
@@ -96,10 +82,10 @@ export const FlowHalf = memo(function FlowHalf({ side, stocks, featured, holding
 });
 
 const FlowTile = memo(function FlowTile({ stock, first, side, total }: { stock: FlowStock; first: boolean; side: HalfSide; total: number }) {
-  const spot = stock.source !== 'futures';
-  const label = `${stock.symbol}, ${WORD[side]} ${pctText(Math.abs(stock.changePct ?? 0)).replace(/^\+/, '')}${spot ? ' on the spot' : ''}, ${buildUpText(stock)}, rank ${stock.rank} of ${total}`;
+  const noCandles = stock.candles.length < 2;
+  const label = `${stock.symbol}, ${WORD[side]} ${pctText(Math.abs(stock.changePct ?? 0)).replace(/^\+/, '')}, ${buildUpText(stock)}, rank ${stock.rank} of ${total}`;
   return (
-    <button type="button" className={`mf-tile ${toneOf(stock)}${spot ? ' is-spot' : ''}`} data-tile="" data-sym={stock.symbol} data-sector={stock.sector}
+    <button type="button" className={`mf-tile ${toneOf(stock)}`} data-tile="" data-sym={stock.symbol} data-sector={stock.sector}
       tabIndex={first ? 0 : -1} style={heatStyle(stock.changePct)} aria-label={label}>
       <TickFlash value={stock.changePct} />
       <span className="mf-tile__row">
@@ -110,13 +96,12 @@ const FlowTile = memo(function FlowTile({ stock, first, side, total }: { stock: 
       <span className="mf-tile__row">
         <ChangeText value={stock.changePct} className="mf-tile__pct" />
         <BuildMark stock={stock} />
-        <span className="mf-tile__spark">{spot ? <small>spot</small> : <Spark stock={stock} width={34} height={12} />}</span>
+        <span className="mf-tile__spark">{noCandles ? <small>—</small> : <Spark stock={stock} width={34} height={12} />}</span>
       </span>
     </button>
   );
 });
 
-/** A large card: the reading in full at a glance, with the day's line and the levels either side of spot. */
 export const FlowCard = memo(function FlowCard({ stock, side, demo = false }: { stock: FlowStock; side: HalfSide; demo?: boolean }) {
   const focus = useFlowFocus();
   const price = stock.fut?.price ?? stock.spot;
@@ -131,7 +116,7 @@ export const FlowCard = memo(function FlowCard({ stock, side, demo = false }: { 
         <span className="mf-card__head">
           <SymbolMark symbol={stock.symbol} kind={stock.kind} size={22} showTitle={false} className="mf-logo" />
           <b className="mf-card__sym">{stock.symbol}</b>
-          {demo && <span className="mf-demo" data-ui-tip="Demo: the line and futures figures are a sample until this stock's future is read">Demo</span>}
+          {demo && <span className="mf-demo" data-ui-tip="Sample preview">Demo</span>}
           <DotMeter checks={stock.checks} count />
         </span>
         <span className="mf-card__figs">

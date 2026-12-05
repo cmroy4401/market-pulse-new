@@ -17,16 +17,16 @@ export function useMarketFlow(universe: readonly Underlying[], settings: FlowSet
     return Object.fromEntries(Object.entries(labels).map(([id, entry]) => [id, entry.label])) as Record<string, string>;
   }, [universe]);
 
-  // NIFTY first, then biggest Spot movers (only for Spot 1-min candle fetching)
   const items = useMemo(() => {
     if (!market) return [] as Array<{ symbol: string; prevClose: number | null; move: number }>;
+    const currentQuotes = useMarketStore.getState().quotes;
     const rows: Array<{ symbol: string; prevClose: number | null; move: number }> = [];
     for (const item of universe) {
       if (settings.scope === 'stocks' && item.kind !== 'stock') continue;
       if (settings.scope === 'indices' && item.kind !== 'index') continue;
       const series = nearSeries(market, item.symbol);
       if (!series) continue;
-      const q = liveQuotes[item.symbol];
+      const q = currentQuotes[item.symbol];
       const spot = q && q.ltp > 0 ? q.ltp : series.spot;
       const prevClose = q && q.prevClose > 0 ? q.prevClose : series.spotPrevClose;
       const move = item.symbol === 'NIFTY' ? Infinity : prevClose ? Math.abs(spot / prevClose - 1) : 0;

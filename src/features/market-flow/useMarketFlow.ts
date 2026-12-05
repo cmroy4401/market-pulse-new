@@ -24,7 +24,7 @@ export function useMarketFlow(universe: readonly Underlying[], settings: FlowSet
   const sectorLabels = useMemo(() => {
     const labels = getThemeDirectory()?.sectors ?? {};
     return Object.fromEntries(Object.entries(labels).map(([id, entry]) => [id, entry.label])) as Record<string, string>;
-  }, []);
+  }, [universe]);
 
   // In scope and listed in the market file: NIFTY first, then the biggest spot movers.
   const symbols = useMemo(() => {

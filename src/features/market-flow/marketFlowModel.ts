@@ -50,7 +50,7 @@ export const FEATURED_PER_SIDE = 3;
  * before the large cards are chosen: until then a spot change stands in for
  * most of the board and the choice would change under the reader.
  */
-export const FEATURED_HOLD_SHARE = 0.9;
+export const FEATURED_HOLD_SHARE = 0.15;
 /** The session the chart and the readings span ends at 15:30 IST: later candles are the closing session's. */
 export const SESSION_END_MINUTE = 15 * 60 + 30;
 export const WINDOW_LABEL: Record<FlowWindow, string> = { day: 'Day', '1h': '1 hour', '15m': '15 minutes' };

@@ -10,30 +10,6 @@ import { FlowPopup } from './FlowPopup';
 import { levelText, type FlowSector, type FlowSettings, type FlowStock, type MarketFlow } from './marketFlowModel';
 import { useBox } from './useBox';
 
-/**
- * Order Flow on a wide desktop: one continuous diagram, read left to right.
- *
- *   distribution strip
- *   fan chart ─▶ gate ─▶ curves ─▶ small tiles · tall tiles ─▶ large cards
- *
- * Every future's line leaves nought at the window's start and fans out on a
- * compressed scale (the crowd near nought spreads, the large moves still fit).
- * At the window's end each line runs into the gate, where the gate's height
- * is shared by count: the up names in rank order at the top, the flat ones in
- * the grey funnel, the down names at the bottom with the largest lowest. From
- * the gate a thin curve carries each line on to its own tile; the strongest
- * readings go on to a tall tile with their option open interest by strike and
- * a large card. The chart's zero rule bends up into the divider between the
- * halves. Sector pills sit over the chart's left side, each with a faint line
- * at its median.
- *
- * Everything is placed by arithmetic from the board's size (no measuring of
- * tiles), so the curves meet their tiles exactly and nothing shifts as the
- * futures arrive. Hover never re-renders: the focus controller lights the
- * elements and the lit path (line, gate run, curve, card joint) is drawn into
- * an overlay by hand.
- */
-
 interface FlowDiagramProps {
   flow: MarketFlow;
   settings: Pick<FlowSettings, 'named' | 'lines'>;
@@ -44,8 +20,6 @@ const PAD = 12;
 const STRIP_H = 92;
 const AXIS_H = 26;
 const GATE_W = 72;
-/** The room between the fan's end and the gate, where each line bends to its row. */
-/** The run-in from the chart's last minute to the tunnel: long enough that the lines visibly converge. */
 const GATE_GAP = 64;
 const CONN_W = 92;
 const LEFT_AXIS = 44;
@@ -57,7 +31,6 @@ const tone = (stock: FlowStock | undefined) => (stock?.side === 'bullish' ? 'up'
 
 interface Box { x: number; y: number; w: number; h: number }
 
-/** The board's columns and rows, from its size. */
 export function diagramLayout(W: number, H: number) {
   const wide = W >= 1680;
   const cardsW = wide ? Math.min(440, Math.round(W * 0.22)) : Math.round(Math.max(270, Math.min(320, W * 0.21)));
@@ -74,20 +47,17 @@ export function diagramLayout(W: number, H: number) {
   const plotBottom = H - PAD - AXIS_H;
   const zeroY = (plotTop + plotBottom) / 2;
   const midY = H / 2;
-  // The halves stand clear of the bar between them.
   const halves = { bullish: { top: PAD, bottom: midY - 9 }, bearish: { top: midY + 9, bottom: H - PAD } };
   const perHalf = H >= 980 ? 3 : 2;
   return { W, H, cardsW, cardsX, tallW, tallX, smallW, smallX0, gateL, gateR, xT0, xT1, plotTop, plotBottom, zeroY, midY, halves, perHalf };
 }
 type Layout = ReturnType<typeof diagramLayout>;
 
-/** The small tiles' boxes in a half: three columns, whole rows; the up half fills from the top, the down half from the bottom. */
 function smallBoxes(layout: Layout, side: 'bullish' | 'bearish', count: number): { boxes: Box[]; rows: number } {
   const { top, bottom } = layout.halves[side];
   const height = bottom - top;
   const rows = Math.max(1, Math.floor((height + TILE_GAP) / (44 + TILE_GAP)));
   let h = (height - (rows - 1) * TILE_GAP) / rows;
-  // Few names: the tiles grow (up to 84px) rather than leave empty rows.
   const needed = Math.ceil(count / 3);
   if (count > 0 && needed < rows) h = Math.min(84, (height - (needed - 1) * TILE_GAP) / needed);
   const boxes: Box[] = [];
@@ -100,7 +70,6 @@ function smallBoxes(layout: Layout, side: 'bullish' | 'bearish', count: number):
   return { boxes, rows };
 }
 
-/** The tall tiles' and cards' rows in a half, top to bottom. */
 function featureBoxes(layout: Layout, side: 'bullish' | 'bearish'): Array<{ tall: Box; card: Box }> {
   const { top, bottom } = layout.halves[side];
   const n = layout.perHalf;
@@ -123,50 +92,35 @@ export const FlowDiagram = memo(function FlowDiagram({ flow, settings, status }:
 
 function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: number; H: number }) {
   const focus = useFlowFocus();
-  // Motion (owner, 26 Oct 2026: bring OrderBlock's animation in, in our
-  // theme): a halo at the origin, comets along the lead paths, a breathing
-  // "now" edge. SMIL motion cannot be stopped from CSS, so the comets are
-  // not drawn at all for a reader who asked for reduced motion.
   const calm = useReducedMotion() ?? false;
   const pathId = `mf-lead-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const layout = useMemo(() => diagramLayout(W, H), [W, H]);
   const { xT0, xT1, gateL, gateR, plotTop, plotBottom, zeroY } = layout;
   const half = (plotBottom - plotTop) / 2;
-  // The pills take less of a narrow chart.
   const pillW = xT1 - xT0 < 460 ? 112 : 132;
   const [t0, t1] = useMemo(() => chartSpan(flow), [flow]);
   const bySymbol = useMemo(() => new Map(flow.stocks.map(stock => [stock.symbol, stock])), [flow.stocks]);
 
-  // ── Tiles: the small ones (every name on the side but the featured), the tall ones and the cards ──
   const sides = useMemo(() => (['bullish', 'bearish'] as const).map(side => {
-    const real = flow.featured[side].slice(0, layout.perHalf);
-    // While the futures are read, demo cards on the side's real leaders hold the slots, with their own paths.
-    const demo = real.length === 0 && flow.futures.pending > 0;
-    const featured = real;
+    const featured = flow.featured[side].slice(0, layout.perHalf);
+    const demo = false;
     const lead = new Set(featured.map(stock => stock.symbol));
     const rest = flow[side].filter(stock => !lead.has(stock.symbol));
     const { rows } = smallBoxes(layout, side, 0);
-    // As many tiles as the half holds; names past that take no tile, and so no line (see `lines`).
     const shown = Math.min(rest.length, rows * 3);
     const { boxes } = smallBoxes(layout, side, shown);
     return { side, demo, featured, shownList: rest.slice(0, shown), boxes, features: featureBoxes(layout, side) };
   }), [flow, layout]);
-  // Who has a card on the board: only they get a path to a card.
+
   const carded = useMemo(() => new Set(sides.flatMap(({ shownList, featured }) => [...shownList, ...featured].map(stock => stock.symbol))), [sides]);
 
-  // ── Lines, scale, gate ──
   const lines = useMemo(() => {
     const out: Array<FlowLine & { raw: number[]; provisional?: boolean }> = [];
     for (const stock of flow.stocks) {
       if (stock.changePct == null) continue;
-      // Every drawn line ends somewhere: on its card, or (flat names and NIFTY without a card) in the bar
-      // between the halves. A name with neither a card nor a flat reading is not drawn at all.
       if (!carded.has(stock.symbol) && stock.side !== 'rangebound' && stock.symbol !== 'NIFTY') continue;
       const line = lineOf(stock, t0, t1);
-      // Drawn with bad prints removed and lightly smoothed; the crosshair and the figures keep the raw change.
       if (line) out.push({ ...line, v: drawnValues(line.v), raw: line.v });
-      // No future read yet: a provisional path from the open to the spot's move, so every tile has its
-      // path from the start. Drawn dashed, kept off the crosshair, replaced when the future lands.
       else if (stock.side) {
         const guess = provisionalLine(stock.symbol, stock.changePct, t0, t1);
         out.push({ ...guess, raw: guess.v, provisional: true });
@@ -175,32 +129,23 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
     return out;
   }, [flow.stocks, carded, t0, t1]);
   const drawn = useMemo(() => new Set(lines.map(line => line.symbol)), [lines]);
-  // Only a line read from its future can be named in bold or stand as the index: never a provisional one.
   const read = useMemo(() => new Set(lines.filter(line => !line.provisional).map(line => line.symbol)), [lines]);
   const index = read.has('NIFTY') ? bySymbol.get('NIFTY') ?? null : null;
   const named = useMemo(() => namedLines(flow, settings.named ?? 5, read, index?.symbol ?? null), [flow, settings.named, read, index]);
   const keep = useMemo(() => new Set([...named.up, ...named.down].map(stock => stock.symbol)), [named]);
-  // The reach is read from the drawn (filtered) lines, so one bad print cannot squash the fan.
   const reach = useMemo(() => chartReach(lines, keep, flow.floorPct) / 1.08 * 1.04, [lines, keep, flow.floorPct]);
   const yOf = useMemo(() => compressedScale(reach, zeroY, half), [reach, zeroY, half]);
   const xOf = useMemo(() => (ms: number) => xT0 + ((Math.max(t0, Math.min(t1, ms)) - t0) / Math.max(1, t1 - t0)) * (xT1 - xT0), [xT0, xT1, t0, t1]);
 
-
-
-  // The tunnels carry only the names with a tile or a card: every path that goes through ends on one.
-  // Flat names, and NIFTY when it has no card, run into the bar on the zero line.
   const gate = useMemo(() => {
     const has = (stock: FlowStock) => drawn.has(stock.symbol) && carded.has(stock.symbol);
     const toBar = flow.stocks.filter(stock => drawn.has(stock.symbol) && !carded.has(stock.symbol)).map(stock => stock.symbol);
     return gateRows(flow.bullish.filter(has).map(s => s.symbol), toBar, flow.bearish.filter(has).map(s => s.symbol), plotTop, plotBottom);
   }, [flow, drawn, carded, plotTop, plotBottom]);
 
-
-  // ── Paths: each line with its run into the gate; the curve on to its tile; the card joint ──
   const paths = useMemo(() => {
     const line = new Map<string, string>();
     const conn = new Map<string, string>();
-    // Each line's run from its last minute through the tunnel: the stream's first leg.
     const runIn = new Map<string, string>();
     for (const item of lines) {
       const row = gate.rows.get(item.symbol);
@@ -244,7 +189,7 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
     }
     return out;
   }, [lines, keep, index, bySymbol, paths]);
-  // The streams: light that runs from each line's end through its tunnel and on to its tile.
+
   const streams = useMemo(() => {
     const out = { up: '', down: '' };
     for (const item of lines) {
@@ -254,13 +199,13 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
     }
     return out;
   }, [lines, paths, bySymbol]);
+
   const connectors = useMemo(() => {
     const out = { up: '', down: '' };
     for (const [symbol, d] of paths.conn) out[tone(bySymbol.get(symbol)) === 'down' ? 'down' : 'up'] += d;
     return out;
   }, [paths, bySymbol]);
 
-  // ── Per-minute table for the crosshair's nearest line ──
   const table = useMemo(() => {
     const minutes = Math.max(1, Math.round((t1 - t0) / MINUTE));
     return lines.filter(item => !item.provisional).map(item => {
@@ -278,7 +223,6 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
     });
   }, [lines, t0, t1]);
 
-  // ── Lit path, drawn by hand on focus ──
   const litRef = useRef<SVGGElement>(null);
   useEffect(() => focus.subscribe((state: FocusState) => {
     const g = litRef.current;
@@ -295,7 +239,6 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
     g.setAttribute('class', `mf-dg__lit is-${t}${state.sector ? ' is-sector' : ''}`);
   }), [focus, paths, bySymbol, flow.stocks]);
 
-  // ── Crosshair ──
   const crossRef = useRef<SVGGElement>(null);
   const snapRef = useRef<string | null>(null);
   const move = (event: React.PointerEvent<SVGRectElement>) => {
@@ -340,7 +283,6 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
     focus.hoverSymbol(null, 'chart');
   };
 
-  // ── Axes ──
   const yTicks = compressedTicks(reach, half);
   const xTicks = useMemo(() => timeTicks(t0, t1, xT1 - xT0, flow.window), [t0, t1, xT1, xT0, flow.window]);
   const zeroDividerX = layout.smallX0 - 10;
@@ -349,11 +291,10 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
     ? `M${xT1 - 40},${yOf(flow.floorPct)}C${xT1},${yOf(flow.floorPct)} ${gateL - 10},${gate.upEnd} ${gateL},${gate.upEnd}L${gateR},${gate.upEnd + 8}L${gateR},${gate.downStart - 8}L${gateL},${gate.downStart}C${gateL - 10},${gate.downStart} ${xT1},${yOf(-flow.floorPct)} ${xT1 - 40},${yOf(-flow.floorPct)}Z`
     : '';
 
-
   return (
     <>
       <svg className="mf-dg__under" width={W} height={H} role="img"
-        aria-label={`${lines.length} futures from nought at ${clock(t0)}: ${flow.bullish.length} up, ${flow.rangebound.length} flat, ${flow.bearish.length} down. Each line runs on to its tile.`}>
+        aria-label={`${lines.length} spot movers from nought at ${clock(t0)}: ${flow.bullish.length} up, ${flow.rangebound.length} flat, ${flow.bearish.length} down. Each line runs on to its tile.`}>
         <rect className="mf-dg__spine is-up" x={PAD} y={plotTop} width="4" height={Math.max(0, zeroY - plotTop)} rx="2" />
         <rect className="mf-dg__spine is-down" x={PAD} y={zeroY} width="4" height={Math.max(0, plotBottom - zeroY)} rx="2" />
         <rect className="mf-dg__floor" x={xT0} width={xT1 - xT0} y={yOf(flow.floorPct)} height={yOf(-flow.floorPct) - yOf(flow.floorPct)} />
@@ -371,13 +312,11 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
           </g>
         ))}
       </svg>
-      {/* The fan, the curves and the medians on a layer of their own: dimming them on hover is a composited fade, not a repaint. */}
       <svg className="mf-dg__under mf-dg__fan" width={W} height={H} aria-hidden="true">
         <g>
           <SectorLines sectors={flow.sectors} yOf={yOf} x0={xT0 + pillW + 8} x1={xT1} />
           {funnel && (
             <>
-              {/* The funnel fades in from the chart, so the flat names pour into it rather than hit a grey slab. */}
               <defs>
                 <linearGradient id={`${pathId}-funnel`} x1={xT1 - 40} x2={gateR} y1="0" y2="0" gradientUnits="userSpaceOnUse">
                   <stop offset="0" className="mf-dg__funnel-stop is-from" />
@@ -401,12 +340,10 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
           <path className="mf-dg__conn is-down" d={connectors.down} />
         </g>
       </svg>
-      {/* What moves lives in its own layer, so a frame repaints the light, not the thousands of lines under it. */}
       {!calm && (
         <svg className="mf-dg__under mf-dg__motion" width={W} height={H} aria-hidden="true">
           <path className="mf-dg__stream is-up" d={streams.up} />
           <path className="mf-dg__stream is-down" d={streams.down} />
-          {/* A comet runs each lead path, from the open to its tile, at its own pace. */}
           {[...named.down, ...named.up].map((stock, i) => (
             <circle key={stock.symbol} className={`mf-dg__comet is-${tone(stock)}`} r="2.4">
               <animateMotion dur={`${7 + (i % 4) * 1.3}s`} begin={`${-((i * 1.7) % 7).toFixed(1)}s`} repeatCount="indefinite" calcMode="linear">
@@ -424,17 +361,14 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
             return row == null ? null : <circle key={stock.symbol} className={`is-${tone(stock)}`} data-sym={stock.symbol} cx={gateR - 6} cy={row} r="1.8" />;
           })}
         </g>
-        {/* The bar between the halves: the zero line, carried on between the bullish and bearish tiles. */}
         <path className="mf-dg__bar" d={sCurvePath} />
         <path className="mf-dg__zero" d={sCurvePath} />
-        {/* The "now" edge breathes; each lead path's last reading pulses on it. */}
         <line className="mf-dg__now" x1={xT1} x2={xT1} y1={plotTop} y2={plotBottom} />
         {[...named.down, ...named.up].map(stock => {
           const item = lines.find(l => l.symbol === stock.symbol);
           if (!item) return null;
           return <circle key={stock.symbol} className={`mf-dg__live is-${tone(stock)}`} cx={xOf(item.t[item.t.length - 1])} cy={yOf(item.v[item.v.length - 1])} r="2.6" />;
         })}
-        {/* The origin: every path starts here, so it carries a halo and a slow ring. */}
         <g className="mf-dg__origin" transform={`translate(${xT0},${zeroY})`}>
           <circle className="is-halo" r="11" />
           <circle className="is-ring" r="15" />
@@ -446,7 +380,7 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
           const item = lines.find(l => l.symbol === index.symbol);
           if (!item) return null;
           const y = yOf(item.v[item.v.length - 1]);
-          return <text className="mf-dg__index" x={xT1 - 6} y={y - 6} textAnchor="end">NIFTY fut {pctText(index.changePct)}</text>;
+          return <text className="mf-dg__index" x={xT1 - 6} y={y - 6} textAnchor="end">NIFTY {pctText(index.changePct)}</text>;
         })()}
       </svg>
 
@@ -467,7 +401,6 @@ function DiagramBody({ flow, settings, status, W, H }: FlowDiagramProps & { W: n
           ))}
         </section>
       ))}
-
 
       <div className="mf-dg__popzone" style={{ left: layout.smallX0 - 4, width: layout.tallX + layout.tallW - layout.smallX0 + 8, top: 0, height: H }}>
         <FlowPopup flow={flow} mode="half" />
@@ -496,7 +429,6 @@ function GateFrame({ x0, x1, top, upEnd, downStart, bottom }: { x0: number; x1: 
     return (
       <g className={`mf-dg__gate ${cls}`}>
         <rect x={x0} y={y0} width={x1 - x0} height={y1 - y0} />
-        {/* A light that sweeps through the tunnel, the way the market moves through it. */}
         <rect className="mf-dg__sweep" x={x0} y={y0} width={Math.min(18, (x1 - x0) / 3)} height={y1 - y0} style={{ '--gw': `${x1 - x0}px` } as React.CSSProperties} />
         <path d={`M${x0 + k},${y0}H${x0}V${y1}H${x0 + k}M${x1 - k},${y0}H${x1}V${y1}H${x1 - k}`} />
       </g>
@@ -509,13 +441,11 @@ const SectorLines = memo(function SectorLines({ sectors, yOf, x0, x1 }: { sector
   return <g className="mf-dg__medians">{sectors.filter(s => s.changePct != null).map(s => <line key={s.id} data-sector={s.id} x1={x0} x2={x1} y1={yOf(s.changePct ?? 0)} y2={yOf(s.changePct ?? 0)} />)}</g>;
 });
 
-/** The sector pills over the chart's left side: up sectors from the top, down sectors from the bottom, leader to laggard. */
 const SectorPills = memo(function SectorPills({ sectors, top, bottom, zeroY, x, pillW }: { sectors: readonly FlowSector[]; yOf: (pct: number) => number; top: number; bottom: number; zeroY: number; x: number; pillW: number }) {
   const focus = useFlowFocus();
   const measured = sectors.filter(s => s.changePct != null);
   const up = measured.filter(s => (s.changePct ?? 0) >= 0);
   const down = measured.filter(s => (s.changePct ?? 0) < 0);
-  // One pitch for all: the up pills stack from the top, the down pills from the bottom, and they meet wherever the count puts them.
   const pitch = Math.min(27, (bottom - top) / Math.max(1, measured.length));
   const pitchUp = pitch;
   const pitchDown = pitch;
@@ -555,7 +485,6 @@ const SectorPills = memo(function SectorPills({ sectors, top, bottom, zeroY, x, 
   );
 });
 
-/** The distribution strip above the chart: every move as a dot, stacked where they crowd, with the status and the leading and lagging sectors. */
 const FlowStrip = memo(function FlowStrip({ flow, status, width }: { flow: MarketFlow; status: ReactNode; width: number }) {
   const measured = flow.stocks.filter(stock => stock.changePct != null);
   const abs = measured.map(stock => Math.abs(stock.changePct ?? 0)).sort((a, b) => a - b);
@@ -598,7 +527,6 @@ const FlowStrip = memo(function FlowStrip({ flow, status, width }: { flow: Marke
   );
 });
 
-/** The small tiles of a half, placed by the layout; keyed by slot so they never shift while the futures arrive. */
 const DiagramTiles = memo(function DiagramTiles({ side, stocks, boxes, total }: { side: 'bullish' | 'bearish'; stocks: readonly FlowStock[]; boxes: Box[]; total: number }) {
   const focus = useFlowFocus();
   const symbolAt = (target: EventTarget | null) => (target as HTMLElement | null)?.closest<HTMLElement>('[data-tile]')?.dataset.sym ?? null;
@@ -624,21 +552,18 @@ const DiagramTiles = memo(function DiagramTiles({ side, stocks, boxes, total }: 
       {stocks.map((stock, slot) => {
         const b = boxes[slot];
         if (!b) return null;
-        const spot = stock.source !== 'futures';
-        // A short tile gives its symbol the whole first line (LAURUSLABS was
-        // cut to "LAURUS…" beside a full-height profile) and carries the
-        // profile on the second line, after the move.
+        const noCandles = stock.candles.length < 2;
         const inline = b.h < 58;
         return (
-          <button key={slot} type="button" className={`mf-tile is-dg ${toneOf(stock)}${spot ? ' is-spot' : ''}${inline ? ' is-inline' : ''}`} data-tile="" data-sym={stock.symbol} data-sector={stock.sector}
+          <button key={slot} type="button" className={`mf-tile is-dg ${toneOf(stock)}${inline ? ' is-inline' : ''}`} data-tile="" data-sym={stock.symbol} data-sector={stock.sector}
             tabIndex={slot === 0 ? 0 : -1} style={{ left: b.x, top: b.y, width: b.w, height: b.h, '--i': slot, ...heatStyle(stock.changePct) } as React.CSSProperties}
-            aria-label={`${stock.symbol}, ${side === 'bullish' ? 'up' : 'down'} ${pctText(Math.abs(stock.changePct ?? 0)).replace(/^\+/, '')}${spot ? ' on the spot' : ''}, ${buildUpText(stock)}, rank ${stock.rank} of ${total}`}>
+            aria-label={`${stock.symbol}, ${side === 'bullish' ? 'up' : 'down'} ${pctText(Math.abs(stock.changePct ?? 0)).replace(/^\+/, '')}, ${buildUpText(stock)}, rank ${stock.rank} of ${total}`}>
             <TickFlash value={stock.changePct} />
             <span className="mf-tile__main">
               <span className="mf-tile__id"><SymbolMark symbol={stock.symbol} kind={stock.kind} size={14} showTitle={false} className="mf-logo" /><span className="mf-tile__sym" data-ui-tip={stock.symbol} data-ui-tip-when="cut">{stock.symbol}</span></span>
               <span className="mf-tile__row"><ChangeText value={stock.changePct} className="mf-tile__pct" /><BuildMark stock={stock} />{inline && <MiniProfile stock={stock} height={14} />}</span>
-              {b.h >= 58 && <span className={`mf-tile__bu mf-tone is-${side}`}>{spot ? 'Spot only' : buildUpText(stock)}</span>}
-              {b.h >= 72 && !spot && <Spark stock={stock} width={b.w - 46} height={12} />}
+              {b.h >= 58 && <span className={`mf-tile__bu mf-tone is-${side}`}>{buildUpText(stock)}</span>}
+              {b.h >= 72 && !noCandles && <Spark stock={stock} width={b.w - 46} height={12} />}
             </span>
             {!inline && <MiniProfile stock={stock} height={b.h - 10} />}
           </button>
@@ -648,11 +573,9 @@ const DiagramTiles = memo(function DiagramTiles({ side, stocks, boxes, total }: 
   );
 });
 
-/** A few bars of option open interest by strike around spot (puts and calls), spot marked: the small tile's profile. */
 function MiniProfile({ stock, height }: { stock: FlowStock; height: number }) {
   const all = stock.profile;
   if (all.length < 2) return <span className="mf-miniprof is-empty" />;
-  // The five strikes nearest spot.
   const nearest = [...all].sort((a, b) => Math.abs(a.strike - stock.spot) - Math.abs(b.strike - stock.spot)).slice(0, 5).sort((a, b) => a.strike - b.strike);
   const largest = Math.max(1, ...nearest.map(row => row.put + row.call));
   const w = 22;
@@ -675,8 +598,6 @@ function MiniProfile({ stock, height }: { stock: FlowStock; height: number }) {
   );
 }
 
-
-/** A tall tile: the strongest reading with its option open interest by strike around spot (puts and calls), spot tagged. */
 const TallTile = memo(function TallTile({ stock, side, box, demo = false }: { stock: FlowStock; side: 'bullish' | 'bearish'; box: Box; demo?: boolean }) {
   const focus = useFlowFocus();
   const rows = stock.profile;
@@ -728,7 +649,6 @@ const TallTile = memo(function TallTile({ stock, side, box, demo = false }: { st
   );
 });
 
-/** A large card: side badge, conviction ring, the move, price, support / zone / resistance, the range bar, and 5-minute candles with the levels. */
 const DiagramCard = memo(function DiagramCard({ stock, side, box, demo = false }: { stock: FlowStock; side: 'bullish' | 'bearish'; box: Box; demo?: boolean }) {
   const focus = useFlowFocus();
   const held = stock.checks.filter(check => check.pass).length;
@@ -745,7 +665,7 @@ const DiagramCard = memo(function DiagramCard({ stock, side, box, demo = false }
         onFocus={() => focus.hoverSymbol(stock.symbol, 'key')} onBlur={() => focus.hoverSymbol(null, 'key')}
         onClick={() => focus.togglePin(stock.symbol, 'card')}>
         <span className="mf-dgcard__left">
-          <span className="mf-dgcard__id"><SymbolMark symbol={stock.symbol} kind={stock.kind} size={22} showTitle={false} className="mf-logo" /><b>{stock.symbol}</b>{demo && <span className="mf-demo" data-ui-tip="Demo: the line and futures figures are a sample until this stock's future is read">Demo</span>}<small>{stock.sectorLabel}</small></span>
+          <span className="mf-dgcard__id"><SymbolMark symbol={stock.symbol} kind={stock.kind} size={22} showTitle={false} className="mf-logo" /><b>{stock.symbol}</b>{demo && <span className="mf-demo" data-ui-tip="Sample preview">Demo</span>}<small>{stock.sectorLabel}</small></span>
           <span className="mf-dgcard__badges">
             <span className={`mf-badge is-${side}`}>{side === 'bullish' ? 'Bullish' : 'Bearish'}</span>
             <Ring held={held} counted={counted} />
@@ -780,7 +700,6 @@ function Ring({ held, counted }: { held: number; counted: number }) {
   );
 }
 
-/** Spot between support and resistance, the zone marked on the way. */
 function RangeBar({ stock }: { stock: FlowStock }) {
   const { support, resistance, spot, zone } = stock;
   if (!support || !resistance || resistance.strike <= support.strike) return <span className="mf-range is-empty" />;
@@ -793,10 +712,9 @@ function RangeBar({ stock }: { stock: FlowStock }) {
   );
 }
 
-/** 5-minute candles from the minute closes, with the base (previous close or window start), the zone and S1/R1. */
 export function CandleChart({ stock, width, height, levels = true }: { stock: FlowStock; width: number; height: number; levels?: boolean }) {
   const minute = windowCandles(stock);
-  if (minute.length < 3) return <span className="mf-candles is-empty">{stock.futures === 'pending' ? 'Loading future…' : stock.futures === 'failed' ? 'Could not load future' : 'No line yet'}</span>;
+  if (minute.length < 3) return <span className="mf-candles is-empty">{stock.futures === 'pending' ? 'Loading candles…' : stock.futures === 'failed' ? 'Could not load candles' : 'No line yet'}</span>;
   const span = minute.length > 120 ? 5 : minute.length > 30 ? 2 : 1;
   const candles = candlesFromCloses(minute, span);
   const right = levels ? 46 : 4;

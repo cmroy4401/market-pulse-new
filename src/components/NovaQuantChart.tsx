@@ -1,22 +1,36 @@
 /**
- * NovaQuant V6.9 — Price Pilot (clean rewrite)
- * Upstox candles · structure · OB/FVG · pivots · trail · Buy/Sell · time footer
+ * NovaQuant V6.9 — Price Pilot
+ * Uses separated modules in src/utils/nova/ & src/types/nova.types.ts
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMarketStore } from "../store/useMarketStore";
-import { fetchHistoryCandles, fetchIntradayCandles } from "../services/candleApi";
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from "../data/instruments";
+import { fetchHistoryCandles, fetchIntradayCandles } from "../services/candleApi";
+import { useMarketStore } from "../store/useMarketStore";
+import type { Candle, IndInst, IndOut, IndType } from "../types/nova.types";
+import {
+  computeInd,
+  fmtIndNum as fmtNum,
+  IND_TYPES,
+  indTitle,
+  isPaneInd,
+  loadInds,
+  newUid,
+  PALETTE,
+  saveInds,
+  typeOf,
+} from "../utils/nova/novaIndicators";
+import { niceStep, rsiWilder, toHA, toMs } from "../utils/nova/novaMath";
+import { runFormula } from "../utils/nova/novaParser";
+import {
+  computeStandardPivots,
+  computeStepTrail,
+  detectOBFVG,
+  detectStructure,
+  detectTradeSignals,
+  liquidityZones,
+} from "../utils/nova/novaSMC";
 
-export interface Candle {
-  t: number;
-  o: number;
-  h: number;
-  l: number;
-  c: number;
-  v: number;
-}
-
-type Side = "BUY" | "SELL";
+export type { Candle };
 
 function resolveInstrumentKey(symbol: string, name?: string): string {
   const clean = (symbol || "")
@@ -71,21 +85,17 @@ function resolveInstrumentKey(symbol: string, name?: string): string {
 const IST_S = 19800;
 const TF_SEC: Record<string, number> = { "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600 };
 
-/** timeframe -> Upstox source interval */
 const srcOf = (tf: string) => (tf === "D" || tf === "W" || tf === "M" ? "day" : tf === "30m" || tf === "1h" ? "30minute" : "1minute");
-/** ek request me Upstox kitne din deta hai (safe) */
 const CHUNK_DAYS: Record<string, number> = { "1minute": 28, "30minute": 85, day: 360 };
-/** timeframe kholte hi kitne din ki history laani hai */
 const HIST_DAYS: Record<string, number> = { "1m": 6, "3m": 10, "5m": 15, "15m": 28, "30m": 60, "1h": 85, D: 360, W: 1100, M: 1830 };
 const TF_LIST = ["1m", "3m", "5m", "15m", "30m", "1h", "D", "W", "M"];
 
-/** candle ka bucket start (unix sec). Intraday: NSE 09:15 IST se aligned, D/W/M: IST calendar */
 function bucketStart(t: number, tf: string): number {
   const ist = t + IST_S;
   const days = Math.floor(ist / 86400);
   const dayStart = days * 86400;
   if (tf === "D") return dayStart - IST_S;
-  if (tf === "W") return (days - ((days + 3) % 7)) * 86400 - IST_S; // Monday
+  if (tf === "W") return (days - ((days + 3) % 7)) * 86400 - IST_S;
   if (tf === "M") {
     const d = new Date(ist * 1000);
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) / 1000 - IST_S;
@@ -97,7 +107,6 @@ function bucketStart(t: number, tf: string): number {
   return open + Math.floor(off / sec) * sec - IST_S;
 }
 
-/** raw (sorted) candles -> timeframe candles, time-aligned */
 function aggregateByTf(raw: Candle[], tf: string): Candle[] {
   const out: Candle[] = [];
   for (const c of raw) {
@@ -116,14 +125,13 @@ function aggregateByTf(raw: Candle[], tf: string): Candle[] {
 }
 
 function inSessionNow(nowS: number): boolean {
-  const ist = new Date((nowS + IST_S) * 1000); // UTC getters = IST wall clock
+  const ist = new Date((nowS + IST_S) * 1000);
   const day = ist.getUTCDay();
   if (day === 0 || day === 6) return false;
   const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();
   return m >= 9 * 60 + 15 && m <= 15 * 60 + 30;
 }
 
-/** live price ko sahi candle me lagao; naya bucket shuru ho to naya candle banao */
 function applyTick(list: Candle[], tf: string, price: number): { next: Candle[]; appended: boolean } | null {
   if (!list.length || !(price > 0)) return null;
   const nowS = Date.now() / 1000;
@@ -140,18 +148,12 @@ function applyTick(list: Candle[], tf: string, price: number): { next: Candle[];
   return null;
 }
 
-function toMs(t: number): number {
-  if (t > 1e12) return t;
-  if (t > 1e9) return t * 1000;
-  return t;
-}
-
 const MON3 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const p2 = (n: number) => (n < 10 ? "0" + n : String(n));
-/** IST wall-clock Date (UTC getters se padho) — Intl se ~50x tez */
+
 function istDate(ts: number): Date | null {
   const ms = toMs(ts);
-  if (!(ms > 946684800000)) return null; // 2000 se pehle = invalid
+  if (!(ms > 946684800000)) return null;
   return new Date(ms + 19800000);
 }
 
@@ -165,19 +167,8 @@ function fmtDay(ts: number): string {
   return d ? p2(d.getUTCDate()) + " " + MON3[d.getUTCMonth()] : "";
 }
 
-function niceStep(range: number, target = 10): number {
-  const raw = range / Math.max(1, target);
-  const pow = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-12))));
-  const n = raw / pow;
-  if (n <= 1) return pow;
-  if (n <= 2) return 2 * pow;
-  if (n <= 5) return 5 * pow;
-  return 10 * pow;
-}
-
 const NF_P1 = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const NF_P2 = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const NF_M1 = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 1 });
 
 function fmtPrice(p: number, step: number): string {
   const abs = Math.abs(p);
@@ -190,1012 +181,7 @@ function fmtPrice(p: number, step: number): string {
   return p.toFixed(dec);
 }
 
-function computeStepTrail(candles: Candle[]) {
-  if (candles.length < 5) return { vals: [] as number[], dir: [] as ("bull" | "bear")[] };
-  const atrPeriod = 10;
-  const mult = 1.8;
-  const vals: number[] = [];
-  const dir: ("bull" | "bear")[] = [];
-  let atr = 0;
-  for (let i = 1; i < Math.min(atrPeriod + 1, candles.length); i++) {
-    atr += Math.max(
-      candles[i].h - candles[i].l,
-      Math.abs(candles[i].h - candles[i - 1].c),
-      Math.abs(candles[i].l - candles[i - 1].c)
-    );
-  }
-  atr = atr / atrPeriod || candles[0].c * 0.001;
-  let upper = candles[0].h + mult * atr;
-  let lower = candles[0].l - mult * atr;
-  let trend: "bull" | "bear" = "bull";
-
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    if (i > 0) {
-      const tr = Math.max(c.h - c.l, Math.abs(c.h - candles[i - 1].c), Math.abs(c.l - candles[i - 1].c));
-      atr = atr * 0.9 + tr * 0.1;
-    }
-    const nu = c.h + mult * atr;
-    const nl = c.l - mult * atr;
-    if (trend === "bull") {
-      lower = Math.max(lower, nl);
-      if (c.c < lower) {
-        trend = "bear";
-        upper = nu;
-      }
-    } else {
-      upper = Math.min(upper, nu);
-      if (c.c > upper) {
-        trend = "bull";
-        lower = nl;
-      }
-    }
-    vals.push(trend === "bull" ? lower : upper);
-    dir.push(trend);
-  }
-  return { vals, dir };
-}
-
-function detectStructure(candles: Candle[]) {
-  type L = { idx: number; kind: string; price: number; bull: boolean };
-  const labels: L[] = [];
-  if (candles.length < 15) return labels;
-  const w = 3;
-  const swingH: { i: number; p: number }[] = [];
-  const swingL: { i: number; p: number }[] = [];
-  for (let i = w; i < candles.length - w; i++) {
-    let isH = true;
-    let isL = true;
-    for (let j = 1; j <= w; j++) {
-      if (candles[i].h <= candles[i - j].h || candles[i].h <= candles[i + j].h) isH = false;
-      if (candles[i].l >= candles[i - j].l || candles[i].l >= candles[i + j].l) isL = false;
-    }
-    if (isH) swingH.push({ i, p: candles[i].h });
-    if (isL) swingL.push({ i, p: candles[i].l });
-  }
-  const avg =
-    candles.slice(-30).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(30, candles.length) || 1;
-  const clean = (arr: { i: number; p: number }[]) => {
-    const out: { i: number; p: number }[] = [];
-    for (const s of arr) {
-      const prev = out[out.length - 1];
-      if (!prev || s.i - prev.i >= 4) out.push(s);
-      else if (Math.abs(s.p - prev.p) > avg * 0.3) out[out.length - 1] = s;
-    }
-    return out;
-  };
-  const highs = clean(swingH);
-  const lows = clean(swingL);
-  for (let s = 1; s < highs.length; s++) {
-    labels.push({
-      idx: highs[s].i,
-      kind: highs[s].p > highs[s - 1].p ? "HH" : "LH",
-      price: highs[s].p,
-      bull: highs[s].p > highs[s - 1].p,
-    });
-  }
-  for (let s = 1; s < lows.length; s++) {
-    labels.push({
-      idx: lows[s].i,
-      kind: lows[s].p > lows[s - 1].p ? "HL" : "LL",
-      price: lows[s].p,
-      bull: lows[s].p > lows[s - 1].p,
-    });
-  }
-  let lastHigh = highs[0]?.p;
-  let lastLow = lows[0]?.p;
-  let bias: "bull" | "bear" | null = null;
-  for (let i = 10; i < candles.length; i++) {
-    const c = candles[i];
-    if (lastHigh != null && c.c > lastHigh && bias !== "bull") {
-      labels.push({ idx: i, kind: bias === "bear" ? "CHoCH" : "BOS", price: c.h, bull: true });
-      bias = "bull";
-    }
-    if (lastLow != null && c.c < lastLow && bias !== "bear") {
-      labels.push({ idx: i, kind: bias === "bull" ? "CHoCH" : "BOS", price: c.l, bull: false });
-      bias = "bear";
-    }
-    for (const h of highs) if (h.i === i) lastHigh = h.p;
-    for (const l of lows) if (l.i === i) lastLow = l.p;
-  }
-  return labels.slice(-40);
-}
-
-function detectOBFVG(candles: Candle[]) {
-  type Z = { top: number; bot: number; start: number; end: number; kind: "OB" | "FVG"; bull: boolean };
-  const obs: Z[] = [];
-  const fvgs: Z[] = [];
-  if (candles.length < 10) return { obs, fvgs };
-  const n = candles.length;
-  const ranges = candles.map((c) => c.h - c.l).filter((r) => r > 0);
-  const avg = ranges.reduce((a, b) => a + b, 0) / (ranges.length || 1) || candles[0].c * 0.001;
-
-  for (let i = 2; i < n - 1; i++) {
-    const b = candles[i];
-    const c = candles[i + 1];
-    const bodyC = Math.abs(c.c - c.o);
-    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.1 && bodyC > avg * 0.2) {
-      obs.push({
-        top: Math.max(b.o, b.c),
-        bot: Math.min(b.l, b.o, b.c),
-        start: i,
-        end: Math.min(n - 1, i + 18),
-        kind: "OB",
-        bull: true,
-      });
-    }
-    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.1 && bodyC > avg * 0.2) {
-      obs.push({
-        top: Math.max(b.h, b.o, b.c),
-        bot: Math.min(b.o, b.c),
-        start: i,
-        end: Math.min(n - 1, i + 18),
-        kind: "OB",
-        bull: false,
-      });
-    }
-  }
-  for (let i = 1; i < n - 1; i++) {
-    const left = candles[i - 1];
-    const right = candles[i + 1];
-    if (left.h < right.l && right.l - left.h >= avg * 0.08) {
-      fvgs.push({
-        top: right.l,
-        bot: left.h,
-        start: i - 1,
-        end: Math.min(n - 1, i + 14),
-        kind: "FVG",
-        bull: true,
-      });
-    }
-    if (left.l > right.h && left.l - right.h >= avg * 0.08) {
-      fvgs.push({
-        top: left.l,
-        bot: right.h,
-        start: i - 1,
-        end: Math.min(n - 1, i + 14),
-        kind: "FVG",
-        bull: false,
-      });
-    }
-  }
-  return { obs: obs.slice(-5), fvgs: fvgs.slice(-6) };
-}
-
-function computeStandardPivots(candles: Candle[]) {
-  if (candles.length < 3) return [] as { price: number; color: string; label: string }[];
-  const byDay = new Map<string, Candle[]>();
-  for (const c of candles) {
-    const key = String(Math.floor((toMs(c.t) + 19800000) / 86400000));
-    if (!byDay.has(key)) byDay.set(key, []);
-    byDay.get(key)!.push(c);
-  }
-  const days = [...byDay.keys()].sort();
-  let prior =
-    days.length >= 2
-      ? byDay.get(days[days.length - 2])!
-      : candles.slice(0, Math.max(3, Math.floor(candles.length * 0.6)));
-  if (!prior?.length) prior = candles.slice(0, Math.floor(candles.length / 2) || 1);
-  const H = Math.max(...prior.map((c) => c.h));
-  const L = Math.min(...prior.map((c) => c.l));
-  const C = prior[prior.length - 1].c;
-  const PP = (H + L + C) / 3;
-  return [
-    { price: H + 2 * (PP - L), color: "#b91c1c", label: "R3" },
-    { price: PP + (H - L), color: "#dc2626", label: "R2" },
-    { price: 2 * PP - L, color: "#f87171", label: "R1" },
-    { price: PP, color: "#6366f1", label: "PP" },
-    { price: 2 * PP - H, color: "#4ade80", label: "S1" },
-    { price: PP - (H - L), color: "#16a34a", label: "S2" },
-    { price: L - 2 * (H - PP), color: "#15803d", label: "S3" },
-  ];
-}
-
-function liquidityZones(candles: Candle[]) {
-  const sells: { top: number; bot: number; start: number }[] = [];
-  const buys: { top: number; bot: number; start: number }[] = [];
-  if (candles.length < 15) return { sells, buys };
-  const n = candles.length;
-  const rng = Math.max(...candles.map((c) => c.h)) - Math.min(...candles.map((c) => c.l)) || 1;
-  let hi = 0, hiI = 0, lo = Infinity, loI = 0;
-  for (let i = Math.floor(n * 0.2); i < n - 2; i++) {
-    if (candles[i].h > hi) { hi = candles[i].h; hiI = i; }
-    if (candles[i].l < lo) { lo = candles[i].l; loI = i; }
-  }
-  sells.push({ top: hi, bot: hi - rng * 0.01, start: Math.max(0, hiI - 4) });
-  buys.push({ bot: lo, top: lo + rng * 0.01, start: Math.max(0, loI - 4) });
-  return { sells, buys };
-}
-
-function detectTradeSignals(
-  candles: Candle[],
-  structs: { idx: number; kind: string; price: number; bull: boolean }[],
-  trail: { dir: ("bull" | "bear")[] }
-) {
-  type Sig = { idx: number; price: number; side: Side; reason: string };
-  const out: Sig[] = [];
-  for (const s of structs) {
-    if (s.kind === "CHoCH" || s.kind === "BOS") {
-      out.push({
-        idx: s.idx,
-        price: s.bull ? candles[s.idx]?.l ?? s.price : candles[s.idx]?.h ?? s.price,
-        side: s.bull ? "BUY" : "SELL",
-        reason: s.kind,
-      });
-    }
-  }
-  for (let i = 5; i < trail.dir.length; i++) {
-    if (trail.dir[i] !== trail.dir[i - 1]) {
-      out.push({
-        idx: i,
-        price: trail.dir[i] === "bull" ? candles[i].l : candles[i].h,
-        side: trail.dir[i] === "bull" ? "BUY" : "SELL",
-        reason: "Trail",
-      });
-    }
-  }
-  out.sort((a, b) => a.idx - b.idx);
-  const cleaned: Sig[] = [];
-  for (const s of out) {
-    const p = cleaned[cleaned.length - 1];
-    if (p && p.side === s.side && s.idx - p.idx < 5) continue;
-    cleaned.push(s);
-  }
-  return cleaned.slice(-10);
-}
-
-function rsiWilder(closes: number[], period = 14): number {
-  if (closes.length < period + 1) return 50;
-  let gains = 0, losses = 0;
-  for (let i = closes.length - period; i < closes.length; i++) {
-    const d = closes[i] - closes[i - 1];
-    if (d >= 0) gains += d;
-    else losses -= d;
-  }
-  const al = losses / period;
-  if (al === 0) return 100;
-  return Math.round((100 - 100 / (1 + gains / period / al)) * 10) / 10;
-}
-
-
-/* ═════════════════ INDICATOR ENGINE ═════════════════ */
-
-type ParamDef = { key: string; label: string; def: number; min?: number; max?: number };
-type IndType = { id: string; name: string; pane: boolean; params: ParamDef[] };
-type IndInst = {
-  uid: string;
-  type: string; // IND_TYPES id ya "CUSTOM"
-  params: Record<string, number>;
-  color: string;
-  visible: boolean;
-  title?: string;
-  formula?: string;
-  pane?: boolean; // sirf CUSTOM ke liye
-};
-type IndLine = { name: string; v: number[]; color: string; w?: number; dash?: boolean };
-type IndOut = {
-  lines: IndLine[];
-  hist?: { v: number[]; mode: "candle" | "sign"; up: string; down: string };
-  fill?: { a: number[]; b: number[]; color: string };
-  levels?: number[];
-  range?: [number, number];
-  error?: string;
-};
-
-const PALETTE = ["#2563eb", "#f59e0b", "#10b981", "#8b5cf6", "#ef4444", "#06b6d4", "#ec4899", "#84cc16"];
-
-const IND_TYPES: IndType[] = [
-  { id: "SMA", name: "SMA", pane: false, params: [{ key: "period", label: "Period", def: 20, min: 1, max: 500 }] },
-  { id: "EMA", name: "EMA", pane: false, params: [{ key: "period", label: "Period", def: 20, min: 1, max: 500 }] },
-  { id: "WMA", name: "WMA", pane: false, params: [{ key: "period", label: "Period", def: 20, min: 1, max: 500 }] },
-  { id: "VWAP", name: "VWAP", pane: false, params: [] },
-  {
-    id: "BB",
-    name: "Bollinger Bands",
-    pane: false,
-    params: [
-      { key: "period", label: "Period", def: 20, min: 2, max: 500 },
-      { key: "mult", label: "Mult", def: 2, min: 0.1, max: 10 },
-    ],
-  },
-  {
-    id: "ST",
-    name: "Supertrend",
-    pane: false,
-    params: [
-      { key: "period", label: "ATR Period", def: 10, min: 1, max: 200 },
-      { key: "mult", label: "Mult", def: 3, min: 0.1, max: 20 },
-    ],
-  },
-  { id: "VOL", name: "Volume", pane: true, params: [{ key: "ma", label: "MA Period", def: 20, min: 1, max: 500 }] },
-  { id: "RSI", name: "RSI", pane: true, params: [{ key: "period", label: "Period", def: 14, min: 2, max: 200 }] },
-  {
-    id: "MACD",
-    name: "MACD",
-    pane: true,
-    params: [
-      { key: "fast", label: "Fast", def: 12, min: 1, max: 200 },
-      { key: "slow", label: "Slow", def: 26, min: 2, max: 400 },
-      { key: "signal", label: "Signal", def: 9, min: 1, max: 200 },
-    ],
-  },
-  {
-    id: "STOCH",
-    name: "Stochastic",
-    pane: true,
-    params: [
-      { key: "k", label: "%K", def: 14, min: 1, max: 200 },
-      { key: "smooth", label: "Smooth", def: 3, min: 1, max: 50 },
-      { key: "d", label: "%D", def: 3, min: 1, max: 50 },
-    ],
-  },
-  { id: "ATR", name: "ATR", pane: true, params: [{ key: "period", label: "Period", def: 14, min: 1, max: 200 }] },
-];
-
-const typeOf = (id: string) => IND_TYPES.find((t) => t.id === id);
-const isPaneInd = (i: IndInst) => (i.type === "CUSTOM" ? !!i.pane : !!typeOf(i.type)?.pane);
-const indTitle = (i: IndInst) => {
-  if (i.type === "CUSTOM") return i.title || "Custom";
-  const t = typeOf(i.type);
-  const ps = (t?.params || []).map((p) => i.params[p.key] ?? p.def).join(", ");
-  return `${t?.name || i.type}${ps ? ` ${ps}` : ""}`;
-};
-const newUid = () => `i${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
-
-/* ── series math (NaN-safe) ── */
-const nanArr = (n: number): number[] => new Array<number>(n).fill(NaN);
-
-function smaS(a: number[], n: number): number[] {
-  const out = nanArr(a.length);
-  let s = 0;
-  let c = 0;
-  for (let i = 0; i < a.length; i++) {
-    const v = a[i];
-    if (Number.isFinite(v)) {
-      s += v;
-      c++;
-    }
-    if (i >= n) {
-      const o = a[i - n];
-      if (Number.isFinite(o)) {
-        s -= o;
-        c--;
-      }
-    }
-    if (c === n) out[i] = s / n;
-  }
-  return out;
-}
-
-function emaLike(a: number[], n: number, alpha: number): number[] {
-  const out = nanArr(a.length);
-  let prev = NaN;
-  let cnt = 0;
-  let sum = 0;
-  for (let i = 0; i < a.length; i++) {
-    const v = a[i];
-    if (!Number.isFinite(v)) continue;
-    if (!Number.isFinite(prev)) {
-      sum += v;
-      cnt++;
-      if (cnt === n) {
-        prev = sum / n;
-        out[i] = prev;
-      }
-    } else {
-      prev = v * alpha + prev * (1 - alpha);
-      out[i] = prev;
-    }
-  }
-  return out;
-}
-const emaS = (a: number[], n: number) => emaLike(a, n, 2 / (n + 1));
-const rmaS = (a: number[], n: number) => emaLike(a, n, 1 / n);
-
-function wmaS(a: number[], n: number): number[] {
-  const out = nanArr(a.length);
-  const den = (n * (n + 1)) / 2;
-  for (let i = n - 1; i < a.length; i++) {
-    let s = 0;
-    let ok = true;
-    for (let j = 0; j < n; j++) {
-      const v = a[i - j];
-      if (!Number.isFinite(v)) {
-        ok = false;
-        break;
-      }
-      s += v * (n - j);
-    }
-    if (ok) out[i] = s / den;
-  }
-  return out;
-}
-
-function stdevS(a: number[], n: number): number[] {
-  const out = nanArr(a.length);
-  for (let i = n - 1; i < a.length; i++) {
-    let s = 0;
-    let ok = true;
-    for (let j = 0; j < n; j++) {
-      const v = a[i - j];
-      if (!Number.isFinite(v)) {
-        ok = false;
-        break;
-      }
-      s += v;
-    }
-    if (!ok) continue;
-    const m = s / n;
-    let q = 0;
-    for (let j = 0; j < n; j++) q += (a[i - j] - m) ** 2;
-    out[i] = Math.sqrt(q / n);
-  }
-  return out;
-}
-
-function extremeS(a: number[], n: number, hi: boolean): number[] {
-  const out = nanArr(a.length);
-  for (let i = n - 1; i < a.length; i++) {
-    let r = hi ? -Infinity : Infinity;
-    let ok = true;
-    for (let j = 0; j < n; j++) {
-      const v = a[i - j];
-      if (!Number.isFinite(v)) {
-        ok = false;
-        break;
-      }
-      r = hi ? Math.max(r, v) : Math.min(r, v);
-    }
-    if (ok) out[i] = r;
-  }
-  return out;
-}
-
-function sumS(a: number[], n: number): number[] {
-  const s = smaS(a, n);
-  return s.map((v) => (Number.isFinite(v) ? v * n : NaN));
-}
-
-function rsiS(src: number[], n: number): number[] {
-  const g = nanArr(src.length);
-  const l = nanArr(src.length);
-  for (let i = 1; i < src.length; i++) {
-    const d = src[i] - src[i - 1];
-    if (Number.isFinite(d)) {
-      g[i] = Math.max(d, 0);
-      l[i] = Math.max(-d, 0);
-    }
-  }
-  const ag = rmaS(g, n);
-  const al = rmaS(l, n);
-  return ag.map((x, i) => (Number.isFinite(x) && Number.isFinite(al[i]) ? (al[i] === 0 ? 100 : 100 - 100 / (1 + x / al[i])) : NaN));
-}
-
-function trS(cs: Candle[]): number[] {
-  return cs.map((c, i) =>
-    i === 0 ? c.h - c.l : Math.max(c.h - c.l, Math.abs(c.h - cs[i - 1].c), Math.abs(c.l - cs[i - 1].c))
-  );
-}
-const atrS = (cs: Candle[], n: number) => rmaS(trS(cs), n);
-
-function istDayKey(t: number) {
-  return Math.floor((toMs(t) + 19800000) / 86400000);
-}
-
-/* ── built-in indicators ── */
-function computeBuiltin(inst: IndInst, cs: Candle[], intraday: boolean): IndOut {
-  const n = cs.length;
-  const close = cs.map((c) => c.c);
-  const P = (k: string, d: number) => {
-    const v = inst.params[k];
-    return Number.isFinite(v) ? v : d;
-  };
-  const per = (k: string, d: number, lo = 1, hi = 1000) => Math.max(lo, Math.min(hi, Math.floor(P(k, d))));
-  const col = inst.color;
-
-  switch (inst.type) {
-    case "SMA":
-      return { lines: [{ name: "SMA", v: smaS(close, per("period", 20)), color: col, w: 1.6 }] };
-    case "EMA":
-      return { lines: [{ name: "EMA", v: emaS(close, per("period", 20)), color: col, w: 1.6 }] };
-    case "WMA":
-      return { lines: [{ name: "WMA", v: wmaS(close, per("period", 20)), color: col, w: 1.6 }] };
-    case "VWAP": {
-      const v = nanArr(n);
-      if (!intraday) return { lines: [{ name: "VWAP", v, color: col }], error: "VWAP sirf intraday timeframe par" };
-      let pv = 0;
-      let vv = 0;
-      let day = -1;
-      for (let i = 0; i < n; i++) {
-        const dk = istDayKey(cs[i].t);
-        if (dk !== day) {
-          day = dk;
-          pv = 0;
-          vv = 0;
-        }
-        const tp = (cs[i].h + cs[i].l + cs[i].c) / 3;
-        pv += tp * cs[i].v;
-        vv += cs[i].v;
-        v[i] = vv > 0 ? pv / vv : NaN;
-      }
-      return { lines: [{ name: "VWAP", v, color: col, w: 1.8 }] };
-    }
-    case "BB": {
-      const p = per("period", 20, 2);
-      const m = P("mult", 2);
-      const mid = smaS(close, p);
-      const sd = stdevS(close, p);
-      const up = mid.map((x, i) => x + m * sd[i]);
-      const lo = mid.map((x, i) => x - m * sd[i]);
-      return {
-        lines: [
-          { name: "Upper", v: up, color: col, w: 1.2 },
-          { name: "Basis", v: mid, color: col, w: 1, dash: true },
-          { name: "Lower", v: lo, color: col, w: 1.2 },
-        ],
-        fill: { a: up, b: lo, color: col + "1a" },
-      };
-    }
-    case "ST": {
-      const p = per("period", 10);
-      const m = P("mult", 3);
-      const atr = atrS(cs, p);
-      const bull = nanArr(n);
-      const bear = nanArr(n);
-      let fu = NaN;
-      let fl = NaN;
-      let dir = 1;
-      for (let i = 0; i < n; i++) {
-        if (!Number.isFinite(atr[i])) continue;
-        const hl2 = (cs[i].h + cs[i].l) / 2;
-        const bu = hl2 + m * atr[i];
-        const bl = hl2 - m * atr[i];
-        const pc = i > 0 ? cs[i - 1].c : cs[i].c;
-        fu = !Number.isFinite(fu) || bu < fu || pc > fu ? bu : fu;
-        fl = !Number.isFinite(fl) || bl > fl || pc < fl ? bl : fl;
-        if (dir === 1 && cs[i].c < fl) dir = -1;
-        else if (dir === -1 && cs[i].c > fu) dir = 1;
-        if (dir === 1) bull[i] = fl;
-        else bear[i] = fu;
-      }
-      return {
-        lines: [
-          { name: "ST↑", v: bull, color: "#16a34a", w: 2 },
-          { name: "ST↓", v: bear, color: "#dc2626", w: 2 },
-        ],
-      };
-    }
-    case "VOL": {
-      const vol = cs.map((c) => c.v || 0);
-      return {
-        lines: [{ name: "MA", v: smaS(vol, per("ma", 20)), color: "#f59e0b", w: 1.2 }],
-        hist: { v: vol, mode: "candle", up: "rgba(34,197,94,0.55)", down: "rgba(239,68,68,0.55)" },
-      };
-    }
-    case "RSI":
-      return {
-        lines: [{ name: "RSI", v: rsiS(close, per("period", 14, 2)), color: col, w: 1.5 }],
-        levels: [30, 50, 70],
-        range: [0, 100],
-      };
-    case "MACD": {
-      const f = emaS(close, per("fast", 12));
-      const s = emaS(close, per("slow", 26, 2));
-      const macd = f.map((x, i) => x - s[i]);
-      const sig = emaS(macd, per("signal", 9));
-      const hist = macd.map((x, i) => x - sig[i]);
-      return {
-        lines: [
-          { name: "MACD", v: macd, color: "#2563eb", w: 1.4 },
-          { name: "Signal", v: sig, color: "#f59e0b", w: 1.4 },
-        ],
-        hist: { v: hist, mode: "sign", up: "rgba(34,197,94,0.6)", down: "rgba(239,68,68,0.6)" },
-        levels: [0],
-      };
-    }
-    case "STOCH": {
-      const kp = per("k", 14);
-      const hh = extremeS(cs.map((c) => c.h), kp, true);
-      const ll = extremeS(cs.map((c) => c.l), kp, false);
-      const raw = close.map((c, i) => (hh[i] > ll[i] ? (100 * (c - ll[i])) / (hh[i] - ll[i]) : NaN));
-      const k = smaS(raw, per("smooth", 3));
-      const d = smaS(k, per("d", 3));
-      return {
-        lines: [
-          { name: "%K", v: k, color: "#2563eb", w: 1.4 },
-          { name: "%D", v: d, color: "#f59e0b", w: 1.4 },
-        ],
-        levels: [20, 50, 80],
-        range: [0, 100],
-      };
-    }
-    case "ATR":
-      return { lines: [{ name: "ATR", v: atrS(cs, per("period", 14)), color: col, w: 1.5 }] };
-    default:
-      return { lines: [], error: "Unknown indicator" };
-  }
-}
-
-/* ═════════════ CUSTOM FORMULA (safe mini-language, eval nahi) ═════════════
- * Example:
- *   fast = ema(close, 9)
- *   slow = ema(close, 21)
- *   fast - slow
- * Har bina-naam wali expression ek line plot hoti hai (max 6).
- * Series: open high low close volume hl2 hlc3 ohlc4 tr
- * Functions: sma ema wma rma rsi stdev highest lowest sum ref change abs sqrt log exp
- *            max min iff atr crossover crossunder     |  x[n] = n bar pehle ki value
- * Operators: + - * / % ^  > < >= <= == !=  and or not
- */
-type Tok = { t: "num" | "id" | "op" | "sep" | "eof"; v: string; n?: number; p: number };
-type FNode =
-  | { k: "num"; v: number }
-  | { k: "id"; name: string }
-  | { k: "bin"; op: string; a: FNode; b: FNode }
-  | { k: "un"; op: string; a: FNode }
-  | { k: "call"; name: string; args: FNode[] }
-  | { k: "idx"; a: FNode; i: FNode };
-type FStmt = { assign?: string; expr: FNode };
-type FVal = number | number[];
-
-function tokenize(src: string): Tok[] {
-  const out: Tok[] = [];
-  let i = 0;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === "\n" || ch === ";") {
-      out.push({ t: "sep", v: ch, p: i });
-      i++;
-    } else if (/\s/.test(ch)) i++;
-    else if (/[0-9.]/.test(ch)) {
-      let j = i;
-      while (j < src.length && /[0-9.]/.test(src[j])) j++;
-      const n = parseFloat(src.slice(i, j));
-      if (!Number.isFinite(n)) throw new Error(`Galat number (pos ${i + 1})`);
-      out.push({ t: "num", v: src.slice(i, j), n, p: i });
-      i = j;
-    } else if (/[A-Za-z_]/.test(ch)) {
-      let j = i;
-      while (j < src.length && /[A-Za-z0-9_]/.test(src[j])) j++;
-      out.push({ t: "id", v: src.slice(i, j).toLowerCase(), p: i });
-      i = j;
-    } else {
-      const two = src.slice(i, i + 2);
-      if (["==", "!=", "<=", ">="].includes(two)) {
-        out.push({ t: "op", v: two, p: i });
-        i += 2;
-      } else if ("+-*/%^()[],<>=".includes(ch)) {
-        out.push({ t: "op", v: ch, p: i });
-        i++;
-      } else throw new Error(`Ye character allowed nahi: "${ch}" (pos ${i + 1})`);
-    }
-  }
-  out.push({ t: "eof", v: "", p: src.length });
-  return out;
-}
-
-function parseFormula(src: string): FStmt[] {
-  const toks = tokenize(src);
-  let pos = 0;
-  const peek = () => toks[pos];
-  const next = () => toks[pos++];
-  const isOp = (v: string) => peek().t === "op" && peek().v === v;
-  const isId = (v: string) => peek().t === "id" && peek().v === v;
-  const expect = (v: string) => {
-    if (!isOp(v)) throw new Error(`"${v}" chahiye (pos ${peek().p + 1})`);
-    next();
-  };
-
-  const parseOr = (): FNode => {
-    let a = parseAnd();
-    while (isId("or")) {
-      next();
-      a = { k: "bin", op: "or", a, b: parseAnd() };
-    }
-    return a;
-  };
-  const parseAnd = (): FNode => {
-    let a = parseNot();
-    while (isId("and")) {
-      next();
-      a = { k: "bin", op: "and", a, b: parseNot() };
-    }
-    return a;
-  };
-  const parseNot = (): FNode => {
-    if (isId("not")) {
-      next();
-      return { k: "un", op: "not", a: parseNot() };
-    }
-    return parseCmp();
-  };
-  const parseCmp = (): FNode => {
-    let a = parseAdd();
-    while (peek().t === "op" && ["<", ">", "<=", ">=", "==", "!="].includes(peek().v)) {
-      const op = next().v;
-      a = { k: "bin", op, a, b: parseAdd() };
-    }
-    return a;
-  };
-  const parseAdd = (): FNode => {
-    let a = parseMul();
-    while (isOp("+") || isOp("-")) {
-      const op = next().v;
-      a = { k: "bin", op, a, b: parseMul() };
-    }
-    return a;
-  };
-  const parseMul = (): FNode => {
-    let a = parseUnary();
-    while (isOp("*") || isOp("/") || isOp("%")) {
-      const op = next().v;
-      a = { k: "bin", op, a, b: parseUnary() };
-    }
-    return a;
-  };
-  const parseUnary = (): FNode => {
-    if (isOp("-")) {
-      next();
-      return { k: "un", op: "-", a: parseUnary() };
-    }
-    if (isOp("+")) {
-      next();
-      return parseUnary();
-    }
-    return parsePow();
-  };
-  const parsePow = (): FNode => {
-    const a = parsePostfix();
-    if (isOp("^")) {
-      next();
-      return { k: "bin", op: "^", a, b: parseUnary() };
-    }
-    return a;
-  };
-  const parsePostfix = (): FNode => {
-    let a = parsePrimary();
-    while (isOp("[")) {
-      next();
-      const i = parseOr();
-      expect("]");
-      a = { k: "idx", a, i };
-    }
-    return a;
-  };
-  const parsePrimary = (): FNode => {
-    const t = peek();
-    if (t.t === "num") {
-      next();
-      return { k: "num", v: t.n as number };
-    }
-    if (t.t === "id") {
-      next();
-      if (isOp("(")) {
-        next();
-        const args: FNode[] = [];
-        if (!isOp(")")) {
-          args.push(parseOr());
-          while (isOp(",")) {
-            next();
-            args.push(parseOr());
-          }
-        }
-        expect(")");
-        return { k: "call", name: t.v, args };
-      }
-      return { k: "id", name: t.v };
-    }
-    if (isOp("(")) {
-      next();
-      const e = parseOr();
-      expect(")");
-      return e;
-    }
-    throw new Error(`Yahan kuch aur chahiye (pos ${t.p + 1})`);
-  };
-
-  const stmts: FStmt[] = [];
-  while (peek().t !== "eof") {
-    if (peek().t === "sep") {
-      next();
-      continue;
-    }
-    if (peek().t === "id" && toks[pos + 1]?.t === "op" && toks[pos + 1].v === "=") {
-      const name = next().v;
-      next();
-      stmts.push({ assign: name, expr: parseOr() });
-    } else {
-      stmts.push({ expr: parseOr() });
-    }
-    if (peek().t !== "sep" && peek().t !== "eof") throw new Error(`Extra text (pos ${peek().p + 1})`);
-  }
-  if (!stmts.length) throw new Error("Formula khali hai");
-  return stmts;
-}
-
-function runFormula(src: string, cs: Candle[]): { lines: number[][]; error?: string } {
-  try {
-    if (src.length > 2000) throw new Error("Formula bahut lamba hai");
-    const stmts = parseFormula(src);
-    const n = cs.length;
-    const env = new Map<string, FVal>();
-    env.set("open", cs.map((c) => c.o));
-    env.set("high", cs.map((c) => c.h));
-    env.set("low", cs.map((c) => c.l));
-    env.set("close", cs.map((c) => c.c));
-    env.set("volume", cs.map((c) => c.v));
-    env.set("hl2", cs.map((c) => (c.h + c.l) / 2));
-    env.set("hlc3", cs.map((c) => (c.h + c.l + c.c) / 3));
-    env.set("ohlc4", cs.map((c) => (c.o + c.h + c.l + c.c) / 4));
-    env.set("tr", trS(cs));
-    env.set("pi", Math.PI);
-
-    const arr = (v: FVal): number[] => (typeof v === "number" ? new Array<number>(n).fill(v) : v);
-    const map1 = (v: FVal, f: (x: number) => number): FVal => (typeof v === "number" ? f(v) : v.map(f));
-    const map2 = (a: FVal, b: FVal, f: (x: number, y: number) => number): FVal => {
-      if (typeof a === "number" && typeof b === "number") return f(a, b);
-      const x = arr(a);
-      const y = arr(b);
-      const out = new Array<number>(n);
-      for (let i = 0; i < n; i++) out[i] = f(x[i], y[i]);
-      return out;
-    };
-    const per = (v: FVal): number => {
-      if (typeof v !== "number" || !(v >= 1)) throw new Error("Period ek number hona chahiye (>=1)");
-      return Math.min(1000, Math.floor(v));
-    };
-    const b2n = (b: boolean) => (b ? 1 : 0);
-    const cmp = (f: (x: number, y: number) => boolean) => (x: number, y: number) =>
-      Number.isFinite(x) && Number.isFinite(y) ? b2n(f(x, y)) : NaN;
-
-    const BIN: Record<string, (x: number, y: number) => number> = {
-      "+": (x, y) => x + y,
-      "-": (x, y) => x - y,
-      "*": (x, y) => x * y,
-      "/": (x, y) => (y === 0 ? NaN : x / y),
-      "%": (x, y) => (y === 0 ? NaN : x % y),
-      "^": (x, y) => Math.pow(x, y),
-      "<": cmp((x, y) => x < y),
-      ">": cmp((x, y) => x > y),
-      "<=": cmp((x, y) => x <= y),
-      ">=": cmp((x, y) => x >= y),
-      "==": cmp((x, y) => x === y),
-      "!=": cmp((x, y) => x !== y),
-      and: (x, y) => (Number.isFinite(x) && Number.isFinite(y) ? b2n(x !== 0 && y !== 0) : NaN),
-      or: (x, y) => (Number.isFinite(x) && Number.isFinite(y) ? b2n(x !== 0 || y !== 0) : NaN),
-    };
-
-    const shift = (v: FVal, k: number): FVal => {
-      const a = arr(v);
-      const out = nanArr(n);
-      for (let i = 0; i < n; i++) if (i - k >= 0 && i - k < n) out[i] = a[i - k];
-      return out;
-    };
-
-    const FN: Record<string, (a: FVal[]) => FVal> = {
-      sma: (a) => smaS(arr(a[0]), per(a[1])),
-      ema: (a) => emaS(arr(a[0]), per(a[1])),
-      wma: (a) => wmaS(arr(a[0]), per(a[1])),
-      rma: (a) => rmaS(arr(a[0]), per(a[1])),
-      rsi: (a) => rsiS(arr(a[0]), per(a[1] ?? 14)),
-      stdev: (a) => stdevS(arr(a[0]), per(a[1])),
-      highest: (a) => extremeS(arr(a[0]), per(a[1]), true),
-      lowest: (a) => extremeS(arr(a[0]), per(a[1]), false),
-      sum: (a) => sumS(arr(a[0]), per(a[1])),
-      atr: (a) => atrS(cs, per(a[0] ?? 14)),
-      ref: (a) => shift(a[0], Math.floor(Number(a[1]))),
-      change: (a) => map2(a[0], shift(a[0], Math.floor(Number(a[1] ?? 1))), (x, y) => x - y),
-      abs: (a) => map1(a[0], Math.abs),
-      sqrt: (a) => map1(a[0], Math.sqrt),
-      log: (a) => map1(a[0], Math.log),
-      exp: (a) => map1(a[0], Math.exp),
-      max: (a) => map2(a[0], a[1], Math.max),
-      min: (a) => map2(a[0], a[1], Math.min),
-      iff: (a) => {
-        const c = arr(a[0]);
-        const x = arr(a[1]);
-        const y = arr(a[2]);
-        return c.map((v, i) => (Number.isFinite(v) ? (v !== 0 ? x[i] : y[i]) : NaN));
-      },
-      crossover: (a) => {
-        const x = arr(a[0]);
-        const y = arr(a[1]);
-        return x.map((v, i) => (i > 0 && Number.isFinite(v + y[i] + x[i - 1] + y[i - 1]) ? b2n(v > y[i] && x[i - 1] <= y[i - 1]) : NaN));
-      },
-      crossunder: (a) => {
-        const x = arr(a[0]);
-        const y = arr(a[1]);
-        return x.map((v, i) => (i > 0 && Number.isFinite(v + y[i] + x[i - 1] + y[i - 1]) ? b2n(v < y[i] && x[i - 1] >= y[i - 1]) : NaN));
-      },
-    };
-
-    const ev = (nd: FNode, depth = 0): FVal => {
-      if (depth > 60) throw new Error("Formula bahut gehra hai");
-      switch (nd.k) {
-        case "num":
-          return nd.v;
-        case "id": {
-          const v = env.get(nd.name);
-          if (v === undefined) throw new Error(`Unknown naam: ${nd.name}`);
-          return v;
-        }
-        case "un":
-          return nd.op === "-"
-            ? map1(ev(nd.a, depth + 1), (x) => -x)
-            : map1(ev(nd.a, depth + 1), (x) => (Number.isFinite(x) ? b2n(x === 0) : NaN));
-        case "bin":
-          return map2(ev(nd.a, depth + 1), ev(nd.b, depth + 1), BIN[nd.op]);
-        case "idx": {
-          const k = ev(nd.i, depth + 1);
-          if (typeof k !== "number") throw new Error("[ ] ke andar number chahiye");
-          return shift(ev(nd.a, depth + 1), Math.floor(k));
-        }
-        case "call": {
-          const f = FN[nd.name];
-          if (!f) throw new Error(`Unknown function: ${nd.name}()`);
-          return f(nd.args.map((x) => ev(x, depth + 1)));
-        }
-      }
-    };
-
-    const lines: number[][] = [];
-    for (const st of stmts) {
-      const v = ev(st.expr);
-      if (st.assign) env.set(st.assign, v);
-      else if (lines.length < 6) lines.push(arr(v));
-    }
-    if (!lines.length) throw new Error("Koi line plot nahi hui — last me ek expression likho");
-    return { lines };
-  } catch (e: any) {
-    return { lines: [], error: e?.message || "Formula error" };
-  }
-}
-
-function computeInd(inst: IndInst, cs: Candle[], intraday: boolean): IndOut {
-  if (!cs.length) return { lines: [] };
-  if (inst.type === "CUSTOM") {
-    const r = runFormula(inst.formula || "", cs);
-    if (r.error) return { lines: [], error: r.error };
-    return {
-      lines: r.lines.map((v, i) => ({
-        name: r.lines.length > 1 ? `L${i + 1}` : inst.title || "Custom",
-        v,
-        color: i === 0 ? inst.color : PALETTE[(PALETTE.indexOf(inst.color) + i + 1) % PALETTE.length],
-        w: 1.6,
-      })),
-    };
-  }
-  return computeBuiltin(inst, cs, intraday);
-}
-
-const fmtNum = (v: number) => {
-  if (!Number.isFinite(v)) return "—";
-  const a = Math.abs(v);
-  if (a >= 1e7) return (v / 1e7).toFixed(2) + "Cr";
-  if (a >= 1e5) return (v / 1e5).toFixed(2) + "L";
-  if (a >= 1e3) return NF_M1.format(v);
-  return v.toFixed(2);
-};
-
-const IND_STORE_KEY = "nova_inds_v1";
-function loadInds(): IndInst[] {
-  try {
-    const raw = localStorage.getItem(IND_STORE_KEY);
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    return arr.filter((x) => x && typeof x.uid === "string" && typeof x.type === "string").slice(0, 20);
-  } catch {
-    return [];
-  }
-}
-function saveInds(v: IndInst[]) {
-  try {
-    localStorage.setItem(IND_STORE_KEY, JSON.stringify(v));
-  } catch {}
-}
-
-type View = { barW: number; off: number }; // barW = px per candle, off = right-edge offset (bars) from last candle
+type View = { barW: number; off: number };
 type ChartType = "candle" | "line" | "area" | "ha";
 type Series = { tf: string; list: Candle[] };
 type RawEntry = { list: Candle[]; oldest: number; exhausted: boolean };
@@ -1221,10 +207,8 @@ function windowOf(v: View, n: number, chartW: number) {
 }
 
 const defaultBarW = (chartW: number) => (chartW > 0 ? Math.max(4, Math.min(12, chartW / 70)) : 7);
+const AXIS_H = 22;
 
-const AXIS_H = 22; // neeche time axis strip (canvas ke andar, candle se exact aligned)
-
-/** override = user ne drag karke pane block ki total height set ki ho (px) */
 function layoutOf(H: number, nPanes: number, override?: number | null) {
   if (!nPanes) return { mainH: H, paneH: 0 };
   let paneH = Math.max(64, Math.min(140, H * 0.17));
@@ -1238,7 +222,6 @@ function layoutOf(H: number, nPanes: number, override?: number | null) {
 
 type TimeTick = { i: number; text: string; day: boolean };
 
-/** time axis ke ticks — hamesha asli candle ke upar (index i), isliye label aur candle exact match */
 export function timeTicks(cs: Candle[], tf: string, start: number, end: number, barW: number): TimeTick[] {
   const out: TimeTick[] = [];
   if (!cs.length || end < start) return out;
@@ -1263,7 +246,7 @@ export function timeTicks(cs: Candle[], tf: string, start: number, end: number, 
       if (!c) continue;
       const d = fmtDay(c.t);
       if (d && d !== prevDay) {
-        push(i, d, true); // nayi trading day ki pehli candle
+        push(i, d, true);
         prevDay = d;
         continue;
       }
@@ -1293,17 +276,6 @@ export function timeTicks(cs: Candle[], tf: string, start: number, end: number, 
   return out;
 }
 
-function toHA(cs: Candle[]): Candle[] {
-  const out: Candle[] = [];
-  for (let i = 0; i < cs.length; i++) {
-    const c = cs[i];
-    const hc = (c.o + c.h + c.l + c.c) / 4;
-    const ho = i === 0 ? (c.o + c.c) / 2 : (out[i - 1].o + out[i - 1].c) / 2;
-    out.push({ t: c.t, o: ho, h: Math.max(c.h, ho, hc), l: Math.min(c.l, ho, hc), c: hc, v: c.v });
-  }
-  return out;
-}
-
 const RANGES: { k: string; tf: string; days: number; span: number }[] = [
   { k: "1D", tf: "1m", days: 6, span: 0 },
   { k: "5D", tf: "5m", days: 15, span: 5 * 86400 },
@@ -1315,7 +287,7 @@ const RANGES: { k: string; tf: string; days: number; span: number }[] = [
   { k: "ALL", tf: "M", days: 3650, span: 0 },
 ];
 
-const CALC_N = 400; // NOVA (structure/OB/FVG) sirf last 400 candles par
+const CALC_N = 400;
 const istYmdOf = (ms: number) =>
   new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
 
@@ -1340,7 +312,6 @@ function mergeRaw(a: Candle[], b: Candle[]): Candle[] {
   return Array.from(m.values()).sort((x, y) => x.t - y.t);
 }
 
-/** purane aggregated candles ko list ke aage jodo (seam par adhoora bucket merge) */
 function prependOlder(list: Candle[], olderRaw: Candle[], tf: string): Candle[] {
   if (!olderRaw.length) return list;
   const first = list.length ? list[0].t : Infinity;
@@ -1424,10 +395,12 @@ export function NovaQuantChart({
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [cross, setCross] = useState<{ x: number; y: number } | null>(null);
   const [yZoom, setYZoom] = useState(1);
-  const yShiftRef = useRef(0); // price offset: chart ko upar/niche drag karne ke liye
+  const [lockY, setLockY] = useState(false);
+  const lockedSpanRef = useRef<number | null>(null);
+  const yShiftRef = useRef(0);
   const [hasYShift, setHasYShift] = useState(false);
-  const rangeRef = useRef({ span: 1, chartH: 1 }); // last draw ki price range (drag px -> price)
-  const paneTotalRef = useRef<number | null>(null); // indicator panes ki total height (drag se)
+  const rangeRef = useRef({ span: 1, chartH: 1 });
+  const paneTotalRef = useRef<number | null>(null);
   const [activeRange, setActiveRange] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
 
@@ -1442,11 +415,11 @@ export function NovaQuantChart({
   const [cEditUid, setCEditUid] = useState<string | null>(null);
   useEffect(() => saveInds(inds), [inds]);
 
-  /* ── view (zoom / pan) — rAF se batch, isliye smooth ── */
+  /* view (zoom / pan) */
   const [view, setView] = useState<View>({ barW: 7, off: 4 });
   const viewRef = useRef<View>(view);
-  const rafRef = useRef(0); // draw rAF
-  const syncTimer = useRef(0); // React state sync (footer labels etc) — throttled
+  const rafRef = useRef(0);
+  const syncTimer = useRef(0);
   const drawRef = useRef<() => void>(() => {});
   const scheduleDraw = useCallback(() => {
     if (rafRef.current) return;
@@ -1467,11 +440,11 @@ export function NovaQuantChart({
     (v: View) => {
       const next = clampView(v, seriesRef.current.list.length, chartWOf());
       viewRef.current = next;
-      scheduleDraw(); // canvas turant (React render ke bina)
+      scheduleDraw();
       if (!syncTimer.current) {
         syncTimer.current = window.setTimeout(() => {
           syncTimer.current = 0;
-          setView(viewRef.current); // footer / legend / history-load ke liye, ~6 Hz
+          setView(viewRef.current);
         }, 160);
       }
     },
@@ -1484,7 +457,7 @@ export function NovaQuantChart({
   });
   const instrumentKey = useMemo(() => resolveInstrumentKey(symbol || "NIFTY", name), [symbol, name]);
 
-  /* ── data: chunked history, cache, lazy older, abort ── */
+  /* data: chunked history, cache, lazy older, abort */
   const rawCache = useRef(new Map<string, RawEntry>());
   const intraRef = useRef<Candle[]>([]);
   const rangeReq = useRef<{ k: string; span: number } | null>(null);
@@ -1492,11 +465,10 @@ export function NovaQuantChart({
   const olderBusy = useRef(false);
   const noMore = useRef(false);
 
-  /** [fromMs, toMs] ko chunks me tod kar parallel fetch */
-  const fetchSpan = async (src: string, toMs: number, fromMs: number, signal: AbortSignal) => {
+  const fetchSpan = async (src: string, toMsVal: number, fromMsVal: number, signal: AbortSignal) => {
     const chunk = (CHUNK_DAYS[src] || 28) * 864e5;
     const wins: [number, number][] = [];
-    for (let to = toMs; to > fromMs; to -= chunk) wins.push([to, Math.max(fromMs, to - chunk)]);
+    for (let to = toMsVal; to > fromMsVal; to -= chunk) wins.push([to, Math.max(fromMsVal, to - chunk)]);
     let status = 0;
     const parts = await Promise.all(
       wins.map(async ([to, from]) => {
@@ -1518,7 +490,6 @@ export function NovaQuantChart({
     return { list, status };
   };
 
-  /** cache me kam se kam needDays ki history rakho. return: error msg + naye (purane) raw candles */
   const ensureDepth = async (src: string, needDays: number, signal: AbortSignal) => {
     const ck = `${instrumentKey}|${src}`;
     const now = Date.now();
@@ -1560,7 +531,6 @@ export function NovaQuantChart({
 
         const { fail, entry } = await ensureDepth(src, need, ac.signal);
 
-        // aaj ka intraday (har baar fresh)
         let intra: Candle[] = [];
         let failI = "";
         try {
@@ -1588,7 +558,6 @@ export function NovaQuantChart({
         if (!list.length) setError(fail || failI || `No candles (key=${instrumentKey})`);
         else if (fail) setError(fail);
 
-        // view: range button se aaye to us range ke hisaab se, nahi to latest par
         const rr = rangeReq.current;
         rangeReq.current = null;
         const chartW = chartWOf();
@@ -1622,7 +591,6 @@ export function NovaQuantChart({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instrumentKey, timeframe, symbol, nonce]);
 
-  /* ── peeche scroll karte hi aur purani history lao (infinite history) ── */
   const loadOlder = useCallback(async () => {
     if (olderBusy.current || noMore.current) return;
     const s = seriesRef.current;
@@ -1639,7 +607,7 @@ export function NovaQuantChart({
     try {
       const depth = Math.ceil((Date.now() - h.oldest) / 864e5);
       const { added, entry } = await ensureDepth(src, depth + (CHUNK_DAYS[src] || 28), ac.signal);
-      if (seriesRef.current.tf !== s.tf) return; // beech me timeframe badal gaya
+      if (seriesRef.current.tf !== s.tf) return;
       if (!added.length || entry?.exhausted) noMore.current = true;
       if (added.length) {
         const cur = seriesRef.current;
@@ -1665,7 +633,7 @@ export function NovaQuantChart({
     if (leftIdx < 25) loadOlder();
   }, [view, candles.length, size.w, loading, loadOlder]);
 
-  /* ── live tick: coalesce (≈5/sec), sahi bucket me update ya naya candle ── */
+  /* live tick */
   const tickPrice = useRef(0);
   const tickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flushTick = useCallback(() => {
@@ -1679,7 +647,7 @@ export function NovaQuantChart({
     seriesRef.current = ns;
     setSeries(ns);
     if (r.appended && viewRef.current.off < -0.5) {
-      commitView({ ...viewRef.current, off: viewRef.current.off - 1 }); // peeche dekh rahe ho to screen na hile
+      commitView({ ...viewRef.current, off: viewRef.current.off - 1 });
     }
   }, [commitView]);
   const pushTick = useCallback(
@@ -1705,7 +673,7 @@ export function NovaQuantChart({
 
   const ltp = quote?.ltp || candles[candles.length - 1]?.c || 0;
 
-  /* ── NOVA indicators: last CALC_N candles par, index shift karke ── */
+  /* NOVA indicators (via src/utils/nova/novaSMC.ts) */
   const ind = useMemo(() => {
     const n = candles.length;
     const off = Math.max(0, n - CALC_N);
@@ -1736,7 +704,7 @@ export function NovaQuantChart({
   const { trail, structs, obfvg, zones, signals } = ind;
   const pivots = useMemo(() => computeStandardPivots(candles), [candles]);
 
-  /* ── user indicators (add / remove / custom formula) ── */
+  /* user indicators (via src/utils/nova/novaIndicators.ts) */
   const intraday = series.tf !== "D" && series.tf !== "W" && series.tf !== "M";
   const indOuts = useMemo(
     () =>
@@ -1757,7 +725,6 @@ export function NovaQuantChart({
     return Math.max(0, Math.min(n - 1, Math.round(rightIdx + 0.5 - (chartW - cross.x) / view.barW)));
   }, [cross, view, candles.length, size.w]);
 
-
   const hud = useMemo(() => {
     const closes = candles.map((c) => c.c);
     const up = trail.dir[trail.dir.length - 1] === "bull";
@@ -1768,13 +735,13 @@ export function NovaQuantChart({
     };
   }, [candles, trail]);
 
-  /* ── canvas draw (rAF se, React render ke bina) ── */
+  /* canvas draw */
   const drawNow = () => {
     const cv = canvasRef.current;
     if (!cv) return;
     const ctx = cv.getContext("2d");
     if (!ctx) return;
-    const view = viewRef.current; // hamesha latest, state ka intezaar nahi
+    const view = viewRef.current;
     const dk = theme === "dark";
     const TH = {
       bg: dk ? "#0b1220" : "#ffffff",
@@ -1831,7 +798,6 @@ export function NovaQuantChart({
     const X = (i: number) => chartW - (rightIdx - i + 0.5) * barW;
     const ticks = timeTicks(candles, series.tf, start, end, barW);
 
-    /* shared line helpers */
     const strokeSeries = (v: number[], Yf: (p: number) => number, color: string, w: number, dash?: boolean) => {
       ctx.strokeStyle = color;
       ctx.lineWidth = w;
@@ -1854,6 +820,7 @@ export function NovaQuantChart({
       ctx.stroke();
       ctx.setLineDash([]);
     };
+
     const fillBetween = (a: number[], b: number[], Yf: (p: number) => number, color: string) => {
       ctx.fillStyle = color;
       let i = Math.max(0, start - 1);
@@ -1874,12 +841,12 @@ export function NovaQuantChart({
       }
     };
 
-    /* ───────── main chart (clip) ───────── */
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, W, mainH);
     ctx.clip();
 
+    // Scale strictly from visible candles (never snap-expanded by pivots while panning)
     let minP = Math.min(...vis.map((c) => c.l));
     let maxP = Math.max(...vis.map((c) => c.h));
     if (!(maxP > minP)) {
@@ -1887,21 +854,18 @@ export function NovaQuantChart({
       maxP *= 1.01;
     }
     const mid0 = (minP + maxP) / 2;
-    const band = Math.max(maxP - minP, mid0 * 0.002) * 1.2;
-    for (const pv of pivots) {
-      if (Math.abs(pv.price - mid0) <= band * 1.1) {
-        minP = Math.min(minP, pv.price);
-        maxP = Math.max(maxP, pv.price);
-      }
-    }
-    const pad = Math.max((maxP - minP) * 0.05, mid0 * 0.0003);
+    const pad = Math.max((maxP - minP) * 0.06, mid0 * 0.0005);
     minP -= pad;
     maxP += pad;
-    if (yZoom !== 1) {
-      const mm = (minP + maxP) / 2;
+
+    if (lockY && lockedSpanRef.current && lockedSpanRef.current > 0) {
+      const halfSpan = (lockedSpanRef.current / 2) * yZoom;
+      minP = mid0 - halfSpan;
+      maxP = mid0 + halfSpan;
+    } else if (yZoom !== 1) {
       const hh = ((maxP - minP) / 2) * yZoom;
-      minP = mm - hh;
-      maxP = mm + hh;
+      minP = mid0 - hh;
+      maxP = mid0 + hh;
     }
 
     rangeRef.current = { span: maxP - minP, chartH };
@@ -1992,9 +956,7 @@ export function NovaQuantChart({
         ctx.font = "bold 9px sans-serif";
         ctx.fillText("Buy Liquidity", x0 + 6, y2 - 4);
       }
-    }
 
-    if (showNova && showPOI) {
       const drawZ = (z: (typeof obfvg.obs)[0]) => {
         if (z.end < start || z.start > end) return;
         const zs = Math.max(z.start, start);
@@ -2059,7 +1021,6 @@ export function NovaQuantChart({
       ctx.stroke();
     }
 
-    /* user indicators (overlay) */
     for (const po of indOuts) {
       if (po.pane) continue;
       const o = po.out;
@@ -2132,9 +1093,7 @@ export function NovaQuantChart({
         ctx.fillText(s.kind, x, s.bull ? y - 6 : y + 12);
         ctx.textAlign = "left";
       }
-    }
 
-    if (showNova) {
       for (const sig of signals) {
         if (sig.idx < start || sig.idx > end) continue;
         const x = X(sig.idx);
@@ -2187,7 +1146,6 @@ export function NovaQuantChart({
         ctx.fillText(fmtPrice(ltp, pStep), chartW + priceW - 8, y + 4);
         ctx.textAlign = "left";
 
-        /* candle close countdown (price tag ke neeche) */
         const tfSecC = TF_SEC[series.tf];
         if (tfSecC && n) {
           const nowS = Date.now() / 1000;
@@ -2215,7 +1173,7 @@ export function NovaQuantChart({
 
     ctx.restore();
 
-    /* ───────── indicator panes ───────── */
+    /* indicator panes */
     panes.forEach((po, idx) => {
       const y0 = mainH + idx * paneH;
       const out = po.out;
@@ -2327,7 +1285,6 @@ export function NovaQuantChart({
       ctx.restore();
     });
 
-    /* pane resize grip (separator ke beech me) */
     if (panes.length) {
       ctx.fillStyle = TH.axisTxt;
       ctx.globalAlpha = 0.55;
@@ -2335,7 +1292,6 @@ export function NovaQuantChart({
       ctx.globalAlpha = 1;
     }
 
-    /* time axis strip: label candle ke exact x par */
     {
       const ay = H - AXIS_H;
       ctx.fillStyle = TH.bg;
@@ -2364,7 +1320,6 @@ export function NovaQuantChart({
       ctx.textAlign = "left";
     }
 
-    /* crosshair + OHLC readout */
     if (cross) {
       const fi = Math.round(rightIdx + 0.5 - (chartW - cross.x) / barW);
       const idx = Math.max(0, Math.min(n - 1, fi));
@@ -2402,7 +1357,7 @@ export function NovaQuantChart({
         ctx.fillText(tl, tx + 5, H - 8);
       }
     }
-    // OHLC strip (crosshair par ya last candle ka)
+
     {
       const k = candles[legIdx >= 0 ? legIdx : n - 1];
       if (k) {
@@ -2421,15 +1376,14 @@ export function NovaQuantChart({
   };
   drawRef.current = drawNow;
   useEffect(() => {
-    scheduleDraw(); // data / indicator / size badla to ek draw
+    scheduleDraw();
   });
   useEffect(() => {
-    if (!TF_SEC[series.tf]) return; // countdown sirf intraday me
+    if (!TF_SEC[series.tf]) return;
     const id = window.setInterval(() => scheduleDraw(), 1000);
     return () => window.clearInterval(id);
   }, [series.tf, scheduleDraw]);
 
-  /* ── resize ── */
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
@@ -2440,7 +1394,6 @@ export function NovaQuantChart({
     return () => ro.disconnect();
   }, []);
 
-  /* ── wheel: zoom (cursor par anchor) / horizontal pan ── */
   useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
@@ -2467,10 +1420,11 @@ export function NovaQuantChart({
     return () => cv.removeEventListener("wheel", onWheel);
   }, [commitView, chartWOf]);
 
-  /* ── touch / mouse: pan (inertia), pinch zoom, price-axis zoom, crosshair ── */
+  /* touch / mouse: axis-locked pan (inertia), pinch zoom, price-axis zoom, crosshair */
   const ptrs = useRef(new Map<number, { x: number; y: number }>());
   const g = useRef({
     mode: "none" as "none" | "pan" | "pinch" | "yzoom" | "resize",
+    panAxis: "none" as "none" | "x" | "xy",
     startShift: 0,
     startInMain: true,
     startPane: 0,
@@ -2519,7 +1473,6 @@ export function NovaQuantChart({
     inertia.current = requestAnimationFrame(step);
   };
 
-  /** canvas ki current geometry (pane handle hit-test ke liye) */
   const geomOf = () => {
     const H = (canvasRef.current?.clientHeight || 0) - AXIS_H;
     const nP = indOuts.filter((x) => x.pane).length;
@@ -2546,8 +1499,8 @@ export function NovaQuantChart({
       const gm = geomOf();
       st.startX = e.clientX;
       st.startY = p.y;
+      st.panAxis = "none";
       if (gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14) {
-        // indicator section ka upar wala border pakda: height badlo
         st.mode = "resize";
         st.startPane = gm.H - gm.mainH;
         st.moved = true;
@@ -2584,7 +1537,7 @@ export function NovaQuantChart({
     const st = g.current;
     if (!ptrs.current.has(e.pointerId)) {
       if (e.pointerType === "mouse" && ptrs.current.size === 0) {
-        setCross(p); // hover crosshair
+        setCross(p);
         const gm = geomOf();
         (e.currentTarget as HTMLCanvasElement).style.cursor = gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14 ? "row-resize" : "";
       }
@@ -2616,9 +1569,12 @@ export function NovaQuantChart({
         setCross(null);
       }
       if (st.moved) {
+        // Decide axis intent once so horizontal drags never wobble vertically
+        if (st.panAxis === "none" && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
+          st.panAxis = Math.abs(dx) >= Math.abs(dy) * 1.2 ? "x" : "xy";
+        }
         commitView({ ...v, off: st.startOff - dx / v.barW });
-        if (st.startInMain) {
-          // broker jaisa: khali jagah pakad ke chart upar/niche
+        if (st.startInMain && st.panAxis === "xy") {
           const rg = rangeRef.current;
           yShiftRef.current = st.startShift + (dy / Math.max(1, rg.chartH)) * rg.span;
           setHasYShift(true);
@@ -2648,17 +1604,34 @@ export function NovaQuantChart({
         if (st.moved) {
           if (performance.now() - st.lastT < 90 && Math.abs(st.vel) > 0.003) runInertia(st.vel);
         } else if (e.pointerType !== "mouse" && p) {
-          setCross(p); // tap = crosshair
+          setCross(p);
         }
       }
       st.mode = "none";
+      st.panAxis = "none";
     } else if (ptrs.current.size === 1) {
-      st.mode = "none"; // pinch khatam, jump nahi
+      st.mode = "none";
+      st.panAxis = "none";
     }
+  };
+
+  const toggleLockY = () => {
+    setLockY((prev) => {
+      const next = !prev;
+      if (next) {
+        lockedSpanRef.current = rangeRef.current.span / Math.max(0.1, yZoom);
+      } else {
+        lockedSpanRef.current = null;
+      }
+      scheduleDraw();
+      return next;
+    });
   };
 
   const resetY = () => {
     yShiftRef.current = 0;
+    lockedSpanRef.current = null;
+    setLockY(false);
     setHasYShift(false);
     setYZoom(1);
     scheduleDraw();
@@ -2685,7 +1658,7 @@ export function NovaQuantChart({
     setTimeframe(tf);
   };
 
-  /* ── indicator actions ── */
+  /* indicator actions */
   const addBuiltin = (t: IndType) => {
     const params: Record<string, number> = {};
     t.params.forEach((p) => (params[p.key] = p.def));
@@ -2858,7 +1831,6 @@ export function NovaQuantChart({
           }}
         />
 
-        {/* indicator legend (eye / settings / remove) */}
         {inds.length > 0 && (
           <div className="pointer-events-none absolute left-1 top-7 z-10 flex max-w-[78%] flex-col gap-0.5">
             {inds.map((i) => {
@@ -2913,6 +1885,16 @@ export function NovaQuantChart({
           </div>
         )}
         <div className="absolute bottom-7 right-24 z-10 flex flex-col items-end gap-1">
+          <button
+            type="button"
+            onClick={toggleLockY}
+            title="Freeze candle height while panning left/right"
+            className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+              lockY ? "bg-amber-500 text-white" : "bg-slate-800/80 text-white"
+            }`}
+          >
+            {lockY ? "🔒 LOCKED" : "🔓 SIZE"}
+          </button>
           {(yZoom !== 1 || hasYShift) && (
             <button
               type="button"
@@ -2935,7 +1917,6 @@ export function NovaQuantChart({
         </div>
       </div>
 
-      {/* range bar (1D 5D 1M ...) */}
       <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-t border-slate-200 bg-white px-2 py-1">
         {RANGES.map((r) => (
           <button
@@ -2952,7 +1933,6 @@ export function NovaQuantChart({
         <span className="ml-auto shrink-0 pl-2 text-[10px] text-slate-400">{candles.length} bars</span>
       </div>
 
-      {/* ───────── Indicators panel ───────── */}
       {panelOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 sm:items-center" onClick={() => setPanelOpen(false)}>
           <div

@@ -72,8 +72,10 @@ export function useMarketFeed() {
   return { market, loading: !market, error, status, rescan: () => setTick(value => value + 1) };
 }
 
-const WORKERS = 4;
+const WORKERS = 2;
+const WORKER_DELAY_MS = 90;
 const BATCH_FLUSH_MS = 900;
+const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
 export function useSpotCandlesFeed(
   items: ReadonlyArray<{ symbol: string; prevClose: number | null }>,
@@ -157,6 +159,7 @@ export function useSpotCandlesFeed(
         if (ok || tick === 0) pendingSeries.set(target.symbol, result);
         pendingFail.set(target.symbol, !ok);
         pendingDone++;
+        await sleep(WORKER_DELAY_MS);
       }
     };
 

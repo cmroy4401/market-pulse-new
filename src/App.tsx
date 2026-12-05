@@ -1,4 +1,4 @@
-import InstitutionalChart from "./components/InstitutionalChart";
+
 import NovaQuantChart from "./components/NovaQuantChart";
 import { useState, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, NavLink, Navigate, useLocation } from 'react-router-dom';

@@ -1,0 +1,23 @@
+@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@1,6..72,400&display=swap');
+
+:root {
+  --brand-wine: #8f1d5c;
+  --font-display: "Manrope", "Manrope Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-sans: "Manrope", "Manrope Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-accent: "Newsreader", Georgia, serif;
+  --font-figures: var(--font-sans);
+
+  --ui-type-min: 10px;
+  --pagebar-h: 48px;
+  --box-radius: 12px;
+
+  --radius-sm: 6px;
+  --radius: 9px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-pill: 999px;
+
+  --edge-highlight: inset 0 1px 0 color-mix(in srgb, var(--text) 7%, transparent);
+  --glow-accent-soft: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+  --focus-ring-double: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ring);
+}

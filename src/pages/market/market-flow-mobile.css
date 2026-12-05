@@ -1,0 +1,35 @@
+/* Dedicated Mobile & Tablet styles for MarketFlowMobile.tsx only */
+
+.mf-mobile-root {
+  --flow-pad: 6px;
+}
+
+.mf-mobile-root.ui-flow.oi-design[data-fit='true'] {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.mf-mobile-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 0 0 12px 12px;
+}
+
+.mf-mobile-canvas {
+  display: flex;
+  flex-direction: column;
+  width: max(100%, 1320px);
+  height: max(100%, 740px);
+  min-width: 1320px;
+  min-height: 740px;
+}
+
+.mf-mobile-canvas > .mf-board[data-layout='diagram'] {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}

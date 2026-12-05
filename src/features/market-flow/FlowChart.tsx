@@ -5,27 +5,11 @@ import { bandOf, changeTicks, chartReach, chartSpan, endLabel, lineOf, MINUTE, n
 import { useFlowFocus, type FocusState } from './flowFocus';
 import type { FlowSettings, FlowStock, MarketFlow } from './marketFlowModel';
 
-/**
- * Through the day: every underlying's future as a line from nought at the
- * window's start, bulls fanning up and bears down. The largest moves each side
- * are bold and named at their ends (bull names stacked above the zero rule,
- * bear names below), NIFTY is the ink reference line, everything else is the
- * faint fan (or the middle 80% as a band). The zero rule runs on through the
- * label gutter to the board's divider: above it is the Bullish half, below it
- * the Bearish.
- *
- * The chart never re-renders on hover. Pointing finds the nearest line within
- * 12px from a per-minute table, moves the crosshair by hand and hands the
- * symbol to the board's focus, which lights the tile; the lit lines are drawn
- * into three overlay paths.
- */
-
 export interface FlowChartProps {
   flow: MarketFlow;
   settings: Pick<FlowSettings, 'named' | 'lines'>;
   width: number;
   height: number;
-  /** Height of the board's head row above the chart: the zero rule sits at the board's middle, level with the divider. */
   headH?: number;
 }
 
@@ -61,7 +45,6 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
   const named = useMemo(() => namedLines(flow, perSide, drawn, index?.symbol ?? null), [flow, perSide, drawn, index]);
   const keep = useMemo(() => new Set([...named.up, ...named.down].map(stock => stock.symbol).concat(index ? [index.symbol] : [])), [named, index]);
 
-  // Geometry: the zero rule at the board's middle when the chart is on a desktop board, else the plot's middle.
   const labelled = [...named.up, ...named.down, ...(index ? [index] : [])];
   const gutter = Math.ceil(Math.max(8, ...labelled.map(stock => endLabel(stock.symbol, stock.changePct).length)) * CHAR_W + 22);
   const xT0 = LEFT;
@@ -78,7 +61,6 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
     return { xOf, yOf };
   }, [xT0, xT1, t0, t1, zeroY, reach, half]);
 
-  // Every line's path, and the fan as one path per direction (three elements, not two hundred).
   const paths = useMemo(() => {
     const map = new Map<string, string>();
     for (const line of lines) map.set(line.symbol, pathOf(line, geo.xOf, geo.yOf));
@@ -103,7 +85,6 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
     return { area: `${upper}${lower}Z`, median };
   }, [settings.lines, lines, t0, t1, geo]);
 
-  // A per-minute table of every line's value, for the crosshair's nearest line.
   const table = useMemo(() => {
     const minutes = Math.max(1, Math.round((t1 - t0) / MINUTE));
     return lines.map(line => {
@@ -120,7 +101,6 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
     });
   }, [lines, t0, t1]);
 
-  // Labels: the bull names stacked above the zero rule, the bear names below, each as near its line's end as the others allow.
   const labels = useMemo(() => {
     const endOf = (stock: FlowStock) => {
       const line = lines.find(item => item.symbol === stock.symbol);
@@ -143,9 +123,7 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
   const now = Date.now();
   const nowX = flow.window === 'day' && isMarketSessionTime(now) && now > t0 && now < t1 ? geo.xOf(now) : null;
 
-  // ── Focus: lit lines drawn into the overlay; the crosshair moved by hand ──
   const litRef = useRef<SVGGElement>(null);
-  const crossRef = useRef<SVGGElement>(null);
   useEffect(() => focus.subscribe((state: FocusState) => {
     const g = litRef.current;
     if (!g) return;
@@ -207,6 +185,7 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
       focus.hoverSymbol(best, 'chart');
     }
   };
+  const crossRef = useRef<SVGGElement>(null);
   const leave = () => {
     if (crossRef.current) crossRef.current.style.display = 'none';
     snapRef.current = null;
@@ -221,7 +200,7 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
   return (
     <div className="mf-chart" style={{ width, height }}>
       <svg className="mf-chart__svg" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img"
-        aria-label={`Through the day: ${lines.length} futures from nought at ${clock(t0)}. ${flow.bullish.length} up, ${flow.bearish.length} down. Largest up: ${named.up.slice(0, 3).map(stock => endLabel(stock.symbol, stock.changePct)).join(', ') || 'none'}. Largest down: ${named.down.slice(0, 3).map(stock => endLabel(stock.symbol, stock.changePct)).join(', ') || 'none'}.`}>
+        aria-label={`Through the day: ${lines.length} spot curves from nought at ${clock(t0)}. ${flow.bullish.length} up, ${flow.bearish.length} down. Largest up: ${named.up.slice(0, 3).map(stock => endLabel(stock.symbol, stock.changePct)).join(', ') || 'none'}. Largest down: ${named.down.slice(0, 3).map(stock => endLabel(stock.symbol, stock.changePct)).join(', ') || 'none'}.`}>
         <g className="mf-chart__axis">
           <rect className="mf-chart__floor" x={xT0} width={xT1 - xT0} y={geo.yOf(flow.floorPct)} height={Math.max(0, geo.yOf(-flow.floorPct) - geo.yOf(flow.floorPct))} />
           {yTicks.flatMap(value => [value, -value]).map(value => (
@@ -266,7 +245,7 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
               onClick={() => focus.togglePin(stock.symbol, 'chart')}>
               <circle cx={end.x} cy={end.y} r="2.6" />
               <path className="mf-chart__leader" d={`M${end.x.toFixed(1)},${end.y.toFixed(1)}H${(xT1 + 3).toFixed(1)}L${(xT1 + 9).toFixed(1)},${y.toFixed(1)}H${(xT1 + 11).toFixed(1)}`} />
-              <text x={xT1 + 13} y={y + 4}>{stock === index && index.symbol === 'NIFTY' ? 'NIFTY fut' : stock.symbol}<tspan dx="5">{endLabel('', stock.changePct).trim()}</tspan></text>
+              <text x={xT1 + 13} y={y + 4}>{stock === index && index.symbol === 'NIFTY' ? 'NIFTY' : stock.symbol}<tspan dx="5">{endLabel('', stock.changePct).trim()}</tspan></text>
             </g>
           ))}
         </g>
@@ -286,7 +265,7 @@ export const FlowChart = memo(function FlowChart({ flow, settings, width, height
         <span><i className="is-up" aria-hidden="true" />Top {legendN} up</span>
         <span><i className="is-down" aria-hidden="true" />Top {legendN} down</span>
         {index && <span><i className="is-index" aria-hidden="true" />NIFTY</span>}
-        <span><i className={settings.lines === 'band' ? 'is-band' : 'is-faint'} aria-hidden="true" />{settings.lines === 'band' ? 'Middle 80%' : 'Every other future'}</span>
+        <span><i className={settings.lines === 'band' ? 'is-band' : 'is-faint'} aria-hidden="true" />{settings.lines === 'band' ? 'Middle 80%' : 'Every other stock'}</span>
         <span><i className="is-floor" aria-hidden="true" />Flat ±{flow.floorPct}%</span>
       </p>
     </div>

@@ -185,6 +185,7 @@ type View = { barW: number; off: number };
 type ChartType = "candle" | "line" | "area" | "ha";
 type Series = { tf: string; list: Candle[] };
 type RawEntry = { list: Candle[]; oldest: number; exhausted: boolean };
+type PriceRange = { min: number; max: number };
 
 const priceWOf = (W: number) => Math.max(68, Math.min(90, Math.floor(W * 0.11)));
 const MIN_BAR = 1.2;
@@ -394,12 +395,11 @@ export function NovaQuantChart({
   const [error, setError] = useState<string | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [cross, setCross] = useState<{ x: number; y: number } | null>(null);
-  const [yZoom, setYZoom] = useState(1);
-  const [lockY, setLockY] = useState(false);
-  const lockedSpanRef = useRef<number | null>(null);
-  const yShiftRef = useRef(0);
-  const [hasYShift, setHasYShift] = useState(false);
-  const rangeRef = useRef({ span: 1, chartH: 1 });
+
+  // Manual Y scale: null = Auto-Fit; once user drags price axis or vertically, stays locked at user's exact candle size
+  const manualRangeRef = useRef<PriceRange | null>(null);
+  const [isManualY, setIsManualY] = useState(false);
+  const currentRangeRef = useRef<{ min: number; max: number; chartH: number }>({ min: 0, max: 1, chartH: 1 });
   const paneTotalRef = useRef<number | null>(null);
   const [activeRange, setActiveRange] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
@@ -524,6 +524,8 @@ export function NovaQuantChart({
       setLoading(true);
       setError(null);
       noMore.current = false;
+      manualRangeRef.current = null;
+      setIsManualY(false);
       try {
         const src = srcOf(timeframe);
         const need = Math.max(HIST_DAYS[timeframe] || 6, depthOverride.current || 0);
@@ -846,33 +848,26 @@ export function NovaQuantChart({
     ctx.rect(0, 0, W, mainH);
     ctx.clip();
 
-    // Scale strictly from visible candles (never snap-expanded by pivots while panning)
-    let minP = Math.min(...vis.map((c) => c.l));
-    let maxP = Math.max(...vis.map((c) => c.h));
-    if (!(maxP > minP)) {
-      minP *= 0.99;
-      maxP *= 1.01;
-    }
-    const mid0 = (minP + maxP) / 2;
-    const pad = Math.max((maxP - minP) * 0.06, mid0 * 0.0005);
-    minP -= pad;
-    maxP += pad;
-
-    if (lockY && lockedSpanRef.current && lockedSpanRef.current > 0) {
-      const halfSpan = (lockedSpanRef.current / 2) * yZoom;
-      minP = mid0 - halfSpan;
-      maxP = mid0 + halfSpan;
-    } else if (yZoom !== 1) {
-      const hh = ((maxP - minP) / 2) * yZoom;
-      minP = mid0 - hh;
-      maxP = mid0 + hh;
+    // Auto mode fits visible candles cleanly; once user drags right price axis (or vertically), manual range stays 100% locked
+    let minP: number;
+    let maxP: number;
+    if (manualRangeRef.current) {
+      minP = manualRangeRef.current.min;
+      maxP = manualRangeRef.current.max;
+    } else {
+      minP = Math.min(...vis.map((c) => c.l));
+      maxP = Math.max(...vis.map((c) => c.h));
+      if (!(maxP > minP)) {
+        minP *= 0.99;
+        maxP *= 1.01;
+      }
+      const mid0 = (minP + maxP) / 2;
+      const pad = Math.max((maxP - minP) * 0.06, mid0 * 0.0005);
+      minP -= pad;
+      maxP += pad;
     }
 
-    rangeRef.current = { span: maxP - minP, chartH };
-    if (yShiftRef.current) {
-      minP += yShiftRef.current;
-      maxP += yShiftRef.current;
-    }
+    currentRangeRef.current = { min: minP, max: maxP, chartH };
 
     const Y = (p: number) => ((maxP - p) / (maxP - minP)) * chartH;
 
@@ -1420,19 +1415,18 @@ export function NovaQuantChart({
     return () => cv.removeEventListener("wheel", onWheel);
   }, [commitView, chartWOf]);
 
-  /* touch / mouse: axis-locked pan (inertia), pinch zoom, price-axis zoom, crosshair */
+  /* touch / mouse: Zerodha / TradingView style pan & price-axis zoom */
   const ptrs = useRef(new Map<number, { x: number; y: number }>());
   const g = useRef({
     mode: "none" as "none" | "pan" | "pinch" | "yzoom" | "resize",
     panAxis: "none" as "none" | "x" | "xy",
-    startShift: 0,
+    startRange: { min: 0, max: 1 } as PriceRange,
     startInMain: true,
     startPane: 0,
     startX: 0,
     startY: 0,
     startOff: 0,
     startBarW: 7,
-    startZoom: 1,
     d0: 1,
     anchor: 0,
     moved: false,
@@ -1507,7 +1501,9 @@ export function NovaQuantChart({
         setCross(null);
         return;
       }
-      st.startShift = yShiftRef.current;
+      st.startRange = manualRangeRef.current
+        ? { ...manualRangeRef.current }
+        : { min: currentRangeRef.current.min, max: currentRangeRef.current.max };
       st.startInMain = p.y < gm.mainH;
       st.startOff = v.off;
       st.moved = false;
@@ -1516,7 +1512,6 @@ export function NovaQuantChart({
       st.vel = 0;
       if (p.x > chartW) {
         st.mode = "yzoom";
-        st.startZoom = yZoom;
         setCross(null);
       } else st.mode = "pan";
     } else if (ptrs.current.size === 2) {
@@ -1539,7 +1534,13 @@ export function NovaQuantChart({
       if (e.pointerType === "mouse" && ptrs.current.size === 0) {
         setCross(p);
         const gm = geomOf();
-        (e.currentTarget as HTMLCanvasElement).style.cursor = gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14 ? "row-resize" : "";
+        const chartW = chartWOf();
+        (e.currentTarget as HTMLCanvasElement).style.cursor =
+          gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14
+            ? "row-resize"
+            : p.x > chartW
+              ? "ns-resize"
+              : "";
       }
       return;
     }
@@ -1552,7 +1553,13 @@ export function NovaQuantChart({
       paneTotalRef.current = Math.max(48 * gm.nP, Math.min(gm.H * 0.75, st.startPane - (p.y - st.startY)));
       scheduleDraw();
     } else if (st.mode === "yzoom") {
-      setYZoom(Math.max(0.15, Math.min(8, st.startZoom * Math.exp((p.y - st.startY) / 160))));
+      // Dragging right-side price axis automatically locks manual candle height (just like Zerodha/TradingView)
+      const factor = Math.max(0.1, Math.min(10, Math.exp((p.y - st.startY) / 160)));
+      const mid = (st.startRange.min + st.startRange.max) / 2;
+      const half = ((st.startRange.max - st.startRange.min) / 2) * factor;
+      manualRangeRef.current = { min: mid - half, max: mid + half };
+      if (!isManualY) setIsManualY(true);
+      scheduleDraw();
     } else if (st.mode === "pinch" && ptrs.current.size >= 2) {
       const [a, b] = Array.from(ptrs.current.values());
       const d = Math.hypot(a.x - b.x, a.y - b.y);
@@ -1569,15 +1576,24 @@ export function NovaQuantChart({
         setCross(null);
       }
       if (st.moved) {
-        // Decide axis intent once so horizontal drags never wobble vertically
         if (st.panAxis === "none" && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
-          st.panAxis = Math.abs(dx) >= Math.abs(dy) * 1.2 ? "x" : "xy";
+          if (manualRangeRef.current) {
+            // Once user sized candles on price axis, horizontal drag pans smoothly without vertical wobble unless they move vertically
+            st.panAxis = Math.abs(dx) >= Math.abs(dy) * 1.5 ? "x" : "xy";
+          } else {
+            // In auto mode, only switch to manual Y if user deliberately drags vertically
+            st.panAxis = Math.abs(dy) > Math.abs(dx) * 1.4 ? "xy" : "x";
+          }
         }
         commitView({ ...v, off: st.startOff - dx / v.barW });
         if (st.startInMain && st.panAxis === "xy") {
-          const rg = rangeRef.current;
-          yShiftRef.current = st.startShift + (dy / Math.max(1, rg.chartH)) * rg.span;
-          setHasYShift(true);
+          const span = st.startRange.max - st.startRange.min;
+          const shift = (dy / Math.max(1, currentRangeRef.current.chartH)) * span;
+          manualRangeRef.current = {
+            min: st.startRange.min + shift,
+            max: st.startRange.max + shift,
+          };
+          if (!isManualY) setIsManualY(true);
           scheduleDraw();
         }
         const now = performance.now();
@@ -1615,31 +1631,15 @@ export function NovaQuantChart({
     }
   };
 
-  const toggleLockY = () => {
-    setLockY((prev) => {
-      const next = !prev;
-      if (next) {
-        lockedSpanRef.current = rangeRef.current.span / Math.max(0.1, yZoom);
-      } else {
-        lockedSpanRef.current = null;
-      }
-      scheduleDraw();
-      return next;
-    });
-  };
-
   const resetY = () => {
-    yShiftRef.current = 0;
-    lockedSpanRef.current = null;
-    setLockY(false);
-    setHasYShift(false);
-    setYZoom(1);
+    manualRangeRef.current = null;
+    setIsManualY(false);
     scheduleDraw();
   };
 
   const resetView = () => {
-    yShiftRef.current = 0;
-    setHasYShift(false);
+    manualRangeRef.current = null;
+    setIsManualY(false);
     commitView({ barW: defaultBarW(chartWOf()), off: 4 });
     setCross(null);
   };
@@ -1885,17 +1885,7 @@ export function NovaQuantChart({
           </div>
         )}
         <div className="absolute bottom-7 right-24 z-10 flex flex-col items-end gap-1">
-          <button
-            type="button"
-            onClick={toggleLockY}
-            title="Freeze candle height while panning left/right"
-            className={`rounded px-2 py-0.5 text-[10px] font-bold ${
-              lockY ? "bg-amber-500 text-white" : "bg-slate-800/80 text-white"
-            }`}
-          >
-            {lockY ? "🔒 LOCKED" : "🔓 SIZE"}
-          </button>
-          {(yZoom !== 1 || hasYShift) && (
+          {isManualY && (
             <button
               type="button"
               onClick={resetY}

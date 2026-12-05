@@ -26,6 +26,8 @@
     "clsx": "^2.1.1",
     "tailwind-merge": "^3.5.0",
     "protobufjs": "^7.4.0"
+    "motion": "^12.41.0",
+    "@phosphor-icons/react": "^2.1.10"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",

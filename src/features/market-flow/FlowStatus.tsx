@@ -6,27 +6,16 @@ const dateFormat = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', 
 
 interface FlowStatusProps {
   flow: MarketFlow | null;
-  /** The market file's own time; null until something has been read. */
   at: number | null;
   loading: boolean;
-  /** What the server said when the market could not be read. */
   error?: string | null;
-  /** Where the numbers come from: the demo market or a broker. */
   provider?: { id: string; label: string; alwaysLive: boolean } | null;
   futuresRead: number;
   futuresTotal: number;
   onRescan: () => void;
-  /** Overridable for tests; the real clock otherwise. */
   now?: number;
 }
 
-/**
- * The board's one line of status: how the market split and of how many, and
- * the time the board stands for (the market file's, and the futures' last
- * minute). While futures are still loading the counts are marked as
- * updating, since a spot change stands in for each future not yet read. A
- * file from an earlier session says so.
- */
 export function FlowStatus({ flow, at, loading, error, provider, futuresRead, futuresTotal, onRescan, now }: FlowStatusProps) {
   const source = provider ? (
     <span className={`mf-status__source${provider.alwaysLive ? ' is-demo' : ''}`}>
@@ -61,16 +50,15 @@ export function FlowStatus({ flow, at, loading, error, provider, futuresRead, fu
       {updating ? (
         <span className="mf-status__load">
           <span className="mf-status__bar" aria-hidden="true"><i style={{ transform: `scaleX(${futuresRead / Math.max(1, futuresTotal)})` }} /></span>
-          Updating · futures {futuresRead} of {futuresTotal}
+          Spot · candles {futuresRead} of {futuresTotal}
         </span>
       ) : (
         <span className="mf-status__time">
           {stamp && <>As of {stamp}</>}
-          {flow.futures.latestAt != null && <> · futures to {clockOf(flow.futures.latestAt)}</>}
+          {flow.futures.latestAt != null && <> · spot to {clockOf(flow.futures.latestAt)}</>}
           {flow.futures.failed > 0 && <> · <span className="mf-status__warn">{flow.futures.failed} could not load</span></>}
         </span>
       )}
-      {/* A replay (the demo, a recorded day) says what it is in its source label instead. */}
       {age?.aged && !provider?.alwaysLive && <span className="mf-status__aged">{updating && stamp ? `As of ${stamp}, ` : ''}an earlier session</span>}
     </p>
   );

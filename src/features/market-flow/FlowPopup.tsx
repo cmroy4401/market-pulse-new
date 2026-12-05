@@ -12,27 +12,12 @@ import { useBox } from './useBox';
 
 interface FlowPopupProps {
   flow: MarketFlow;
-  /** On a desktop the detail opens over the other half of the column, on hover; elsewhere it is a sheet, on a tap. */
   mode: 'half' | 'sheet';
 }
 
 const SHOW_DELAY_MS = 70;
 const HIDE_DELAY_MS = 90;
 
-/**
- * The detail of one underlying: its future through the window with the
- * window's base, the zone and the option levels drawn in, and the reading in
- * figures. It follows the board's focus on its own (the board does not
- * re-render for it): a tile or card under the pointer shows it, a click pins
- * it with its links and a close button, Escape lets it go.
- *
- * On a desktop the hover preview takes the OTHER half of the right column (a
- * bullish tile's detail over the bearish half), so the chart and the line it
- * lights stay in view. A click opens the full detail over the whole column
- * (owner, 26 Oct 2026: "make the pop-up better"): a taller chart, every
- * conviction check in words, ← → to step through the side's list, and the
- * close and step controls in the app's own icons.
- */
 export function FlowPopup({ flow, mode }: FlowPopupProps) {
   const focus = useFlowFocus();
   const [shown, setShownState] = useState<FocusState | null>(null);
@@ -43,20 +28,17 @@ export function FlowPopup({ flow, mode }: FlowPopupProps) {
     return focus.subscribe(state => {
       window.clearTimeout(timer.current);
       const wanted = state.symbol && (state.pinned || (mode === 'half' && state.origin !== 'chart')) ? state : null;
-      // Leaving waits a beat too: crossing the gap between two tiles does not close and reopen it.
       if (!wanted) {
         if (shownRef.current?.pinned || state.symbol || state.sector) setShown(null);
         else if (shownRef.current) timer.current = window.setTimeout(() => setShown(null), HIDE_DELAY_MS);
         return;
       }
-      // Moving from one tile to the next swaps at once; arriving from nowhere waits a beat, so a sweep across the board does not flash.
       if (shownRef.current || wanted.pinned) setShown(wanted);
       else timer.current = window.setTimeout(() => setShown(wanted), SHOW_DELAY_MS);
     });
   }, [focus, mode]);
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
-  // While a detail is pinned, ← and → step to the neighbour in its side's list.
   const step = useRef<(by: number) => void>(() => {});
   useEffect(() => {
     if (!shown?.pinned) return undefined;
@@ -110,7 +92,7 @@ export function FlowPopup({ flow, mode }: FlowPopupProps) {
         <div><dt>Rank</dt><dd>{stock.rank != null && list ? <>#{stock.rank} <small>of {list.length} {stock.side === 'bullish' ? 'up' : 'down'}</small></> : <small>Flat, inside ±{flow.floorPct}%</small>}</dd></div>
         <div><dt>Build-up</dt><dd className={`mf-tone is-${stock.side ?? 'flat'}`}>{buildUpText(stock)}</dd></div>
         <div><dt>Conviction</dt><dd>{stock.checks.length ? <DotMeter checks={stock.checks} count /> : <small>—</small>}</dd></div>
-        <div><dt>Open Interest</dt><dd><ChangeText value={stock.oiChangePct} digits={1} neutral />{stock.fut && <small> {compactUnits(stock.fut.oi)}</small>}</dd></div>
+        <div><dt>Option OI</dt><dd><ChangeText value={stock.oiChangePct} digits={1} neutral />{stock.fut && <small> {compactUnits(stock.fut.oi)}</small>}</dd></div>
         <div><dt>Support</dt><dd className="is-put">{levelPair(stock.support, stock.support2, 'S')}</dd></div>
         <div><dt>Resistance</dt><dd className="is-call">{levelPair(stock.resistance, stock.resistance2, 'R')}</dd></div>
         <div className="is-wide"><dt>Zone</dt><dd>{stock.zone ? <>{fmtPrice(stock.zone.low)}–{fmtPrice(stock.zone.high)} <small>{clockOf(stock.zone.from)}–{clockOf(stock.zone.to)}</small></> : <small>None</small>}</dd></div>
@@ -146,16 +128,19 @@ const levelPair = (first: FlowLevel | null, second: FlowLevel | null, letter: st
   return <>{letter}1 {levelText(first.strike)}{second && <small> · {letter}2 {levelText(second.strike)}</small>}</>;
 };
 
-/**
- * The future through the window: candles from its minute closes, the base as a dashed
- * rule (the previous close for the day, the window's first candle for 1h and
- * 15m), the zone as a box over its time and price, and the option levels as
- * rules labelled at the right when they sit near the session's range.
- */
 function MiniChart({ stock, window: win }: { stock: FlowStock; window: MarketFlow['window'] }) {
   const [ref, box] = useBox<HTMLDivElement>();
   const candles = windowCandles(stock);
-  const note = stock.futures === 'pending' ? 'Loading future…' : stock.futures === 'failed' ? 'Could not load future' : stock.futures === 'unavailable' ? 'No future listed for this underlying' : candles.length < 2 ? 'Too few minutes yet for a line' : null;
+  const note =
+    stock.futures === 'pending'
+      ? 'Loading candles…'
+      : stock.futures === 'failed'
+        ? 'Could not load candles'
+        : stock.futures === 'unavailable'
+          ? 'No spot candles for this underlying'
+          : candles.length < 2
+            ? 'Too few minutes yet for a line'
+            : null;
   const { width: w, height: h } = box;
   let body = null;
   if (!note && w > 0 && h > 0) {
@@ -179,18 +164,15 @@ function MiniChart({ stock, window: win }: { stock: FlowStock; window: MarketFlo
     const x = (t: number) => pad.left + ((t - t0) / Math.max(1, t1 - t0)) * (w - pad.left - pad.right);
     const y = (price: number) => pad.top + (1 - (price - low) / (high - low)) * (h - pad.top - pad.bottom);
     const last = candles[candles.length - 1];
-    // Candles from the minute closes: 5 minutes for a day, 1 minute for the short windows.
     const span = candles.length > 120 ? 5 : candles.length > 30 ? 2 : 1;
     const bars = candlesFromCloses(candles, span);
     const bw = Math.max(1.2, ((w - pad.left - pad.right) / Math.max(1, bars.length)) * 0.62);
-    // Level tags are kept 12px apart at the right edge.
     const tags = [...levels.map(([name, level]) => ({ name: `${name} ${levelText(level.strike)}`, y: y(level.strike), cls: name.startsWith('S') ? 'is-put' : 'is-call' })),
       ...(base != null ? [{ name: win === 'day' ? `Prev ${fmtPrice(base)}` : `From ${fmtPrice(base)}`, y: y(base), cls: 'is-base' }] : [])].sort((a, b) => a.y - b.y);
-    // Tags stay 14px apart (they touched at 12px: "Prev 1990.60" sat on "S2 1900").
     for (let i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 14) tags[i].y = tags[i - 1].y + 14;
     const ticks = [t0, t0 + (t1 - t0) / 2, t1];
     body = (
-      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`${stock.symbol} future, ${candles.length} minutes, from ${fmtPrice(candles[0].close)} to ${fmtPrice(last.close)}`}>
+      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`${stock.symbol} spot, ${candles.length} minutes, from ${fmtPrice(candles[0].close)} to ${fmtPrice(last.close)}`}>
         {stock.zone && stock.zone.to > t0 && (
           <rect className="mf-mini__zone" x={x(Math.max(t0, stock.zone.from))} width={Math.max(3, x(Math.min(t1, stock.zone.to)) - x(Math.max(t0, stock.zone.from)))}
             y={y(stock.zone.high)} height={Math.max(3, y(stock.zone.low) - y(stock.zone.high))} rx="2" />

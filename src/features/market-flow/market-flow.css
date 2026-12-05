@@ -1274,3 +1274,13 @@
 .ui-flow .mf-status__bar i { background: var(--text); }
 .ui-flow :focus-visible { outline-color: var(--text); }
 .mf-dg__medians line { stroke: var(--text); opacity: 0.14; }
+/* Performance: skip per-frame SVG blur filter on 200 faint background lines */
+.mf-board[data-layout='diagram'] .mf-dg__faint.is-up,
+.mf-board[data-layout='diagram'] .mf-dg__faint.is-down {
+  filter: none;
+  opacity: 0.42;
+}
+
+.mf-board[data-layout='diagram'] .mf-dg {
+  contain: layout style paint;
+}

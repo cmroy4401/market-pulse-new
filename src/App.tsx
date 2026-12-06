@@ -1,6 +1,5 @@
 import { useEffect } from 'react';
 import { BrowserRouter as Router, Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { X } from 'lucide-react';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
 import { MarketSectorFlow } from './components/MarketSectorFlow';
 import NovaQuantChart from './components/NovaQuantChart';
@@ -13,7 +12,6 @@ import { IndicesGrid, IndicesTicker } from './components/layout/IndicesBar';
 import { MobileNav } from './components/layout/MobileNav';
 import Profile from './pages/profile/Profile';
 import { upstoxFeed } from './services/upstoxFeed';
-import { useMarketStore } from './store/useMarketStore';
 
 const IntradayBooster = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
@@ -72,6 +70,7 @@ function AppContent() {
           <Route path="/stocks" element={<Stocks />} />
           <Route path="/signal" element={<SignalEngine />} />
           <Route path="/profile" element={<Profile />} />
+          <Route path="*" element={<Navigate to="/intraday" replace />} />
         </Routes>
       </main>
       <MobileNav />
@@ -83,9 +82,6 @@ export default function App() {
   const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
   const chartSymbol = searchParams?.get('chart');
   const chartName = searchParams?.get('name');
-
-  const indexModal = useMarketStore((state) => state.indexModal);
-  const closeIndexModal = useMarketStore((state) => state.closeIndexModal);
 
   useEffect(() => {
     upstoxFeed.start();
@@ -113,40 +109,6 @@ export default function App() {
   return (
     <Router>
       <AppContent />
-      {indexModal &&
-        !['NIFTY 50', 'SENSEX', 'BANK NIFTY', 'FINNIFTY', 'MIDCAP NIFTY', 'INDIA VIX'].includes(
-          indexModal.name,
-        ) && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-transparent"
-            onClick={() => closeIndexModal()}
-          >
-            <div
-              className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#181c27] border border-emerald-500/40 shadow-2xl text-xs text-white"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <span className="font-semibold text-slate-100">{indexModal.name}:</span>
-              <a
-                href={indexModal?.url || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => closeIndexModal()}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-600 hover:bg-blue-500 font-semibold text-white transition-colors"
-              >
-                <span>Full Chart</span>
-                <span className="text-[10px]">↗</span>
-              </a>
-              <button
-                type="button"
-                onClick={() => closeIndexModal()}
-                className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-gray-800 transition-colors"
-                aria-label="Close"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
     </Router>
   );
 }

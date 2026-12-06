@@ -7,7 +7,9 @@ import type {
   SetupStage,
   ActionableTradeSetup,
 } from '../types/signal.types';
+import { TRACKED_INDICES, TRACKED_STOCKS } from '../data/instruments';
 import { marketParts } from '../lib/marketSession';
+import { fetchIntradayCandles } from './candleApi';
 import { upstoxFeed } from './upstoxFeed';
 import {
   getStoredJournal,
@@ -40,6 +42,12 @@ export { getStoredJournal, saveJournalRecord, clearStoredJournal };
 
 const STORAGE_KEY_PREFIX = 'intraday_signal_time_';
 const ORB_STORAGE_KEY_PREFIX = 'intraday_orb_range_';
+const SEED_INDEX_SYMBOLS = ['NIFTY', 'BANKNIFTY', 'SENSEX'] as const;
+
+const INSTRUMENT_KEY_BY_SYMBOL = new Map<string, string>();
+for (const item of [...TRACKED_INDICES, ...TRACKED_STOCKS]) {
+  INSTRUMENT_KEY_BY_SYMBOL.set(item.symbol.toUpperCase(), item.instrumentKey);
+}
 
 const getTodayDateStr = () => marketParts(Date.now()).dateKey;
 const getTodayKey = () => `${STORAGE_KEY_PREFIX}${getTodayDateStr()}`;
@@ -47,10 +55,15 @@ const getTodayOrbKey = () => `${ORB_STORAGE_KEY_PREFIX}${getTodayDateStr()}`;
 
 class SignalEngineService {
   private confirmedTimestamps: Map<string, string> = new Map();
-  private prevQuotes: Map<string, { ltp: number; volume: number; oi: number; ts: number }> = new Map();
+  private baselineOi: Map<string, number> = new Map();
   private candleBuffers: Map<string, SignalCandle[]> = new Map();
   private orbRanges: Map<string, OrbRange> = new Map();
+  private liveQuotesCache: Record<string, Quote> = {};
+  private seededAt: Map<string, number> = new Map();
+  private seedInFlight: Set<string> = new Set();
+  private seedQueueRunning = false;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private journalSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     cleanupOldDailyKeys(getTodayDateStr());
@@ -58,11 +71,14 @@ class SignalEngineService {
 
     // Background mein SSE ticks aate hi signal engine khud process karega (UI render ke andar nahi)
     upstoxFeed.onQuotes((batch) => {
-      for (const q of Object.values(batch)) {
+      for (const [sym, q] of Object.entries(batch)) {
         if (q && q.ltp > 0) {
+          this.liveQuotesCache[sym] = q;
           this.processQuote(q);
         }
       }
+      this.scheduleJournalSync();
+      void this.runBackgroundSeed();
     });
   }
 
@@ -100,6 +116,139 @@ class SignalEngineService {
       }
     } catch {
       // ignore
+    }
+  }
+
+  private scheduleJournalSync() {
+    if (typeof window === 'undefined' || this.journalSyncTimer) return;
+    this.journalSyncTimer = setTimeout(() => {
+      this.journalSyncTimer = null;
+      if (Object.keys(this.liveQuotesCache).length === 0) return;
+      computeActionableSetups(this.liveQuotesCache, TRACKED_STOCKS, true);
+      computeIndexOptionSetups(this.liveQuotesCache, true);
+    }, 3000);
+  }
+
+  public async seedSymbol(symbol: string): Promise<void> {
+    const clean = symbol.toUpperCase().trim();
+    const key = INSTRUMENT_KEY_BY_SYMBOL.get(clean);
+    if (!key) return;
+
+    const now = Date.now();
+    const lastSeed = this.seededAt.get(clean) || 0;
+    const existing = this.candleBuffers.get(clean) || [];
+    if (this.seedInFlight.has(clean)) return;
+    if (existing.length >= 15 && now - lastSeed < 10 * 60_000) return;
+    if (lastSeed > 0 && now - lastSeed < 60_000) return;
+
+    this.seedInFlight.add(clean);
+    this.seededAt.set(clean, now);
+
+    try {
+      const res = await fetchIntradayCandles(key, '1minute');
+      if (!res.ok || !Array.isArray(res.candles) || res.candles.length === 0) return;
+
+      const todayKey = getTodayDateStr();
+      const buckets = new Map<number, SignalCandle>();
+      let orbHigh = -Infinity;
+      let orbLow = Infinity;
+      let hasOrbCandles = false;
+
+      for (const row of res.candles) {
+        if (!Array.isArray(row) || row.length < 5) continue;
+        const rawTs = typeof row[0] === 'number' ? row[0] : Date.parse(String(row[0]));
+        const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
+        const o = Number(row[1]);
+        const h = Number(row[2]);
+        const l = Number(row[3]);
+        const c = Number(row[4]);
+        const v = Number(row[5] ?? 0);
+        if (!Number.isFinite(ms) || !(o > 0) || !(c > 0)) continue;
+
+        const parts = marketParts(ms);
+        if (parts.dateKey !== todayKey) continue;
+        if (parts.minuteOfDay < 555 || parts.minuteOfDay > 930) continue;
+
+        if (parts.minuteOfDay >= 555 && parts.minuteOfDay < 570) {
+          orbHigh = Math.max(orbHigh, h);
+          orbLow = Math.min(orbLow, l);
+          hasOrbCandles = true;
+        }
+
+        const sec = Math.floor(ms / 1000);
+        const bucketTime = Math.floor(sec / 300) * 300;
+        const prev = buckets.get(bucketTime);
+        if (prev) {
+          prev.high = Math.max(prev.high, h);
+          prev.low = Math.min(prev.low, l);
+          prev.close = c;
+          prev.volume += Number.isFinite(v) && v > 0 ? v : 0;
+        } else {
+          buckets.set(bucketTime, {
+            time: bucketTime,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: Number.isFinite(v) && v > 0 ? v : 0,
+          });
+        }
+      }
+
+      if (hasOrbCandles && orbHigh > 0 && orbLow < Infinity) {
+        const currentOrb = this.orbRanges.get(clean);
+        if (!currentOrb?.locked) {
+          const locked = this.getIstMinutes() >= 570;
+          this.orbRanges.set(clean, { high: orbHigh, low: orbLow, locked });
+          if (locked) this.persistOrbRanges();
+        }
+      }
+
+      if (buckets.size > 0) {
+        const liveBuf = this.candleBuffers.get(clean) || [];
+        for (const live of liveBuf) {
+          const seeded = buckets.get(live.time);
+          if (seeded) {
+            seeded.high = Math.max(seeded.high, live.high);
+            seeded.low = Math.min(seeded.low, live.low);
+            seeded.close = live.close;
+          } else {
+            buckets.set(live.time, live);
+          }
+        }
+        const merged = Array.from(buckets.values())
+          .sort((a, b) => a.time - b.time)
+          .slice(-100);
+        this.candleBuffers.set(clean, merged);
+      }
+    } catch {
+      // ignore seed fetch failure
+    } finally {
+      this.seedInFlight.delete(clean);
+    }
+  }
+
+  private async runBackgroundSeed() {
+    if (this.seedQueueRunning) return;
+    this.seedQueueRunning = true;
+    try {
+      const topMovers = Object.values(this.liveQuotesCache)
+        .filter((q) => q && q.ltp > 0 && INSTRUMENT_KEY_BY_SYMBOL.has(q.symbol.toUpperCase()))
+        .sort((a, b) => Math.abs(b.changePct ?? 0) - Math.abs(a.changePct ?? 0))
+        .slice(0, 30)
+        .map((q) => q.symbol.toUpperCase());
+
+      const targets = Array.from(new Set([...SEED_INDEX_SYMBOLS, ...topMovers]));
+      for (const sym of targets) {
+        const existing = this.candleBuffers.get(sym) || [];
+        const lastSeed = this.seededAt.get(sym) || 0;
+        if (existing.length >= 15 && Date.now() - lastSeed < 10 * 60_000) continue;
+        if (lastSeed > 0 && Date.now() - lastSeed < 60_000) continue;
+        await this.seedSymbol(sym);
+        await new Promise((r) => setTimeout(r, 220));
+      }
+    } finally {
+      this.seedQueueRunning = false;
     }
   }
 
@@ -216,6 +365,9 @@ class SignalEngineService {
   public processQuote(quote: Quote) {
     if (!quote || quote.ltp <= 0) return;
     const mins = this.getIstMinutes();
+    if ((quote.oi ?? 0) > 0 && !this.baselineOi.has(quote.symbol)) {
+      this.baselineOi.set(quote.symbol, quote.oi!);
+    }
     this.updateCandleBuffer(quote.symbol, quote);
     this.updateFormingOrb(quote.symbol, quote, mins);
     if (mins >= 570 && mins <= 575) {
@@ -224,7 +376,7 @@ class SignalEngineService {
     this.analyzeStock(quote, true);
   }
 
-  public analyzeStock(quote?: Quote, updatePrevSnapshot = false): StockDetailedAnalysis {
+  public analyzeStock(quote?: Quote, updateBaseline = false): StockDetailedAnalysis {
     if (!quote || !quote.ltp || quote.ltp <= 0) {
       return {
         symbol: quote?.symbol || '--',
@@ -246,24 +398,18 @@ class SignalEngineService {
 
     const istMins = this.getIstMinutes();
     const candles = this.getCandles(quote.symbol);
-    const prevOi = this.prevQuotes.get(quote.symbol)?.oi ?? 0;
+    if (updateBaseline && (quote.oi ?? 0) > 0 && !this.baselineOi.has(quote.symbol)) {
+      this.baselineOi.set(quote.symbol, quote.oi!);
+    }
+    const baseOi = this.baselineOi.get(quote.symbol) ?? 0;
 
     const smc = evaluateSMC(quote, candles);
     const ict = evaluateICT(quote, candles);
     const vol = evaluateVolume(quote.symbol, quote, istMins);
-    const smartMoney = evaluateSmartMoney(quote, vol.ratio, prevOi);
+    const smartMoney = evaluateSmartMoney(quote, vol.ratio, baseOi);
     const ema = evaluateEMA(quote, candles);
     const vwap = evaluateVWAP(quote, candles);
     const orb = evaluateORB(quote, istMins, this.orbRanges.get(quote.symbol));
-
-    if (updatePrevSnapshot) {
-      this.prevQuotes.set(quote.symbol, {
-        ltp: quote.ltp,
-        volume: quote.volume || 0,
-        oi: quote.oi || 0,
-        ts: Date.now(),
-      });
-    }
 
     const nearestStrike = Math.round(quote.ltp);
     const strikeStr = `Strike ~${nearestStrike} · Spot ${quote.ltp.toFixed(1)}`;
@@ -327,13 +473,14 @@ const setupCache = new Map<
 
 export function computeActionableSetups(
   quotes: Record<string, Quote>,
-  trackedStocks: Array<{ symbol: string; name: string }>
+  trackedStocks: Array<{ symbol: string; name: string }>,
+  persist = false
 ): { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] } {
   const cacheKey = `${trackedStocks.length}:${trackedStocks[0]?.symbol || ''}`;
   const now = Date.now();
   const liveCount = trackedStocks.reduce((acc, s) => acc + (quotes[s.symbol]?.ltp > 0 ? 1 : 0), 0);
   const cached = setupCache.get(cacheKey);
-  if (cached && now - cached.at < 1500 && cached.liveCount === liveCount && liveCount > 0) {
+  if (!persist && cached && now - cached.at < 1500 && cached.liveCount === liveCount && liveCount > 0) {
     return cached.result;
   }
 
@@ -523,7 +670,13 @@ export function computeActionableSetups(
 
       let exitReason = existing?.exitReason;
       let completedAt = existing?.completedAt;
-      const nowTime = () => new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+      const nowTime = () =>
+        new Date().toLocaleTimeString('en-US', {
+          timeZone: 'Asia/Kolkata',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        });
 
       if (stage === 'TRIGGERED') {
         if (usingPremium) {
@@ -579,7 +732,7 @@ export function computeActionableSetups(
         completedAt,
       };
 
-      saveJournalRecord(trade);
+      if (persist) saveJournalRecord(trade);
       setups.push(trade);
     });
 
@@ -604,11 +757,16 @@ export function computeActionableSetups(
 }
 
 export function computeIndexOptionSetups(
-  quotes: Record<string, Quote>
+  quotes: Record<string, Quote>,
+  persist = false
 ): { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] } {
-  return computeActionableSetups(quotes, [
-    { symbol: 'NIFTY', name: 'Nifty 50' },
-    { symbol: 'BANKNIFTY', name: 'Bank Nifty' },
-    { symbol: 'SENSEX', name: 'Sensex' },
-  ]);
+  return computeActionableSetups(
+    quotes,
+    [
+      { symbol: 'NIFTY', name: 'Nifty 50' },
+      { symbol: 'BANKNIFTY', name: 'Bank Nifty' },
+      { symbol: 'SENSEX', name: 'Sensex' },
+    ],
+    persist
+  );
 }

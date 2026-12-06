@@ -371,10 +371,25 @@ export function buildMarketFlow(
     const source: FlowStock['source'] = changePct != null ? 'spot' : null;
     const side = sideOf(changePct, floor);
 
-    let putOi = 0; let callOi = 0; let putOiAdded: number | null = null; let callOiAdded: number | null = null;
+    let putOi = 0;
+    let callOi = 0;
+    let putOiAdded: number | null = null;
+    let callOiAdded: number | null = null;
+    let matchedPrevOi = 0;
     for (const quote of series.quotes) {
-      if (quote.side === 'PE') { putOi += quote.oi; if (quote.prevOi != null) putOiAdded = (putOiAdded ?? 0) + quote.oi - quote.prevOi; }
-      else { callOi += quote.oi; if (quote.prevOi != null) callOiAdded = (callOiAdded ?? 0) + quote.oi - quote.prevOi; }
+      if (quote.side === 'PE') {
+        putOi += quote.oi;
+        if (quote.prevOi != null) {
+          putOiAdded = (putOiAdded ?? 0) + quote.oi - quote.prevOi;
+          matchedPrevOi += quote.prevOi;
+        }
+      } else {
+        callOi += quote.oi;
+        if (quote.prevOi != null) {
+          callOiAdded = (callOiAdded ?? 0) + quote.oi - quote.prevOi;
+          matchedPrevOi += quote.prevOi;
+        }
+      }
     }
 
     // Build-up derived from Spot direction + Option Chain Writers
@@ -394,9 +409,8 @@ export function buildMarketFlow(
     }
 
     const totalAddedOi =
-      putOiAdded != null && callOiAdded != null ? putOiAdded + callOiAdded : null;
-    const totalPrevOi =
-      totalAddedOi != null ? Math.max(0, putOi + callOi - totalAddedOi) : 0;
+      putOiAdded != null || callOiAdded != null ? (putOiAdded ?? 0) + (callOiAdded ?? 0) : null;
+    const totalPrevOi = matchedPrevOi;
     const optOiChangePct =
       totalAddedOi != null && totalPrevOi > 0 ? (totalAddedOi / totalPrevOi) * 100 : null;
 
@@ -419,6 +433,27 @@ export function buildMarketFlow(
           }
         : null;
 
+    const futDayReading: FuturesReading | null =
+      window === 'day'
+        ? fut
+        : spotChangePct != null && spotPrev != null && spotPrev > 0
+          ? {
+              contractDate: series.expiry,
+              months: [series.expiry],
+              price: spotPrice,
+              priceFrom: spotPrev,
+              priceChange: spotPrice - spotPrev,
+              priceChangePct: spotChangePct,
+              oi: putOi + callOi,
+              oiFrom: totalPrevOi,
+              oiChange: totalAddedOi ?? 0,
+              oiChangePct: optOiChangePct,
+              from: null,
+              to: market.at,
+              buildUp,
+            }
+          : null;
+
     const [support, support2] = heaviestLevels(series, 'PE', spotPrice);
     const [resistance, resistance2] = heaviestLevels(series, 'CE', spotPrice);
     const candles: readonly FlowCandle[] = held?.candles ?? [];
@@ -428,7 +463,7 @@ export function buildMarketFlow(
       symbol: item.symbol, name: item.name, kind: item.kind, sector,
       sectorLabel: item.kind === 'index' ? 'Indices' : sectorLabels[sector] ?? (item.sector ? sector : 'Other'),
       lot: series.lot, expiry: series.expiry, spot: spotPrice, prevClose: spotPrev, spotChangePct,
-      fut, futDay: fut, futHour: read('1h'), futQuarter: read('15m'), futures: futuresState,
+      fut, futDay: futDayReading, futHour: read('1h'), futQuarter: read('15m'), futures: futuresState,
       changePct, source, oiChangePct: optOiChangePct, buildUp, side,
       options: { putOi, callOi, putOiAdded, callOiAdded, pcr: callOi > 0 ? putOi / callOi : null },
       support, support2, resistance, resistance2,

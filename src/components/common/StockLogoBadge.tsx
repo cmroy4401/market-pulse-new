@@ -27,6 +27,8 @@ const AUTO_PALETTES = [
   'bg-[#1e3a8a]/35 text-indigo-300 border-indigo-500/40',
 ];
 
+const FAILED_LOGO_URLS = new Set<string>();
+
 function paletteFor(symbol: string): string {
   let hash = 0;
   for (let i = 0; i < symbol.length; i += 1) {
@@ -38,14 +40,23 @@ function paletteFor(symbol: string): string {
 export const StockLogoBadge: React.FC<{ symbol: string; rounded?: 'md' | 'full' }> = React.memo(
   ({ symbol, rounded = 'md' }) => {
     const clean = symbol ? symbol.toUpperCase().trim() : '';
-    const [held, setHeld] = useState<string | null>(() => underlyingLogoUrl(clean));
+    const initialHeld = clean ? underlyingLogoUrl(clean) : null;
+    const [held, setHeld] = useState<string | null>(initialHeld);
+    const [manifestReady, setManifestReady] = useState<boolean>(() => Boolean(initialHeld));
     const [idx, setIdx] = useState(0);
 
     useEffect(() => {
       let cancelled = false;
-      setHeld(underlyingLogoUrl(clean));
+      const syncHeld = underlyingLogoUrl(clean);
+      setHeld(syncHeld);
+      if (syncHeld) {
+        setManifestReady(true);
+        return undefined;
+      }
       void loadUnderlyingLogos().then(() => {
-        if (!cancelled) setHeld(underlyingLogoUrl(clean));
+        if (cancelled) return;
+        setHeld(underlyingLogoUrl(clean));
+        setManifestReady(true);
       });
       return () => {
         cancelled = true;
@@ -53,22 +64,19 @@ export const StockLogoBadge: React.FC<{ symbol: string; rounded?: 'md' | 'full' 
     }, [clean]);
 
     const sources = useMemo(() => {
+      if (!manifestReady || !clean) return [];
       const list: string[] = [];
-      if (held) list.push(held);
-      if (clean && !NO_LOGO_SYMBOLS.has(clean)) {
-        list.push(
-          `/brand/underlyings/${clean}.png`,
-          `/brand/underlyings/${clean}.jpg`,
-          `/brand/underlyings/${clean}.svg`,
-          `https://assets.upstox.com/market-quote/images/one-symbol/${encodeURIComponent(clean)}.svg`
-        );
+      if (held && !FAILED_LOGO_URLS.has(held)) list.push(held);
+      if (!NO_LOGO_SYMBOLS.has(clean)) {
+        const upstoxUrl = `https://assets.upstox.com/market-quote/images/one-symbol/${encodeURIComponent(clean)}.svg`;
+        if (!FAILED_LOGO_URLS.has(upstoxUrl)) list.push(upstoxUrl);
       }
       return Array.from(new Set(list));
-    }, [held, clean]);
+    }, [manifestReady, held, clean]);
 
     useEffect(() => {
       setIdx(0);
-    }, [clean, held]);
+    }, [clean, held, manifestReady]);
 
     const activeSrc = idx < sources.length ? sources[idx] : null;
     const radiusClass = rounded === 'full' ? 'rounded-full' : 'rounded-md';
@@ -95,7 +103,10 @@ export const StockLogoBadge: React.FC<{ symbol: string; rounded?: 'md' | 'full' 
           loading="lazy"
           decoding="async"
           draggable={false}
-          onError={() => setIdx((prev) => prev + 1)}
+          onError={() => {
+            FAILED_LOGO_URLS.add(activeSrc);
+            setIdx((prev) => prev + 1);
+          }}
         />
       </span>
     );

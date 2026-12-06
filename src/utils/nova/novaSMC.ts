@@ -82,7 +82,7 @@ export function detectStructure(candles: Candle[]): {
 
   const w = 2;
   const swingH: { i: number; p: number }[] = [];
-  const swingL: { i: number; p: number } = [] as any;
+  const swingL: { i: number; p: number }[] = [];
   for (let i = w; i < candles.length - w; i++) {
     let isH = true;
     let isL = true;
@@ -91,7 +91,7 @@ export function detectStructure(candles: Candle[]): {
       if (candles[i].l >= candles[i - j].l || candles[i].l >= candles[i + j].l) isL = false;
     }
     if (isH) swingH.push({ i, p: candles[i].h });
-    if (isL) (swingL as unknown as { i: number; p: number }[]).push({ i, p: candles[i].l });
+    if (isL) swingL.push({ i, p: candles[i].l });
   }
 
   const avg =
@@ -106,7 +106,7 @@ export function detectStructure(candles: Candle[]): {
     return out;
   };
   const highs = clean(swingH, true);
-  const lows = clean(swingL as unknown as { i: number; p: number }[], false);
+  const lows = clean(swingL, false);
 
   for (let s = 1; s < highs.length; s++) {
     const bull = highs[s].p > highs[s - 1].p;
@@ -163,7 +163,7 @@ export function detectStructure(candles: Candle[]): {
     }
   }
 
-  return { labels: labels.slice(-30), patterns: patterns.slice(-4) };
+  return { labels: labels.slice(-34), patterns: patterns.slice(-4) };
 }
 
 export function detectOBFVG(candles: Candle[]) {
@@ -176,12 +176,12 @@ export function detectOBFVG(candles: Candle[]) {
   const ranges = candles.map((c) => c.h - c.l).filter((r) => r > 0);
   const avg = ranges.reduce((a, b) => a + b, 0) / (ranges.length || 1) || candles[0].c * 0.001;
 
-  // Helper: stop extending OB/FVG box as soon as a candle body closes past it (mitigated)
+  // Stop extending OB/FVG box only if a candle body cleanly breaks through it (otherwise extend up to maxSpan)
   const capEnd = (startIdx: number, maxSpan: number, top: number, bot: number, bull: boolean): number => {
     const limit = Math.min(n - 1, startIdx + maxSpan);
-    for (let k = startIdx + 2; k <= limit; k++) {
-      if (bull && candles[k].c < bot) return k;
-      if (!bull && candles[k].c > top) return k;
+    for (let k = startIdx + 3; k <= limit; k++) {
+      if (bull && candles[k].c < bot - avg * 0.15) return k;
+      if (!bull && candles[k].c > top + avg * 0.15) return k;
     }
     return limit;
   };
@@ -190,49 +190,48 @@ export function detectOBFVG(candles: Candle[]) {
     const b = candles[i];
     const c = candles[i + 1];
     const bodyC = Math.abs(c.c - c.o);
-    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.1 && bodyC > avg * 0.28) {
+    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.12 && bodyC > avg * 0.16) {
       const top = Math.max(b.o, b.c);
       const bot = Math.min(b.l, b.o, b.c);
-      obs.push({ top, bot, start: i, end: capEnd(i, 10, top, bot, true), kind: 'OB', bull: true });
+      obs.push({ top, bot, start: i, end: capEnd(i, 15, top, bot, true), kind: 'OB', bull: true });
       pois.push({ idx: i, price: (top + bot) / 2, bull: true });
     }
-    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.1 && bodyC > avg * 0.28) {
+    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.12 && bodyC > avg * 0.16) {
       const top = Math.max(b.h, b.o, b.c);
       const bot = Math.min(b.o, b.c);
-      obs.push({ top, bot, start: i, end: capEnd(i, 10, top, bot, false), kind: 'OB', bull: false });
+      obs.push({ top, bot, start: i, end: capEnd(i, 15, top, bot, false), kind: 'OB', bull: false });
       pois.push({ idx: i, price: (top + bot) / 2, bull: false });
     }
   }
   for (let i = 1; i < n - 1; i++) {
     const left = candles[i - 1];
     const right = candles[i + 1];
-    if (left.h < right.l && right.l - left.h >= avg * 0.12) {
+    if (left.h < right.l && right.l - left.h >= avg * 0.06) {
       const top = right.l;
       const bot = left.h;
       fvgs.push({
         top,
         bot,
         start: i - 1,
-        end: capEnd(i, 9, top, bot, true),
+        end: capEnd(i, 14, top, bot, true),
         kind: 'FVG',
         bull: true,
       });
     }
-    if (left.l > right.h && left.l - right.h >= avg * 0.12) {
+    if (left.l > right.h && left.l - right.h >= avg * 0.06) {
       const top = left.l;
       const bot = right.h;
       fvgs.push({
         top,
         bot,
         start: i - 1,
-        end: capEnd(i, 9, top, bot, false),
+        end: capEnd(i, 14, top, bot, false),
         kind: 'FVG',
         bull: false,
       });
     }
   }
-  // Keep only the 3 most recent boxes so the chart stays razor-clean
-  return { obs: obs.slice(-3), fvgs: fvgs.slice(-3), pois: pois.slice(-4) };
+  return { obs: obs.slice(-10), fvgs: fvgs.slice(-12), pois: pois.slice(-8) };
 }
 
 export function computeStandardPivots(candles: Candle[]) {
@@ -379,7 +378,6 @@ export function detectTradeSignals(
       if (score < 3) return;
 
       const isAPlus = score >= 4;
-      // Pure unmistakable label: ★ BUY / ★ SELL (no confusing · OB / · CHoCH suffix on the pill)
       const tag = isAPlus ? (isBuy ? '★ BUY' : '★ SELL') : side;
 
       raw.push({

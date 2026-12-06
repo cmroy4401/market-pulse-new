@@ -67,7 +67,7 @@ export const FlowHalf = memo(function FlowHalf({ side, stocks, featured, holding
           onFocus={event => { const symbol = symbolAt(event.target); if (symbol) focus.hoverSymbol(symbol, 'key'); }}
           onBlur={event => { if (!symbolAt(event.relatedTarget)) focus.hoverSymbol(null, 'key'); }}
           onClick={event => { const symbol = symbolAt(event.target); if (symbol) focus.togglePin(symbol, 'tile'); }}>
-          {stocks.map((stock, slot) => <FlowTile key={slot} stock={stock} first={slot === 0} side={side} total={total} />)}
+          {stocks.map((stock, slot) => <FlowTile key={stock.symbol} stock={stock} first={slot === 0} side={side} total={total} />)}
         </div>
       )}
       {(featured.length > 0 || (holding && stocks.length > 0)) && (

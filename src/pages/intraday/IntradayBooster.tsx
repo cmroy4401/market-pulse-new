@@ -2,7 +2,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { TRACKED_STOCKS, InstrumentInfo } from '../../data/instruments';
 import { useMarketStore } from '../../store/useMarketStore';
-import type { Quote } from '../../types/market.types';
+import type { Quote, ConnectionStatus } from '../../types/market.types';
+import { isMarketSessionTime } from '../../lib/marketSession';
 import type { ActionableTradeSetup } from '../../types/signal.types';
 import {
   computeActionableSetups,
@@ -26,6 +27,11 @@ export interface IntradayViewProps {
   institutionalSetups: { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] };
   indexOptionSetups: { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] };
   focus: string;
+  /** Neeche ke 4 optional hain: naya UI (status header) inhe use karta hai, purana UI ignore karta hai. */
+  isMarketOpen?: boolean;
+  connectionStatus?: ConnectionStatus;
+  lastTickAt?: number | null;
+  loading?: boolean;
   onOpenStock: (symbol: string, name?: string) => void;
 }
 
@@ -55,6 +61,8 @@ export const IntradayBooster: React.FC = () => {
   const focus = useMarketStore((s) => s.focus);
   const setFocus = useMarketStore((s) => s.setFocus);
   const openChart = useMarketStore((s) => s.openChart);
+  const connectionStatus = useMarketStore((s) => s.connectionStatus);
+  const lastTickAt = useMarketStore((s) => s.lastTickAt);
 
   const institutionalSetups = useMemo(
     () => computeActionableSetups(quotes, TRACKED_STOCKS),
@@ -121,6 +129,10 @@ export const IntradayBooster: React.FC = () => {
     institutionalSetups,
     indexOptionSetups,
     focus,
+    isMarketOpen: isMarketSessionTime(Date.now()),
+    connectionStatus,
+    lastTickAt,
+    loading: Object.keys(quotes).length === 0,
     onOpenStock,
   };
 

@@ -34,19 +34,12 @@ const UNIVERSES: Array<{ value: FlowUniverse; label: string; title: string }> = 
 ];
 
 export const ORDER_FLOW_BRAND = (
-  <a
-    className="mf-brand"
-    href="https://mrchartist.com/open-source/order-flow"
-    target="_blank"
-    rel="noreferrer"
-    aria-label="Order Flow by Mr. Chartist"
-  >
+  <span className="mf-brand" aria-label="Order Flow">
     <span className="mf-brand__dot" aria-hidden="true" />
     <span className="mf-brand__name">
       Order <em>Flow</em>
     </span>
-    <span className="mf-brand__by">by Mr. Chartist</span>
-  </a>
+  </span>
 );
 
 export interface MarketFlowViewProps {

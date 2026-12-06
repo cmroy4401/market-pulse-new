@@ -1,12 +1,17 @@
 import { TRACKED_INDICES, TRACKED_STOCKS } from '@/data/instruments';
-import { isMarketSessionTime, marketParts } from '@/lib/marketSession';
+import {
+  isMarketSessionTime,
+  isTradingDay,
+  MARKET_OPEN_MINUTE,
+  marketCloseMinuteFor,
+  marketParts,
+} from '@/lib/marketSession';
 import { fetchHistoryCandles, fetchIntradayCandles } from '@/services/candleApi';
 import type { FuturesSeries } from '../options-scanner/futuresModel';
 import { sessionEndOf } from './marketFlowModel';
 
 const MINUTE = 60_000;
 const DAY_MS = 86_400_000;
-const OPEN_MINUTE = 9 * 60 + 15;
 
 const KEY_BY_SYMBOL = new Map<string, string>();
 for (const item of [...TRACKED_INDICES, ...TRACKED_STOCKS]) {
@@ -32,6 +37,7 @@ function shiftYmd(ymd: string, deltaDays: number): string {
 function mapSpotCandles(
   raw: unknown[],
   sessionDate: string,
+  allowShiftFallback: boolean,
 ): Array<{ at: number; close: number; oi: number }> {
   if (!Array.isArray(raw) || raw.length === 0) return [];
 
@@ -51,7 +57,8 @@ function mapSpotCandles(
 
     const at = Math.floor(ms / MINUTE) * MINUTE;
     const parts = marketParts(at);
-    if (parts.minuteOfDay < OPEN_MINUTE || parts.minuteOfDay > 15 * 60 + 30) continue;
+    const closeMinute = marketCloseMinuteFor(at);
+    if (parts.minuteOfDay < MARKET_OPEN_MINUTE || parts.minuteOfDay > closeMinute) continue;
 
     let dayMap = byDay.get(parts.dateKey);
     if (!dayMap) {
@@ -69,7 +76,7 @@ function mapSpotCandles(
 
   let pickedDate = sessionDate;
   let picked = byDay.get(sessionDate);
-  if (!picked || picked.size < 2) {
+  if ((!picked || picked.size < 2) && allowShiftFallback) {
     const dates = Array.from(byDay.keys()).sort();
     for (let i = dates.length - 1; i >= 0; i--) {
       const candidate = byDay.get(dates[i]);
@@ -112,25 +119,29 @@ export async function fetchSpotSeries(
   const key = spotInstrumentKey(symbol);
   if (!key) return null;
 
+  const now = Date.now();
+  const nowParts = marketParts(now);
+  const todayIst = nowParts.dateKey;
+  const isTodayActiveOrEnded =
+    sessionDate === todayIst && isTradingDay(now) && nowParts.minuteOfDay >= MARKET_OPEN_MINUTE;
+  const allowShiftFallback = !isTodayActiveOrEnded;
+
   let candles: Array<{ at: number; close: number; oi: number }> = [];
 
-  if (isMarketSessionTime(Date.now())) {
+  if (isMarketSessionTime(now) || isTodayActiveOrEnded) {
     const res = await fetchIntradayCandles(key, '1minute', signal);
-    if (res.ok) candles = mapSpotCandles(res.candles, sessionDate);
+    if (res.ok) candles = mapSpotCandles(res.candles, sessionDate, false);
   }
 
   if (candles.length < 2) {
     const fromDate = shiftYmd(sessionDate, -7);
     const res = await fetchHistoryCandles(key, '1minute', sessionDate, fromDate, signal);
-    if (res.ok) candles = mapSpotCandles(res.candles, sessionDate);
+    if (res.ok) candles = mapSpotCandles(res.candles, sessionDate, allowShiftFallback);
   }
 
-  if (candles.length < 2) {
-    const todayIst = marketParts(Date.now()).dateKey;
-    if (todayIst !== sessionDate) {
-      const res = await fetchHistoryCandles(key, '1minute', todayIst, shiftYmd(todayIst, -7), signal);
-      if (res.ok) candles = mapSpotCandles(res.candles, sessionDate);
-    }
+  if (candles.length < 2 && todayIst !== sessionDate) {
+    const res = await fetchHistoryCandles(key, '1minute', todayIst, shiftYmd(todayIst, -7), signal);
+    if (res.ok) candles = mapSpotCandles(res.candles, sessionDate, allowShiftFallback);
   }
 
   if (!candles.length) return null;

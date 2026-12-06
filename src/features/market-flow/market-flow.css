@@ -1284,3 +1284,13 @@
 .mf-board[data-layout='diagram'] .mf-dg {
   contain: layout style paint;
 }
+.mf-board[data-layout='diagram'] .mf-dgcard__chart {
+  overflow: hidden;
+  min-width: 0;
+}
+
+.mf-candles.is-empty {
+  padding: 0 6px;
+  text-align: center;
+  line-height: 1.25;
+}

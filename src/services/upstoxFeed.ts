@@ -12,6 +12,8 @@ const BACKEND_URL = (
   (typeof window !== 'undefined' && window.location.hostname === 'localhost' ? 'http://localhost:8787' : '')
 ).replace(/\/+$/, '');
 
+const apiUrl = (path: string) => `${BACKEND_URL}${path}`;
+
 export interface AtmOptionPremium {
   strike: number;
   expiry: number;
@@ -29,6 +31,7 @@ class UpstoxLiveFeedEngine {
   private reconnectTimeout: number | null = null;
   private isDestroyed: boolean = false;
   private isBackendMode: boolean = false;
+  private isConnecting: boolean = false;
   private backendFailReason: string = '';
 
   private atmPremiumBySymbol: Map<string, AtmOptionPremium> = new Map();
@@ -60,41 +63,43 @@ class UpstoxLiveFeedEngine {
   }
 
   private async connectToBackend(): Promise<boolean> {
-    if (!BACKEND_URL) return false;
-
     try {
       useMarketStore.getState().setConnectionStatus('connecting', null);
 
-      const statusRes = await fetch(`${BACKEND_URL}/api/status`, { signal: AbortSignal.timeout(60_000) });
+      const statusRes = await fetch(apiUrl('/api/status'), { signal: AbortSignal.timeout(60_000) });
       if (!statusRes.ok) {
         this.backendFailReason = `Backend status HTTP ${statusRes.status}`;
         return false;
       }
+      if (this.isDestroyed) return false;
 
-      const quotesRes = await fetch(`${BACKEND_URL}/api/quotes`, { signal: AbortSignal.timeout(6000) });
+      const quotesRes = await fetch(apiUrl('/api/quotes'), { signal: AbortSignal.timeout(6000) });
       if (quotesRes.ok) {
         const json = await quotesRes.json();
         if (json?.quotes && Object.keys(json.quotes).length > 0) {
           this.emitQuotes(json.quotes);
         }
       }
+      if (this.isDestroyed) return false;
 
       await this.fetchBackendAtmPremiums();
+      if (this.isDestroyed) return false;
 
       if (this.sse) {
         this.sse.close();
         this.sse = null;
       }
 
-      this.sse = new EventSource(`${BACKEND_URL}/api/stream`);
+      const stream = new EventSource(apiUrl('/api/stream'));
+      this.sse = stream;
 
-      this.sse.onopen = () => {
-        console.log('[UpstoxFeed] Connected to Market Pulse Backend at', BACKEND_URL);
+      stream.onopen = () => {
+        console.log('[UpstoxFeed] Connected to Market Pulse Backend at', BACKEND_URL || window.location.origin);
         this.isBackendMode = true;
         useMarketStore.getState().setConnectionStatus('connected', null);
       };
 
-      this.sse.onmessage = (event) => {
+      stream.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
           if (data?.type === 'connected') return;
@@ -106,10 +111,20 @@ class UpstoxLiveFeedEngine {
         }
       };
 
-      this.sse.onerror = () => {
-        console.warn('[UpstoxFeed] Backend SSE stream disconnected. Reconnecting...');
-        if (!this.isDestroyed) {
-          useMarketStore.getState().setConnectionStatus('disconnected', 'Backend stream reconnecting');
+      stream.onerror = () => {
+        if (this.isDestroyed) return;
+        const closed = stream.readyState === EventSource.CLOSED;
+        console.warn(
+          closed
+            ? '[UpstoxFeed] Backend SSE stream closed. Scheduling reconnect...'
+            : '[UpstoxFeed] Backend SSE stream disconnected. Reconnecting...'
+        );
+        useMarketStore.getState().setConnectionStatus('disconnected', 'Backend stream reconnecting');
+        if (closed) {
+          stream.close();
+          if (this.sse === stream) this.sse = null;
+          this.isBackendMode = false;
+          this.scheduleReconnect();
         }
       };
 
@@ -130,7 +145,7 @@ class UpstoxLiveFeedEngine {
 
   private async fetchBackendAtmPremiums() {
     try {
-      const res = await fetch(`${BACKEND_URL}/api/options/atm`, { signal: AbortSignal.timeout(5000) });
+      const res = await fetch(apiUrl('/api/options/atm'), { signal: AbortSignal.timeout(5000) });
       if (!res.ok) return;
       const json = await res.json();
       if (json?.premiums) {
@@ -152,27 +167,29 @@ class UpstoxLiveFeedEngine {
   }
 
   public async connect() {
+    if (this.isConnecting) return;
     this.isDestroyed = false;
-
-    if (!BACKEND_URL) {
-      useMarketStore
-        .getState()
-        .setConnectionStatus('error', 'Backend URL set nahi hai. .env me VITE_API_BASE daalein.');
-      return;
+    this.isConnecting = true;
+    if (this.reconnectTimeout !== null) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
     }
 
-    const ok = await this.connectToBackend();
-    if (ok) return;
+    try {
+      const ok = await this.connectToBackend();
+      if (ok || this.isDestroyed) return;
 
-    this.isBackendMode = false;
-    if (this.isDestroyed) return;
-    useMarketStore
-      .getState()
-      .setConnectionStatus(
-        'connecting',
-        `Backend se connect nahi ho paya (${this.backendFailReason || 'unknown'}). Dobara try ho raha hai...`
-      );
-    this.scheduleReconnect();
+      this.isBackendMode = false;
+      useMarketStore
+        .getState()
+        .setConnectionStatus(
+          'connecting',
+          `Backend se connect nahi ho paya (${this.backendFailReason || 'unknown'}). Dobara try ho raha hai...`
+        );
+      this.scheduleReconnect();
+    } finally {
+      this.isConnecting = false;
+    }
   }
 
   public start() {
@@ -193,6 +210,7 @@ class UpstoxLiveFeedEngine {
       this.sse.close();
       this.sse = null;
     }
+    this.isBackendMode = false;
   }
 }
 

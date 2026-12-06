@@ -1,5 +1,5 @@
 /**
- * NovaQuant V6.9 — Price Pilot
+ * NovaQuant V6.9 — The Price Pilot
  * Uses separated modules in src/utils/nova/ & src/types/nova.types.ts
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -19,10 +19,9 @@ import {
   saveInds,
   typeOf,
 } from "../utils/nova/novaIndicators";
-import { niceStep, rsiWilder, toHA, toMs } from "../utils/nova/novaMath";
+import { computeMtfHud, niceStep, toHA, toMs } from "../utils/nova/novaMath";
 import { runFormula } from "../utils/nova/novaParser";
 import {
-  computeStandardPivots,
   computeStepTrail,
   detectOBFVG,
   detectStructure,
@@ -181,13 +180,40 @@ function fmtPrice(p: number, step: number): string {
   return p.toFixed(dec);
 }
 
+function drawPill(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  cx: number,
+  cy: number,
+  bg: string,
+  fg = "#ffffff",
+  font = "bold 10px sans-serif",
+  padX = 7,
+  h = 16
+) {
+  ctx.font = font;
+  const w = ctx.measureText(text).width + padX * 2;
+  const x = cx - w / 2;
+  const y = cy - h / 2;
+  ctx.fillStyle = bg;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 4);
+  ctx.fill();
+  ctx.fillStyle = fg;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, cx, cy + 0.5);
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "left";
+}
+
 type View = { barW: number; off: number };
 type ChartType = "candle" | "line" | "area" | "ha";
 type Series = { tf: string; list: Candle[] };
 type RawEntry = { list: Candle[]; oldest: number; exhausted: boolean };
 type PriceRange = { min: number; max: number };
 
-const priceWOf = (W: number) => Math.max(68, Math.min(90, Math.floor(W * 0.11)));
+const priceWOf = (W: number) => Math.max(72, Math.min(96, Math.floor(W * 0.12)));
 const MIN_BAR = 1.2;
 const MAX_BAR = 40;
 
@@ -354,7 +380,6 @@ const DARK_CSS = `
 [data-nova="dark"] input,[data-nova="dark"] textarea,[data-nova="dark"] select{background-color:#0f172a;color:#e2e8f0;border-color:#334155}
 [data-nova="dark"] button{color-scheme:dark}
 `;
-
 export function NovaQuantChart({
   symbol = "NIFTY",
   name,
@@ -390,13 +415,14 @@ export function NovaQuantChart({
   const [showNova, setShowNova] = useState(true);
   const [showPOI, setShowPOI] = useState(true);
   const [showTrail, setShowTrail] = useState(true);
+  const [showHUD, setShowHUD] = useState(true);
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [cross, setCross] = useState<{ x: number; y: number } | null>(null);
 
-  // Manual Y scale: null = Auto-Fit; once user drags price axis or vertically, stays locked at user's exact candle size
+  // Zerodha / TradingView style Y-scale: null = Auto-Fit; once user drags price axis or vertically, locks automatically
   const manualRangeRef = useRef<PriceRange | null>(null);
   const [isManualY, setIsManualY] = useState(false);
   const currentRangeRef = useRef<{ min: number; max: number; chartH: number }>({ min: 0, max: 1, chartH: 1 });
@@ -457,7 +483,7 @@ export function NovaQuantChart({
   });
   const instrumentKey = useMemo(() => resolveInstrumentKey(symbol || "NIFTY", name), [symbol, name]);
 
-  /* data: chunked history, cache, lazy older, abort */
+  /* data */
   const rawCache = useRef(new Map<string, RawEntry>());
   const intraRef = useRef<Candle[]>([]);
   const rangeReq = useRef<{ k: string; span: number } | null>(null);
@@ -684,29 +710,43 @@ export function NovaQuantChart({
     const s0 = detectStructure(tail);
     const o0 = detectOBFVG(tail);
     const z0 = liquidityZones(tail);
-    const sg0 = detectTradeSignals(tail, s0, t0);
+    const sg0 = detectTradeSignals(tail, s0.labels, t0);
     const pad = <T,>(v: T) => Array.from({ length: off }, () => v);
     return {
       trail: {
         vals: [...pad(NaN as number), ...t0.vals],
+        baseVals: [...pad(NaN as number), ...t0.baseVals],
         dir: [...pad("bull" as "bull" | "bear"), ...t0.dir],
       },
-      structs: s0.map((s) => ({ ...s, idx: s.idx + off })),
+      structs: s0.labels.map((s) => ({
+        ...s,
+        idx: s.idx + off,
+        fromIdx: s.fromIdx != null ? s.fromIdx + off : undefined,
+      })),
+      patterns: s0.patterns.map((p) => ({ ...p, idx: p.idx + off })),
       obfvg: {
         obs: o0.obs.map((z) => ({ ...z, start: z.start + off, end: z.end + off })),
         fvgs: o0.fvgs.map((z) => ({ ...z, start: z.start + off, end: z.end + off })),
+        pois: o0.pois.map((p) => ({ ...p, idx: p.idx + off })),
       },
       zones: {
         sells: z0.sells.map((z) => ({ ...z, start: z.start + off })),
         buys: z0.buys.map((z) => ({ ...z, start: z.start + off })),
+        bands: z0.zones.map((z) => ({ ...z, start: z.start + off })),
       },
-      signals: sg0.map((s) => ({ ...s, idx: s.idx + off })),
+      signals: sg0.signals.map((s) => ({ ...s, idx: s.idx + off })),
+      plan: sg0.plan ? { ...sg0.plan, startIdx: sg0.plan.startIdx + off } : null,
     };
   }, [candles]);
-  const { trail, structs, obfvg, zones, signals } = ind;
+
+  const { trail, structs, patterns, obfvg, zones, signals, plan } = ind;
   const pivots = useMemo(() => computeStandardPivots(candles), [candles]);
 
-  /* user indicators (via src/utils/nova/novaIndicators.ts) */
+  /* Multi-Timeframe HUD stats (via src/utils/nova/novaMath.ts) */
+  const hudStats = useMemo(() => computeMtfHud(candles, series.tf), [candles, series.tf]);
+  const totalVol = useMemo(() => candles.reduce((a, c) => a + (c.v || 0), 0), [candles]);
+
+  /* user indicators */
   const intraday = series.tf !== "D" && series.tf !== "W" && series.tf !== "M";
   const indOuts = useMemo(
     () =>
@@ -726,18 +766,7 @@ export function NovaQuantChart({
     const { rightIdx } = windowOf(view, n, chartW);
     return Math.max(0, Math.min(n - 1, Math.round(rightIdx + 0.5 - (chartW - cross.x) / view.barW)));
   }, [cross, view, candles.length, size.w]);
-
-  const hud = useMemo(() => {
-    const closes = candles.map((c) => c.c);
-    const up = trail.dir[trail.dir.length - 1] === "bull";
-    return {
-      rsi: rsiWilder(closes),
-      up,
-      vol: candles.reduce((a, c) => a + (c.v || 0), 0),
-    };
-  }, [candles, trail]);
-
-  /* canvas draw */
+/* canvas draw */
   const drawNow = () => {
     const cv = canvasRef.current;
     if (!cv) return;
@@ -848,7 +877,7 @@ export function NovaQuantChart({
     ctx.rect(0, 0, W, mainH);
     ctx.clip();
 
-    // Auto mode fits visible candles cleanly; once user drags right price axis (or vertically), manual range stays 100% locked
+    // Auto mode fits visible candles; manual range stays 100% locked at user's right-axis zoom
     let minP: number;
     let maxP: number;
     if (manualRangeRef.current) {
@@ -862,13 +891,12 @@ export function NovaQuantChart({
         maxP *= 1.01;
       }
       const mid0 = (minP + maxP) / 2;
-      const pad = Math.max((maxP - minP) * 0.06, mid0 * 0.0005);
+      const pad = Math.max((maxP - minP) * 0.08, mid0 * 0.0006);
       minP -= pad;
       maxP += pad;
     }
 
     currentRangeRef.current = { min: minP, max: maxP, chartH };
-
     const Y = (p: number) => ((maxP - p) / (maxP - minP)) * chartH;
 
     const pStep = niceStep(maxP - minP, Math.max(8, Math.floor(chartH / 32)));
@@ -906,11 +934,12 @@ export function NovaQuantChart({
     ctx.lineTo(chartW + 0.5, chartH);
     ctx.stroke();
 
+    // Pivots
     if (showNova) {
       for (const pv of pivots) {
         const y = Y(pv.price);
         if (y < 2 || y > chartH - 2) continue;
-        ctx.strokeStyle = pv.color + "aa";
+        ctx.strokeStyle = pv.color + "88";
         ctx.setLineDash(pv.label === "PP" ? [6, 3] : [3, 4]);
         ctx.beginPath();
         ctx.moveTo(0, y);
@@ -926,30 +955,43 @@ export function NovaQuantChart({
       }
     }
 
+    // Liquidity + Support/Resistance Zones + OB/FVG + POI
     if (showNova && showPOI) {
+      for (const z of zones.bands) {
+        const y1 = Y(z.top);
+        const y2 = Y(z.bot);
+        const x0 = Math.max(0, X(Math.max(z.start, start)));
+        ctx.fillStyle = z.bull ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)";
+        ctx.fillRect(x0, y1, chartW - x0, Math.max(6, y2 - y1));
+        ctx.strokeStyle = z.bull ? "rgba(34,197,94,0.45)" : "rgba(239,68,68,0.45)";
+        ctx.strokeRect(x0, y1, chartW - x0, Math.max(6, y2 - y1));
+        ctx.fillStyle = z.bull ? "#16a34a" : "#dc2626";
+        ctx.font = "bold 9px sans-serif";
+        ctx.fillText(z.label, Math.min(chartW - 88, x0 + 6), y2 - 3);
+      }
       for (const z of zones.sells) {
         const y1 = Y(z.top);
         const y2 = Y(z.bot);
         const x0 = Math.max(0, X(Math.max(z.start, start)));
-        ctx.fillStyle = "rgba(239,68,68,0.1)";
-        ctx.fillRect(x0, y1, chartW - x0, Math.max(3, y2 - y1));
+        ctx.fillStyle = "rgba(239,68,68,0.12)";
+        ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
         ctx.strokeStyle = "#f87171";
-        ctx.strokeRect(x0, y1, chartW - x0, Math.max(3, y2 - y1));
+        ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
         ctx.fillStyle = "#dc2626";
         ctx.font = "bold 9px sans-serif";
-        ctx.fillText("Sell Liquidity", x0 + 6, y1 + 12);
+        ctx.fillText("Sell Liquidity", Math.min(chartW - 76, x0 + 6), y1 + 11);
       }
       for (const z of zones.buys) {
         const y1 = Y(z.top);
         const y2 = Y(z.bot);
         const x0 = Math.max(0, X(Math.max(z.start, start)));
-        ctx.fillStyle = "rgba(34,197,94,0.1)";
-        ctx.fillRect(x0, y1, chartW - x0, Math.max(3, y2 - y1));
+        ctx.fillStyle = "rgba(34,197,94,0.12)";
+        ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
         ctx.strokeStyle = "#4ade80";
-        ctx.strokeRect(x0, y1, chartW - x0, Math.max(3, y2 - y1));
+        ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
         ctx.fillStyle = "#16a34a";
         ctx.font = "bold 9px sans-serif";
-        ctx.fillText("Buy Liquidity", x0 + 6, y2 - 4);
+        ctx.fillText("Buy Liquidity", Math.min(chartW - 76, x0 + 6), y2 - 4);
       }
 
       const drawZ = (z: (typeof obfvg.obs)[0]) => {
@@ -958,7 +1000,7 @@ export function NovaQuantChart({
         const ze = Math.min(z.end, end);
         const x1 = Math.max(0, X(zs) - barW * 0.5);
         let w = Math.max(barW * 3, X(ze) - X(zs) + barW);
-        w = Math.min(w, barW * 14, chartW - x1);
+        w = Math.min(w, barW * 16, chartW - x1);
         let y1 = Y(z.top);
         let y2 = Y(z.bot);
         if (y2 < -10 || y1 > chartH + 10) return;
@@ -969,25 +1011,77 @@ export function NovaQuantChart({
         ctx.fillStyle =
           z.kind === "OB"
             ? z.bull
-              ? "rgba(34,197,94,0.35)"
-              : "rgba(239,68,68,0.35)"
+              ? "rgba(34,197,94,0.28)"
+              : "rgba(239,68,68,0.28)"
             : z.bull
-              ? "rgba(14,165,233,0.3)"
-              : "rgba(249,115,22,0.3)";
+              ? "rgba(14,165,233,0.24)"
+              : "rgba(249,115,22,0.24)";
         ctx.strokeStyle =
           z.kind === "OB" ? (z.bull ? "#16a34a" : "#ef4444") : z.bull ? "#0284c7" : "#ea580c";
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.2;
         ctx.fillRect(x1, topY, w, h);
         ctx.strokeRect(x1, topY, w, h);
         ctx.font = "bold 9px sans-serif";
         ctx.fillStyle = ctx.strokeStyle as string;
-        ctx.fillText(z.kind, x1 + 3, topY + 11);
+        ctx.fillText(z.kind, x1 + 3, topY + 10);
       };
       obfvg.obs.forEach(drawZ);
       obfvg.fvgs.forEach(drawZ);
+
+      for (const poi of obfvg.pois) {
+        if (poi.idx < start || poi.idx > end) continue;
+        const px = X(poi.idx);
+        const py = Y(poi.price);
+        if (py < 8 || py > chartH - 8) continue;
+        ctx.fillStyle = poi.bull ? "#2563eb" : "#db2777";
+        ctx.beginPath();
+        ctx.arc(px, py, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.font = "bold 9px sans-serif";
+        ctx.fillStyle = poi.bull ? "#0284c7" : "#db2777";
+        ctx.fillText("+ POI", px + 5, py + 3);
+      }
     }
 
+    // Shaded TRAIL TREND Ribbon + Step Trail Line
     if (showNova && showTrail && trail.vals.length) {
+      let segStart = -1;
+      const drawRibbonSeg = (s0: number, s1: number, isBull: boolean) => {
+        if (s1 <= s0) return;
+        ctx.fillStyle = isBull ? "rgba(34,197,94,0.18)" : "rgba(239,68,68,0.18)";
+        ctx.beginPath();
+        for (let k = s0; k <= s1; k++) {
+          const x = X(k);
+          const y = Y(trail.vals[k]);
+          if (k === s0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        for (let k = s1; k >= s0; k--) {
+          ctx.lineTo(X(k), Y(trail.baseVals[k]));
+        }
+        ctx.closePath();
+        ctx.fill();
+      };
+
+      for (let i = start; i <= end && i < trail.vals.length; i++) {
+        if (!Number.isFinite(trail.vals[i]) || !Number.isFinite(trail.baseVals[i])) {
+          if (segStart >= 0) {
+            drawRibbonSeg(segStart, i - 1, trail.dir[i - 1] === "bull");
+            segStart = -1;
+          }
+          continue;
+        }
+        if (segStart < 0) segStart = i;
+        else if (trail.dir[i] !== trail.dir[i - 1]) {
+          drawRibbonSeg(segStart, i - 1, trail.dir[i - 1] === "bull");
+          segStart = i;
+        }
+      }
+      if (segStart >= 0) {
+        const lastI = Math.min(end, trail.vals.length - 1);
+        drawRibbonSeg(segStart, lastI, trail.dir[lastI] === "bull");
+      }
+
       ctx.lineWidth = 2;
       ctx.beginPath();
       let started = false;
@@ -1014,6 +1108,55 @@ export function NovaQuantChart({
         }
       }
       ctx.stroke();
+
+      const labelIdx = Math.max(start, Math.min(end, Math.floor((start + end * 2) / 3)));
+      if (Number.isFinite(trail.vals[labelIdx])) {
+        const ty = Y(trail.vals[labelIdx]);
+        const isBull = trail.dir[labelIdx] === "bull";
+        ctx.font = "bold 9px sans-serif";
+        ctx.fillStyle = isBull ? "#16a34a" : "#dc2626";
+        ctx.fillText("TRAIL TREND", X(labelIdx), isBull ? ty + 14 : ty - 6);
+      }
+    }
+
+    // Active BASE / RISK / Z1 / Z2 / Z3 Trade Plan Overlay
+    if (showNova && plan && plan.startIdx <= end) {
+      const rx0 = Math.max(0, X(Math.max(plan.startIdx, start)));
+      const levels: Array<{ price: number; label: string; color: string; dash: number[] }> = [
+        { price: plan.base, label: `BASE: ${fmtPrice(plan.base, pStep)}`, color: "#2563eb", dash: [4, 3] },
+        { price: plan.risk, label: `RISK: ${fmtPrice(plan.risk, pStep)}`, color: "#dc2626", dash: [4, 3] },
+        { price: plan.z1, label: `Z1: ${fmtPrice(plan.z1, pStep)}`, color: "#16a34a", dash: [] },
+        { price: plan.z2, label: `Z2: ${fmtPrice(plan.z2, pStep)}`, color: "#16a34a", dash: [] },
+        { price: plan.z3, label: `Z3: ${fmtPrice(plan.z3, pStep)}`, color: "#15803d", dash: [] },
+      ];
+      for (const lv of levels) {
+        const ly = Y(lv.price);
+        if (ly < 4 || ly > chartH - 4) continue;
+        ctx.strokeStyle = lv.color;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash(lv.dash);
+        ctx.beginPath();
+        ctx.moveTo(rx0, ly);
+        ctx.lineTo(chartW, ly);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = lv.color;
+        ctx.beginPath();
+        ctx.arc(chartW - 4, ly, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.font = "bold 10px ui-monospace, monospace";
+        const tw = ctx.measureText(lv.label).width + 12;
+        const bx = Math.max(rx0 + 4, chartW - tw - 10);
+        ctx.fillStyle = lv.color;
+        ctx.beginPath();
+        ctx.roundRect(bx, ly - 9, tw, 18, 4);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(lv.label, bx + 6, ly + 3.5);
+      }
+      ctx.lineWidth = 1;
     }
 
     for (const po of indOuts) {
@@ -1077,15 +1220,50 @@ export function NovaQuantChart({
       }
     }
 
+    // Structure Pills + BOS/CHoCH dashed lines + Pattern tags + BULLs/BEARs/Phase End
     if (showNova) {
       for (const s of structs) {
         if (s.idx < start || s.idx > end) continue;
         const x = X(s.idx);
-        const y = Y(s.price);
+        if (s.kind === "BOS" || s.kind === "CHoCH") {
+          const ly = Y(s.level ?? s.price);
+          const x0 = s.fromIdx != null ? Math.max(0, X(s.fromIdx)) : Math.max(0, x - barW * 6);
+          ctx.strokeStyle = s.bull ? "rgba(22,163,74,0.7)" : "rgba(220,38,38,0.7)";
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x0, ly);
+          ctx.lineTo(x, ly);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.font = "bold 9px sans-serif";
+          ctx.fillStyle = s.bull ? "#16a34a" : "#dc2626";
+          ctx.textAlign = "center";
+          ctx.fillText(s.kind, (x0 + x) / 2, s.bull ? ly - 4 : ly + 11);
+          ctx.textAlign = "left";
+        } else {
+          const y = Y(s.price);
+          drawPill(
+            ctx,
+            s.kind,
+            x,
+            s.kind === "HH" || s.kind === "LH" ? y - 10 : y + 10,
+            s.bull ? "rgba(22,163,74,0.85)" : "rgba(220,38,38,0.85)",
+            "#ffffff",
+            "bold 8.5px sans-serif",
+            4,
+            13
+          );
+        }
+      }
+
+      for (const pt of patterns) {
+        if (pt.idx < start || pt.idx > end) continue;
+        const x = X(pt.idx);
+        const y = Y(pt.price);
         ctx.font = "bold 9px sans-serif";
-        ctx.fillStyle = s.bull ? "#16a34a" : "#dc2626";
+        ctx.fillStyle = pt.bull ? "#0284c7" : "#b91c1c";
         ctx.textAlign = "center";
-        ctx.fillText(s.kind, x, s.bull ? y - 6 : y + 12);
+        ctx.fillText(pt.label, x, pt.bull ? y + 22 : y - 20);
         ctx.textAlign = "left";
       }
 
@@ -1093,32 +1271,52 @@ export function NovaQuantChart({
         if (sig.idx < start || sig.idx > end) continue;
         const x = X(sig.idx);
         const y = Y(sig.price);
+        if (sig.kind === "Phase End") {
+          drawPill(
+            ctx,
+            "Phase End",
+            x,
+            sig.bull ? Math.min(chartH - 12, y + 18) : Math.max(12, y - 18),
+            sig.bull ? "#16a34a" : "#dc2626",
+            "#ffffff",
+            "bold 9.5px sans-serif",
+            6,
+            16
+          );
+          continue;
+        }
         const isBuy = sig.side === "BUY";
         ctx.fillStyle = "#eab308";
         ctx.beginPath();
+        ctx.arc(x, isBuy ? Math.min(chartH - 6, y + 4) : Math.max(6, y - 4), 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        const ay = isBuy ? Math.min(chartH - 12, y + 8) : Math.max(12, y - 8);
+        ctx.fillStyle = isBuy ? "#16a34a" : "#dc2626";
+        ctx.beginPath();
         if (isBuy) {
-          const ay = Math.min(chartH - 8, y + 4);
           ctx.moveTo(x, ay);
-          ctx.lineTo(x - 6, ay + 11);
-          ctx.lineTo(x + 6, ay + 11);
+          ctx.lineTo(x - 5, ay + 8);
+          ctx.lineTo(x + 5, ay + 8);
         } else {
-          const ay = Math.max(8, y - 4);
           ctx.moveTo(x, ay);
-          ctx.lineTo(x - 6, ay - 11);
-          ctx.lineTo(x + 6, ay - 11);
+          ctx.lineTo(x - 5, ay - 8);
+          ctx.lineTo(x + 5, ay - 8);
         }
         ctx.closePath();
         ctx.fill();
-        const label = isBuy ? "Buy ▲" : "Sell ▼";
-        ctx.font = "bold 10px sans-serif";
-        const tw = ctx.measureText(label).width + 8;
-        const ly = isBuy ? Math.min(chartH - 24, y + 18) : Math.max(4, y - 28);
-        ctx.fillStyle = isBuy ? "#16a34a" : "#dc2626";
-        ctx.fillRect(x - tw / 2, ly, tw, 15);
-        ctx.fillStyle = "#fff";
-        ctx.textAlign = "center";
-        ctx.fillText(label, x, ly + 11);
-        ctx.textAlign = "left";
+
+        drawPill(
+          ctx,
+          sig.kind,
+          x,
+          isBuy ? Math.min(chartH - 12, ay + 18) : Math.max(12, ay - 18),
+          isBuy ? "#16a34a" : "#dc2626",
+          "#ffffff",
+          "bold 10px sans-serif",
+          7,
+          17
+        );
       }
     }
 
@@ -1378,8 +1576,7 @@ export function NovaQuantChart({
     const id = window.setInterval(() => scheduleDraw(), 1000);
     return () => window.clearInterval(id);
   }, [series.tf, scheduleDraw]);
-
-  useEffect(() => {
+useEffect(() => {
     const cv = canvasRef.current;
     if (!cv) return;
     const upd = () => setSize({ w: cv.clientWidth, h: cv.clientHeight });
@@ -1415,7 +1612,7 @@ export function NovaQuantChart({
     return () => cv.removeEventListener("wheel", onWheel);
   }, [commitView, chartWOf]);
 
-  /* touch / mouse: Zerodha / TradingView style pan & price-axis zoom */
+  /* Zerodha / TradingView style pointer handling */
   const ptrs = useRef(new Map<number, { x: number; y: number }>());
   const g = useRef({
     mode: "none" as "none" | "pan" | "pinch" | "yzoom" | "resize",
@@ -1553,7 +1750,6 @@ export function NovaQuantChart({
       paneTotalRef.current = Math.max(48 * gm.nP, Math.min(gm.H * 0.75, st.startPane - (p.y - st.startY)));
       scheduleDraw();
     } else if (st.mode === "yzoom") {
-      // Dragging right-side price axis automatically locks manual candle height (just like Zerodha/TradingView)
       const factor = Math.max(0.1, Math.min(10, Math.exp((p.y - st.startY) / 160)));
       const mid = (st.startRange.min + st.startRange.max) / 2;
       const half = ((st.startRange.max - st.startRange.min) / 2) * factor;
@@ -1578,10 +1774,8 @@ export function NovaQuantChart({
       if (st.moved) {
         if (st.panAxis === "none" && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
           if (manualRangeRef.current) {
-            // Once user sized candles on price axis, horizontal drag pans smoothly without vertical wobble unless they move vertically
             st.panAxis = Math.abs(dx) >= Math.abs(dy) * 1.5 ? "x" : "xy";
           } else {
-            // In auto mode, only switch to manual Y if user deliberately drags vertically
             st.panAxis = Math.abs(dy) > Math.abs(dx) * 1.4 ? "xy" : "x";
           }
         }
@@ -1732,7 +1926,7 @@ export function NovaQuantChart({
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-bold text-amber-500">⚡</span>
-          <span className="text-sm font-bold text-slate-900">NovaQuant V6.9</span>
+          <span className="text-sm font-bold text-slate-900">NovaQuant V6.9, The Price Pilot</span>
           <span
             className={`rounded px-1.5 py-0.5 font-mono text-xs font-semibold ${
               (quote?.changePct || 0) >= 0 ? "bg-teal-100 text-teal-800" : "bg-rose-100 text-rose-800"
@@ -1795,6 +1989,13 @@ export function NovaQuantChart({
             className={`rounded px-2 py-0.5 text-xs font-semibold ${showTrail ? "bg-red-600 text-white" : "bg-slate-100"}`}
           >
             TRAIL
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowHUD((v) => !v)}
+            className={`rounded px-2 py-0.5 text-xs font-semibold ${showHUD ? "bg-emerald-600 text-white" : "bg-slate-100"}`}
+          >
+            HUD
           </button>
           <button
             type="button"
@@ -1877,13 +2078,90 @@ export function NovaQuantChart({
             Loading {timeframe}…
           </div>
         )}
-        {showNova && (
-          <div className="pointer-events-none absolute bottom-7 left-1/2 z-10 flex -translate-x-1/2 gap-2 rounded bg-[#0d1424]/90 px-2 py-1 text-[10px] text-white">
-            <span>RSI {hud.rsi}</span>
-            <span className={hud.up ? "text-emerald-400" : "text-rose-400"}>{hud.up ? "BULL" : "BEAR"}</span>
-            <span className="text-amber-400">VOL {hud.vol.toLocaleString()}</span>
+
+        {/* NovaQuant V6.9 Multi-Timeframe Matrix + Heat Map HUD */}
+        {showNova && showHUD && candles.length > 0 && (
+          <div className="pointer-events-none absolute bottom-6 left-2 right-20 z-10 flex flex-col items-start gap-1">
+            <div className="overflow-hidden rounded-lg border border-slate-700/80 bg-[#0b101b]/95 text-[9px] text-white shadow-xl backdrop-blur-sm max-w-full">
+              <div className="flex items-center gap-1 border-b border-slate-700/70 px-1.5 py-0.5 font-mono">
+                <span className="mr-1 font-bold text-slate-300">
+                  VOL <b className="text-white">{totalVol.toLocaleString()}</b>
+                </span>
+                <span
+                  className={`rounded px-1.5 py-px font-bold ${
+                    hudStats.rsi >= 55
+                      ? "bg-emerald-600/90 text-white"
+                      : hudStats.rsi <= 45
+                        ? "bg-rose-600/90 text-white"
+                        : "bg-slate-600 text-white"
+                  }`}
+                >
+                  RSI {hudStats.rsi}
+                </span>
+                <span
+                  className={`rounded px-1.5 py-px font-bold ${
+                    hudStats.diPlus >= hudStats.diMinus ? "bg-emerald-600/80 text-white" : "bg-slate-700 text-slate-300"
+                  }`}
+                >
+                  DI+ {hudStats.diPlus}
+                </span>
+                <span
+                  className={`rounded px-1.5 py-px font-bold ${
+                    hudStats.diMinus > hudStats.diPlus ? "bg-rose-600/80 text-white" : "bg-slate-700 text-slate-300"
+                  }`}
+                >
+                  DI- {hudStats.diMinus}
+                </span>
+                <span
+                  className={`rounded px-1.5 py-px font-bold ${
+                    hudStats.adx >= 20 ? "bg-amber-500 text-slate-950" : "bg-slate-700 text-slate-300"
+                  }`}
+                >
+                  ADX {hudStats.adx}
+                </span>
+              </div>
+              <div className="flex items-center gap-0.5 overflow-x-auto px-1.5 py-1">
+                {hudStats.cells.map((c) => (
+                  <div key={c.tf} className="flex min-w-[20px] flex-col items-center gap-0.5">
+                    <span className="text-[8px] font-bold text-slate-400">{c.tf}</span>
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        c.bias === 1
+                          ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
+                          : c.bias === -1
+                            ? "bg-rose-500 shadow-[0_0_6px_#f43f5e]"
+                            : "bg-slate-600"
+                      }`}
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0b101b]/95 px-2 py-0.5 text-[9px] font-bold text-white shadow-lg">
+              <span className="text-slate-300">Heat Map</span>
+              <span className="rounded bg-slate-800 px-1 py-px font-mono text-amber-300">{hudStats.heatScore}</span>
+              <div className="flex h-2.5 w-20 overflow-hidden rounded-sm bg-slate-800">
+                <div
+                  className="bg-emerald-500 transition-all"
+                  style={{
+                    width: `${Math.round((hudStats.bullCount / Math.max(1, hudStats.bullCount + hudStats.bearCount)) * 100)}%`,
+                  }}
+                />
+                <div
+                  className="bg-rose-500 transition-all"
+                  style={{
+                    width: `${Math.round((hudStats.bearCount / Math.max(1, hudStats.bullCount + hudStats.bearCount)) * 100)}%`,
+                  }}
+                />
+              </div>
+              <span className="font-mono text-emerald-400">{hudStats.bullCount}</span>
+              <span className="text-slate-500">/</span>
+              <span className="font-mono text-rose-400">{hudStats.bearCount}</span>
+            </div>
           </div>
         )}
+
         <div className="absolute bottom-7 right-24 z-10 flex flex-col items-end gap-1">
           {isManualY && (
             <button

@@ -28,6 +28,8 @@ export interface ChartShellProps {
   setShowHUD: React.Dispatch<React.SetStateAction<boolean>>;
   showTL: boolean;
   setShowTL: React.Dispatch<React.SetStateAction<boolean>>;
+  showFib: boolean;
+  setShowFib: React.Dispatch<React.SetStateAction<boolean>>;
   activeRange: string | null;
   pickRange: (r: (typeof RANGES)[number]) => void;
   barCount: number;
@@ -39,7 +41,7 @@ export const ChartDesktop: React.FC<ChartShellProps> = ({
   theme, toggleTheme, symbol, name, ltp, changePct, loading, loadingOlder, error, onClose,
   timeframe, pickTf, chartType, setChartType, indCount, onOpenInds,
   showNova, setShowNova, showPOI, setShowPOI, showTrail, setShowTrail, showHUD, setShowHUD,
-  showTL, setShowTL,
+  showTL, setShowTL, showFib, setShowFib,
   activeRange, pickRange, barCount, canvasArea, modalSlot,
 }) => (
   <div data-nova={theme} data-view="pc" className="flex h-full w-full flex-col overflow-hidden bg-white text-slate-800">
@@ -64,6 +66,7 @@ export const ChartDesktop: React.FC<ChartShellProps> = ({
         </select>
         <button type="button" onClick={onOpenInds} className="rounded bg-sky-600 px-2 py-0.5 text-xs font-bold text-white">ƒx Indicators{indCount ? ` (${indCount})` : ""}</button>
         <button type="button" onClick={() => setShowTL((v) => !v)} title="Auto Trendlines, Channels & Sideways Box" className={`rounded px-2 py-0.5 text-xs font-bold ${showTL ? "bg-cyan-600 text-white" : "bg-slate-100"}`}>TL</button>
+        <button type="button" onClick={() => setShowFib((v) => !v)} title="Auto Fibonacci Retracement & Golden Pocket" className={`rounded px-2 py-0.5 text-xs font-bold ${showFib ? "bg-purple-600 text-white" : "bg-slate-100"}`}>FIB</button>
         <button type="button" onClick={() => setShowNova((v) => !v)} className={`rounded px-2 py-0.5 text-xs font-bold ${showNova ? "bg-amber-500 text-white" : "bg-slate-100"}`}>NOVA</button>
         <button type="button" onClick={() => setShowPOI((v) => !v)} className={`rounded px-2 py-0.5 text-xs font-semibold ${showPOI ? "bg-indigo-600 text-white" : "bg-slate-100"}`}>POI</button>
         <button type="button" onClick={() => setShowTrail((v) => !v)} className={`rounded px-2 py-0.5 text-xs font-semibold ${showTrail ? "bg-red-600 text-white" : "bg-slate-100"}`}>TRAIL</button>

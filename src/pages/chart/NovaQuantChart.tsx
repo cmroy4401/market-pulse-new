@@ -619,7 +619,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
         }
       }
 // Clean crisp TRAIL line only (NO muddy green/red background shadow behind candles)
-      if (showNova && showTrail && trail.vals.length) {
+      if (showTrail && trail.vals.length) {
         ctx.lineWidth = 1.6; ctx.beginPath();
         let started = false;
         for (let i = start; i <= end && i < trail.vals.length; i++) {

@@ -1,6 +1,6 @@
 // src/utils/nova/novaSMC.ts
 import type { Candle, Side } from '../../types/nova.types';
-import { atrS, emaS, toMs } from './novaMath';
+import { atrS, emaS, rsiS, smaS, toMs } from './novaMath';
 
 export function computeStepTrail(candles: Candle[]) {
   if (candles.length < 5) {
@@ -80,7 +80,6 @@ export function detectStructure(candles: Candle[]): {
   const patterns: PatternTag[] = [];
   if (candles.length < 12) return { labels, patterns };
 
-  // Fast fractal swings (w = 2) so CHoCH / BOS triggers early instead of 4-5 bars late
   const w = 2;
   const swingH: { i: number; p: number }[] = [];
   const swingL: { i: number; p: number }[] = [];
@@ -131,7 +130,6 @@ export function detectStructure(candles: Candle[]): {
   let lPtr = 0;
 
   for (let i = 4; i < candles.length; i++) {
-    // Only reveal swings once confirmed (at i >= swing.i + w) — zero look-ahead
     while (hPtr < highs.length && highs[hPtr].i + w <= i) {
       lastHigh = highs[hPtr++];
     }
@@ -165,7 +163,7 @@ export function detectStructure(candles: Candle[]): {
     }
   }
 
-  return { labels: labels.slice(-36), patterns: patterns.slice(-4) };
+  return { labels: labels.slice(-34), patterns: patterns.slice(-4) };
 }
 
 export function detectOBFVG(candles: Candle[]) {
@@ -182,13 +180,13 @@ export function detectOBFVG(candles: Candle[]) {
     const b = candles[i];
     const c = candles[i + 1];
     const bodyC = Math.abs(c.c - c.o);
-    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.1 && bodyC > avg * 0.35) {
+    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.1 && bodyC > avg * 0.22) {
       const top = Math.max(b.o, b.c);
       const bot = Math.min(b.l, b.o, b.c);
       obs.push({ top, bot, start: i, end: Math.min(n - 1, i + 22), kind: 'OB', bull: true });
       pois.push({ idx: i, price: (top + bot) / 2, bull: true });
     }
-    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.1 && bodyC > avg * 0.35) {
+    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.1 && bodyC > avg * 0.22) {
       const top = Math.max(b.h, b.o, b.c);
       const bot = Math.min(b.o, b.c);
       obs.push({ top, bot, start: i, end: Math.min(n - 1, i + 22), kind: 'OB', bull: false });
@@ -198,7 +196,7 @@ export function detectOBFVG(candles: Candle[]) {
   for (let i = 1; i < n - 1; i++) {
     const left = candles[i - 1];
     const right = candles[i + 1];
-    if (left.h < right.l && right.l - left.h >= avg * 0.12) {
+    if (left.h < right.l && right.l - left.h >= avg * 0.09) {
       fvgs.push({
         top: right.l,
         bot: left.h,
@@ -208,7 +206,7 @@ export function detectOBFVG(candles: Candle[]) {
         bull: true,
       });
     }
-    if (left.l > right.h && left.l - right.h >= avg * 0.12) {
+    if (left.l > right.h && left.l - right.h >= avg * 0.09) {
       fvgs.push({
         top: left.l,
         bot: right.h,
@@ -219,7 +217,7 @@ export function detectOBFVG(candles: Candle[]) {
       });
     }
   }
-  return { obs: obs.slice(-4), fvgs: fvgs.slice(-5), pois: pois.slice(-3) };
+  return { obs: obs.slice(-5), fvgs: fvgs.slice(-6), pois: pois.slice(-5) };
 }
 
 export function computeStandardPivots(candles: Candle[]) {
@@ -283,6 +281,8 @@ export interface TradeSignalMark {
   side: Side;
   kind: string;
   bull: boolean;
+  grade: 'A+' | 'STD';
+  reason: string;
 }
 
 export interface TradePlanOverlay {
@@ -296,10 +296,10 @@ export interface TradePlanOverlay {
 }
 
 /**
- * Early SMC + ICT Entry Engine (replaces lagging 1.8x ATR Supertrend flips):
- * 1. Liquidity Sweep + Reversal Candle (earliest turn at top/bottom)
- * 2. Fast CHoCH / BOS + EMA9 Momentum Break
- * 3. Fresh Order Block / FVG Retest + Rejection
+ * Trend-Filtered Early SMC + ICT Entry Engine:
+ * - Filters out weak counter-trend noise inside falling/rising trends
+ * - Grades high-confluence entries as 'A+' (★ BUY / ★ SELL)
+ * - Powers the live BUY / SELL alert banner & tight swing SL/Targets
  */
 export function detectTradeSignals(
   candles: Candle[],
@@ -312,8 +312,12 @@ export function detectTradeSignals(
   if (n < 14) return { signals: raw, plan: null };
 
   const closes = candles.map((c) => c.c);
+  const vols = candles.map((c) => c.v || 0);
   const ema9 = emaS(closes, 9);
   const ema21 = emaS(closes, 21);
+  const ema50 = emaS(closes, 50);
+  const rsi14 = rsiS(closes, 14);
+  const volMa = smaS(vols, 20);
   const atr = atrS(candles, 14);
 
   const structByIdx = new Map<number, StructureLabel>();
@@ -333,108 +337,133 @@ export function detectTradeSignals(
     const curAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : barRange;
     const e9 = Number.isFinite(ema9[i]) ? ema9[i] : c.c;
     const e21 = Number.isFinite(ema21[i]) ? ema21[i] : e9;
+    const e50 = Number.isFinite(ema50[i]) ? ema50[i] : e21;
+    const curRsi = Number.isFinite(rsi14[i]) ? rsi14[i] : 50;
+    const vAvg = Number.isFinite(volMa[i]) && volMa[i] > 0 ? volMa[i] : 0;
 
-    // 1) ICT Liquidity Sweep + Rejection (earliest reversal)
+    const strongDownTrend = e9 < e21 && e21 < e50 && c.c < e21;
+    const strongUpTrend = e9 > e21 && e21 > e50 && c.c > e21;
+    const bullBias = c.c >= e21 || e9 >= e21;
+    const bearBias = c.c <= e21 || e9 <= e21;
+
+    const volOrRsiOk = (side: Side) => {
+      const volBoost = vAvg > 0 && c.v >= vAvg * 1.15;
+      const rsiRoom = side === 'BUY' ? curRsi >= 38 && curRsi <= 70 : curRsi <= 62 && curRsi >= 30;
+      return volBoost || rsiRoom;
+    };
+
+    const scoreAndPush = (side: Side, trigger: 'SWEEP' | 'CHoCH' | 'BOS' | 'OB' | 'FVG', reason: string) => {
+      const isBuy = side === 'BUY';
+      const aligned = isBuy ? bullBias : bearBias;
+      const againstStrongTrend = isBuy ? strongDownTrend : strongUpTrend;
+
+      // Drop weak counter-trend noise unless it is a major reversal Sweep or CHoCH with strong body
+      if (againstStrongTrend && trigger !== 'SWEEP' && !(trigger === 'CHoCH' && body >= curAtr * 0.65)) {
+        return;
+      }
+
+      let score = 1; // base trigger
+      if (aligned) score++;
+      if (body >= barRange * 0.45 || trigger === 'SWEEP') score++;
+      if (volOrRsiOk(side)) score++;
+      if ((isBuy && trail.dir[i] === 'bull') || (!isBuy && trail.dir[i] === 'bear')) score++;
+
+      if (score < 3) return; // Require solid confluence to avoid confusion
+
+      const isAPlus = score >= 4;
+      const tag = isAPlus
+        ? `${isBuy ? '★ BUY' : '★ SELL'} · ${trigger}`
+        : `${side} · ${trigger}`;
+
+      raw.push({
+        idx: i,
+        price: isBuy ? c.l : c.h,
+        side,
+        kind: tag,
+        bull: isBuy,
+        grade: isAPlus ? 'A+' : 'STD',
+        reason,
+      });
+    };
+
+    // 1) ICT Liquidity Sweep + Strong Rejection
     let lookHi = -Infinity;
     let lookLo = Infinity;
     for (let k = i - 10; k < i; k++) {
       if (candles[k].h > lookHi) lookHi = candles[k].h;
       if (candles[k].l < lookLo) lookLo = candles[k].l;
     }
-
     const lowerWick = Math.min(c.o, c.c) - c.l;
     const upperWick = c.h - Math.max(c.o, c.c);
 
-    const bullSweep =
+    if (
       c.l < lookLo - curAtr * 0.05 &&
       c.c > lookLo &&
       (c.c > c.o || lowerWick >= barRange * 0.45) &&
-      c.c >= c.l + barRange * 0.55;
-
-    const bearSweep =
+      c.c >= c.l + barRange * 0.58
+    ) {
+      scoreAndPush('BUY', 'SWEEP', 'Sell-side liquidity sweep + bullish reclaim');
+      continue;
+    }
+    if (
       c.h > lookHi + curAtr * 0.05 &&
       c.c < lookHi &&
       (c.c < c.o || upperWick >= barRange * 0.45) &&
-      c.c <= c.h - barRange * 0.55;
-
-    if (bullSweep) {
-      raw.push({ idx: i, price: c.l, side: 'BUY', kind: 'BUY · SWEEP', bull: true });
-      continue;
-    }
-    if (bearSweep) {
-      raw.push({ idx: i, price: c.h, side: 'SELL', kind: 'SELL · SWEEP', bull: false });
+      c.c <= c.h - barRange * 0.58
+    ) {
+      scoreAndPush('SELL', 'SWEEP', 'Buy-side liquidity sweep + bearish rejection');
       continue;
     }
 
-    // 2) SMC CHoCH / BOS + EMA9 Momentum Confirmation
+    // 2) SMC CHoCH / BOS + EMA9 Momentum Break
     const st = structByIdx.get(i);
     if (st) {
-      if (st.bull && c.c > c.o && c.c >= e9 && body >= barRange * 0.35) {
-        raw.push({
-          idx: i,
-          price: c.l,
-          side: 'BUY',
-          kind: st.kind === 'CHoCH' ? 'BUY · CHoCH' : 'BUY · BOS',
-          bull: true,
-        });
+      if (st.bull && c.c > c.o && c.c >= e9 && body >= barRange * 0.4) {
+        scoreAndPush(
+          'BUY',
+          st.kind === 'CHoCH' ? 'CHoCH' : 'BOS',
+          st.kind === 'CHoCH' ? 'Bullish CHoCH reversal + momentum' : 'Bullish BOS trend continuation'
+        );
         continue;
       }
-      if (!st.bull && c.c < c.o && c.c <= e9 && body >= barRange * 0.35) {
-        raw.push({
-          idx: i,
-          price: c.h,
-          side: 'SELL',
-          kind: st.kind === 'CHoCH' ? 'SELL · CHoCH' : 'SELL · BOS',
-          bull: false,
-        });
+      if (!st.bull && c.c < c.o && c.c <= e9 && body >= barRange * 0.4) {
+        scoreAndPush(
+          'SELL',
+          st.kind === 'CHoCH' ? 'CHoCH' : 'BOS',
+          st.kind === 'CHoCH' ? 'Bearish CHoCH reversal + momentum' : 'Bearish BOS trend continuation'
+        );
         continue;
       }
     }
 
-    // 3) ICT OB / FVG Retest + Rejection Entry
-    let poiHit: TradeSignalMark | null = null;
+    // 3) ICT Order Block / FVG Mitigation Entry (strictly trend-aligned)
     for (const z of zonesList) {
       if (i <= z.start + 1 || i > z.end) continue;
-      if (z.bull && c.l <= z.top && c.c > z.bot && c.c > c.o && c.c > prev.h && c.c >= e9) {
-        poiHit = { idx: i, price: c.l, side: 'BUY', kind: `BUY · ${z.kind}`, bull: true };
+      if (z.bull && bullBias && c.l <= z.top && c.c > z.bot && c.c > c.o && c.c > prev.h && c.c >= e9) {
+        scoreAndPush('BUY', z.kind, `Bullish ${z.kind} retest + engulfing close`);
         break;
       }
-      if (!z.bull && c.h >= z.bot && c.c < z.top && c.c < c.o && c.c < prev.l && c.c <= e9) {
-        poiHit = { idx: i, price: c.h, side: 'SELL', kind: `SELL · ${z.kind}`, bull: false };
+      if (!z.bull && bearBias && c.h >= z.bot && c.c < z.top && c.c < c.o && c.c < prev.l && c.c <= e9) {
+        scoreAndPush('SELL', z.kind, `Bearish ${z.kind} retest + breakdown close`);
         break;
-      }
-    }
-    if (poiHit) {
-      raw.push(poiHit);
-      continue;
-    }
-
-    // 4) Fast Momentum Shift Backup (EMA9 cross EMA21 + strong displacement candle)
-    const prevE9 = ema9[i - 1];
-    const prevE21 = ema21[i - 1];
-    if (Number.isFinite(prevE9) && Number.isFinite(prevE21)) {
-      if (prevE9 <= prevE21 && e9 > e21 && c.c > c.o && body >= curAtr * 0.55) {
-        raw.push({ idx: i, price: c.l, side: 'BUY', kind: 'BUY', bull: true });
-      } else if (prevE9 >= prevE21 && e9 < e21 && c.c < c.o && body >= curAtr * 0.55) {
-        raw.push({ idx: i, price: c.h, side: 'SELL', kind: 'SELL', bull: false });
       }
     }
   }
 
-  // Clean spacing so signals never stack on top of each other
+  // Clean spacing so no conflicting tags ever crowd the chart
   raw.sort((a, b) => a.idx - b.idx);
   const cleaned: TradeSignalMark[] = [];
   for (const s of raw) {
     const prev = cleaned[cleaned.length - 1];
     if (prev) {
-      if (prev.side === s.side && s.idx - prev.idx < 8) continue;
-      if (prev.side !== s.side && s.idx - prev.idx < 4) continue;
+      if (prev.side === s.side && s.idx - prev.idx < 10) continue;
+      if (prev.side !== s.side && s.idx - prev.idx < 6) continue;
     }
     cleaned.push(s);
   }
-  const finalSignals = cleaned.slice(-10);
+  const finalSignals = cleaned.slice(-8);
 
-  // Active BASE / RISK / Z1 / Z2 / Z3 anchored on the latest clean Early BUY/SELL signal
+  // Active BASE / RISK / Z1 / Z2 / Z3 anchored on the latest verified BUY/SELL signal
   const latestSignal = finalSignals[finalSignals.length - 1];
   let plan: TradePlanOverlay | null = null;
   if (latestSignal && candles[latestSignal.idx]) {

@@ -39,7 +39,7 @@ export interface AutoChannel {
   p1: number;
   t2: number;
   p2: number;
-  oppDelta: number; // signed price offset from primary rail to parallel opposite rail
+  oppDelta: number;
   i1: number;
   i2: number;
   endIdx: number;
@@ -195,17 +195,17 @@ function linearSlope(cs: Candle[], s: number, e: number): number {
 
 function detectSidewaysBox(cs: Candle[], off: number, atr: number): AutoBox | null {
   const n = cs.length;
-  if (n < 20) return null;
+  if (n < 18) return null;
 
-  const lengths = [18, 26, 36, 48, 64, 84];
-  const endOffsets = [0, 3, 7];
+  const lengths = [16, 24, 34, 46, 62];
+  const endOffsets = [0, 3, 6];
 
   let bestScore = -Infinity;
   let bestBox: AutoBox | null = null;
 
   for (const eOff of endOffsets) {
     const e = n - 1 - eOff;
-    if (e < 18) continue;
+    if (e < 16) continue;
 
     for (const len of lengths) {
       const s = e - len + 1;
@@ -220,23 +220,22 @@ function detectSidewaysBox(cs: Candle[], off: number, atr: number): AutoBox | nu
       highs.sort((a, b) => a - b);
       lows.sort((a, b) => a - b);
 
-      const trim = len >= 26 ? 1 : 0;
+      const trim = len >= 24 ? 1 : 0;
       const top = highs[highs.length - 1 - trim];
       const bot = lows[trim];
       const height = top - bot;
 
-      if (height < atr * 1.1 || height > atr * 7.5) continue;
+      if (height < atr * 1.1 || height > atr * 6.5) continue;
 
-      // Must be genuinely sideways (flat regression slope)
+      // Strict flatness: genuinely sideways, NOT a falling/rising channel
       const regSlope = linearSlope(cs, s, e);
       const slopeRatio = Math.abs(regSlope * len) / height;
-      if (slopeRatio > 0.38) continue;
+      if (slopeRatio > 0.24) continue;
 
-      // Body containment inside the box
       let insideBodies = 0;
       const topTouches: TouchPoint[] = [];
       const botTouches: TouchPoint[] = [];
-      const touchBand = Math.max(height * 0.2, atr * 0.25);
+      const touchBand = Math.max(height * 0.18, atr * 0.22);
 
       for (let i = s; i <= e; i++) {
         const c = cs[i];
@@ -264,13 +263,13 @@ function detectSidewaysBox(cs: Candle[], off: number, atr: number): AutoBox | nu
         }
       }
 
-      if (insideBodies / len < 0.85) continue;
+      if (insideBodies / len < 0.88) continue;
       if (topTouches.length < 2 || botTouches.length < 2) continue;
 
       const totalTouches = topTouches.length + botTouches.length;
-      const recencyBonus = (8 - eOff) * 2.5;
+      const recencyBonus = (7 - eOff) * 2.5;
       const tightnessBonus = Math.max(0, 10 - height / atr);
-      const score = totalTouches * 18 + len * 0.35 + recencyBonus + tightnessBonus - slopeRatio * 45;
+      const score = totalTouches * 18 + len * 0.3 + recencyBonus + tightnessBonus - slopeRatio * 60;
 
       if (score > bestScore) {
         bestScore = score;
@@ -314,58 +313,73 @@ interface CandidateLine {
   score: number;
 }
 
-function findBestTrendline(
+function findTopTrendlines(
   cs: Candle[],
   swings: SwingPt[],
   role: 'support' | 'resistance',
   off: number,
-  atr: number
-): CandidateLine | null {
+  atr: number,
+  maxLines = 2
+): CandidateLine[] {
   const n = cs.length;
-  if (swings.length < 2) return null;
+  if (swings.length < 2) return [];
 
   const isSup = role === 'support';
   const lastPrice = cs[n - 1].c;
-  const maxCheckIdx = Math.max(0, n - 3); // allow latest 2 candles to break out
-  let best: CandidateLine | null = null;
+  const maxCheckIdx = Math.max(0, n - 3);
+  const candidates: CandidateLine[] = [];
 
-  const recentSwings = swings.slice(-14);
+  const recentSwings = swings.slice(-18);
 
   for (let a = 0; a < recentSwings.length - 1; a++) {
     for (let b = a + 1; b < recentSwings.length; b++) {
       const s1 = recentSwings[a];
       const s2 = recentSwings[b];
       const span = s2.i - s1.i;
-      if (span < 6) continue;
+      if (span < 5) continue;
 
       const dp = s2.p - s1.p;
-      if (isSup && dp < atr * 0.45) continue;
-      if (!isSup && -dp < atr * 0.45) continue;
+      if (isSup && dp < atr * 0.3) continue;
+      if (!isSup && -dp < atr * 0.3) continue;
 
       const slope = dp / span;
-      const projEnd = s1.p + slope * (n - 1 - s1.i);
-      if (Math.abs(lastPrice - projEnd) > atr * 12) continue;
 
-      // Strict no-body-cutting check between s1.i and maxCheckIdx
+      // Guard 1: Reject unrealistically steep vertical catapult lines (e.g. crash V-bottom to 4h later)
+      if (Math.abs(slope) > atr * 0.42) continue;
+
+      const projEnd = s1.p + slope * (n - 1 - s1.i);
+      if (Math.abs(lastPrice - projEnd) > atr * 9) continue;
+
+      // Guard 2: No-Body-Cut + No-Air-Gap check (price must actually respect the line, not float miles away!)
       let violations = 0;
       let severe = false;
+      let distSum = 0;
+      let distCnt = 0;
+
       for (let k = s1.i; k <= maxCheckIdx; k++) {
         const ly = s1.p + slope * (k - s1.i);
         const bodyEdge = isSup ? Math.min(cs[k].o, cs[k].c) : Math.max(cs[k].o, cs[k].c);
         const breach = isSup ? ly - bodyEdge : bodyEdge - ly;
         if (breach > atr * 0.22) {
           violations++;
-          if (breach > atr * 0.65 || violations > 1) {
+          if (breach > atr * 0.6 || violations > 1) {
             severe = true;
             break;
           }
         }
+        if (k <= s2.i) {
+          distSum += Math.abs(cs[k].c - ly);
+          distCnt++;
+        }
       }
       if (severe) continue;
 
+      const avgDist = distCnt > 0 ? distSum / distCnt : 0;
+      if (avgDist > atr * 4.2) continue; // Reject lines drawn across empty air
+
       // Count clean wick touches along the line
       const touches: TouchPoint[] = [];
-      const tol = atr * 0.35;
+      const tol = atr * 0.36;
       for (let k = s1.i; k < n; k++) {
         const ly = s1.p + slope * (k - s1.i);
         const wick = isSup ? cs[k].l : cs[k].h;
@@ -378,18 +392,102 @@ function findBestTrendline(
       }
       if (touches.length < 2) continue;
 
-      const recency = (s2.i / n) * 24;
-      const spanBonus = Math.min(20, span * 0.22);
-      const proximityBonus = Math.max(0, 12 - Math.abs(lastPrice - projEnd) / atr);
-      const score = touches.length * 32 + recency + spanBonus + proximityBonus - violations * 18;
+      const recency = (s2.i / n) * 26;
+      const spanBonus = Math.min(18, span * 0.2);
+      const proximityBonus = Math.max(0, 14 - Math.abs(lastPrice - projEnd) / atr);
+      const closenessBonus = Math.max(0, 10 - avgDist / atr);
+      const score = touches.length * 32 + recency + spanBonus + proximityBonus + closenessBonus - violations * 18;
 
-      if (!best || score > best.score) {
-        best = { role, i1: s1.i, p1: s1.p, i2: s2.i, p2: s2.p, slope, touches, score };
-      }
+      candidates.push({ role, i1: s1.i, p1: s1.p, i2: s2.i, p2: s2.p, slope, touches, score });
     }
   }
 
-  return best;
+  candidates.sort((a, b) => b.score - a.score);
+
+  // Pick up to maxLines DISTINCT trendlines (e.g. 1 major + 1 recent/local with different slope or anchor)
+  const picked: CandidateLine[] = [];
+  for (const cand of candidates) {
+    if (picked.length >= maxLines) break;
+    const tooSimilar = picked.some((p) => {
+      const sameStart = Math.abs(p.i1 - cand.i1) <= 6;
+      const similarSlope = Math.abs(p.slope - cand.slope) <= atr * 0.04;
+      const closeAtEnd =
+        Math.abs((p.p1 + p.slope * (n - 1 - p.i1)) - (cand.p1 + cand.slope * (n - 1 - cand.i1))) <= atr * 1.4;
+      return (sameStart && similarSlope) || (similarSlope && closeAtEnd);
+    });
+    if (!tooSimilar) picked.push(cand);
+  }
+
+  return picked;
+}
+
+/**
+ * Verified Horizontal Key Support / Resistance shelves (3+ distinct wick bounces — NOT blind day high/low)
+ */
+function findHorizontalKeyLevels(
+  cs: Candle[],
+  swings: { highs: SwingPt[]; lows: SwingPt[] },
+  off: number,
+  atr: number
+): AutoTrendline[] {
+  const n = cs.length;
+  const lastPrice = cs[n - 1].c;
+  const tol = atr * 0.35;
+  const out: AutoTrendline[] = [];
+
+  const clusterLevels = (pts: SwingPt[], role: 'support' | 'resistance'): AutoTrendline | null => {
+    const isSup = role === 'support';
+    let best: { level: number; touches: TouchPoint[]; firstI: number; lastI: number; score: number } | null = null;
+
+    for (const anchor of pts) {
+      if (Math.abs(anchor.p - lastPrice) > atr * 7) continue;
+      const touches: TouchPoint[] = [];
+      for (let k = Math.max(0, anchor.i - 40); k < n; k++) {
+        const wick = isSup ? cs[k].l : cs[k].h;
+        if (Math.abs(wick - anchor.p) <= tol) {
+          const prev = touches[touches.length - 1];
+          if (!prev || k + off - prev.idx >= 4) {
+            touches.push({ idx: k + off, price: anchor.p, rail: isSup ? 'lower' : 'upper' });
+          }
+        }
+      }
+      if (touches.length < 3) continue; // Strict: minimum 3 real touches!
+      const firstI = touches[0].idx - off;
+      const lastI = touches[touches.length - 1].idx - off;
+      if (lastI - firstI < 10) continue;
+
+      const score = touches.length * 25 + (lastI / n) * 20 - Math.abs(anchor.p - lastPrice) / atr * 2;
+      if (!best || score > best.score) {
+        best = { level: anchor.p, touches, firstI, lastI, score };
+      }
+    }
+
+    if (!best) return null;
+    const t1 = cs[best.firstI].t;
+    const t2 = cs[best.lastI].t;
+    return {
+      id: `hz:${isSup ? 'sup' : 'res'}:${t1}:${Math.round(best.level)}`,
+      kind: 'trendline',
+      role,
+      t1,
+      p1: best.level,
+      t2,
+      p2: best.level,
+      i1: best.firstI + off,
+      i2: best.lastI + off,
+      endIdx: n - 1 + off,
+      slope: 0,
+      touches: best.touches,
+      breakout: null,
+      label: `${isSup ? 'KEY SUPPORT' : 'KEY RESIST'} · ${best.touches.length}T`,
+    };
+  };
+
+  const sup = clusterLevels(swings.lows, 'support');
+  const res = clusterLevels(swings.highs, 'resistance');
+  if (sup) out.push(sup);
+  if (res) out.push(res);
+  return out;
 }
 
 function tryUpgradeToChannel(
@@ -403,7 +501,6 @@ function tryUpgradeToChannel(
   const maxCheckIdx = Math.max(0, n - 3);
   const projAt = (idx: number) => line.p1 + line.slope * (idx - line.i1);
 
-  // Measure distances from primary rail to opposite wicks across the line's span
   const deltas: number[] = [];
   for (let k = line.i1; k <= maxCheckIdx; k++) {
     const ly = projAt(k);
@@ -417,7 +514,7 @@ function tryUpgradeToChannel(
     const trimIdx = Math.max(0, deltas.length - 1 - (deltas.length >= 25 ? 1 : 0));
     const width = deltas[trimIdx];
 
-    if (width >= atr * 1.4 && width <= atr * 11.5) {
+    if (width >= atr * 1.4 && width <= atr * 10.5) {
       const oppDelta = isSup ? width : -width;
       const oppTouches: TouchPoint[] = [];
       let oppBreach = 0;
@@ -480,7 +577,6 @@ function tryUpgradeToChannel(
     }
   }
 
-  // Otherwise keep as a clean single Trendline
   const last = cs[n - 1];
   const lineEnd = projAt(n - 1);
   let breakout: BreakoutInfo | null = null;
@@ -510,11 +606,17 @@ function tryUpgradeToChannel(
   };
 }
 
+function overlapShare(a0: number, a1: number, b0: number, b1: number): number {
+  const inter = Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+  const minSpan = Math.max(1, Math.min(a1 - a0, b1 - b0));
+  return inter / minSpan;
+}
+
 /**
- * Automatically detects the cleanest human-style Price Action structures on any timeframe:
- * - Parallel Rising / Falling Channels
- * - Rising Support / Falling Resistance Trendlines
- * - Sideways Consolidation Boxes
+ * Multi-structure Auto Price Action Engine (works on 1m, 3m, 5m, 15m, 30m, 1h, D, W, M):
+ * - Major + Local Rising/Falling Trendlines & Parallel Channels (no steep air-gap lines)
+ * - Clean Sideways Consolidation Box (never overlaps a dominant channel on the same bars)
+ * - Verified 3+ Touch Key Horizontal Support/Resistance shelves
  */
 export function detectAutoDrawings(candles: Candle[]): AutoDrawing[] {
   const total = candles.length;
@@ -524,27 +626,76 @@ export function detectAutoDrawings(candles: Candle[]): AutoDrawing[] {
   const cs = off > 0 ? candles.slice(off) : candles;
   const atr = calcAtr(cs);
 
-  let swings = findSwings(cs, 4);
-  if (swings.highs.length < 2 || swings.lows.length < 2) {
+  let swings = findSwings(cs, 3);
+  if (swings.highs.length < 3 || swings.lows.length < 3) {
     swings = findSwings(cs, 2);
   }
 
+  const supCands = findTopTrendlines(cs, swings.lows, 'support', off, atr, 2);
+  const resCands = findTopTrendlines(cs, swings.highs, 'resistance', off, atr, 2);
+
+  // Only upgrade the #1 primary line per side to a Channel (keep secondary as a clean Trendline)
+  const supItems: AutoDrawing[] = supCands.map((c, idx) =>
+    idx === 0 ? tryUpgradeToChannel(cs, c, off, atr) : {
+      id: `tl:sup:${cs[c.i1].t}:${cs[c.i2].t}`,
+      kind: 'trendline',
+      role: 'support',
+      t1: cs[c.i1].t,
+      p1: c.p1,
+      t2: cs[c.i2].t,
+      p2: c.p2,
+      i1: c.i1 + off,
+      i2: c.i2 + off,
+      endIdx: cs.length - 1 + off,
+      slope: c.slope,
+      touches: c.touches,
+      breakout: null,
+      label: `UP TREND · ${c.touches.length}T`,
+    }
+  );
+
+  const resItems: AutoDrawing[] = resCands.map((c, idx) =>
+    idx === 0 ? tryUpgradeToChannel(cs, c, off, atr) : {
+      id: `tl:res:${cs[c.i1].t}:${cs[c.i2].t}`,
+      kind: 'trendline',
+      role: 'resistance',
+      t1: cs[c.i1].t,
+      p1: c.p1,
+      t2: cs[c.i2].t,
+      p2: c.p2,
+      i1: c.i1 + off,
+      i2: c.i2 + off,
+      endIdx: cs.length - 1 + off,
+      slope: c.slope,
+      touches: c.touches,
+      breakout: null,
+      label: `DOWN TREND · ${c.touches.length}T`,
+    }
+  );
+
+  const channels = [...supItems, ...resItems].filter((d): d is AutoChannel => d.kind === 'channel');
+  const box = detectSidewaysBox(cs, off, atr);
+
   const out: AutoDrawing[] = [];
 
-  // 1. Detect Sideways Consolidation Box
-  const box = detectSidewaysBox(cs, off, atr);
-  if (box) out.push(box);
+  // Conflict rule: Do NOT draw a Sideways Box right on top of a dominant Channel covering the same bars!
+  if (box) {
+    const overlapsChannel = channels.some(
+      (ch) => overlapShare(box.iStart, box.iEnd, ch.i1, ch.endIdx) >= 0.55
+    );
+    if (!overlapsChannel) out.push(box);
+  }
 
-  // 2. Detect Best Rising Support Line -> Upgrade to Rising Channel if parallel upper rail exists
-  const supLine = findBestTrendline(cs, swings.lows, 'support', off, atr);
-  const supItem = supLine ? tryUpgradeToChannel(cs, supLine, off, atr) : null;
+  out.push(...supItems, ...resItems);
 
-  // 3. Detect Best Falling Resistance Line -> Upgrade to Falling Channel if parallel lower rail exists
-  const resLine = findBestTrendline(cs, swings.highs, 'resistance', off, atr);
-  const resItem = resLine ? tryUpgradeToChannel(cs, resLine, off, atr) : null;
-
-  if (supItem) out.push(supItem);
-  if (resItem) out.push(resItem);
+  // Add verified 3+ touch horizontal Key S/R levels only if they don't duplicate a Box border
+  const horiz = findHorizontalKeyLevels(cs, swings, off, atr);
+  for (const h of horiz) {
+    const nearBox = out.some(
+      (d) => d.kind === 'box' && (Math.abs(d.top - h.p1) < atr * 0.6 || Math.abs(d.bot - h.p1) < atr * 0.6)
+    );
+    if (!nearBox) out.push(h);
+  }
 
   return out;
 }
@@ -570,7 +721,6 @@ function readFullStore(): FullTlStore {
 function writeFullStore(store: FullTlStore) {
   if (typeof window === 'undefined') return;
   try {
-    // Keep store bounded to 120 symbol|tf keys
     const keys = Object.keys(store);
     if (keys.length > 120) {
       for (const k of keys.slice(0, keys.length - 120)) delete store[k];
@@ -706,7 +856,6 @@ export function resolveActiveDrawings(
     out.push(pinnedIds.has(d.id) ? { ...d, pinned: true } : d);
   }
 
-  // Re-attach user-pinned drawings that are no longer in the latest auto list
   const n = candles.length;
   if (n >= 2) {
     for (const s of store.saved) {

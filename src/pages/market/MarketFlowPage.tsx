@@ -3,7 +3,7 @@ import { UiIconProvider } from '@/assets/svg';
 import { ThemeToggle } from '@/components/chrome/ThemeToggle';
 import { CapsuleSegmented } from '@/components/common/CapsuleSegmented';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { applyTheme } from '@/lib/applyTheme';
+import { applyTheme, readStoredTheme } from '@/lib/applyTheme';
 import { getUniverse, loadUnderlyings, type Underlying } from '@/lib/underlyings';
 import { FlowStatus } from '@/features/market-flow/FlowStatus';
 import {
@@ -63,15 +63,14 @@ export function MarketSectorFlow() {
   const [scope, setScope] = useState<FlowUniverse>(loadUniverse);
 
   useEffect(() => {
-    if (!document.documentElement.dataset.theme) {
-      applyTheme('dark', false);
-    }
+    applyTheme(readStoredTheme(), false);
     let active = true;
     void loadUnderlyings().then((list) => {
       if (active) setUniverse(list);
     });
     return () => {
       active = false;
+      applyTheme('dark', false);
     };
   }, []);
 

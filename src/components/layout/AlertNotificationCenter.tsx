@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { TRACKED_INDICES, TRACKED_STOCKS } from '../../data/instruments';
 import { INITIAL_SECTORS_DATA } from '../../data/sectorsData';
+import { isMarketSessionTime } from '../../lib/marketSession';
 import { upstoxFeed } from '../../services/upstoxFeed';
 import { useMarketStore } from '../../store/useMarketStore';
 
@@ -40,10 +41,7 @@ export const AlertNotificationCenter = () => {
 
     const list: SystemAlert[] = [];
     const now = Date.now();
-    const ist = new Date(new Date(now).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-    const day = ist.getDay();
-    const mins = ist.getHours() * 60 + ist.getMinutes();
-    const inSession = day >= 1 && day <= 5 && mins >= 9 * 60 && mins <= 15 * 60 + 40;
+    const inSession = isMarketSessionTime(now);
 
     if (connectionStatus === 'no-token') {
       list.push({

@@ -1,5 +1,5 @@
 import { TRACKED_INDICES, TRACKED_STOCKS } from '@/data/instruments';
-import { marketParts } from '@/lib/marketSession';
+import { isMarketSessionTime, marketParts } from '@/lib/marketSession';
 import { fetchHistoryCandles, fetchIntradayCandles } from '@/services/candleApi';
 import type { FuturesSeries } from '../options-scanner/futuresModel';
 import { sessionEndOf } from './marketFlowModel';
@@ -35,7 +35,6 @@ function mapSpotCandles(
 ): Array<{ at: number; close: number; oi: number }> {
   if (!Array.isArray(raw) || raw.length === 0) return [];
 
-  // Group valid candles by IST dateKey
   const byDay = new Map<string, Map<number, { at: number; close: number; vol: number }>>();
 
   for (const row of raw) {
@@ -68,7 +67,6 @@ function mapSpotCandles(
 
   if (byDay.size === 0) return [];
 
-  // Prefer exact sessionDate; otherwise take the latest trading day present
   let pickedDate = sessionDate;
   let picked = byDay.get(sessionDate);
   if (!picked || picked.size < 2) {
@@ -114,21 +112,23 @@ export async function fetchSpotSeries(
   const key = spotInstrumentKey(symbol);
   if (!key) return null;
 
-  let res = await fetchIntradayCandles(key, '1minute', signal);
-  let candles = res.ok ? mapSpotCandles(res.candles, sessionDate) : [];
+  let candles: Array<{ at: number; close: number; oi: number }> = [];
 
-  // Weekend / off-market fallback: fetch 7-day range like NovaQuantChart
-  if (candles.length < 2) {
-    const fromDate = shiftYmd(sessionDate, -7);
-    res = await fetchHistoryCandles(key, '1minute', sessionDate, fromDate, signal);
+  if (isMarketSessionTime(Date.now())) {
+    const res = await fetchIntradayCandles(key, '1minute', signal);
     if (res.ok) candles = mapSpotCandles(res.candles, sessionDate);
   }
 
-  // Fallback against real IST today if market.date differs from broker calendar
+  if (candles.length < 2) {
+    const fromDate = shiftYmd(sessionDate, -7);
+    const res = await fetchHistoryCandles(key, '1minute', sessionDate, fromDate, signal);
+    if (res.ok) candles = mapSpotCandles(res.candles, sessionDate);
+  }
+
   if (candles.length < 2) {
     const todayIst = marketParts(Date.now()).dateKey;
     if (todayIst !== sessionDate) {
-      res = await fetchHistoryCandles(key, '1minute', todayIst, shiftYmd(todayIst, -7), signal);
+      const res = await fetchHistoryCandles(key, '1minute', todayIst, shiftYmd(todayIst, -7), signal);
       if (res.ok) candles = mapSpotCandles(res.candles, sessionDate);
     }
   }

@@ -6,7 +6,7 @@ export const ChartMobile: React.FC<ChartShellProps> = ({
   theme, toggleTheme, symbol, name, ltp, changePct, loading, loadingOlder, error, onClose,
   timeframe, pickTf, chartType, setChartType, indCount, onOpenInds,
   showNova, setShowNova, showPOI, setShowPOI, showTrail, setShowTrail, showHUD, setShowHUD,
-  showTL, setShowTL,
+  showTL, setShowTL, showFib, setShowFib,
   activeRange, pickRange, barCount, canvasArea, modalSlot,
 }) => (
   <div data-nova={theme} data-view="mobile" className="flex h-full w-full flex-col overflow-hidden bg-white text-slate-800">
@@ -37,6 +37,7 @@ export const ChartMobile: React.FC<ChartShellProps> = ({
         </select>
         <button type="button" onClick={onOpenInds} className="shrink-0 rounded bg-sky-600 px-2 py-0.5 text-[11px] font-bold text-white">ƒx{indCount ? ` (${indCount})` : ""}</button>
         <button type="button" onClick={() => setShowTL((v) => !v)} className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-bold ${showTL ? "bg-cyan-600 text-white" : "bg-slate-100"}`}>TL</button>
+        <button type="button" onClick={() => setShowFib((v) => !v)} className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-bold ${showFib ? "bg-purple-600 text-white" : "bg-slate-100"}`}>FIB</button>
         <button type="button" onClick={() => setShowNova((v) => !v)} className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-bold ${showNova ? "bg-amber-500 text-white" : "bg-slate-100"}`}>NOVA</button>
         <button type="button" onClick={() => setShowPOI((v) => !v)} className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-semibold ${showPOI ? "bg-indigo-600 text-white" : "bg-slate-100"}`}>POI</button>
         <button type="button" onClick={() => setShowTrail((v) => !v)} className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-semibold ${showTrail ? "bg-red-600 text-white" : "bg-slate-100"}`}>TRAIL</button>

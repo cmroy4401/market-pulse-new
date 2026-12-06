@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ActionableTradeSetup, getStoredJournal, clearStoredJournal } from '../services/signalEngine';
 import { useMarketStore } from '../store/useMarketStore';
 
@@ -12,8 +12,15 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
   const openChart = useMarketStore((state) => state.openChart);
   const setFocus = useMarketStore((state) => state.setFocus);
 
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setRecords(getStoredJournal());
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const handleClear = () => {
-    if (window.confirm('Are you sure you want to clear today\'s Stock Journal?')) {
+    if (window.confirm("Are you sure you want to clear today's Stock Journal?")) {
       clearStoredJournal();
       setRecords([]);
     }
@@ -149,6 +156,10 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
         ) : (
           filteredRecords.map((trade) => {
             const isCE = trade.type === 'CE';
+            const rrLabel =
+              trade.currentRR >= 0
+                ? `1:${trade.currentRR.toFixed(1)} RUNNING`
+                : `${trade.currentRR.toFixed(1)}R RUNNING`;
             return (
               <div
                 key={trade.id}
@@ -201,7 +212,7 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
                       }`}
                     >
                       {trade.stage === 'TRIGGERED'
-                        ? '1:1.6 RUNNING'
+                        ? rrLabel
                         : trade.stage === 'WAITING_RETEST'
                         ? 'RETESTING'
                         : trade.stage}

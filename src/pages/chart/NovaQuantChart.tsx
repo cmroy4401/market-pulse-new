@@ -504,18 +504,18 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
         }
       }
 
-      if (showNova && showPOI) {
+      if (showPOI) {
         for (const z of zones.sells) {
           const y1 = Y(z.top), y2 = Y(z.bot), x0 = Math.max(0, X(Math.max(z.start, start)));
-          ctx.fillStyle = "rgba(239,68,68,0.10)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.strokeStyle = "rgba(248,113,113,0.65)"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.fillStyle = "#dc2626"; ctx.font = "bold 9px sans-serif"; ctx.fillText("BSL", Math.min(chartW - 36, x0 + 6), y1 + 10);
+          ctx.fillStyle = "rgba(239,68,68,0.12)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.strokeStyle = "#f87171"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.fillStyle = "#dc2626"; ctx.font = "bold 9px sans-serif"; ctx.fillText("Sell Liquidity", Math.min(chartW - 76, x0 + 6), y1 + 11);
         }
         for (const z of zones.buys) {
           const y1 = Y(z.top), y2 = Y(z.bot), x0 = Math.max(0, X(Math.max(z.start, start)));
-          ctx.fillStyle = "rgba(34,197,94,0.10)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.strokeStyle = "rgba(74,222,128,0.65)"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.fillStyle = "#16a34a"; ctx.font = "bold 9px sans-serif"; ctx.fillText("SSL", Math.min(chartW - 36, x0 + 6), y2 - 3);
+          ctx.fillStyle = "rgba(34,197,94,0.12)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.strokeStyle = "#4ade80"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.fillStyle = "#16a34a"; ctx.font = "bold 9px sans-serif"; ctx.fillText("Buy Liquidity", Math.min(chartW - 76, x0 + 6), y2 - 4);
         }
         const drawZ = (z: (typeof obfvg.obs)[0]) => {
           if (z.end < start || z.start > end) return;
@@ -525,12 +525,20 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           if (y2 < -10 || y1 > chartH + 10) return;
           y1 = Math.max(0, Math.min(chartH, y1)); y2 = Math.max(0, Math.min(chartH, y2));
           const topY = Math.min(y1, y2);
-          ctx.fillStyle = z.kind === "OB" ? (z.bull ? "rgba(34,197,94,0.18)" : "rgba(239,68,68,0.18)") : (z.bull ? "rgba(14,165,233,0.16)" : "rgba(249,115,22,0.16)");
+          ctx.fillStyle = z.kind === "OB" ? (z.bull ? "rgba(34,197,94,0.22)" : "rgba(239,68,68,0.22)") : (z.bull ? "rgba(14,165,233,0.20)" : "rgba(249,115,22,0.20)");
           ctx.strokeStyle = z.kind === "OB" ? (z.bull ? "#16a34a" : "#ef4444") : (z.bull ? "#0284c7" : "#ea580c");
-          ctx.lineWidth = 1.1; ctx.fillRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1))); ctx.strokeRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
-          ctx.font = "bold 8.5px sans-serif"; ctx.fillStyle = ctx.strokeStyle as string; ctx.fillText(z.kind, x1 + 3, topY + 9);
+          ctx.lineWidth = 1.2; ctx.fillRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1))); ctx.strokeRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
+          ctx.font = "bold 9px sans-serif"; ctx.fillStyle = ctx.strokeStyle as string; ctx.fillText(z.kind, x1 + 3, topY + 10);
         };
         obfvg.obs.forEach(drawZ); obfvg.fvgs.forEach(drawZ);
+        for (const poi of obfvg.pois) {
+          if (poi.idx < start || poi.idx > end) continue;
+          const px = X(poi.idx), py = Y(poi.price);
+          if (py < 8 || py > chartH - 8) continue;
+          ctx.fillStyle = poi.bull ? "#2563eb" : "#db2777"; ctx.beginPath(); ctx.arc(px, py, 3.2, 0, Math.PI * 2); ctx.fill();
+          ctx.font = "bold 9px sans-serif"; ctx.fillText("+ POI", px + 5, py + 3);
+        }
+      
       }
 
       // Auto Fibonacci Retracement & Golden Pocket (0.618 - 0.786 OTE)

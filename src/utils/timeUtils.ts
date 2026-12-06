@@ -1,4 +1,5 @@
 // src/utils/timeUtils.ts
+import { isMarketSessionTime } from '../lib/marketSession';
 
 export const getISTDateObject = (): Date => {
   const now = new Date();
@@ -23,11 +24,8 @@ export const isGiftNiftySessionOpen = (ist: Date): boolean => {
   return false;
 };
 
-export const isDomesticSessionOpen = (ist: Date): boolean => {
-  const day = ist.getDay();
-  if (day < 1 || day > 5) return false;
-  const totalMinutes = ist.getHours() * 60 + ist.getMinutes();
-  return totalMinutes >= 540 && totalMinutes <= 930; // 09:00 AM to 03:30 PM
+export const isDomesticSessionOpen = (_ist?: Date): boolean => {
+  return isMarketSessionTime(Date.now());
 };
 
 export const getISTDateTime = (): string => {

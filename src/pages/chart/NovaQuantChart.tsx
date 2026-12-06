@@ -491,7 +491,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
       }
       ctx.strokeStyle = TH.paneSep; ctx.beginPath(); ctx.moveTo(chartW + 0.5, 0); ctx.lineTo(chartW + 0.5, chartH); ctx.stroke();
 
-      // Standard Pivots — bigger readable mobile font (11px)
+      // Standard Pivots — crisp readable 11px pills on left edge
       if (showNova) {
         for (const pv of pivots) {
           const y = Y(pv.price);
@@ -506,62 +506,68 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
         }
       }
 
-      // Independent POI button: Sell/Buy Liquidity, OB, FVG & + POI dots
+      // Independent POI button: Ultra-light, soft OB / FVG / Liquidity boxes + +POI dots
       if (showPOI) {
         for (const z of zones.sells) {
           const y1 = Y(z.top), y2 = Y(z.bot), x0 = Math.max(0, X(Math.max(z.start, start)));
-          ctx.fillStyle = "rgba(239,68,68,0.12)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.strokeStyle = "#f87171"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.fillStyle = "#dc2626"; ctx.font = "bold 10px sans-serif"; ctx.fillText("Sell Liquidity", Math.min(chartW - 82, x0 + 6), y1 + 12);
+          ctx.fillStyle = "rgba(239,68,68,0.05)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.strokeStyle = "rgba(248,113,113,0.35)"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.fillStyle = "rgba(220,38,38,0.75)"; ctx.font = "bold 9.5px sans-serif"; ctx.fillText("Sell Liquidity", Math.min(chartW - 82, x0 + 6), y1 + 11);
         }
         for (const z of zones.buys) {
           const y1 = Y(z.top), y2 = Y(z.bot), x0 = Math.max(0, X(Math.max(z.start, start)));
-          ctx.fillStyle = "rgba(34,197,94,0.12)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.strokeStyle = "#4ade80"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.fillStyle = "#16a34a"; ctx.font = "bold 10px sans-serif"; ctx.fillText("Buy Liquidity", Math.min(chartW - 82, x0 + 6), y2 - 4);
+          ctx.fillStyle = "rgba(34,197,94,0.05)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.strokeStyle = "rgba(74,222,128,0.35)"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.fillStyle = "rgba(22,163,74,0.75)"; ctx.font = "bold 9.5px sans-serif"; ctx.fillText("Buy Liquidity", Math.min(chartW - 82, x0 + 6), y2 - 4);
         }
         const drawZ = (z: (typeof obfvg.obs)[0]) => {
           if (z.end < start || z.start > end) return;
-          const x1 = Math.max(0, X(Math.max(z.start, start)) - barW * 0.5);
-          const w = Math.min(Math.max(barW * 3, X(Math.min(z.end, end)) - X(Math.max(z.start, start)) + barW), barW * 16, chartW - x1);
+          const x1 = Math.max(0, X(Math.max(z.start, start)) - barW * 0.4);
+          const x2 = Math.min(chartW, X(Math.min(z.end, end)) + barW * 0.4);
+          const w = Math.max(barW * 2, x2 - x1);
           let y1 = Y(z.top), y2 = Y(z.bot);
           if (y2 < -10 || y1 > chartH + 10) return;
           y1 = Math.max(0, Math.min(chartH, y1)); y2 = Math.max(0, Math.min(chartH, y2));
           const topY = Math.min(y1, y2);
-          ctx.fillStyle = z.kind === "OB" ? (z.bull ? "rgba(34,197,94,0.22)" : "rgba(239,68,68,0.22)") : (z.bull ? "rgba(14,165,233,0.20)" : "rgba(249,115,22,0.20)");
-          ctx.strokeStyle = z.kind === "OB" ? (z.bull ? "#16a34a" : "#ef4444") : (z.bull ? "#0284c7" : "#ea580c");
-          ctx.lineWidth = 1.2; ctx.fillRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1))); ctx.strokeRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
-          ctx.font = "bold 10px sans-serif"; ctx.fillStyle = ctx.strokeStyle as string; ctx.fillText(z.kind, x1 + 4, topY + 11);
+          ctx.fillStyle = z.kind === "OB"
+            ? (z.bull ? "rgba(34,197,94,0.06)" : "rgba(239,68,68,0.06)")
+            : (z.bull ? "rgba(14,165,233,0.05)" : "rgba(249,115,22,0.05)");
+          ctx.strokeStyle = z.kind === "OB"
+            ? (z.bull ? "rgba(22,163,74,0.42)" : "rgba(239,68,68,0.42)")
+            : (z.bull ? "rgba(2,132,199,0.38)" : "rgba(234,88,12,0.38)");
+          ctx.lineWidth = 0.9;
+          ctx.fillRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
+          ctx.strokeRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
+          ctx.font = "bold 9px sans-serif";
+          ctx.fillStyle = z.kind === "OB" ? (z.bull ? "#16a34a" : "#dc2626") : (z.bull ? "#0284c7" : "#ea580c");
+          ctx.fillText(z.kind, x1 + 4, topY + 10);
         };
         obfvg.obs.forEach(drawZ); obfvg.fvgs.forEach(drawZ);
         for (const poi of obfvg.pois) {
           if (poi.idx < start || poi.idx > end) continue;
           const px = X(poi.idx), py = Y(poi.price);
           if (py < 8 || py > chartH - 8) continue;
-          ctx.fillStyle = poi.bull ? "#2563eb" : "#db2777"; ctx.beginPath(); ctx.arc(px, py, 3.5, 0, Math.PI * 2); ctx.fill();
-          ctx.font = "bold 10px sans-serif"; ctx.fillText("+ POI", px + 6, py + 3.5);
+          ctx.fillStyle = poi.bull ? "#2563eb" : "#db2777"; ctx.beginPath(); ctx.arc(px, py, 3.2, 0, Math.PI * 2); ctx.fill();
+          ctx.font = "bold 9.5px sans-serif"; ctx.fillText("+ POI", px + 5, py + 3);
         }
       }
 
-      // Auto Fibonacci Retracement & Golden Pocket — bigger mobile-friendly labels on left end (no overlap with BASE/RISK)
+      // Auto Fibonacci Retracement — numbers on the FAR RIGHT side (away from candles) + soft Golden Pocket
       if (showFib && autoFib) {
-        const fx0 = Math.max(6, X(Math.min(autoFib.startIdx, autoFib.endIdx)));
+        const fx0 = Math.max(0, X(Math.min(autoFib.startIdx, autoFib.endIdx)));
         const fx1 = chartW;
 
         const gyTop = Y(autoFib.goldenTop);
         const gyBot = Y(autoFib.goldenBot);
         if (gyBot > 0 && gyTop < chartH) {
           ctx.fillStyle = autoFib.inGoldenZone
-            ? (dk ? "rgba(234,179,8,0.20)" : "rgba(234,179,8,0.18)")
-            : (dk ? "rgba(234,179,8,0.09)" : "rgba(234,179,8,0.10)");
+            ? (dk ? "rgba(234,179,8,0.11)" : "rgba(234,179,8,0.10)")
+            : (dk ? "rgba(234,179,8,0.05)" : "rgba(234,179,8,0.06)");
           ctx.fillRect(fx0, gyTop, Math.max(0, fx1 - fx0), Math.max(2, gyBot - gyTop));
-          ctx.font = "bold 10.5px sans-serif";
-          ctx.fillStyle = dk ? "#facc15" : "#a16207";
-          ctx.fillText(autoFib.inGoldenZone ? "★ GOLDEN POCKET" : "GOLDEN POCKET", fx0 + 6, Math.min(gyBot - 3, Math.max(gyTop + 12, (gyTop + gyBot) / 2 + 4)));
         }
 
-        ctx.strokeStyle = dk ? "rgba(148,163,184,0.45)" : "rgba(100,116,139,0.5)";
-        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = dk ? "rgba(148,163,184,0.38)" : "rgba(100,116,139,0.42)";
+        ctx.lineWidth = 1;
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
         ctx.moveTo(X(autoFib.startIdx), Y(autoFib.startPrice));
@@ -572,8 +578,8 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
         for (const lv of autoFib.levels) {
           const ly = Y(lv.price);
           if (ly < 6 || ly > chartH - 6) continue;
-          ctx.strokeStyle = lv.color + (lv.isGolden ? "dd" : lv.isExt ? "99" : "aa");
-          ctx.lineWidth = lv.isGolden ? 1.6 : 1.1;
+          ctx.strokeStyle = lv.color + (lv.isGolden ? "bb" : lv.isExt ? "77" : "88");
+          ctx.lineWidth = lv.isGolden ? 1.4 : 1;
           ctx.setLineDash(lv.isExt ? [5, 4] : []);
           ctx.beginPath();
           ctx.moveTo(fx0, ly);
@@ -584,30 +590,29 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           const txt = `${lv.label} (${fmtPrice(lv.price, pStep)})`;
           ctx.font = lv.isGolden ? "bold 11px ui-monospace, monospace" : "bold 10.5px ui-monospace, monospace";
           const tw = ctx.measureText(txt).width;
-          const lx = Math.min(fx0 + 4, Math.max(4, fx1 - tw - 120));
-          ctx.fillStyle = dk ? "rgba(11,18,32,0.84)" : "rgba(255,255,255,0.88)";
-          drawRoundedRect(ctx, lx - 3, ly - 13, tw + 8, 15, 3);
-          ctx.fill();
+          const lx = Math.max(fx0 + 4, fx1 - tw - 6);
+          ctx.fillStyle = dk ? "rgba(11,18,32,0.82)" : "rgba(255,255,255,0.86)";
+          ctx.fillRect(lx - 3, ly - 12, tw + 6, 14);
           ctx.fillStyle = lv.color;
-          ctx.fillText(txt, lx + 1, ly - 2);
+          ctx.fillText(txt, lx, ly - 1.5);
         }
         ctx.lineWidth = 1;
       }
 
-      // Auto Sideways Boxes & Parallel Channels — subtle background fills (under candles)
+      // Auto Sideways Boxes & Parallel Channels — ultra-soft background tint (under candles)
       if (showTL && activeDrawings.length) {
         for (const d of activeDrawings) {
           const sel = d.id === selectedTlId;
           if (d.kind === "box") {
             const x1 = X(d.iStart), x2 = X(d.iEnd), y1 = Y(d.top), y2 = Y(d.bot);
-            ctx.fillStyle = sel ? "rgba(245,158,11,0.18)" : dk ? "rgba(245,158,11,0.08)" : "rgba(245,158,11,0.09)";
+            ctx.fillStyle = sel ? "rgba(245,158,11,0.12)" : "rgba(245,158,11,0.05)";
             ctx.fillRect(x1, y1, Math.max(4, x2 - x1), Math.max(4, y2 - y1));
           } else if (d.kind === "channel") {
             const eI = d.endIdx + 8;
             const pEnd = d.p1 + d.slope * (eI - d.i1);
             ctx.fillStyle = d.dir === "up"
-              ? (sel ? "rgba(16,185,129,0.16)" : "rgba(16,185,129,0.06)")
-              : (sel ? "rgba(244,63,94,0.16)" : "rgba(244,63,94,0.06)");
+              ? (sel ? "rgba(16,185,129,0.10)" : "rgba(16,185,129,0.04)")
+              : (sel ? "rgba(244,63,94,0.10)" : "rgba(244,63,94,0.04)");
             ctx.beginPath();
             ctx.moveTo(X(d.i1), Y(d.p1));
             ctx.lineTo(X(eI), Y(pEnd));
@@ -618,7 +623,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           }
         }
       }
-// Independent crisp TRAIL line only (NO background shadow)
+// Independent crisp TRAIL line only
       if (showTrail && trail.vals.length) {
         ctx.lineWidth = 1.6; ctx.beginPath();
         let started = false;
@@ -635,7 +640,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
         ctx.lineWidth = 1;
       }
 
-      // Larger mobile-friendly BASE / RISK / Z1 / Z2 / Z3 pills
+      // ENTRY / SL / T1 / T2 / T3 pills (auto-shifts left if a Fib label is at the same Y height)
       if (showNova && plan && plan.startIdx <= end) {
         const rx0 = Math.max(0, X(Math.max(plan.startIdx, start)));
         const levels = [
@@ -652,7 +657,10 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           ctx.beginPath(); ctx.moveTo(rx0, ly); ctx.lineTo(chartW, ly); ctx.stroke(); ctx.setLineDash([]);
           ctx.fillStyle = lv.color; ctx.beginPath(); ctx.arc(chartW - 4, ly, 3.2, 0, Math.PI * 2); ctx.fill();
           ctx.font = "bold 11.5px ui-monospace, monospace";
-          const tw = ctx.measureText(lv.label).width + 14, bx = Math.max(rx0 + 4, chartW - tw - 10);
+          const tw = ctx.measureText(lv.label).width + 14;
+          const nearFib = Boolean(showFib && autoFib && autoFib.levels.some((fl) => Math.abs(Y(fl.price) - ly) < 16));
+          const rightPad = nearFib ? 116 : 10;
+          const bx = Math.max(rx0 + 4, chartW - tw - rightPad);
           drawRoundedRect(ctx, bx, ly - 10.5, tw, 21, 5); ctx.fill();
           ctx.fillStyle = "#ffffff"; ctx.fillText(lv.label, bx + 7, ly + 4);
         }
@@ -691,7 +699,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
         }
       }
 
-      // Auto Trendlines, Key S/R, Parallel Channels & Sideways Box borders, touch dots & breakouts
+      // Auto Trendlines, Key S/R, Parallel Channels & Sideways Box borders (labels centered so they never overlap ★ BUY/SELL)
       if (showTL && activeDrawings.length) {
         for (const d of activeDrawings) {
           const sel = d.id === selectedTlId;
@@ -720,9 +728,10 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
               drawPill(ctx, d.breakout.dir === "up" ? "BOX BREAKOUT ↑" : "BOX BREAKDOWN ↓", Math.min(chartW - 64, bx), d.breakout.dir === "up" ? Math.max(16, by - 18) : Math.min(chartH - 16, by + 18), d.breakout.dir === "up" ? "#059669" : "#dc2626", "#fff", "bold 10.5px sans-serif", 7, 18);
             }
           } else if (d.kind === "channel") {
-            const eI = d.endIdx, extI = d.endIdx + 8;
+            const eI = d.endIdx, extI = d.endIdx + 8, midI = Math.floor((d.i1 + eI) / 2);
             const pEnd = d.p1 + d.slope * (eI - d.i1);
             const pExt = d.p1 + d.slope * (extI - d.i1);
+            const pMid = d.p1 + d.slope * (midI - d.i1);
             const col = d.dir === "up" ? (sel ? "#34d399" : "#10b981") : (sel ? "#fb7185" : "#f43f5e");
             ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.6 : 1.9; ctx.setLineDash([]);
             ctx.beginPath();
@@ -734,7 +743,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
             ctx.moveTo(X(eI), Y(pEnd)); ctx.lineTo(X(extI), Y(pExt));
             ctx.moveTo(X(eI), Y(pEnd + d.oppDelta)); ctx.lineTo(X(extI), Y(pExt + d.oppDelta));
             ctx.stroke();
-            ctx.strokeStyle = d.dir === "up" ? "rgba(16,185,129,0.45)" : "rgba(244,63,94,0.45)";
+            ctx.strokeStyle = d.dir === "up" ? "rgba(16,185,129,0.40)" : "rgba(244,63,94,0.40)";
             ctx.lineWidth = 1; ctx.setLineDash([3, 4]);
             ctx.beginPath(); ctx.moveTo(X(d.i1), Y(d.p1 + d.oppDelta / 2)); ctx.lineTo(X(extI), Y(pExt + d.oppDelta / 2)); ctx.stroke();
             ctx.setLineDash([]);
@@ -747,16 +756,17 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
                 ctx.beginPath(); ctx.arc(hx, hy, 4.4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
               }
             }
-            const topEnd = Math.max(pEnd, pEnd + d.oppDelta);
-            drawPill(ctx, `${pinTag}${d.label}`, Math.max(72, Math.min(chartW - 72, X(eI) - 26)), Math.max(15, Y(topEnd) - 13), d.dir === "up" ? "#059669" : "#e11d48", "#fff", "bold 10.5px sans-serif", 7, 18);
+            const topMid = Math.max(pMid, pMid + d.oppDelta);
+            drawPill(ctx, `${pinTag}${d.label}`, Math.max(72, Math.min(chartW - 140, X(midI))), Math.max(15, Y(topMid) - 13), d.dir === "up" ? "#059669" : "#e11d48", "#fff", "bold 10.5px sans-serif", 7, 18);
             if (d.breakout) {
               const bx = X(d.breakout.idx), by = Y(d.breakout.price);
               drawPill(ctx, d.breakout.dir === "up" ? "CH BREAKOUT ↑" : "CH BREAKDOWN ↓", Math.min(chartW - 64, bx), d.breakout.dir === "up" ? Math.max(16, by - 18) : Math.min(chartH - 16, by + 18), d.breakout.dir === "up" ? "#059669" : "#dc2626", "#fff", "bold 10.5px sans-serif", 7, 18);
             }
           } else {
-            const eI = d.endIdx, extI = d.endIdx + 8;
+            const eI = d.endIdx, extI = d.endIdx + 8, midI = Math.floor((d.i1 + eI) / 2);
             const pEnd = d.p1 + d.slope * (eI - d.i1);
             const pExt = d.p1 + d.slope * (extI - d.i1);
+            const pMid = d.p1 + d.slope * (midI - d.i1);
             const isSup = d.role === "support";
             const isHoriz = Math.abs(d.slope) < 1e-9;
             const col = isHoriz
@@ -777,7 +787,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
                 ctx.beginPath(); ctx.arc(hx, hy, 4.4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
               }
             }
-            drawPill(ctx, `${pinTag}${d.label}`, Math.max(64, Math.min(chartW - 64, X(eI) - 22)), isSup ? Math.min(chartH - 15, Y(pEnd) + 14) : Math.max(15, Y(pEnd) - 14), col, "#fff", "bold 10.5px sans-serif", 7, 18);
+            drawPill(ctx, `${pinTag}${d.label}`, Math.max(64, Math.min(chartW - 140, X(midI))), isSup ? Math.min(chartH - 15, Y(pMid) + 14) : Math.max(15, Y(pMid) - 14), col, "#fff", "bold 10.5px sans-serif", 7, 18);
             if (d.breakout) {
               const bx = X(d.breakout.idx), by = Y(d.breakout.price);
               drawPill(ctx, d.breakout.dir === "up" ? "TL BREAKOUT ↑" : "TL BREAKDOWN ↓", Math.min(chartW - 64, bx), d.breakout.dir === "up" ? Math.max(16, by - 18) : Math.min(chartH - 16, by + 18), d.breakout.dir === "up" ? "#059669" : "#dc2626", "#fff", "bold 10.5px sans-serif", 7, 18);
@@ -793,13 +803,13 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           const x = X(s.idx);
           if (s.kind === "BOS" || s.kind === "CHoCH") {
             const ly = Y(s.level ?? s.price), x0 = s.fromIdx != null ? Math.max(0, X(s.fromIdx)) : Math.max(0, x - barW * 6);
-            ctx.strokeStyle = s.bull ? "rgba(22,163,74,0.7)" : "rgba(220,38,38,0.7)"; ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = s.bull ? "rgba(22,163,74,0.65)" : "rgba(220,38,38,0.65)"; ctx.setLineDash([3, 3]);
             ctx.beginPath(); ctx.moveTo(x0, ly); ctx.lineTo(x, ly); ctx.stroke(); ctx.setLineDash([]);
-            ctx.font = "bold 9.5px sans-serif"; ctx.fillStyle = s.bull ? "#16a34a" : "#dc2626"; ctx.textAlign = "center";
+            ctx.font = "bold 9px sans-serif"; ctx.fillStyle = s.bull ? "#16a34a" : "#dc2626"; ctx.textAlign = "center";
             ctx.fillText(s.kind, (x0 + x) / 2, s.bull ? ly - 4 : ly + 11); ctx.textAlign = "left";
           } else {
             const y = Y(s.price);
-            drawPill(ctx, s.kind, x, s.kind === "HH" || s.kind === "LH" ? y - 10 : y + 10, s.bull ? "rgba(22,163,74,0.85)" : "rgba(220,38,38,0.85)", "#fff", "bold 9px sans-serif", 4, 14);
+            drawPill(ctx, s.kind, x, s.kind === "HH" || s.kind === "LH" ? y - 10 : y + 10, s.bull ? "rgba(22,163,74,0.8)" : "rgba(220,38,38,0.8)", "#fff", "bold 8.5px sans-serif", 4, 13);
           }
         }
         for (const pt of patterns) {
@@ -808,20 +818,19 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           ctx.fillText(pt.label, X(pt.idx), pt.bull ? Y(pt.price) + 22 : Y(pt.price) - 20); ctx.textAlign = "left";
         }
 
-        // Glowing BUY / SELL pills right next to the trigger candle (NO top banner)
+        // Glowing ★ BUY / ★ SELL pills right next to the trigger candle
         for (const sig of signals) {
           if (sig.idx < start || sig.idx > end) continue;
           const x = X(sig.idx), y = Y(sig.price);
           const isBuy = sig.side === "BUY";
           const isAPlus = sig.grade === "A+";
           const ay = isBuy ? Math.min(chartH - 22, y + 6) : Math.max(22, y - 6);
-          const py = isBuy ? Math.min(chartH - 14, ay + 20) : Math.max(14, ay - 20);
+          const py = isBuy ? Math.min(chartH - 14, ay + 21) : Math.max(14, ay - 21);
 
           ctx.save();
-          ctx.shadowColor = isBuy ? "rgba(16,185,129,0.9)" : "rgba(244,63,94,0.9)";
-          ctx.shadowBlur = isAPlus ? 14 : 7;
+          ctx.shadowColor = isBuy ? "rgba(16,185,129,0.95)" : "rgba(244,63,94,0.95)";
+          ctx.shadowBlur = isAPlus ? 15 : 8;
 
-          // Pointer triangle
           ctx.fillStyle = isBuy ? "#10b981" : "#f43f5e";
           ctx.beginPath();
           if (isBuy) { ctx.moveTo(x, ay); ctx.lineTo(x - 6, ay + 9); ctx.lineTo(x + 6, ay + 9); }
@@ -829,11 +838,10 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           ctx.closePath();
           ctx.fill();
 
-          // Glowing pill
-          const font = isAPlus ? "bold 11.5px sans-serif" : "bold 10.5px sans-serif";
+          const font = isAPlus ? "bold 12px sans-serif" : "bold 11px sans-serif";
           ctx.font = font;
-          const padX = isAPlus ? 9 : 7;
-          const ph = isAPlus ? 21 : 18;
+          const padX = isAPlus ? 10 : 8;
+          const ph = isAPlus ? 22 : 19;
           const pw = ctx.measureText(sig.kind).width + padX * 2;
           const px = Math.max(4, Math.min(chartW - pw - 4, x - pw / 2));
           ctx.fillStyle = isBuy ? "#059669" : "#e11d48";
@@ -842,7 +850,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
 
           if (isAPlus) {
             ctx.strokeStyle = "#fde047";
-            ctx.lineWidth = 1.5;
+            ctx.lineWidth = 1.6;
             ctx.stroke();
           }
           ctx.shadowBlur = 0;
@@ -1139,6 +1147,15 @@ useEffect(() => {
 
   const resetY = () => { manualRangeRef.current = null; setIsManualY(false); scheduleDraw(); };
   const resetView = () => { manualRangeRef.current = null; setIsManualY(false); commitView({ barW: defaultBarW(chartWOf()), off: 4 }); updateCross(null); };
+  const reloadChart = () => {
+    const src = srcOf(timeframe);
+    rawCache.current.delete(`${instrumentKey}|${src}`);
+    viewInit.current = false;
+    manualRangeRef.current = null;
+    setIsManualY(false);
+    setSelectedTlId(null);
+    setNonce((x) => x + 1);
+  };
   const pickRange = (r: (typeof RANGES)[number]) => { setActiveRange(r.k); rangeReq.current = { k: r.k, span: r.span }; depthOverride.current = r.days; resetY(); if (r.tf === timeframe) setNonce((x) => x + 1); else setTimeframe(r.tf); };
   const pickTf = (tf: string) => { setActiveRange(null); resetY(); setTimeframe(tf); };
 
@@ -1302,9 +1319,37 @@ const canvasArea = (
         </div>
       )}
 
-      <div className="absolute bottom-7 right-24 z-10 flex flex-col items-end gap-1">
-        {isManualY && <button type="button" onClick={resetY} className="rounded bg-slate-800/90 px-2 py-0.5 text-[10px] font-bold text-white">AUTO</button>}
-        {view.off < -3 && <button type="button" onClick={resetView} className="rounded-full bg-slate-800/90 px-2.5 py-1 text-[11px] font-bold text-white shadow" title="Latest candle par jao">»</button>}
+      {/* Bottom-right controls next to HUD: AUTO, Jump-to-latest (») & Chart Reload (↻) */}
+      <div className="absolute bottom-7 right-24 z-10 flex items-center gap-1.5">
+        {isManualY && (
+          <button
+            type="button"
+            onClick={resetY}
+            className="rounded-md border border-slate-700 bg-slate-900/90 px-2 py-1 text-[10px] font-bold text-white shadow hover:bg-slate-800"
+          >
+            AUTO
+          </button>
+        )}
+        {view.off < -3 && (
+          <button
+            type="button"
+            onClick={resetView}
+            className="rounded-md border border-slate-700 bg-slate-900/90 px-2.5 py-1 text-[11px] font-bold text-white shadow hover:bg-slate-800"
+            title="Latest candle par jao"
+          >
+            »
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={reloadChart}
+          disabled={loading}
+          className="flex items-center justify-center rounded-md border border-slate-700 bg-slate-900/90 px-2.5 py-1 text-xs font-bold text-cyan-300 shadow hover:bg-slate-800 active:scale-95 disabled:opacity-50"
+          title="Reload Chart Data & Reset View"
+          aria-label="Reload Chart"
+        >
+          <span className={loading ? "inline-block animate-spin" : ""}>↻</span>
+        </button>
       </div>
     </div>
   );

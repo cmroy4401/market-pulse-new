@@ -3,12 +3,13 @@ import { ChevronDown, TrendingUp, Landmark, Activity, Coins, PieChart, Forward }
 import { INITIAL_INDICES_DATA, IndexItem } from '../data/indicesData';
 import { StockItem } from '../data/sectorsData';
 import { useMarketStore, useQuote } from '../store/useMarketStore';
+import { StockLogoBadge } from './common/StockLogoBadge';
 
 interface IndicesViewProps {
   searchQuery?: string;
 }
 
-const IndexIcon: React.FC<{ id: string; className?: string }> = ({ id, className = "w-3.5 h-3.5" }) => {
+const IndexIcon: React.FC<{ id: string; className?: string }> = ({ id, className = 'w-3.5 h-3.5' }) => {
   switch (id) {
     case 'nifty_50': return <TrendingUp className={className} />;
     case 'banknifty': return <Landmark className={className} />;
@@ -36,61 +37,6 @@ const getIndexBadgeStyle = (id: string): { bg: string; text: string; border: str
   }
 };
 
-const STOCK_COLOR_PALETTES = [
-  { bg: 'bg-[#581c87]/35', text: 'text-purple-300', border: 'border-purple-500/40' },
-  { bg: 'bg-[#065f46]/35', text: 'text-emerald-300', border: 'border-emerald-500/40' },
-  { bg: 'bg-[#0e7490]/35', text: 'text-cyan-300', border: 'border-cyan-500/40' },
-  { bg: 'bg-[#9a3412]/35', text: 'text-orange-300', border: 'border-orange-500/40' },
-  { bg: 'bg-[#78350f]/35', text: 'text-amber-300', border: 'border-amber-500/40' },
-  { bg: 'bg-[#1e40af]/35', text: 'text-blue-300', border: 'border-blue-500/40' },
-  { bg: 'bg-[#701a75]/35', text: 'text-fuchsia-300', border: 'border-fuchsia-500/40' },
-  { bg: 'bg-[#0f766e]/35', text: 'text-teal-300', border: 'border-teal-500/40' },
-  { bg: 'bg-[#831843]/35', text: 'text-rose-300', border: 'border-rose-500/40' },
-  { bg: 'bg-[#3f6212]/35', text: 'text-lime-300', border: 'border-lime-500/40' },
-  { bg: 'bg-[#1e3a8a]/35', text: 'text-indigo-300', border: 'border-indigo-500/40' },
-  { bg: 'bg-[#854d0e]/35', text: 'text-yellow-300', border: 'border-yellow-500/40' },
-];
-
-const getStockPalette = (symbol: string) => {
-  let hash = 0;
-  for (let i = 0; i < symbol.length; i++) {
-    hash = symbol.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  const index = Math.abs(hash) % STOCK_COLOR_PALETTES.length;
-  return STOCK_COLOR_PALETTES[index];
-};
-
-const StockBadge = ({ symbol }: { symbol: string }) => {
-  const [imgErr, setImgErr] = useState(false);
-  const clean = symbol ? symbol.toUpperCase().trim() : '';
-  const url = `https://assets.upstox.com/market-quote/images/one-symbol/${clean}.svg`;
-
-  if (imgErr || !clean) {
-    const abbr = clean.slice(0, 2);
-    const palette = getStockPalette(clean);
-    return (
-      <span
-        className={`w-5 h-5 md:w-6 md:h-6 rounded-full flex items-center justify-center text-[9px] md:text-[10px] font-extrabold shrink-0 border ${palette.bg} ${palette.text} ${palette.border}`}
-      >
-        {abbr}
-      </span>
-    );
-  }
-
-  return (
-    <span className="w-5 h-5 md:w-6 md:h-6 rounded-full bg-slate-900 border border-slate-700/60 overflow-hidden flex items-center justify-center shrink-0 p-0.5">
-      <img
-        src={url}
-        alt={clean}
-        className="w-full h-full object-contain rounded-full"
-        loading="lazy"
-        onError={() => setImgErr(true)}
-      />
-    </span>
-  );
-};
-
-// Self-contained LeftStockCard (No cross-file circular imports)
 const LeftStockCard = React.memo(({
   stock,
   isFocused,
@@ -137,7 +83,7 @@ const LeftStockCard = React.memo(({
       )}
 
       <div className="relative z-10 flex items-center gap-1.5 md:gap-2 overflow-hidden">
-        <StockBadge symbol={stock.symbol} />
+        <StockLogoBadge symbol={stock.symbol} rounded="full" />
         <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
           {stock.symbol}
         </span>
@@ -153,7 +99,6 @@ const LeftStockCard = React.memo(({
 });
 LeftStockCard.displayName = 'IndicesLeftStockCard';
 
-// Self-contained RightStockCard (No cross-file circular imports)
 const RightStockCard = React.memo(({
   stock,
   isFocused,
@@ -209,7 +154,7 @@ const RightStockCard = React.memo(({
         <span className="text-[11px] md:text-xs font-bold text-gray-200 truncate uppercase">
           {stock.symbol}
         </span>
-        <StockBadge symbol={stock.symbol} />
+        <StockLogoBadge symbol={stock.symbol} rounded="full" />
       </div>
     </div>
   );
@@ -220,7 +165,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
   const [expandedIndices, setExpandedIndices] = useState<Record<string, boolean>>({});
 
   const quotes = useMarketStore((state) => state.quotes);
-  const openChart = useMarketStore((state) => state.openChart);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
 
@@ -303,7 +247,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
 
         const hasIndexLiveTicks = activeTickCount > 0;
 
-        // Butterfly Sorting: Gainers High -> Low, Losers High Drop -> Low Drop
         gainers.sort((a, b) => (quotes[b.symbol]?.changePct ?? 0) - (quotes[a.symbol]?.changePct ?? 0));
         losers.sort((a, b) => (quotes[a.symbol]?.changePct ?? 0) - (quotes[b.symbol]?.changePct ?? 0));
 
@@ -322,7 +265,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
             key={idx.id}
             className="bg-[#0e1626] rounded-2xl border border-gray-800/80 overflow-hidden shadow-sm transition-colors duration-150"
           >
-            {/* Index Header Row */}
             <div
               onClick={() => toggleIndex(idx.id)}
               className="flex items-center justify-between px-3.5 py-3 md:px-5 md:py-3.5 cursor-pointer hover:bg-[#131c31]/50 transition-colors"
@@ -365,7 +307,6 @@ export const IndicesView: React.FC<IndicesViewProps> = ({ searchQuery = '' }) =>
               </div>
             </div>
 
-            {/* Symmetrical Waterfall Grid */}
             {isExpanded && (
               <div className="border-t border-gray-800/70 bg-[#090f1d] p-2.5 md:p-4">
                 <div className="grid grid-cols-2 gap-2 md:gap-3">

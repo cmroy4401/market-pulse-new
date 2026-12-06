@@ -164,7 +164,12 @@ export const useMarketStore = create<MarketState>()(
           q?.changePct != null ? `&chg=${encodeURIComponent(String(q.changePct))}` : '';
 
         const ownUrl = `?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`;
-        window.open(ownUrl, '_blank', 'noopener,noreferrer');
+        const win = window.open(ownUrl, '_blank');
+        if (win) {
+          win.opener = null;
+        } else {
+          window.location.assign(ownUrl);
+        }
       },
 
       closeChart: () => set(() => ({ activeChart: null })),

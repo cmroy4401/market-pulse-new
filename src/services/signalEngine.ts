@@ -8,7 +8,12 @@ import type {
   ActionableTradeSetup,
 } from '../types/signal.types';
 import { TRACKED_INDICES, TRACKED_STOCKS } from '../data/instruments';
-import { marketParts } from '../lib/marketSession';
+import {
+  marketParts,
+  isMarketSessionTime,
+  marketCloseMinuteFor,
+  MARKET_OPEN_MINUTE,
+} from '../lib/marketSession';
 import { fetchIntradayCandles } from './candleApi';
 import { upstoxFeed } from './upstoxFeed';
 import {
@@ -63,6 +68,7 @@ class SignalEngineService {
   private seedInFlight: Set<string> = new Set();
   private seedQueueRunning = false;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private cumVolume: Map<string, number> = new Map();
   private journalSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
@@ -98,7 +104,7 @@ class SignalEngineService {
             if (ampm === 'PM' && h < 12) h += 12;
             if (ampm === 'AM' && h === 12) h = 0;
             const mins = h * 60 + m;
-            if (mins >= 555 && mins <= 930) {
+            if (mins >= MARKET_OPEN_MINUTE && mins <= marketCloseMinuteFor(Date.now())) {
               this.confirmedTimestamps.set(k, timeStr);
             }
           }
@@ -167,7 +173,7 @@ class SignalEngineService {
 
         const parts = marketParts(ms);
         if (parts.dateKey !== todayKey) continue;
-        if (parts.minuteOfDay < 555 || parts.minuteOfDay > 930) continue;
+        if (parts.minuteOfDay < MARKET_OPEN_MINUTE || parts.minuteOfDay > marketCloseMinuteFor(ms)) continue;
 
         if (parts.minuteOfDay >= 555 && parts.minuteOfDay < 570) {
           orbHigh = Math.max(orbHigh, h);
@@ -279,8 +285,8 @@ class SignalEngineService {
   }
 
   public isWithinMarketHours(): boolean {
-    const parts = marketParts(Date.now());
-    return parts.weekday >= 1 && parts.weekday <= 5 && parts.minuteOfDay >= 555 && parts.minuteOfDay <= 930;
+    // Weekend, NSE holiday aur CAS close (15:40) sab marketSession handle karta hai
+    return isMarketSessionTime(Date.now());
   }
 
   private getIstMinutes(): number {
@@ -299,20 +305,27 @@ class SignalEngineService {
     const nowSec = Math.floor(Date.now() / 1000);
     const candleTime = Math.floor(nowSec / 300) * 300; // 5-min bucket
 
+    // quote.volume poore din ka cumulative volume hota hai -> candle volume = tick-to-tick difference
+    const cum = quote.volume || 0;
+    const prevCum = this.cumVolume.get(symbol);
+    const volDelta = prevCum !== undefined && cum >= prevCum ? cum - prevCum : 0;
+    if (cum > 0) this.cumVolume.set(symbol, cum);
+
+    // NOTE: quote.high / quote.low DAY ka high/low hai, candle ka nahi -> candle sirf LTP se banao
     const lastCandle = buffer[buffer.length - 1];
     if (lastCandle && lastCandle.time === candleTime) {
-      lastCandle.high = Math.max(lastCandle.high, quote.ltp, quote.high || 0);
-      lastCandle.low = Math.min(lastCandle.low, quote.ltp, quote.low || quote.ltp);
+      lastCandle.high = Math.max(lastCandle.high, quote.ltp);
+      lastCandle.low = Math.min(lastCandle.low, quote.ltp);
       lastCandle.close = quote.ltp;
-      if (quote.volume > 0) lastCandle.volume = quote.volume;
+      lastCandle.volume += volDelta;
     } else {
       buffer.push({
         time: candleTime,
         open: quote.ltp,
-        high: Math.max(quote.ltp, quote.high || quote.ltp),
-        low: Math.min(quote.ltp, quote.low || quote.ltp),
+        high: quote.ltp,
+        low: quote.ltp,
         close: quote.ltp,
-        volume: quote.volume || 0,
+        volume: volDelta,
       });
       if (buffer.length > 100) buffer.shift();
     }
@@ -370,7 +383,8 @@ class SignalEngineService {
     }
     this.updateCandleBuffer(quote.symbol, quote);
     this.updateFormingOrb(quote.symbol, quote, mins);
-    if (mins >= 570 && mins <= 575) {
+    // 09:30 ke baad kabhi bhi lock (pehle sirf 09:30-09:35 window tha)
+    if (mins >= 570) {
       this.lockOpenOrbsIfNeeded();
     }
     this.analyzeStock(quote, true);

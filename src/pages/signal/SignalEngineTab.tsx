@@ -119,6 +119,7 @@ export const SignalEngineTab: React.FC = () => {
     setFocus(symbol);
     setInspectedSymbol(symbol);
     setSearchQuery('');
+    void signalEngine.seedSymbol(symbol);
   };
 
   const viewProps: SignalViewProps = {
@@ -145,6 +146,7 @@ export const SignalEngineTab: React.FC = () => {
           onSelectSymbol={(sym) => {
             setFocus(sym);
             setInspectedSymbol(sym);
+            void signalEngine.seedSymbol(sym);
           }}
           onOpenChart={(sym) => {
             setFocus(sym);

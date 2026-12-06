@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { SymbolMark } from '@/components/common/SymbolMark';
 import { CaretLeftIcon, CaretRightIcon, CheckIcon, MinusIcon, XIcon } from '@/assets/svg/icons';
 import { expiryDisplay } from '@/components/common/expiryDisplay';
+import { useMarketStore } from '@/store/useMarketStore';
 import { fmtPrice } from '@/utils/formatters';
 import { candlesFromCloses } from './diagramModel';
 import { MINUTE } from './flowChartModel';
@@ -112,6 +113,13 @@ export function FlowPopup({ flow, mode }: FlowPopupProps) {
       )}
       {shown.pinned ? (
         <footer className="mf-popup__foot">
+          <button
+            type="button"
+            className="mf-link"
+            onClick={() => useMarketStore.getState().openChart({ name: stock.name, symbol: stock.symbol })}
+          >
+            Open Chart ↗
+          </button>
           <span>{pcrText(stock)}Levels from the {expiryDisplay(stock.expiry).label} expiry</span>
         </footer>
       ) : (

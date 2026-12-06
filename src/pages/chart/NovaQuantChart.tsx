@@ -918,16 +918,16 @@ const canvasArea = (
       )}
 
       {showNova && showHUD && candles.length > 0 && (
-        <div className="pointer-events-none absolute bottom-6 left-2 right-20 z-10 flex flex-col items-start gap-1">
+        <div className="pointer-events-none absolute bottom-7 left-2 right-20 z-10 flex flex-col items-center gap-1">
           <div className="max-w-full overflow-hidden rounded-lg border border-slate-700/80 bg-[#0b101b]/95 text-[9px] text-white shadow-xl backdrop-blur-sm">
-            <div className="flex items-center gap-1 border-b border-slate-700/70 px-1.5 py-0.5 font-mono">
+            <div className="flex flex-wrap items-center justify-center gap-1 border-b border-slate-700/70 px-2 py-0.5 font-mono">
               <span className="mr-1 font-bold text-slate-300">VOL <b className="text-white">{totalVol.toLocaleString()}</b></span>
               <span className={`rounded px-1.5 py-px font-bold ${hudStats.rsi >= 55 ? "bg-emerald-600/90" : hudStats.rsi <= 45 ? "bg-rose-600/90" : "bg-slate-600"} text-white`}>RSI {hudStats.rsi}</span>
               <span className={`rounded px-1.5 py-px font-bold ${hudStats.diPlus >= hudStats.diMinus ? "bg-emerald-600/80 text-white" : "bg-slate-700 text-slate-300"}`}>DI+ {hudStats.diPlus}</span>
               <span className={`rounded px-1.5 py-px font-bold ${hudStats.diMinus > hudStats.diPlus ? "bg-rose-600/80 text-white" : "bg-slate-700 text-slate-300"}`}>DI- {hudStats.diMinus}</span>
               <span className={`rounded px-1.5 py-px font-bold ${hudStats.adx >= 20 ? "bg-amber-500 text-slate-950" : "bg-slate-700 text-slate-300"}`}>ADX {hudStats.adx}</span>
             </div>
-            <div className="flex items-center gap-0.5 overflow-x-auto px-1.5 py-1">
+            <div className="flex items-center justify-center gap-0.5 overflow-x-auto px-2 py-1">
               {hudStats.cells.map((c) => (
                 <div key={c.tf} className="flex min-w-[20px] flex-col items-center gap-0.5">
                   <span className="text-[8px] font-bold text-slate-400">{c.tf}</span>
@@ -936,7 +936,7 @@ const canvasArea = (
               ))}
             </div>
           </div>
-          <div className="flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0b101b]/95 px-2 py-0.5 text-[9px] font-bold text-white shadow-lg">
+          <div className="flex items-center justify-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0b101b]/95 px-2.5 py-0.5 text-[9px] font-bold text-white shadow-lg">
             <span className="text-slate-300">Heat Map</span>
             <span className="rounded bg-slate-800 px-1 py-px font-mono text-amber-300">{hudStats.heatScore}</span>
             <div className="flex h-2.5 w-20 overflow-hidden rounded-sm bg-slate-800">

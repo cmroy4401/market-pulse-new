@@ -4,7 +4,10 @@ import { useMarketStore } from '@/store/useMarketStore';
 import { useMarketFeed, useSpotCandlesFeed } from './feed';
 import { buildMarketFlow, nearSeries, type FlowSettings, type MarketFlow } from './marketFlowModel';
 
-export const COMMIT_MS = 1200;
+const SMALL_SCREEN =
+  typeof window !== 'undefined' && Boolean(window.matchMedia?.('(max-width: 1279px)').matches);
+// Mobile/tablet par flow har 1.2s ki jagah 3s me rebuild hota hai (kam CPU, kam battery)
+export const COMMIT_MS = SMALL_SCREEN ? 3000 : 1200;
 
 export function useMarketFlow(universe: readonly Underlying[], settings: FlowSettings) {
   const data = useMarketFeed();

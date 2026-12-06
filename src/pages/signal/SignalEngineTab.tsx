@@ -1,5 +1,5 @@
 // src/pages/signal/SignalEngineTab.tsx
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { signalEngine } from '../../services/signalEngine';
 import { useMarketStore } from '../../store/useMarketStore';
 import type { Quote } from '../../types/market.types';
@@ -31,9 +31,29 @@ export interface SignalViewProps {
   onInspect: (symbol: string) => void;
 }
 
+function useThrottledQuotes<T>(value: T, ms: number): T {
+  const [held, setHeld] = useState(value);
+  const last = useRef(0);
+  const latest = useRef(value);
+  latest.current = value;
+
+  useEffect(() => {
+    if (Object.is(value, held)) return undefined;
+    const wait = Math.max(0, last.current + ms - Date.now());
+    const timer = window.setTimeout(() => {
+      last.current = Date.now();
+      setHeld(latest.current);
+    }, wait);
+    return () => window.clearTimeout(timer);
+  }, [value, held, ms]);
+
+  return held;
+}
+
 export const SignalEngineTab: React.FC = () => {
   const isMobile = useMediaQuery('(max-width: 768px)');
-  const quotes = useMarketStore((state) => state.quotes);
+  const rawQuotes = useMarketStore((state) => state.quotes);
+  const quotes = useThrottledQuotes(rawQuotes, 1000);
   const focus = useMarketStore((state) => state.focus);
   const setFocus = useMarketStore((state) => state.setFocus);
   const openChart = useMarketStore((state) => state.openChart);
@@ -89,7 +109,7 @@ export const SignalEngineTab: React.FC = () => {
     ).slice(0, 20);
   }, [searchQuery]);
 
-  const activeInspectorQuote = inspectedSymbol ? quotes[inspectedSymbol] || null : null;
+  const activeInspectorQuote = inspectedSymbol ? rawQuotes[inspectedSymbol] || null : null;
   const activeInspectorAnalysis = useMemo(() => {
     if (!inspectedSymbol) return null;
     return signalEngine.analyzeStock(activeInspectorQuote || ({ symbol: inspectedSymbol, ltp: 0 } as Quote));

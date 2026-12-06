@@ -138,6 +138,18 @@ export function aggregateByTf(raw: Candle[], tf: string): Candle[] {
   return out;
 }
 
+export function mergeHistoryAndIntraday(hist: Candle[], intra: Candle[], tf: string): Candle[] {
+  if (!intra.length) return aggregateByTf(hist, tf);
+  if (!hist.length) return aggregateByTf(intra, tf);
+
+  if (tf === "D" || tf === "W" || tf === "M") {
+    const intraDays = new Set(intra.map((c) => Math.floor((c.t + IST_S) / 86400)));
+    const filteredHist = hist.filter((c) => !intraDays.has(Math.floor((c.t + IST_S) / 86400)));
+    return aggregateByTf(mergeRaw(filteredHist, intra), tf);
+  }
+  return aggregateByTf(mergeRaw(hist, intra), tf);
+}
+
 function inSessionNow(nowS: number): boolean {
   const ist = new Date((nowS + IST_S) * 1000);
   const day = ist.getUTCDay();

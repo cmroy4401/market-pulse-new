@@ -1,5 +1,5 @@
 /**
- * Candle data — sirf Render backend se (token browser me nahi jata).
+ * Candle data — sirf backend se (token browser me nahi jata).
  * Backend response: { success, candles: [[ts, o, h, l, c, vol, oi], ...] }
  */
 const BACKEND_URL = (
@@ -16,9 +16,6 @@ export interface CandleResult {
 }
 
 async function getCandles(path: string, params: Record<string, string>, signal?: AbortSignal): Promise<CandleResult> {
-  if (!BACKEND_URL) {
-    return { ok: false, status: 0, candles: [], error: 'VITE_API_BASE set nahi hai (Cloudflare env me Render URL dalo)' };
-  }
   const qs = new URLSearchParams(params).toString();
   try {
     const res = await fetch(`${BACKEND_URL}${path}?${qs}`, { signal });

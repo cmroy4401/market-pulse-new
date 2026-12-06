@@ -1,6 +1,6 @@
 // src/store/useMarketStore.ts
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { persist, createJSONStorage, type StateStorage } from 'zustand/middleware';
 import type {
   Quote,
   BuildupType,
@@ -51,6 +51,55 @@ interface MarketState {
   closeChart: () => void;
   openIndexModal: (item: IndexModalItem) => void;
   closeIndexModal: () => void;
+}
+
+/**
+ * persist pehle har quote batch par ~250 quotes ko JSON.stringify + localStorage.setItem karta tha
+ * (har tick par main thread block -> phone par lag). Ab write 3 sec me ek baar hota hai.
+ */
+const WRITE_DELAY_MS = 3000;
+const pendingWrites = new Map<string, string>();
+let writeTimer: ReturnType<typeof setTimeout> | null = null;
+
+const flushWrites = () => {
+  writeTimer = null;
+  pendingWrites.forEach((value, key) => {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // storage full / private mode: ignore
+    }
+  });
+  pendingWrites.clear();
+};
+
+const debouncedStorage: StateStorage = {
+  getItem: (name) => {
+    try {
+      return pendingWrites.get(name) ?? localStorage.getItem(name);
+    } catch {
+      return null;
+    }
+  },
+  setItem: (name, value) => {
+    pendingWrites.set(name, value);
+    if (!writeTimer) writeTimer = setTimeout(flushWrites, WRITE_DELAY_MS);
+  },
+  removeItem: (name) => {
+    pendingWrites.delete(name);
+    try {
+      localStorage.removeItem(name);
+    } catch {
+      // ignore
+    }
+  },
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushWrites);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushWrites();
+  });
 }
 
 const envToken: string | null = null;
@@ -178,6 +227,7 @@ export const useMarketStore = create<MarketState>()(
     }),
     {
       name: 'stockpulse-market-settings',
+      storage: createJSONStorage(() => debouncedStorage),
       partialize: (state) => ({
         settings: { ...state.settings, clientSecret: '', accessToken: null },
         quotes: state.quotes,

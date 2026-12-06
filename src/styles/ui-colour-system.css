@@ -767,9 +767,6 @@
 /* The stroke stays the fill colour; only the label switches to ink. */
 
 /* Core page and overlay materials must never remain a light/dark island. */
-html,
-body,
-#root,
 #root > .app {
   background: var(--bg) !important;
   color: var(--text) !important;

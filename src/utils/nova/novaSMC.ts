@@ -1,6 +1,6 @@
 // src/utils/nova/novaSMC.ts
 import type { Candle, Side } from '../../types/nova.types';
-import { atrS, emaS, rsiS, smaS, toMs } from './novaMath';
+import { atrS, emaS, toMs } from './novaMath';
 
 export function computeStepTrail(candles: Candle[]) {
   if (candles.length < 5) {
@@ -176,7 +176,6 @@ export function detectOBFVG(candles: Candle[]) {
   const ranges = candles.map((c) => c.h - c.l).filter((r) => r > 0);
   const avg = ranges.reduce((a, b) => a + b, 0) / (ranges.length || 1) || candles[0].c * 0.001;
 
-  // Stop extending OB/FVG box only if a candle body cleanly breaks through it (otherwise extend up to maxSpan)
   const capEnd = (startIdx: number, maxSpan: number, top: number, bot: number, bull: boolean): number => {
     const limit = Math.min(n - 1, startIdx + maxSpan);
     for (let k = startIdx + 3; k <= limit; k++) {
@@ -309,9 +308,15 @@ export interface TradePlanOverlay {
   z3: number;
 }
 
+/**
+ * Early Top / Bottom Reversal Signal Engine (Zero Late Chasing):
+ * 1. Top Rejection / Liquidity Sweep / Shooting Star / Bearish Turn near Swing High -> ★ SELL BEFORE the drop
+ * 2. Bottom Rejection / Liquidity Sweep / Hammer / Bullish Turn near Swing Low -> ★ BUY BEFORE the rally
+ * 3. Anti-Late-Chasing Guard: Never signals SELL after price already dumped > 1.35*ATR, or BUY after price already rallied > 1.35*ATR
+ */
 export function detectTradeSignals(
   candles: Candle[],
-  structs: StructureLabel[],
+  _structs: StructureLabel[],
   trail: { vals: number[]; dir: ('bull' | 'bear')[] },
   obfvg?: ReturnType<typeof detectOBFVG>
 ): { signals: TradeSignalMark[]; plan: TradePlanOverlay | null } {
@@ -319,154 +324,137 @@ export function detectTradeSignals(
   const n = candles.length;
   if (n < 14) return { signals: raw, plan: null };
 
-  const closes = candles.map((c) => c.c);
-  const vols = candles.map((c) => c.v || 0);
-  const ema9 = emaS(closes, 9);
-  const ema21 = emaS(closes, 21);
-  const ema50 = emaS(closes, 50);
-  const rsi14 = rsiS(closes, 14);
-  const volMa = smaS(vols, 20);
   const atr = atrS(candles, 14);
-
-  const structByIdx = new Map<number, StructureLabel>();
-  for (const s of structs) {
-    if (s.kind === 'CHoCH' || s.kind === 'BOS') {
-      structByIdx.set(s.idx, s);
-    }
-  }
-
   const zonesList = obfvg ? [...obfvg.obs, ...obfvg.fvgs] : [];
 
   for (let i = 10; i < n; i++) {
     const c = candles[i];
     const prev = candles[i - 1];
+    const prev2 = candles[i - 2];
     const barRange = Math.max(c.h - c.l, 1e-6);
     const body = Math.abs(c.c - c.o);
     const curAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : barRange;
-    const e9 = Number.isFinite(ema9[i]) ? ema9[i] : c.c;
-    const e21 = Number.isFinite(ema21[i]) ? ema21[i] : e9;
-    const e50 = Number.isFinite(ema50[i]) ? ema50[i] : e21;
-    const curRsi = Number.isFinite(rsi14[i]) ? rsi14[i] : 50;
-    const vAvg = Number.isFinite(volMa[i]) && volMa[i] > 0 ? volMa[i] : 0;
 
-    const strongDownTrend = e9 < e21 && e21 < e50 && c.c < e21;
-    const strongUpTrend = e9 > e21 && e21 > e50 && c.c > e21;
-    const bullBias = c.c >= e21 || e9 >= e21;
-    const bearBias = c.c <= e21 || e9 <= e21;
-
-    const volOrRsiOk = (side: Side) => {
-      const volBoost = vAvg > 0 && c.v >= vAvg * 1.15;
-      const rsiRoom = side === 'BUY' ? curRsi >= 38 && curRsi <= 70 : curRsi <= 62 && curRsi >= 30;
-      return volBoost || rsiRoom;
-    };
-
-    const scoreAndPush = (side: Side, trigger: 'SWEEP' | 'CHoCH' | 'BOS' | 'OB' | 'FVG', reason: string) => {
-      const isBuy = side === 'BUY';
-      const aligned = isBuy ? bullBias : bearBias;
-      const againstStrongTrend = isBuy ? strongDownTrend : strongUpTrend;
-
-      if (againstStrongTrend && trigger !== 'SWEEP' && !(trigger === 'CHoCH' && body >= curAtr * 0.65)) {
-        return;
-      }
-
-      let score = 1;
-      if (aligned) score++;
-      if (body >= barRange * 0.45 || trigger === 'SWEEP') score++;
-      if (volOrRsiOk(side)) score++;
-      if ((isBuy && trail.dir[i] === 'bull') || (!isBuy && trail.dir[i] === 'bear')) score++;
-
-      if (score < 3) return;
-
-      const isAPlus = score >= 4;
-      const tag = isAPlus ? (isBuy ? '★ BUY' : '★ SELL') : side;
-
-      raw.push({
-        idx: i,
-        price: isBuy ? c.l : c.h,
-        side,
-        kind: tag,
-        bull: isBuy,
-        grade: isAPlus ? 'A+' : 'STD',
-        reason,
-      });
-    };
-
-    // 1) ICT Liquidity Sweep + Strong Rejection
-    let lookHi = -Infinity;
-    let lookLo = Infinity;
+    // 10-bar window extremes (excluding current bar) and 3-bar local extremes (including current bar)
+    let priorHi10 = -Infinity;
+    let priorLo10 = Infinity;
     for (let k = i - 10; k < i; k++) {
-      if (candles[k].h > lookHi) lookHi = candles[k].h;
-      if (candles[k].l < lookLo) lookLo = candles[k].l;
+      if (candles[k].h > priorHi10) priorHi10 = candles[k].h;
+      if (candles[k].l < priorLo10) priorLo10 = candles[k].l;
     }
-    const lowerWick = Math.min(c.o, c.c) - c.l;
+
+    let recentHi4 = c.h;
+    let recentLo4 = c.l;
+    for (let k = Math.max(0, i - 3); k <= i; k++) {
+      if (candles[k].h > recentHi4) recentHi4 = candles[k].h;
+      if (candles[k].l < recentLo4) recentLo4 = candles[k].l;
+    }
+
+    const waveSpan = Math.max(recentHi4, priorHi10) - Math.min(recentLo4, priorLo10);
+    if (waveSpan < curAtr * 1.4) continue; // Ignore dead flat sideways chop
+
     const upperWick = c.h - Math.max(c.o, c.c);
+    const lowerWick = Math.min(c.o, c.c) - c.l;
 
-    if (
-      c.l < lookLo - curAtr * 0.05 &&
-      c.c > lookLo &&
-      (c.c > c.o || lowerWick >= barRange * 0.45) &&
-      c.c >= c.l + barRange * 0.58
-    ) {
-      scoreAndPush('BUY', 'SWEEP', 'Sell-side liquidity sweep + bullish reclaim');
-      continue;
-    }
-    if (
-      c.h > lookHi + curAtr * 0.05 &&
-      c.c < lookHi &&
-      (c.c < c.o || upperWick >= barRange * 0.45) &&
-      c.c <= c.h - barRange * 0.58
-    ) {
-      scoreAndPush('SELL', 'SWEEP', 'Buy-side liquidity sweep + bearish rejection');
-      continue;
-    }
+    // Check if touching any active OB/FVG
+    const touchesBearZone = zonesList.some(
+      (z) => !z.bull && i > z.start && i <= z.end && c.h >= z.bot && c.c <= z.top
+    );
+    const touchesBullZone = zonesList.some(
+      (z) => z.bull && i > z.start && i <= z.end && c.l <= z.top && c.c >= z.bot
+    );
 
-    // 2) SMC CHoCH / BOS + EMA9 Momentum Break
-    const st = structByIdx.get(i);
-    if (st) {
-      if (st.bull && c.c > c.o && c.c >= e9 && body >= barRange * 0.4) {
-        scoreAndPush(
-          'BUY',
-          st.kind === 'CHoCH' ? 'CHoCH' : 'BOS',
-          st.kind === 'CHoCH' ? 'Bullish CHoCH reversal + momentum' : 'Bullish BOS trend continuation'
-        );
+    // ── EARLY TOP SELL CHECK (Must be right at the top, BEFORE a big drop!) ──
+    const nearWaveTop = recentHi4 >= priorHi10 - curAtr * 0.25 || touchesBearZone;
+    const dropFromTop = recentHi4 - c.c;
+    const notLateSell = dropFromTop <= curAtr * 1.35; // Anti-Late-Chasing Guard!
+
+    if (nearWaveTop && notLateSell) {
+      // Case A: Shooting-Star / Pin-Bar / Liquidity Sweep at the Top (like 15:10 candle @ 25,741.5!)
+      const isTopPinBar =
+        c.h >= priorHi10 - curAtr * 0.15 &&
+        upperWick >= barRange * 0.42 &&
+        upperWick >= curAtr * 0.35 &&
+        c.c <= c.l + barRange * 0.55;
+
+      // Case B: First Bearish Reversal / Engulfing Candle right at the Top (before falling far)
+      const isTopBearTurn =
+        (c.h >= priorHi10 - curAtr * 0.2 || prev.h >= priorHi10 - curAtr * 0.2 || touchesBearZone) &&
+        c.c < c.o &&
+        body >= barRange * 0.45 &&
+        body >= curAtr * 0.3 &&
+        (c.c < prev.l || (prev.c > prev.o && c.c < prev.o) || (prev.h - Math.max(prev.o, prev.c) >= (prev.h - prev.l) * 0.4 && c.c < prev.c));
+
+      if (isTopPinBar || isTopBearTurn) {
+        const isAPlus = isTopPinBar || touchesBearZone || c.h >= priorHi10;
+        raw.push({
+          idx: i,
+          price: c.h,
+          side: 'SELL',
+          kind: isAPlus ? '★ SELL' : 'SELL',
+          bull: false,
+          grade: isAPlus ? 'A+' : 'STD',
+          reason: isTopPinBar ? 'Top liquidity sweep / shooting star' : 'Top bearish reversal',
+        });
         continue;
       }
-      if (!st.bull && c.c < c.o && c.c <= e9 && body >= barRange * 0.4) {
-        scoreAndPush(
-          'SELL',
-          st.kind === 'CHoCH' ? 'CHoCH' : 'BOS',
-          st.kind === 'CHoCH' ? 'Bearish CHoCH reversal + momentum' : 'Bearish BOS trend continuation'
-        );
-        continue;
-      }
     }
 
-    // 3) ICT Order Block / FVG Mitigation Entry
-    for (const z of zonesList) {
-      if (i <= z.start + 1 || i > z.end) continue;
-      if (z.bull && bullBias && c.l <= z.top && c.c > z.bot && c.c > c.o && c.c > prev.h && c.c >= e9) {
-        scoreAndPush('BUY', z.kind, `Bullish ${z.kind} retest + engulfing close`);
-        break;
-      }
-      if (!z.bull && bearBias && c.h >= z.bot && c.c < z.top && c.c < c.o && c.c < prev.l && c.c <= e9) {
-        scoreAndPush('SELL', z.kind, `Bearish ${z.kind} retest + breakdown close`);
-        break;
+    // ── EARLY BOTTOM BUY CHECK (Must be right at the bottom, BEFORE a big rally!) ──
+    const nearWaveBot = recentLo4 <= priorLo10 + curAtr * 0.25 || touchesBullZone;
+    const riseFromBot = c.c - recentLo4;
+    const notLateBuy = riseFromBot <= curAtr * 1.35; // Anti-Late-Chasing Guard!
+
+    if (nearWaveBot && notLateBuy) {
+      // Case A: Hammer / Pin-Bar / Liquidity Sweep at the Bottom (like 14:20 candle @ 25,682!)
+      const isBotHammer =
+        c.l <= priorLo10 + curAtr * 0.15 &&
+        lowerWick >= barRange * 0.42 &&
+        lowerWick >= curAtr * 0.35 &&
+        c.c >= c.l + barRange * 0.45;
+
+      // Case B: First Bullish Reversal / Engulfing Candle right at the Bottom (like 14:25 candle @ 25,685!)
+      const isBotBullTurn =
+        (c.l <= priorLo10 + curAtr * 0.2 || prev.l <= priorLo10 + curAtr * 0.2 || prev2.l <= priorLo10 + curAtr * 0.2 || touchesBullZone) &&
+        c.c > c.o &&
+        body >= barRange * 0.45 &&
+        body >= curAtr * 0.3 &&
+        (c.c > prev.h || (prev.c < prev.o && c.c > prev.o) || (Math.min(prev.o, prev.c) - prev.l >= (prev.h - prev.l) * 0.4 && c.c > prev.c));
+
+      if (isBotHammer || isBotBullTurn) {
+        const isAPlus = isBotHammer || touchesBullZone || c.l <= priorLo10;
+        raw.push({
+          idx: i,
+          price: c.l,
+          side: 'BUY',
+          kind: isAPlus ? '★ BUY' : 'BUY',
+          bull: true,
+          grade: isAPlus ? 'A+' : 'STD',
+          reason: isBotHammer ? 'Bottom liquidity sweep / hammer' : 'Bottom bullish reversal',
+        });
+        continue;
       }
     }
   }
 
+  // Deduplicate & keep clean spacing (if two consecutive bars at the same turn trigger, keep the EARLIEST one!)
   raw.sort((a, b) => a.idx - b.idx);
   const cleaned: TradeSignalMark[] = [];
   for (const s of raw) {
     const prev = cleaned[cleaned.length - 1];
     if (prev) {
-      if (prev.side === s.side && s.idx - prev.idx < 10) continue;
-      if (prev.side !== s.side && s.idx - prev.idx < 6) continue;
+      if (prev.side === s.side && s.idx - prev.idx < 8) {
+        // Keep the earliest entry at the turn; only upgrade grade if needed
+        if (s.grade === 'A+' && prev.grade !== 'A+') prev.grade = 'A+';
+        continue;
+      }
+      if (prev.side !== s.side && s.idx - prev.idx < 5) continue;
     }
     cleaned.push(s);
   }
   const finalSignals = cleaned.slice(-8);
 
+  // Active ENTRY / SL / T1 / T2 / T3 anchored on the latest Early BUY/SELL signal
   const latestSignal = finalSignals[finalSignals.length - 1];
   let plan: TradePlanOverlay | null = null;
   if (latestSignal && candles[latestSignal.idx]) {
@@ -474,18 +462,18 @@ export function detectTradeSignals(
     const c = candles[idx];
     const base = c.c;
     const curAtr = Number.isFinite(atr[idx]) && atr[idx] > 0 ? atr[idx] : base * 0.002;
-    const minDist = Math.max(curAtr * 0.7, base * 0.0012);
-    const maxDist = Math.max(curAtr * 2.4, base * 0.006);
+    const minDist = Math.max(curAtr * 0.6, base * 0.001);
+    const maxDist = Math.max(curAtr * 2.0, base * 0.005);
 
     let swingRisk = latestSignal.side === 'BUY' ? c.l : c.h;
-    for (let k = Math.max(0, idx - 5); k <= idx; k++) {
+    for (let k = Math.max(0, idx - 3); k <= idx; k++) {
       if (latestSignal.side === 'BUY') swingRisk = Math.min(swingRisk, candles[k].l);
       else swingRisk = Math.max(swingRisk, candles[k].h);
     }
 
     const trailVal = trail.vals[idx];
     const rawDist = Math.abs(base - swingRisk);
-    const fallbackDist = Number.isFinite(trailVal) ? Math.abs(base - trailVal) : curAtr * 1.2;
+    const fallbackDist = Number.isFinite(trailVal) ? Math.abs(base - trailVal) : curAtr * 1.1;
     const dist = Math.max(minDist, Math.min(maxDist, rawDist > 0 ? rawDist : fallbackDist));
     const dirSign = latestSignal.side === 'BUY' ? 1 : -1;
 

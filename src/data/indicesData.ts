@@ -59,7 +59,7 @@ export const INITIAL_INDICES_DATA: IndexItem[] = [
       { symbol: 'SHRIRAMFIN', name: 'Shriram Finance', price: '--', changePercent: '--' },
       { symbol: 'SUNPHARMA', name: 'Sun Pharma', price: '--', changePercent: '--' },
       { symbol: 'TATACONSUM', name: 'Tata Consumer', price: '--', changePercent: '--' },
-      { symbol: 'TATAMOTORS', name: 'Tata Motors', price: '--', changePercent: '--' },
+      { symbol: 'TMPV', name: 'Tata Motors', price: '--', changePercent: '--' },
       { symbol: 'TATASTEEL', name: 'Tata Steel', price: '--', changePercent: '--' },
       { symbol: 'TCS', name: 'Tata Consultancy Services', price: '--', changePercent: '--' },
       { symbol: 'TECHM', name: 'Tech Mahindra', price: '--', changePercent: '--' },
@@ -125,7 +125,7 @@ export const INITIAL_INDICES_DATA: IndexItem[] = [
       { symbol: 'RELIANCE', name: 'Reliance Industries', price: '--', changePercent: '--' },
       { symbol: 'SBIN', name: 'State Bank of India', price: '--', changePercent: '--' },
       { symbol: 'SUNPHARMA', name: 'Sun Pharma', price: '--', changePercent: '--' },
-      { symbol: 'TATAMOTORS', name: 'Tata Motors', price: '--', changePercent: '--' },
+      { symbol: 'TMPV', name: 'Tata Motors', price: '--', changePercent: '--' },
       { symbol: 'TATASTEEL', name: 'Tata Steel', price: '--', changePercent: '--' },
       { symbol: 'TCS', name: 'Tata Consultancy Services', price: '--', changePercent: '--' },
       { symbol: 'TECHM', name: 'Tech Mahindra', price: '--', changePercent: '--' },
@@ -197,4 +197,3 @@ export const INITIAL_INDICES_DATA: IndexItem[] = [
     ],
   },
 ];
-      

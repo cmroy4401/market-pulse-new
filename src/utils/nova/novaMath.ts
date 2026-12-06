@@ -1,14 +1,12 @@
-*(Real `RSI`, `DI+`, `DI-`, `ADX`, aur `1M → M` Multi-Timeframe Heat Map calculations ke saath)*
-
-```ts
 // src/utils/nova/novaMath.ts
-import { Candle } from '../../types/nova.types';
+import type { Candle } from '../../types/nova.types';
 
 export function toMs(t: number): number {
   if (t > 1e12) return t;
   if (t > 1e9) return t * 1000;
   return t;
 }
+
 export function istDayKey(t: number): number {
   return Math.floor((toMs(t) + 19800000) / 86400000);
 }
@@ -22,6 +20,7 @@ export function niceStep(range: number, target = 10): number {
   if (n <= 5) return 5 * pow;
   return 10 * pow;
 }
+
 export const nanArr = (n: number): number[] => new Array<number>(n).fill(NaN);
 
 export function smaS(a: number[], n: number): number[] {
@@ -34,7 +33,7 @@ export function smaS(a: number[], n: number): number[] {
       s += v;
       c++;
     }
-if (i >= n) {
+    if (i >= n) {
       const o = a[i - n];
       if (Number.isFinite(o)) {
         s -= o;
@@ -45,6 +44,7 @@ if (i >= n) {
   }
   return out;
 }
+
 function emaLike(a: number[], n: number, alpha: number): number[] {
   const out = nanArr(a.length);
   let prev = NaN;
@@ -89,6 +89,7 @@ export function wmaS(a: number[], n: number): number[] {
   }
   return out;
 }
+
 export function stdevS(a: number[], n: number): number[] {
   const out = nanArr(a.length);
   for (let i = n - 1; i < a.length; i++) {
@@ -106,7 +107,7 @@ export function stdevS(a: number[], n: number): number[] {
     const m = s / n;
     let q = 0;
     for (let j = 0; j < n; j++) q += (a[i - j] - m) ** 2;
-out[i] = Math.sqrt(q / n);
+    out[i] = Math.sqrt(q / n);
   }
   return out;
 }
@@ -128,6 +129,7 @@ export function extremeS(a: number[], n: number, hi: boolean): number[] {
   }
   return out;
 }
+
 export function sumS(a: number[], n: number): number[] {
   const s = smaS(a, n);
   return s.map((v) => (Number.isFinite(v) ? v * n : NaN));
@@ -143,7 +145,7 @@ export function rsiS(src: number[], n: number): number[] {
       l[i] = Math.max(-d, 0);
     }
   }
-const ag = rmaS(g, n);
+  const ag = rmaS(g, n);
   const al = rmaS(l, n);
   return ag.map((x, i) =>
     Number.isFinite(x) && Number.isFinite(al[i])
@@ -159,11 +161,13 @@ export function trS(cs: Candle[]): number[] {
     i === 0 ? c.h - c.l : Math.max(c.h - c.l, Math.abs(c.h - cs[i - 1].c), Math.abs(c.l - cs[i - 1].c))
   );
 }
+
 export const atrS = (cs: Candle[], n: number) => rmaS(trS(cs), n);
 
 export function rsiWilder(closes: number[], period = 14): number {
   if (closes.length < period + 1) return 50;
-  let gains = 0, losses = 0;
+  let gains = 0;
+  let losses = 0;
   for (let i = closes.length - period; i < closes.length; i++) {
     const d = closes[i] - closes[i - 1];
     if (d >= 0) gains += d;
@@ -184,76 +188,46 @@ export function toHA(cs: Candle[]): Candle[] {
   }
   return out;
 }
-export function computeDmiAdx(cs: Candle[], period = 14): { diPlus: number; diMinus: number; adx: number } {
+
+function computeDmi(cs: Candle[], period = 14): { diPlus: number; diMinus: number; adx: number } {
   if (cs.length < period + 2) return { diPlus: 20, diMinus: 20, adx: 18 };
-
-  const tr: number[] = [];
-  const plusDm: number[] = [];
-  const minusDm: number[] = [];
-
-  for (let i = 1; i < cs.length; i++) {
-    const cur = cs[i];
-    const prev = cs[i - 1];
-    const up = cur.h - prev.h;
-    const dn = prev.l - cur.l;
-    plusDm.push(up > dn && up > 0 ? up : 0);
-    minusDm.push(dn > up && dn > 0 ? dn : 0);
-    tr.push(Math.max(cur.h - cur.l, Math.abs(cur.h - prev.c), Math.abs(cur.l - prev.c)));
+  const n = cs.length;
+  const tr = nanArr(n);
+  const pdm = nanArr(n);
+  const mdm = nanArr(n);
+  for (let i = 1; i < n; i++) {
+    const up = cs[i].h - cs[i - 1].h;
+    const dn = cs[i - 1].l - cs[i].l;
+    tr[i] = Math.max(cs[i].h - cs[i].l, Math.abs(cs[i].h - cs[i - 1].c), Math.abs(cs[i].l - cs[i - 1].c));
+    pdm[i] = up > dn && up > 0 ? up : 0;
+    mdm[i] = dn > up && dn > 0 ? dn : 0;
   }
-let sTr = 0;
-  let sPlus = 0;
-  let sMinus = 0;
-  for (let i = 0; i < period; i++) {
-    sTr += tr[i];
-    sPlus += plusDm[i];
-    sMinus += minusDm[i];
-  }
-
-  const dxList: number[] = [];
-  let diPlus = 0;
-  let diMinus = 0;
-
-  for (let i = period; i < tr.length; i++) {
-    sTr = sTr - sTr / period + tr[i];
-    sPlus = sPlus - sPlus / period + plusDm[i];
-    sMinus = sMinus - sMinus / period + minusDm[i];
-diPlus = sTr > 0 ? (sPlus / sTr) * 100 : 0;
-    diMinus = sTr > 0 ? (sMinus / sTr) * 100 : 0;
-    const sum = diPlus + diMinus;
-    dxList.push(sum > 0 ? (Math.abs(diPlus - diMinus) / sum) * 100 : 0);
-  }
-
-  let adx = 0;
-  if (dxList.length >= period) {
-    adx = dxList.slice(0, period).reduce((a, b) => a + b, 0) / period;
-    for (let i = period; i < dxList.length; i++) {
-      adx = (adx * (period - 1) + dxList[i]) / period;
+  const atr = rmaS(tr, period);
+  const sp = rmaS(pdm, period);
+  const sm = rmaS(mdm, period);
+  const dx = nanArr(n);
+  let lastP = 20;
+  let lastM = 20;
+  for (let i = period; i < n; i++) {
+    if (!Number.isFinite(atr[i]) || atr[i] <= 0) continue;
+    const dip = (100 * sp[i]) / atr[i];
+    const dim = (100 * sm[i]) / atr[i];
+    if (Number.isFinite(dip) && Number.isFinite(dim)) {
+      lastP = dip;
+      lastM = dim;
+      const sum = dip + dim;
+      dx[i] = sum > 0 ? (100 * Math.abs(dip - dim)) / sum : 0;
     }
-} else if (dxList.length > 0) {
-    adx = dxList.reduce((a, b) => a + b, 0) / dxList.length;
   }
-
+  const adxArr = rmaS(dx, period);
+  const lastAdx = adxArr[n - 1];
   return {
-    diPlus: Math.round(diPlus),
-    diMinus: Math.round(diMinus),
-    adx: Math.round(adx),
+    diPlus: Math.round(lastP),
+    diMinus: Math.round(lastM),
+    adx: Number.isFinite(lastAdx) ? Math.round(lastAdx) : 20,
   };
 }
-export interface MtfCell {
-  tf: string;
-  bias: 1 | -1 | 0; // 1 = bull, -1 = bear, 0 = neutral/unavailable
-}
 
-export interface MtfHudStats {
-  rsi: number;
-  diPlus: number;
-  diMinus: number;
-  adx: number;
-  cells: MtfCell[];
-  bullCount: number;
-  bearCount: number;
-  heatScore: number;
-}
 const HUD_TFS: Array<{ tf: string; sec: number }> = [
   { tf: "1M", sec: 60 },
   { tf: "3M", sec: 180 },
@@ -268,6 +242,7 @@ const HUD_TFS: Array<{ tf: string; sec: number }> = [
   { tf: "W", sec: 604800 },
   { tf: "M", sec: 2592000 },
 ];
+
 const TF_SEC_MAP: Record<string, number> = {
   "1m": 60,
   "3m": 180,
@@ -279,58 +254,65 @@ const TF_SEC_MAP: Record<string, number> = {
   W: 604800,
   M: 2592000,
 };
-function resampleCloses(cs: Candle[], sec: number): number[] {
+
+function resampleClose(candles: Candle[], factor: number): number[] {
+  if (factor <= 1) return candles.map((c) => c.c);
   const out: number[] = [];
-  let lastKey = -1;
-  for (const c of cs) {
-    const t = toMs(c.t) / 1000;
-    const key = Math.floor((t + 19800) / sec);
-    if (key === lastKey) {
-      out[out.length - 1] = c.c;
-    } else {
-      lastKey = key;
-      out.push(c.c);
-    }
+  for (let i = 0; i < candles.length; i += factor) {
+    const end = Math.min(candles.length - 1, i + factor - 1);
+    out.push(candles[end].c);
   }
   return out;
 }
-export function computeMtfHud(cs: Candle[], baseTf: string): MtfHudStats {
-  const tail = cs.slice(-500);
-  const closes = tail.map((c) => c.c);
-  const rsi = Math.round(rsiWilder(closes));
-  const { diPlus, diMinus, adx } = computeDmiAdx(tail, 14);
-  const baseSec = TF_SEC_MAP[baseTf] || 300;
+
+export interface MtfHudStats {
+  rsi: number;
+  diPlus: number;
+  diMinus: number;
+  adx: number;
+  cells: Array<{ tf: string; bias: -1 | 0 | 1 }>;
+  heatScore: number;
+  bullCount: number;
+  bearCount: number;
+}
+
+export function computeMtfHud(candles: Candle[], activeTf: string): MtfHudStats {
+  const recent = candles.slice(-260);
+  const closes = recent.map((c) => c.c);
+  const rsi = Math.round(rsiWilder(closes, 14));
+  const { diPlus, diMinus, adx } = computeDmi(recent, 14);
+  const baseSec = TF_SEC_MAP[activeTf] || 300;
 
   let bullCount = 0;
-  let bearCount = 0
-const cells: MtfCell[] = HUD_TFS.map(({ tf, sec }) => {
-    if (sec < baseSec) return { tf, bias: 0 };
-    const rc = sec === baseSec ? closes : resampleCloses(tail, sec);
-    if (rc.length < 4) return { tf, bias: 0 };
-    const eFast = emaS(rc, Math.min(8, Math.max(2, Math.floor(rc.length / 3))));
-    const eSlow = emaS(rc, Math.min(20, Math.max(3, Math.floor(rc.length / 2))));
-    const last = rc.length - 1;
-    const f = eFast[last];
-    const s = eSlow[last];
-    let bias: 1 | -1 | 0 = 0;
-    if (Number.isFinite(f) &&
-Number.isFinite(s)) {
-      if (rc[last] > f && f >= s) bias = 1;
-      else if (rc[last] < f && f <= s) bias = -1;
-    } else {
-      bias = rc[last] > rc[0] ? 1 : rc[last] < rc[0] ? -1 : 0;
-    }
+  let bearCount = 0;
+
+  const cells = HUD_TFS.map(({ tf, sec }) => {
+    const factor = Math.max(1, Math.round(sec / baseSec));
+    const sampled = factor === 1 ? closes : resampleClose(candles.slice(-Math.min(candles.length, factor * 30)), factor);
+    if (sampled.length < 3) return { tf, bias: 0 as -1 | 0 | 1 };
+    const fast = emaS(sampled, Math.min(9, sampled.length));
+    const slow = emaS(sampled, Math.min(21, sampled.length));
+    const f = fast[fast.length - 1];
+    const s = slow[slow.length - 1];
+    const last = sampled[sampled.length - 1];
+    const prev = sampled[Math.max(0, sampled.length - 3)];
+    let bias: -1 | 0 | 1 = 0;
+    if (Number.isFinite(f) && Number.isFinite(s)) {
+      if (last > f && f >= s) bias = 1;
+      else if (last < f && f <= s) bias = -1;
+    } else if (last > prev) bias = 1;
+    else if (last < prev) bias = -1;
+
     if (bias === 1) bullCount++;
     else if (bias === -1) bearCount++;
     return { tf, bias };
   });
-if (rsi >= 55) bullCount++;
+
+  if (rsi >= 55) bullCount++;
   else if (rsi <= 45) bearCount++;
   if (diPlus > diMinus) bullCount++;
   else if (diMinus > diPlus) bearCount++;
 
-  const total = Math.max(1, bullCount + bearCount);
-  const heatScore = Math.round((Math.max(bullCount, bearCount) / total) * 20);
-
-  return { rsi, diPlus, diMinus, adx, cells, bullCount, bearCount, heatScore };
+  const heatScore = Math.max(1, bullCount + bearCount);
+  return { rsi, diPlus, diMinus, adx, cells, heatScore, bullCount, bearCount };
 }

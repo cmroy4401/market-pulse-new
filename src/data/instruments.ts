@@ -99,6 +99,7 @@ export const TRACKED_STOCKS: InstrumentInfo[] = [
   { symbol: 'CROMPTON', name: 'CROMPT GREA CON ELEC LTD', instrumentKey: 'NSE_EQ|INE299U01018' },
   { symbol: 'CUMMINSIND', name: 'CUMMINS INDIA LTD', instrumentKey: 'NSE_EQ|INE298A01020' },
   { symbol: 'DABUR', name: 'DABUR INDIA LTD', instrumentKey: 'NSE_EQ|INE016A01026' },
+{ symbol: 'DALBHARAT', name: 'Dalmia Bharat Limited', instrumentKey: 'NSE_EQ|INE00R701025' },
   { symbol: 'DELHIVERY', name: 'DELHIVERY LIMITED', instrumentKey: 'NSE_EQ|INE148O01028' },
   { symbol: 'DIVISLAB', name: 'DIVI S LABORATORIES LTD', instrumentKey: 'NSE_EQ|INE361B01024' },
   { symbol: 'DIXON', name: 'DIXON TECHNO (INDIA) LTD', instrumentKey: 'NSE_EQ|INE935N01020' },

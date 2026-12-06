@@ -1,5 +1,5 @@
 // src/pages/intraday/IntradayBooster.tsx
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { TRACKED_STOCKS, InstrumentInfo } from '../../data/instruments';
 import { useMarketStore } from '../../store/useMarketStore';
 import type { Quote } from '../../types/market.types';
@@ -29,9 +29,29 @@ export interface IntradayViewProps {
   onOpenStock: (symbol: string, name?: string) => void;
 }
 
+function useThrottledQuotes<T>(value: T, ms: number): T {
+  const [held, setHeld] = useState(value);
+  const last = useRef(0);
+  const latest = useRef(value);
+  latest.current = value;
+
+  useEffect(() => {
+    if (Object.is(value, held)) return undefined;
+    const wait = Math.max(0, last.current + ms - Date.now());
+    const timer = window.setTimeout(() => {
+      last.current = Date.now();
+      setHeld(latest.current);
+    }, wait);
+    return () => window.clearTimeout(timer);
+  }, [value, held, ms]);
+
+  return held;
+}
+
 export const IntradayBooster: React.FC = () => {
   const isMobile = useMediaQuery('(max-width: 768px)');
-  const quotes = useMarketStore((s) => s.quotes);
+  const rawQuotes = useMarketStore((s) => s.quotes);
+  const quotes = useThrottledQuotes(rawQuotes, 1000);
   const focus = useMarketStore((s) => s.focus);
   const setFocus = useMarketStore((s) => s.setFocus);
   const openChart = useMarketStore((s) => s.openChart);

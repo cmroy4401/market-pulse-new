@@ -9,8 +9,8 @@ import { runFormula } from "../../utils/nova/novaParser";
 import { computeStandardPivots, computeStepTrail, detectOBFVG, detectStructure, detectTradeSignals, liquidityZones } from "../../utils/nova/novaSMC";
 import {
   aggregateByTf, applyTick, AXIS_H, bucketStart, CALC_N, CHUNK_DAYS, clampView, defaultBarW, drawPill, drawRoundedRect,
-  failMsg, fmtDay, fmtHM, fmtPrice, HIST_DAYS, IST_S, istYmdOf, layoutOf, mapRawCandles, MAX_BAR, mergeRaw, MIN_BAR,
-  p2, prependOlder, priceWOf, RANGES, resolveInstrumentKey, srcOf, TF_SEC, timeTicks, windowOf,
+  failMsg, fmtDay, fmtHM, fmtPrice, HIST_DAYS, IST_S, istYmdOf, layoutOf, mapRawCandles, MAX_BAR, mergeHistoryAndIntraday,
+  mergeRaw, MIN_BAR, p2, prependOlder, priceWOf, RANGES, resolveInstrumentKey, srcOf, TF_SEC, timeTicks, windowOf,
   type ChartType, type PriceRange, type RawEntry, type Series, type View,
 } from "../../utils/nova/novaChartHelpers";
 import { ChartDesktop, type ChartShellProps } from "./ChartDesktop";
@@ -63,7 +63,8 @@ function NovaQuantChartInner({ symbol = "NIFTY", name, onClose }: { symbol?: str
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
-  const [cross, setCross] = useState<{ x: number; y: number } | null>(null);
+  const crossRef = useRef<{ x: number; y: number } | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const manualRangeRef = useRef<PriceRange | null>(null);
   const [isManualY, setIsManualY] = useState(false);
@@ -98,6 +99,20 @@ function NovaQuantChartInner({ symbol = "NIFTY", name, onClose }: { symbol?: str
     return W - priceWOf(W);
   }, []);
 
+  const updateCross = useCallback((pt: { x: number; y: number } | null) => {
+    crossRef.current = pt;
+    scheduleDraw();
+    const n = seriesRef.current.list.length;
+    const chartW = chartWOf();
+    if (!pt || !n || chartW <= 0 || pt.x >= chartW) {
+      setHoverIdx((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const v = viewRef.current;
+    const idx = Math.max(0, Math.min(n - 1, Math.round(windowOf(v, n, chartW).rightIdx + 0.5 - (chartW - pt.x) / v.barW)));
+    setHoverIdx((prev) => (prev === idx ? prev : idx));
+  }, [chartWOf, scheduleDraw]);
+
   const commitView = useCallback((v: View) => {
     viewRef.current = clampView(v, seriesRef.current.list.length, chartWOf());
     scheduleDraw();
@@ -105,13 +120,21 @@ function NovaQuantChartInner({ symbol = "NIFTY", name, onClose }: { symbol?: str
       syncTimer.current = window.setTimeout(() => { syncTimer.current = 0; setView(viewRef.current); }, 160);
     }
   }, [chartWOf, scheduleDraw]);
-
-  const quote = useMarketStore((s) => s.quotes[(symbol || "").toUpperCase().trim()] || s.quotes[symbol || ""] || null);
+const quote = useMarketStore((s) => s.quotes[(symbol || "").toUpperCase().trim()] || s.quotes[symbol || ""] || null);
   const instrumentKey = useMemo(() => resolveInstrumentKey(symbol || "NIFTY", name), [symbol, name]);
-const rawCache = useRef(new Map<string, RawEntry>());
+  const urlFallback = useMemo(() => {
+    if (typeof window === "undefined") return { ltp: 0, chg: 0 };
+    const sp = new URLSearchParams(window.location.search);
+    const l = parseFloat(sp.get("ltp") || "");
+    const c = parseFloat(sp.get("chg") || "");
+    return { ltp: Number.isFinite(l) ? l : 0, chg: Number.isFinite(c) ? c : 0 };
+  }, []);
+
+  const rawCache = useRef(new Map<string, RawEntry>());
   const rangeReq = useRef<{ k: string; span: number } | null>(null);
   const depthOverride = useRef(0);
   const olderBusy = useRef(false);
+  const olderAcRef = useRef<AbortController | null>(null);
   const noMore = useRef(false);
 
   const fetchSpan = async (src: string, toMsVal: number, fromMsVal: number, signal: AbortSignal) => {
@@ -155,6 +178,11 @@ const rawCache = useRef(new Map<string, RawEntry>());
 
   useEffect(() => {
     const ac = new AbortController();
+    olderAcRef.current?.abort();
+    olderAcRef.current = null;
+    olderBusy.current = false;
+    setLoadingOlder(false);
+
     (async () => {
       setLoading(true); setError(null); noMore.current = false; manualRangeRef.current = null; setIsManualY(false);
       try {
@@ -170,7 +198,7 @@ const rawCache = useRef(new Map<string, RawEntry>());
         } catch (e: any) { if (e?.name === "AbortError") return; }
         if (ac.signal.aborted) return;
 
-        let list = aggregateByTf(mergeRaw(entry?.list || [], intra), timeframe);
+        let list = mergeHistoryAndIntraday(entry?.list || [], intra, timeframe);
         if (list.length > 20000) list = list.slice(-20000);
         const q = useMarketStore.getState().quotes[(symbol || "").toUpperCase()];
         if (q?.ltp && list.length) { const r = applyTick(list, timeframe, q.ltp); if (r) list = r.next; }
@@ -200,14 +228,19 @@ const rawCache = useRef(new Map<string, RawEntry>());
           viewInit.current = true;
           commitView({ barW: defaultBarW(chartW), off: 4 });
         } else commitView({ ...viewRef.current, off: 4 });
-        setCross(null);
+        updateCross(null);
       } catch (e: any) {
         if (e?.name !== "AbortError") setError(e?.message || "Fetch failed");
       } finally {
         if (!ac.signal.aborted) setLoading(false);
       }
     })();
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+      olderAcRef.current?.abort();
+      olderAcRef.current = null;
+      olderBusy.current = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instrumentKey, timeframe, symbol, nonce]);
 
@@ -220,18 +253,24 @@ const rawCache = useRef(new Map<string, RawEntry>());
     if (!h || h.exhausted) { noMore.current = true; return; }
     olderBusy.current = true; setLoadingOlder(true);
     const ac = new AbortController();
+    olderAcRef.current = ac;
     try {
       const depth = Math.ceil((Date.now() - h.oldest) / 864e5);
       const { added, entry } = await ensureDepth(src, depth + (CHUNK_DAYS[src] || 28), ac.signal);
-      if (seriesRef.current.tf !== s.tf) return;
+      if (ac.signal.aborted || seriesRef.current.tf !== s.tf) return;
       if (!added.length || entry?.exhausted) noMore.current = true;
       if (added.length) {
         const cur = seriesRef.current;
         const ns: Series = { tf: cur.tf, list: prependOlder(cur.list, added, cur.tf) };
         seriesRef.current = ns; setSeries(ns);
       }
-    } catch { noMore.current = true; }
-    finally { olderBusy.current = false; setLoadingOlder(false); }
+    } catch (e: any) {
+      if (e?.name !== "AbortError") noMore.current = true;
+    } finally {
+      if (olderAcRef.current === ac) olderAcRef.current = null;
+      olderBusy.current = false;
+      setLoadingOlder(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [instrumentKey]);
 
@@ -266,8 +305,18 @@ const rawCache = useRef(new Map<string, RawEntry>());
     }, 5000);
     return () => { clearInterval(id); if (tickTimer.current) clearTimeout(tickTimer.current); };
   }, [symbol, pushTick]);
-
-  const ltp = quote?.ltp || candles[candles.length - 1]?.c || 0;
+const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0;
+  const fallbackChgPct = useMemo(() => {
+    if (quote?.changePct != null && Number.isFinite(quote.changePct)) return quote.changePct;
+    if (candles.length >= 2) {
+      const last = candles[candles.length - 1];
+      const prev = candles[candles.length - 2];
+      if (prev.c > 0) return ((last.c - prev.c) / prev.c) * 100;
+    } else if (candles.length === 1 && candles[0].o > 0) {
+      return ((candles[0].c - candles[0].o) / candles[0].o) * 100;
+    }
+    return urlFallback.chg;
+  }, [quote?.changePct, candles, urlFallback.chg]);
 
   const ind = useMemo(() => {
     const n = candles.length;
@@ -298,21 +347,16 @@ const rawCache = useRef(new Map<string, RawEntry>());
   const indOuts = useMemo(() => inds.filter((i) => i.visible).map((inst) => ({ inst, pane: isPaneInd(inst), out: computeInd(inst, candles, intraday) })), [inds, candles, intraday]);
   const haCandles = useMemo(() => (chartType === "ha" ? toHA(candles) : candles), [candles, chartType]);
 
-  const legIdx = useMemo(() => {
-    const n = candles.length;
-    if (!n) return -1;
-    if (!cross) return n - 1;
-    const chartW = size.w - priceWOf(size.w);
-    if (cross.x >= chartW) return n - 1;
-    return Math.max(0, Math.min(n - 1, Math.round(windowOf(view, n, chartW).rightIdx + 0.5 - (chartW - cross.x) / view.barW)));
-  }, [cross, view, candles.length, size.w]);
-const drawNow = () => {
+  const legIdx = candles.length ? (hoverIdx != null ? Math.min(candles.length - 1, hoverIdx) : candles.length - 1) : -1;
+
+  const drawNow = () => {
     const cv = canvasRef.current;
     if (!cv) return;
     const ctx = cv.getContext("2d");
     if (!ctx) return;
     try {
       const view = viewRef.current;
+      const cross = crossRef.current;
       const dk = theme === "dark";
       const TH = {
         bg: dk ? "#0b1220" : "#ffffff", grid: dk ? "#1a2438" : "#eef2f7",
@@ -697,7 +741,9 @@ if (showNova && showTrail && trail.vals.length) {
     }
   };
   drawRef.current = drawNow;
-  useEffect(() => { scheduleDraw(); });
+  useEffect(() => {
+    scheduleDraw();
+  }, [series, chartType, theme, showNova, showPOI, showTrail, showHUD, indOuts, size, loading, error, ltp, isManualY, scheduleDraw]);
   useEffect(() => { if (!TF_SEC[series.tf]) return; const id = window.setInterval(() => scheduleDraw(), 1000); return () => window.clearInterval(id); }, [series.tf, scheduleDraw]);
 useEffect(() => {
     const cv = canvasRef.current;
@@ -770,14 +816,14 @@ useEffect(() => {
     if (ptrs.current.size === 1) {
       const gm = geomOf();
       st.startX = e.clientX; st.startY = p.y; st.panAxis = "none";
-      if (gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14) { st.mode = "resize"; st.startPane = gm.H - gm.mainH; st.moved = true; setCross(null); return; }
+      if (gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14) { st.mode = "resize"; st.startPane = gm.H - gm.mainH; st.moved = true; updateCross(null); return; }
       st.startRange = manualRangeRef.current ? { ...manualRangeRef.current } : { min: currentRangeRef.current.min, max: currentRangeRef.current.max };
       st.startInMain = p.y < gm.mainH; st.startOff = v.off; st.moved = false; st.lastX = e.clientX; st.lastT = performance.now(); st.vel = 0;
-      if (p.x > chartW) { st.mode = "yzoom"; setCross(null); } else st.mode = "pan";
+      if (p.x > chartW) { st.mode = "yzoom"; updateCross(null); } else st.mode = "pan";
     } else if (ptrs.current.size === 2) {
       const [a, b] = Array.from(ptrs.current.values()), n = seriesRef.current.list.length, mx = Math.min(chartW, (a.x + b.x) / 2);
       st.mode = "pinch"; st.d0 = Math.max(10, Math.hypot(a.x - b.x, a.y - b.y)); st.startBarW = v.barW;
-      st.anchor = n - 1 + v.off + 0.5 - (chartW - mx) / v.barW; st.moved = true; setCross(null);
+      st.anchor = n - 1 + v.off + 0.5 - (chartW - mx) / v.barW; st.moved = true; updateCross(null);
     }
   };
 
@@ -785,7 +831,7 @@ useEffect(() => {
     const p = localPt(e), st = g.current;
     if (!ptrs.current.has(e.pointerId)) {
       if (e.pointerType === "mouse" && ptrs.current.size === 0) {
-        setCross(p);
+        updateCross(p);
         const gm = geomOf(), chartW = chartWOf();
         (e.currentTarget as HTMLCanvasElement).style.cursor = gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14 ? "row-resize" : p.x > chartW ? "ns-resize" : "";
       }
@@ -811,7 +857,7 @@ useEffect(() => {
       commitView({ barW, off: st.anchor - 0.5 + (chartW - mx) / barW - (n - 1) });
     } else if (st.mode === "pan") {
       const dx = e.clientX - st.startX, dy = p.y - st.startY;
-      if (!st.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) { st.moved = true; setCross(null); }
+      if (!st.moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) { st.moved = true; updateCross(null); }
       if (st.moved) {
         if (st.panAxis === "none" && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
           st.panAxis = manualRangeRef.current ? (Math.abs(dx) >= Math.abs(dy) * 1.5 ? "x" : "xy") : (Math.abs(dy) > Math.abs(dx) * 1.4 ? "xy" : "x");
@@ -838,14 +884,14 @@ useEffect(() => {
     if (ptrs.current.size === 0) {
       if (st.mode === "pan" && !cancelled) {
         if (st.moved) { if (performance.now() - st.lastT < 90 && Math.abs(st.vel) > 0.003) runInertia(st.vel); }
-        else if (e.pointerType !== "mouse" && p) setCross(p);
+        else if (e.pointerType !== "mouse" && p) updateCross(p);
       }
       st.mode = "none"; st.panAxis = "none";
     } else if (ptrs.current.size === 1) { st.mode = "none"; st.panAxis = "none"; }
   };
 
   const resetY = () => { manualRangeRef.current = null; setIsManualY(false); scheduleDraw(); };
-  const resetView = () => { manualRangeRef.current = null; setIsManualY(false); commitView({ barW: defaultBarW(chartWOf()), off: 4 }); setCross(null); };
+  const resetView = () => { manualRangeRef.current = null; setIsManualY(false); commitView({ barW: defaultBarW(chartWOf()), off: 4 }); updateCross(null); };
   const pickRange = (r: (typeof RANGES)[number]) => { setActiveRange(r.k); rangeReq.current = { k: r.k, span: r.span }; depthOverride.current = r.days; resetY(); if (r.tf === timeframe) setNonce((x) => x + 1); else setTimeframe(r.tf); };
   const pickTf = (tf: string) => { setActiveRange(null); resetY(); setTimeframe(tf); };
 
@@ -886,7 +932,7 @@ const canvasArea = (
         onPointerMove={onPointerMove}
         onPointerUp={(e) => endPointer(e)}
         onPointerCancel={(e) => endPointer(e, true)}
-        onPointerLeave={(e) => { if (e.pointerType === "mouse" && ptrs.current.size === 0) setCross(null); }}
+        onPointerLeave={(e) => { if (e.pointerType === "mouse" && ptrs.current.size === 0) updateCross(null); }}
         onDoubleClick={(e) => {
           const r = (e.currentTarget as HTMLCanvasElement).getBoundingClientRect();
           if (e.clientX - r.left > chartWOf()) resetY(); else resetView();
@@ -968,7 +1014,7 @@ const canvasArea = (
   );
 
   const shellProps: ChartShellProps = {
-    theme, toggleTheme, symbol, name, ltp, changePct: quote?.changePct || 0,
+    theme, toggleTheme, symbol, name, ltp, changePct: fallbackChgPct,
     loading, loadingOlder, error, onClose, timeframe, pickTf, chartType, setChartType,
     indCount: inds.length, onOpenInds: () => setPanelOpen(true),
     showNova, setShowNova, showPOI, setShowPOI, showTrail, setShowTrail, showHUD, setShowHUD,

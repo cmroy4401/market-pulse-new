@@ -1,16 +1,16 @@
 // src/utils/nova/novaSMC.ts
 import type { Candle, Side } from '../../types/nova.types';
-import { emaS, toMs } from './novaMath';
+import { atrS, emaS, toMs } from './novaMath';
 
 export function computeStepTrail(candles: Candle[]) {
   if (candles.length < 5) {
     return { vals: [] as number[], baseVals: [] as number[], dir: [] as ('bull' | 'bear')[] };
   }
   const atrPeriod = 10;
-  const mult = 1.8;
+  const mult = 1.25;
   const vals: number[] = [];
   const dir: ('bull' | 'bear')[] = [];
-  const baseVals = emaS(candles.map((c) => c.c), 12);
+  const baseVals = emaS(candles.map((c) => c.c), 9);
 
   let atr = 0;
   for (let i = 1; i < Math.min(atrPeriod + 1, candles.length); i++) {
@@ -23,13 +23,13 @@ export function computeStepTrail(candles: Candle[]) {
   atr = atr / atrPeriod || candles[0].c * 0.001;
   let upper = candles[0].h + mult * atr;
   let lower = candles[0].l - mult * atr;
-  let trend: 'bull' | 'bear' = 'bull';
+  let trend: 'bull' | 'bear' = candles[candles.length > 1 ? 1 : 0].c >= candles[0].o ? 'bull' : 'bear';
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
     if (i > 0) {
       const tr = Math.max(c.h - c.l, Math.abs(c.h - candles[i - 1].c), Math.abs(c.l - candles[i - 1].c));
-      atr = atr * 0.9 + tr * 0.1;
+      atr = atr * 0.88 + tr * 0.12;
     }
     const nu = c.h + mult * atr;
     const nl = c.l - mult * atr;
@@ -78,9 +78,10 @@ export function detectStructure(candles: Candle[]): {
 } {
   const labels: StructureLabel[] = [];
   const patterns: PatternTag[] = [];
-  if (candles.length < 15) return { labels, patterns };
+  if (candles.length < 12) return { labels, patterns };
 
-  const w = 3;
+  // Fast fractal swings (w = 2) so CHoCH / BOS triggers early instead of 4-5 bars late
+  const w = 2;
   const swingH: { i: number; p: number }[] = [];
   const swingL: { i: number; p: number }[] = [];
   for (let i = w; i < candles.length - w; i++) {
@@ -96,48 +97,48 @@ export function detectStructure(candles: Candle[]): {
 
   const avg =
     candles.slice(-30).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(30, candles.length) || 1;
-  const clean = (arr: { i: number; p: number }[]) => {
+  const clean = (arr: { i: number; p: number }[], isHigh: boolean) => {
     const out: { i: number; p: number }[] = [];
     for (const s of arr) {
       const prev = out[out.length - 1];
       if (!prev || s.i - prev.i >= 4) out.push(s);
-      else if (Math.abs(s.p - prev.p) > avg * 0.3) out[out.length - 1] = s;
+      else if (isHigh ? s.p > prev.p : s.p < prev.p) out[out.length - 1] = s;
     }
     return out;
   };
-  const highs = clean(swingH);
-  const lows = clean(swingL);
+  const highs = clean(swingH, true);
+  const lows = clean(swingL, false);
 
   for (let s = 1; s < highs.length; s++) {
     const bull = highs[s].p > highs[s - 1].p;
     labels.push({ idx: highs[s].i, kind: bull ? 'HH' : 'LH', price: highs[s].p, bull });
-    if (Math.abs(highs[s].p - highs[s - 1].p) <= avg * 0.35 && highs[s].i - highs[s - 1].i >= 5) {
+    if (Math.abs(highs[s].p - highs[s - 1].p) <= avg * 0.3 && highs[s].i - highs[s - 1].i >= 5) {
       patterns.push({ idx: highs[s].i, label: 'DBL TOP', price: highs[s].p, bull: false });
     }
   }
   for (let s = 1; s < lows.length; s++) {
     const bull = lows[s].p > lows[s - 1].p;
     labels.push({ idx: lows[s].i, kind: bull ? 'HL' : 'LL', price: lows[s].p, bull });
-    if (Math.abs(lows[s].p - lows[s - 1].p) <= avg * 0.35 && lows[s].i - lows[s - 1].i >= 5) {
+    if (Math.abs(lows[s].p - lows[s - 1].p) <= avg * 0.3 && lows[s].i - lows[s - 1].i >= 5) {
       patterns.push({ idx: lows[s].i, label: 'DBL BOT', price: lows[s].p, bull: true });
     }
   }
 
-  if (highs.length >= 2) {
-    const lastH = highs[highs.length - 1];
-    const prevH = highs[highs.length - 2];
-    patterns.push({
-      idx: lastH.i,
-      label: lastH.p < prevH.p ? 'Protected High' : 'Fragile High',
-      price: lastH.p,
-      bull: false,
-    });
-  }
-
-  let lastHigh = highs[0];
-  let lastLow = lows[0];
+  let lastHigh: { i: number; p: number } | undefined;
+  let lastLow: { i: number; p: number } | undefined;
   let bias: 'bull' | 'bear' | null = null;
-  for (let i = 10; i < candles.length; i++) {
+  let hPtr = 0;
+  let lPtr = 0;
+
+  for (let i = 4; i < candles.length; i++) {
+    // Only reveal swings once confirmed (at i >= swing.i + w) — zero look-ahead
+    while (hPtr < highs.length && highs[hPtr].i + w <= i) {
+      lastHigh = highs[hPtr++];
+    }
+    while (lPtr < lows.length && lows[lPtr].i + w <= i) {
+      lastLow = lows[lPtr++];
+    }
+
     const c = candles[i];
     if (lastHigh && c.c > lastHigh.p && bias !== 'bull') {
       labels.push({
@@ -149,8 +150,8 @@ export function detectStructure(candles: Candle[]): {
         bull: true,
       });
       bias = 'bull';
-    }
-    if (lastLow && c.c < lastLow.p && bias !== 'bear') {
+      lastHigh = undefined;
+    } else if (lastLow && c.c < lastLow.p && bias !== 'bear') {
       labels.push({
         idx: i,
         kind: bias === 'bull' ? 'CHoCH' : 'BOS',
@@ -160,12 +161,11 @@ export function detectStructure(candles: Candle[]): {
         bull: false,
       });
       bias = 'bear';
+      lastLow = undefined;
     }
-    for (const h of highs) if (h.i === i) lastHigh = h;
-    for (const l of lows) if (l.i === i) lastLow = l;
   }
 
-  return { labels: labels.slice(-45), patterns: patterns.slice(-6) };
+  return { labels: labels.slice(-36), patterns: patterns.slice(-4) };
 }
 
 export function detectOBFVG(candles: Candle[]) {
@@ -182,44 +182,44 @@ export function detectOBFVG(candles: Candle[]) {
     const b = candles[i];
     const c = candles[i + 1];
     const bodyC = Math.abs(c.c - c.o);
-    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.1 && bodyC > avg * 0.2) {
+    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.1 && bodyC > avg * 0.35) {
       const top = Math.max(b.o, b.c);
       const bot = Math.min(b.l, b.o, b.c);
-      obs.push({ top, bot, start: i, end: Math.min(n - 1, i + 18), kind: 'OB', bull: true });
+      obs.push({ top, bot, start: i, end: Math.min(n - 1, i + 22), kind: 'OB', bull: true });
       pois.push({ idx: i, price: (top + bot) / 2, bull: true });
     }
-    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.1 && bodyC > avg * 0.2) {
+    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.1 && bodyC > avg * 0.35) {
       const top = Math.max(b.h, b.o, b.c);
       const bot = Math.min(b.o, b.c);
-      obs.push({ top, bot, start: i, end: Math.min(n - 1, i + 18), kind: 'OB', bull: false });
+      obs.push({ top, bot, start: i, end: Math.min(n - 1, i + 22), kind: 'OB', bull: false });
       pois.push({ idx: i, price: (top + bot) / 2, bull: false });
     }
   }
   for (let i = 1; i < n - 1; i++) {
     const left = candles[i - 1];
     const right = candles[i + 1];
-    if (left.h < right.l && right.l - left.h >= avg * 0.08) {
+    if (left.h < right.l && right.l - left.h >= avg * 0.12) {
       fvgs.push({
         top: right.l,
         bot: left.h,
         start: i - 1,
-        end: Math.min(n - 1, i + 14),
+        end: Math.min(n - 1, i + 16),
         kind: 'FVG',
         bull: true,
       });
     }
-    if (left.l > right.h && left.l - right.h >= avg * 0.08) {
+    if (left.l > right.h && left.l - right.h >= avg * 0.12) {
       fvgs.push({
         top: left.l,
         bot: right.h,
         start: i - 1,
-        end: Math.min(n - 1, i + 14),
+        end: Math.min(n - 1, i + 16),
         kind: 'FVG',
         bull: false,
       });
     }
   }
-  return { obs: obs.slice(-5), fvgs: fvgs.slice(-6), pois: pois.slice(-4) };
+  return { obs: obs.slice(-4), fvgs: fvgs.slice(-5), pois: pois.slice(-3) };
 }
 
 export function computeStandardPivots(candles: Candle[]) {
@@ -272,22 +272,8 @@ export function liquidityZones(candles: Candle[]) {
       loI = i;
     }
   }
-  sells.push({ top: hi, bot: hi - rng * 0.015, start: Math.max(0, hiI - 4) });
-  buys.push({ bot: lo, top: lo + rng * 0.015, start: Math.max(0, loI - 4) });
-  zones.push({
-    top: hi + rng * 0.01,
-    bot: hi - rng * 0.03,
-    start: Math.max(0, Math.floor(n * 0.35)),
-    label: 'RESISTANCE',
-    bull: false,
-  });
-  zones.push({
-    top: lo + rng * 0.03,
-    bot: lo - rng * 0.01,
-    start: Math.max(0, Math.floor(n * 0.35)),
-    label: 'SUPPORT ZONE',
-    bull: true,
-  });
+  sells.push({ top: hi, bot: hi - rng * 0.012, start: Math.max(0, hiI - 4) });
+  buys.push({ bot: lo, top: lo + rng * 0.012, start: Math.max(0, loI - 4) });
   return { sells, buys, zones };
 }
 
@@ -295,7 +281,7 @@ export interface TradeSignalMark {
   idx: number;
   price: number;
   side: Side;
-  kind: 'BULLs' | 'BEARs' | 'Phase End';
+  kind: string;
   bull: boolean;
 }
 
@@ -309,70 +295,176 @@ export interface TradePlanOverlay {
   z3: number;
 }
 
+/**
+ * Early SMC + ICT Entry Engine (replaces lagging 1.8x ATR Supertrend flips):
+ * 1. Liquidity Sweep + Reversal Candle (earliest turn at top/bottom)
+ * 2. Fast CHoCH / BOS + EMA9 Momentum Break
+ * 3. Fresh Order Block / FVG Retest + Rejection
+ */
 export function detectTradeSignals(
   candles: Candle[],
   structs: StructureLabel[],
-  trail: { vals: number[]; dir: ('bull' | 'bear')[] }
+  trail: { vals: number[]; dir: ('bull' | 'bear')[] },
+  obfvg?: ReturnType<typeof detectOBFVG>
 ): { signals: TradeSignalMark[]; plan: TradePlanOverlay | null } {
-  const signals: TradeSignalMark[] = [];
-  if (candles.length < 10) return { signals, plan: null };
+  const raw: TradeSignalMark[] = [];
+  const n = candles.length;
+  if (n < 14) return { signals: raw, plan: null };
 
-  for (let i = 5; i < trail.dir.length; i++) {
-    if (trail.dir[i] !== trail.dir[i - 1]) {
-      const bull = trail.dir[i] === 'bull';
-      signals.push({
-        idx: i,
-        price: bull ? candles[i].l : candles[i].h,
-        side: bull ? 'BUY' : 'SELL',
-        kind: bull ? 'BULLs' : 'BEARs',
-        bull,
-      });
-    }
-  }
+  const closes = candles.map((c) => c.c);
+  const ema9 = emaS(closes, 9);
+  const ema21 = emaS(closes, 21);
+  const atr = atrS(candles, 14);
 
+  const structByIdx = new Map<number, StructureLabel>();
   for (const s of structs) {
-    if (s.kind === 'CHoCH') {
-      signals.push({
-        idx: s.idx,
-        price: s.bull ? candles[s.idx]?.l ?? s.price : candles[s.idx]?.h ?? s.price,
-        side: s.bull ? 'BUY' : 'SELL',
-        kind: 'Phase End',
-        bull: s.bull,
-      });
+    if (s.kind === 'CHoCH' || s.kind === 'BOS') {
+      structByIdx.set(s.idx, s);
     }
   }
 
-  signals.sort((a, b) => a.idx - b.idx);
+  const zonesList = obfvg ? [...obfvg.obs, ...obfvg.fvgs] : [];
+
+  for (let i = 10; i < n; i++) {
+    const c = candles[i];
+    const prev = candles[i - 1];
+    const barRange = Math.max(c.h - c.l, 1e-6);
+    const body = Math.abs(c.c - c.o);
+    const curAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : barRange;
+    const e9 = Number.isFinite(ema9[i]) ? ema9[i] : c.c;
+    const e21 = Number.isFinite(ema21[i]) ? ema21[i] : e9;
+
+    // 1) ICT Liquidity Sweep + Rejection (earliest reversal)
+    let lookHi = -Infinity;
+    let lookLo = Infinity;
+    for (let k = i - 10; k < i; k++) {
+      if (candles[k].h > lookHi) lookHi = candles[k].h;
+      if (candles[k].l < lookLo) lookLo = candles[k].l;
+    }
+
+    const lowerWick = Math.min(c.o, c.c) - c.l;
+    const upperWick = c.h - Math.max(c.o, c.c);
+
+    const bullSweep =
+      c.l < lookLo - curAtr * 0.05 &&
+      c.c > lookLo &&
+      (c.c > c.o || lowerWick >= barRange * 0.45) &&
+      c.c >= c.l + barRange * 0.55;
+
+    const bearSweep =
+      c.h > lookHi + curAtr * 0.05 &&
+      c.c < lookHi &&
+      (c.c < c.o || upperWick >= barRange * 0.45) &&
+      c.c <= c.h - barRange * 0.55;
+
+    if (bullSweep) {
+      raw.push({ idx: i, price: c.l, side: 'BUY', kind: 'BUY · SWEEP', bull: true });
+      continue;
+    }
+    if (bearSweep) {
+      raw.push({ idx: i, price: c.h, side: 'SELL', kind: 'SELL · SWEEP', bull: false });
+      continue;
+    }
+
+    // 2) SMC CHoCH / BOS + EMA9 Momentum Confirmation
+    const st = structByIdx.get(i);
+    if (st) {
+      if (st.bull && c.c > c.o && c.c >= e9 && body >= barRange * 0.35) {
+        raw.push({
+          idx: i,
+          price: c.l,
+          side: 'BUY',
+          kind: st.kind === 'CHoCH' ? 'BUY · CHoCH' : 'BUY · BOS',
+          bull: true,
+        });
+        continue;
+      }
+      if (!st.bull && c.c < c.o && c.c <= e9 && body >= barRange * 0.35) {
+        raw.push({
+          idx: i,
+          price: c.h,
+          side: 'SELL',
+          kind: st.kind === 'CHoCH' ? 'SELL · CHoCH' : 'SELL · BOS',
+          bull: false,
+        });
+        continue;
+      }
+    }
+
+    // 3) ICT OB / FVG Retest + Rejection Entry
+    let poiHit: TradeSignalMark | null = null;
+    for (const z of zonesList) {
+      if (i <= z.start + 1 || i > z.end) continue;
+      if (z.bull && c.l <= z.top && c.c > z.bot && c.c > c.o && c.c > prev.h && c.c >= e9) {
+        poiHit = { idx: i, price: c.l, side: 'BUY', kind: `BUY · ${z.kind}`, bull: true };
+        break;
+      }
+      if (!z.bull && c.h >= z.bot && c.c < z.top && c.c < c.o && c.c < prev.l && c.c <= e9) {
+        poiHit = { idx: i, price: c.h, side: 'SELL', kind: `SELL · ${z.kind}`, bull: false };
+        break;
+      }
+    }
+    if (poiHit) {
+      raw.push(poiHit);
+      continue;
+    }
+
+    // 4) Fast Momentum Shift Backup (EMA9 cross EMA21 + strong displacement candle)
+    const prevE9 = ema9[i - 1];
+    const prevE21 = ema21[i - 1];
+    if (Number.isFinite(prevE9) && Number.isFinite(prevE21)) {
+      if (prevE9 <= prevE21 && e9 > e21 && c.c > c.o && body >= curAtr * 0.55) {
+        raw.push({ idx: i, price: c.l, side: 'BUY', kind: 'BUY', bull: true });
+      } else if (prevE9 >= prevE21 && e9 < e21 && c.c < c.o && body >= curAtr * 0.55) {
+        raw.push({ idx: i, price: c.h, side: 'SELL', kind: 'SELL', bull: false });
+      }
+    }
+  }
+
+  // Clean spacing so signals never stack on top of each other
+  raw.sort((a, b) => a.idx - b.idx);
   const cleaned: TradeSignalMark[] = [];
-  for (const s of signals) {
-    const p = cleaned[cleaned.length - 1];
-    if (p && p.kind === s.kind && s.idx - p.idx < 5) continue;
+  for (const s of raw) {
+    const prev = cleaned[cleaned.length - 1];
+    if (prev) {
+      if (prev.side === s.side && s.idx - prev.idx < 8) continue;
+      if (prev.side !== s.side && s.idx - prev.idx < 4) continue;
+    }
     cleaned.push(s);
   }
-  const finalSignals = cleaned.slice(-12);
+  const finalSignals = cleaned.slice(-10);
 
-  // Active BASE / RISK / Z1 / Z2 / Z3 from latest BULLs or BEARs trigger
-  const latestSignal = [...finalSignals].reverse().find((s) => s.kind === 'BULLs' || s.kind === 'BEARs');
+  // Active BASE / RISK / Z1 / Z2 / Z3 anchored on the latest clean Early BUY/SELL signal
+  const latestSignal = finalSignals[finalSignals.length - 1];
   let plan: TradePlanOverlay | null = null;
   if (latestSignal && candles[latestSignal.idx]) {
-    const c = candles[latestSignal.idx];
+    const idx = latestSignal.idx;
+    const c = candles[idx];
     const base = c.c;
-    const tVal = trail.vals[latestSignal.idx];
-    const rawRisk = Number.isFinite(tVal) && Math.abs(base - tVal) > base * 0.0008
-      ? tVal
-      : latestSignal.side === 'BUY'
-        ? base * 0.996
-        : base * 1.004;
-    const dist = Math.max(Math.abs(base - rawRisk), base * 0.0015);
+    const curAtr = Number.isFinite(atr[idx]) && atr[idx] > 0 ? atr[idx] : base * 0.002;
+    const minDist = Math.max(curAtr * 0.7, base * 0.0012);
+    const maxDist = Math.max(curAtr * 2.4, base * 0.006);
+
+    let swingRisk = latestSignal.side === 'BUY' ? c.l : c.h;
+    for (let k = Math.max(0, idx - 5); k <= idx; k++) {
+      if (latestSignal.side === 'BUY') swingRisk = Math.min(swingRisk, candles[k].l);
+      else swingRisk = Math.max(swingRisk, candles[k].h);
+    }
+
+    const trailVal = trail.vals[idx];
+    const rawDist = Math.abs(base - swingRisk);
+    const fallbackDist = Number.isFinite(trailVal) ? Math.abs(base - trailVal) : curAtr * 1.2;
+    const dist = Math.max(minDist, Math.min(maxDist, rawDist > 0 ? rawDist : fallbackDist));
     const dirSign = latestSignal.side === 'BUY' ? 1 : -1;
+
     plan = {
-      startIdx: latestSignal.idx,
+      startIdx: idx,
       side: latestSignal.side,
       base,
       risk: base - dirSign * dist,
-      z1: base + dirSign * dist * 1.0,
-      z2: base + dirSign * dist * 2.0,
-      z3: base + dirSign * dist * 3.0,
+      z1: base + dirSign * dist * 1.2,
+      z2: base + dirSign * dist * 2.2,
+      z3: base + dirSign * dist * 3.2,
     };
   }
 

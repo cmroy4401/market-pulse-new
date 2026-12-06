@@ -17,12 +17,21 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import './index.css';
 
-// Soft ambient glow follows pointer (UI only — no feature change)
 if (typeof window !== 'undefined') {
   let raf = 0;
+  let lastRun = 0;
   window.addEventListener(
     'pointermove',
     (e) => {
+      if (
+        window.location.pathname.startsWith('/market') ||
+        window.location.search.includes('chart=')
+      ) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastRun < 48) return;
+      lastRun = now;
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         const x = (e.clientX / window.innerWidth) * 100;

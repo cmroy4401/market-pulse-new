@@ -1,4 +1,4 @@
-const SP_BUILD_ID = "sp-20261009-orderflow-v2";
+const SP_BUILD_ID = "sp-20261010-orderflow-v3";
 try {
   const prev = localStorage.getItem("sp_build_id");
   if (prev && prev !== SP_BUILD_ID) {

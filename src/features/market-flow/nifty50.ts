@@ -22,9 +22,15 @@ export function inUniverse(symbol: string, universe: FlowUniverse): boolean {
   return universe === 'fno' || MEMBERS.has(symbol);
 }
 
-const KEY = 'orderFlow:universe:v1';
+const KEY = 'orderFlow:universe:v2';
 export function loadUniverse(): FlowUniverse {
-  try { return localStorage.getItem(KEY) === 'nifty50' ? 'nifty50' : 'fno'; } catch { return 'fno'; }
+  try {
+    const saved = localStorage.getItem(KEY);
+    if (saved === 'nifty50' || saved === 'fno') return saved;
+  } catch { /* fall through to the default */ }
+  // Phone par "All F&O" (200+ symbols ki candles fetch + rebuild) bhaari padta hai -> default Nifty 50
+  const small = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches;
+  return small ? 'nifty50' : 'fno';
 }
 export function saveUniverse(universe: FlowUniverse): void {
   try { localStorage.setItem(KEY, universe); } catch { /* A private window keeps the choice for this visit only. */ }

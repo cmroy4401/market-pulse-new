@@ -3,6 +3,7 @@ import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { fetchHistoryCandles, fetchIntradayCandles } from "../../services/candleApi";
 import { useMarketStore } from "../../store/useMarketStore";
 import type { Candle, IndInst, IndOut, IndType } from "../../types/nova.types";
+import { computeAutoFib } from "../../utils/nova/novaAutoFib";
 import { computeInd, fmtIndNum as fmtNum, indTitle, isPaneInd, loadInds, newUid, PALETTE, saveInds } from "../../utils/nova/novaIndicators";
 import { computeMtfHud, niceStep, toHA } from "../../utils/nova/novaMath";
 import { runFormula } from "../../utils/nova/novaParser";
@@ -63,6 +64,7 @@ function NovaQuantChartInner({ symbol = "NIFTY", name, onClose }: { symbol?: str
   const [showTL, setShowTL] = useState(true);
   const showTLRef = useRef(showTL);
   showTLRef.current = showTL;
+  const [showFib, setShowFib] = useState(true);
   const [tlStore, setTlStore] = useState<TlStoreEntry>(() => loadTlStore(symbol, "5m"));
   const [selectedTlId, setSelectedTlId] = useState<string | null>(null);
 
@@ -349,6 +351,11 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
     [activeDrawings, selectedTlId]
   );
 
+  const autoFib = useMemo(
+    () => (showFib ? computeAutoFib(candles, 140) : null),
+    [showFib, candles]
+  );
+
   const ind = useMemo(() => {
     const n = candles.length;
     const off = Math.max(0, n - CALC_N);
@@ -357,7 +364,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
     const s0 = detectStructure(tail);
     const o0 = detectOBFVG(tail);
     const z0 = liquidityZones(tail);
-    const sg0 = detectTradeSignals(tail, s0.labels, t0);
+    const sg0 = detectTradeSignals(tail, s0.labels, t0, o0);
     const pad = <T,>(v: T) => Array.from({ length: off }, () => v);
     return {
       trail: { vals: [...pad(NaN as number), ...t0.vals], baseVals: [...pad(NaN as number), ...t0.baseVals], dir: [...pad("bull" as "bull" | "bear"), ...t0.dir] },
@@ -488,7 +495,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
         for (const pv of pivots) {
           const y = Y(pv.price);
           if (y < 2 || y > chartH - 2) continue;
-          ctx.strokeStyle = pv.color + "88"; ctx.setLineDash(pv.label === "PP" ? [6, 3] : [3, 4]);
+          ctx.strokeStyle = pv.color + "70"; ctx.setLineDash(pv.label === "PP" ? [6, 3] : [3, 4]);
           ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(chartW, y); ctx.stroke(); ctx.setLineDash([]);
           ctx.fillStyle = pv.color; ctx.font = "bold 9px monospace";
           const tag = `${pv.label} ${fmtPrice(pv.price, pStep)}`;
@@ -498,26 +505,17 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
       }
 
       if (showNova && showPOI) {
-        for (const z of zones.bands) {
-          const y1 = Y(z.top), y2 = Y(z.bot), x0 = Math.max(0, X(Math.max(z.start, start)));
-          ctx.fillStyle = z.bull ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)";
-          ctx.fillRect(x0, y1, chartW - x0, Math.max(6, y2 - y1));
-          ctx.strokeStyle = z.bull ? "rgba(34,197,94,0.45)" : "rgba(239,68,68,0.45)";
-          ctx.strokeRect(x0, y1, chartW - x0, Math.max(6, y2 - y1));
-          ctx.fillStyle = z.bull ? "#16a34a" : "#dc2626"; ctx.font = "bold 9px sans-serif";
-          ctx.fillText(z.label, Math.min(chartW - 88, x0 + 6), y2 - 3);
-        }
         for (const z of zones.sells) {
           const y1 = Y(z.top), y2 = Y(z.bot), x0 = Math.max(0, X(Math.max(z.start, start)));
-          ctx.fillStyle = "rgba(239,68,68,0.12)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.strokeStyle = "#f87171"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.fillStyle = "#dc2626"; ctx.font = "bold 9px sans-serif"; ctx.fillText("Sell Liquidity", Math.min(chartW - 76, x0 + 6), y1 + 11);
+          ctx.fillStyle = "rgba(239,68,68,0.10)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.strokeStyle = "rgba(248,113,113,0.65)"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.fillStyle = "#dc2626"; ctx.font = "bold 9px sans-serif"; ctx.fillText("BSL", Math.min(chartW - 36, x0 + 6), y1 + 10);
         }
         for (const z of zones.buys) {
           const y1 = Y(z.top), y2 = Y(z.bot), x0 = Math.max(0, X(Math.max(z.start, start)));
-          ctx.fillStyle = "rgba(34,197,94,0.12)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.strokeStyle = "#4ade80"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-          ctx.fillStyle = "#16a34a"; ctx.font = "bold 9px sans-serif"; ctx.fillText("Buy Liquidity", Math.min(chartW - 76, x0 + 6), y2 - 4);
+          ctx.fillStyle = "rgba(34,197,94,0.10)"; ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.strokeStyle = "rgba(74,222,128,0.65)"; ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
+          ctx.fillStyle = "#16a34a"; ctx.font = "bold 9px sans-serif"; ctx.fillText("SSL", Math.min(chartW - 36, x0 + 6), y2 - 3);
         }
         const drawZ = (z: (typeof obfvg.obs)[0]) => {
           if (z.end < start || z.start > end) return;
@@ -527,35 +525,81 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           if (y2 < -10 || y1 > chartH + 10) return;
           y1 = Math.max(0, Math.min(chartH, y1)); y2 = Math.max(0, Math.min(chartH, y2));
           const topY = Math.min(y1, y2);
-          ctx.fillStyle = z.kind === "OB" ? (z.bull ? "rgba(34,197,94,0.28)" : "rgba(239,68,68,0.28)") : (z.bull ? "rgba(14,165,233,0.24)" : "rgba(249,115,22,0.24)");
+          ctx.fillStyle = z.kind === "OB" ? (z.bull ? "rgba(34,197,94,0.18)" : "rgba(239,68,68,0.18)") : (z.bull ? "rgba(14,165,233,0.16)" : "rgba(249,115,22,0.16)");
           ctx.strokeStyle = z.kind === "OB" ? (z.bull ? "#16a34a" : "#ef4444") : (z.bull ? "#0284c7" : "#ea580c");
-          ctx.lineWidth = 1.2; ctx.fillRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1))); ctx.strokeRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
-          ctx.font = "bold 9px sans-serif"; ctx.fillStyle = ctx.strokeStyle as string; ctx.fillText(z.kind, x1 + 3, topY + 10);
+          ctx.lineWidth = 1.1; ctx.fillRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1))); ctx.strokeRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
+          ctx.font = "bold 8.5px sans-serif"; ctx.fillStyle = ctx.strokeStyle as string; ctx.fillText(z.kind, x1 + 3, topY + 9);
         };
         obfvg.obs.forEach(drawZ); obfvg.fvgs.forEach(drawZ);
-        for (const poi of obfvg.pois) {
-          if (poi.idx < start || poi.idx > end) continue;
-          const px = X(poi.idx), py = Y(poi.price);
-          if (py < 8 || py > chartH - 8) continue;
-          ctx.fillStyle = poi.bull ? "#2563eb" : "#db2777"; ctx.beginPath(); ctx.arc(px, py, 3, 0, Math.PI * 2); ctx.fill();
-          ctx.font = "bold 9px sans-serif"; ctx.fillText("+ POI", px + 5, py + 3);
-        }
       }
 
-      // Auto Sideways Boxes & Parallel Channels — background fills (under candles)
+      // Auto Fibonacci Retracement & Golden Pocket (0.618 - 0.786 OTE)
+      if (showFib && autoFib) {
+        const fx0 = Math.max(0, X(Math.min(autoFib.startIdx, autoFib.endIdx)));
+        const fx1 = chartW;
+
+        // Subtle Golden Pocket highlight (0.618 - 0.786)
+        const gyTop = Y(autoFib.goldenTop);
+        const gyBot = Y(autoFib.goldenBot);
+        if (gyBot > 0 && gyTop < chartH) {
+          ctx.fillStyle = autoFib.inGoldenZone
+            ? (dk ? "rgba(234,179,8,0.20)" : "rgba(234,179,8,0.18)")
+            : (dk ? "rgba(234,179,8,0.09)" : "rgba(234,179,8,0.10)");
+          ctx.fillRect(fx0, gyTop, Math.max(0, fx1 - fx0), Math.max(2, gyBot - gyTop));
+          ctx.font = "bold 9px sans-serif";
+          ctx.fillStyle = dk ? "#facc15" : "#a16207";
+          ctx.fillText(autoFib.inGoldenZone ? "★ GOLDEN POCKET (ACTIVE)" : "GOLDEN POCKET (OTE)", fx0 + 6, Math.min(gyBot - 3, Math.max(gyTop + 10, (gyTop + gyBot) / 2 + 3)));
+        }
+
+        // Dashed anchor diagonal connecting Swing Start -> Swing End
+        ctx.strokeStyle = dk ? "rgba(148,163,184,0.45)" : "rgba(100,116,139,0.5)";
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(X(autoFib.startIdx), Y(autoFib.startPrice));
+        ctx.lineTo(X(autoFib.endIdx), Y(autoFib.endPrice));
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Horizontal Fib level lines & crisp right-aligned price labels
+        for (const lv of autoFib.levels) {
+          const ly = Y(lv.price);
+          if (ly < 4 || ly > chartH - 4) continue;
+          ctx.strokeStyle = lv.color + (lv.isGolden ? "cc" : lv.isExt ? "88" : "99");
+          ctx.lineWidth = lv.isGolden ? 1.4 : 1;
+          ctx.setLineDash(lv.isExt ? [5, 4] : []);
+          ctx.beginPath();
+          ctx.moveTo(fx0, ly);
+          ctx.lineTo(fx1, ly);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const txt = `${lv.label} (${fmtPrice(lv.price, pStep)})`;
+          ctx.font = lv.isGolden ? "bold 9.5px ui-monospace, monospace" : "9px ui-monospace, monospace";
+          const tw = ctx.measureText(txt).width;
+          const lx = Math.max(fx0 + 4, fx1 - tw - 6);
+          ctx.fillStyle = dk ? "rgba(11,18,32,0.78)" : "rgba(255,255,255,0.82)";
+          ctx.fillRect(lx - 3, ly - 10, tw + 6, 12);
+          ctx.fillStyle = lv.color;
+          ctx.fillText(txt, lx, ly - 1);
+        }
+        ctx.lineWidth = 1;
+      }
+
+      // Auto Sideways Boxes & Parallel Channels — subtle background fills (under candles)
       if (showTL && activeDrawings.length) {
         for (const d of activeDrawings) {
           const sel = d.id === selectedTlId;
           if (d.kind === "box") {
             const x1 = X(d.iStart), x2 = X(d.iEnd), y1 = Y(d.top), y2 = Y(d.bot);
-            ctx.fillStyle = sel ? "rgba(245,158,11,0.20)" : dk ? "rgba(245,158,11,0.10)" : "rgba(245,158,11,0.12)";
+            ctx.fillStyle = sel ? "rgba(245,158,11,0.18)" : dk ? "rgba(245,158,11,0.08)" : "rgba(245,158,11,0.09)";
             ctx.fillRect(x1, y1, Math.max(4, x2 - x1), Math.max(4, y2 - y1));
           } else if (d.kind === "channel") {
             const eI = d.endIdx + 8;
             const pEnd = d.p1 + d.slope * (eI - d.i1);
             ctx.fillStyle = d.dir === "up"
-              ? (sel ? "rgba(16,185,129,0.18)" : "rgba(16,185,129,0.08)")
-              : (sel ? "rgba(244,63,94,0.18)" : "rgba(244,63,94,0.08)");
+              ? (sel ? "rgba(16,185,129,0.16)" : "rgba(16,185,129,0.06)")
+              : (sel ? "rgba(244,63,94,0.16)" : "rgba(244,63,94,0.06)");
             ctx.beginPath();
             ctx.moveTo(X(d.i1), Y(d.p1));
             ctx.lineTo(X(eI), Y(pEnd));
@@ -566,27 +610,9 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           }
         }
       }
-if (showNova && showTrail && trail.vals.length) {
-        let segStart = -1;
-        const drawRibbonSeg = (s0: number, s1: number, isBull: boolean) => {
-          if (s1 <= s0) return;
-          ctx.fillStyle = isBull ? "rgba(34,197,94,0.18)" : "rgba(239,68,68,0.18)";
-          ctx.beginPath();
-          for (let k = s0; k <= s1; k++) (k === s0 ? ctx.moveTo : ctx.lineTo).call(ctx, X(k), Y(trail.vals[k]));
-          for (let k = s1; k >= s0; k--) ctx.lineTo(X(k), Y(trail.baseVals[k]));
-          ctx.closePath(); ctx.fill();
-        };
-        for (let i = start; i <= end && i < trail.vals.length; i++) {
-          if (!Number.isFinite(trail.vals[i]) || !Number.isFinite(trail.baseVals[i])) {
-            if (segStart >= 0) { drawRibbonSeg(segStart, i - 1, trail.dir[i - 1] === "bull"); segStart = -1; }
-            continue;
-          }
-          if (segStart < 0) segStart = i;
-          else if (trail.dir[i] !== trail.dir[i - 1]) { drawRibbonSeg(segStart, i - 1, trail.dir[i - 1] === "bull"); segStart = i; }
-        }
-        if (segStart >= 0) { const li = Math.min(end, trail.vals.length - 1); drawRibbonSeg(segStart, li, trail.dir[li] === "bull"); }
-
-        ctx.lineWidth = 2; ctx.beginPath();
+// Clean crisp TRAIL line only (NO muddy green/red background shadow behind candles)
+      if (showNova && showTrail && trail.vals.length) {
+        ctx.lineWidth = 1.6; ctx.beginPath();
         let started = false;
         for (let i = start; i <= end && i < trail.vals.length; i++) {
           if (!Number.isFinite(trail.vals[i])) continue;
@@ -598,12 +624,7 @@ if (showNova && showTrail && trail.vals.length) {
           }
         }
         ctx.stroke();
-        const labelIdx = Math.max(start, Math.min(end, Math.floor((start + end * 2) / 3)));
-        if (Number.isFinite(trail.vals[labelIdx])) {
-          const ty = Y(trail.vals[labelIdx]), isBull = trail.dir[labelIdx] === "bull";
-          ctx.font = "bold 9px sans-serif"; ctx.fillStyle = isBull ? "#16a34a" : "#dc2626";
-          ctx.fillText("TRAIL TREND", X(labelIdx), isBull ? ty + 14 : ty - 6);
-        }
+        ctx.lineWidth = 1;
       }
 
       if (showNova && plan && plan.startIdx <= end) {
@@ -618,13 +639,13 @@ if (showNova && showTrail && trail.vals.length) {
         for (const lv of levels) {
           const ly = Y(lv.price);
           if (ly < 4 || ly > chartH - 4) continue;
-          ctx.strokeStyle = lv.color; ctx.lineWidth = 1.25; ctx.setLineDash(lv.dash);
+          ctx.strokeStyle = lv.color; ctx.lineWidth = 1.2; ctx.setLineDash(lv.dash);
           ctx.beginPath(); ctx.moveTo(rx0, ly); ctx.lineTo(chartW, ly); ctx.stroke(); ctx.setLineDash([]);
-          ctx.fillStyle = lv.color; ctx.beginPath(); ctx.arc(chartW - 4, ly, 3.2, 0, Math.PI * 2); ctx.fill();
-          ctx.font = "bold 10px ui-monospace, monospace";
-          const tw = ctx.measureText(lv.label).width + 12, bx = Math.max(rx0 + 4, chartW - tw - 10);
-          drawRoundedRect(ctx, bx, ly - 9, tw, 18, 4); ctx.fill();
-          ctx.fillStyle = "#ffffff"; ctx.fillText(lv.label, bx + 6, ly + 3.5);
+          ctx.fillStyle = lv.color; ctx.beginPath(); ctx.arc(chartW - 4, ly, 3, 0, Math.PI * 2); ctx.fill();
+          ctx.font = "bold 9.5px ui-monospace, monospace";
+          const tw = ctx.measureText(lv.label).width + 10, bx = Math.max(rx0 + 4, chartW - tw - 10);
+          drawRoundedRect(ctx, bx, ly - 8.5, tw, 17, 4); ctx.fill();
+          ctx.fillStyle = "#ffffff"; ctx.fillText(lv.label, bx + 5, ly + 3.5);
         }
         ctx.lineWidth = 1;
       }
@@ -661,7 +682,7 @@ if (showNova && showTrail && trail.vals.length) {
         }
       }
 
-      // Auto Trendlines, Parallel Channels & Sideways Box borders, touch dots & breakouts
+      // Auto Trendlines, Key S/R, Parallel Channels & Sideways Box borders, touch dots & breakouts
       if (showTL && activeDrawings.length) {
         for (const d of activeDrawings) {
           const sel = d.id === selectedTlId;
@@ -728,10 +749,14 @@ if (showNova && showTrail && trail.vals.length) {
             const pEnd = d.p1 + d.slope * (eI - d.i1);
             const pExt = d.p1 + d.slope * (extI - d.i1);
             const isSup = d.role === "support";
-            const col = isSup ? (sel ? "#34d399" : "#10b981") : (sel ? "#fb7185" : "#f43f5e");
-            ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.8 : 2; ctx.setLineDash([]);
+            const isHoriz = Math.abs(d.slope) < 1e-9;
+            const col = isHoriz
+              ? (isSup ? (sel ? "#22d3ee" : "#0891b2") : (sel ? "#fb923c" : "#ea580c"))
+              : (isSup ? (sel ? "#34d399" : "#10b981") : (sel ? "#fb7185" : "#f43f5e"));
+            ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.8 : isHoriz ? 1.6 : 2;
+            ctx.setLineDash(isHoriz ? [6, 3] : []);
             ctx.beginPath(); ctx.moveTo(X(d.i1), Y(d.p1)); ctx.lineTo(X(eI), Y(pEnd)); ctx.stroke();
-            ctx.setLineDash([5, 4]); ctx.lineWidth = sel ? 2 : 1.4;
+            ctx.setLineDash([4, 4]); ctx.lineWidth = sel ? 2 : 1.3;
             ctx.beginPath(); ctx.moveTo(X(eI), Y(pEnd)); ctx.lineTo(X(extI), Y(pExt)); ctx.stroke();
             ctx.setLineDash([]);
             for (const tp of d.touches) {
@@ -743,7 +768,7 @@ if (showNova && showTrail && trail.vals.length) {
                 ctx.beginPath(); ctx.arc(hx, hy, 4.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
               }
             }
-            drawPill(ctx, `${pinTag}${d.label}`, Math.max(54, Math.min(chartW - 54, X(eI) - 18)), isSup ? Math.min(chartH - 14, Y(pEnd) + 12) : Math.max(14, Y(pEnd) - 12), isSup ? "#059669" : "#e11d48", "#fff", "bold 9px sans-serif", 6, 15);
+            drawPill(ctx, `${pinTag}${d.label}`, Math.max(54, Math.min(chartW - 54, X(eI) - 18)), isSup ? Math.min(chartH - 14, Y(pEnd) + 12) : Math.max(14, Y(pEnd) - 12), col, "#fff", "bold 9px sans-serif", 6, 15);
             if (d.breakout) {
               const bx = X(d.breakout.idx), by = Y(d.breakout.price);
               drawPill(ctx, d.breakout.dir === "up" ? "TL BREAKOUT ↑" : "TL BREAKDOWN ↓", Math.min(chartW - 56, bx), d.breakout.dir === "up" ? Math.max(14, by - 16) : Math.min(chartH - 14, by + 16), d.breakout.dir === "up" ? "#059669" : "#dc2626", "#fff", "bold 9.5px sans-serif", 6, 16);
@@ -776,18 +801,13 @@ if (showNova && showTrail && trail.vals.length) {
         for (const sig of signals) {
           if (sig.idx < start || sig.idx > end) continue;
           const x = X(sig.idx), y = Y(sig.price);
-          if (sig.kind === "Phase End") {
-            drawPill(ctx, "Phase End", x, sig.bull ? Math.min(chartH - 12, y + 18) : Math.max(12, y - 18), sig.bull ? "#16a34a" : "#dc2626", "#fff", "bold 9.5px sans-serif", 6, 16);
-            continue;
-          }
           const isBuy = sig.side === "BUY";
-          ctx.fillStyle = "#eab308"; ctx.beginPath(); ctx.arc(x, isBuy ? Math.min(chartH - 6, y + 4) : Math.max(6, y - 4), 3, 0, Math.PI * 2); ctx.fill();
-          const ay = isBuy ? Math.min(chartH - 12, y + 8) : Math.max(12, y - 8);
+          const ay = isBuy ? Math.min(chartH - 16, y + 6) : Math.max(16, y - 6);
           ctx.fillStyle = isBuy ? "#16a34a" : "#dc2626"; ctx.beginPath();
           if (isBuy) { ctx.moveTo(x, ay); ctx.lineTo(x - 5, ay + 8); ctx.lineTo(x + 5, ay + 8); }
           else { ctx.moveTo(x, ay); ctx.lineTo(x - 5, ay - 8); ctx.lineTo(x + 5, ay - 8); }
           ctx.closePath(); ctx.fill();
-          drawPill(ctx, sig.kind, x, isBuy ? Math.min(chartH - 12, ay + 18) : Math.max(12, ay - 18), isBuy ? "#16a34a" : "#dc2626", "#fff", "bold 10px sans-serif", 7, 17);
+          drawPill(ctx, sig.kind, x, isBuy ? Math.min(chartH - 12, ay + 18) : Math.max(12, ay - 18), isBuy ? "#059669" : "#dc2626", "#fff", "bold 9.5px sans-serif", 6, 16);
         }
       }
 
@@ -891,7 +911,7 @@ if (showNova && showTrail && trail.vals.length) {
   drawRef.current = drawNow;
   useEffect(() => {
     scheduleDraw();
-  }, [series, chartType, theme, showTL, activeDrawings, selectedTlId, showNova, showPOI, showTrail, showHUD, indOuts, size, loading, error, ltp, isManualY, scheduleDraw]);
+  }, [series, chartType, theme, showTL, showFib, autoFib, activeDrawings, selectedTlId, showNova, showPOI, showTrail, showHUD, indOuts, size, loading, error, ltp, isManualY, scheduleDraw]);
   useEffect(() => { if (!TF_SEC[series.tf]) return undefined; const id = window.setInterval(() => scheduleDraw(), 1000); return () => window.clearInterval(id); }, [series.tf, scheduleDraw]);
 useEffect(() => {
     if (!selectedTlId) return undefined;
@@ -1050,7 +1070,6 @@ useEffect(() => {
         if (st.moved) {
           if (performance.now() - st.lastT < 90 && Math.abs(st.vel) > 0.003) runInertia(st.vel);
         } else {
-          // Clean click/tap: check if user clicked an Auto Trendline, Channel, or Sideways Box
           let hit: AutoDrawing | null = null;
           const n = seriesRef.current.list.length;
           const chartW = chartWOf();
@@ -1171,7 +1190,7 @@ const canvasArea = (
         </div>
       )}
 
-      {/* Restore hidden TL button (only shown if user removed any auto drawing on this timeframe) */}
+      {/* Restore hidden TL button */}
       {showTL && !selectedDrawing && tlStore.hiddenIds.length > 0 && (
         <button
           type="button"
@@ -1261,7 +1280,7 @@ const canvasArea = (
     theme, toggleTheme, symbol, name, ltp, changePct: fallbackChgPct,
     loading, loadingOlder, error, onClose, timeframe, pickTf, chartType, setChartType,
     indCount: inds.length, onOpenInds: () => setPanelOpen(true),
-    showTL, setShowTL,
+    showTL, setShowTL, showFib, setShowFib,
     showNova, setShowNova, showPOI, setShowPOI, showTrail, setShowTrail, showHUD, setShowHUD,
     activeRange, pickRange, barCount: candles.length, canvasArea, modalSlot,
   };

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { isMarketSessionTime } from '../lib/marketSession';
 import { useMarketStore } from '../store/useMarketStore';
 
 /** IST me "23 Nov, 10:41:05" */
@@ -12,14 +13,6 @@ const fmtIST = (ms: number) =>
     second: '2-digit',
     hour12: false,
   });
-
-/** NSE session (09:15–15:30 IST, Mon–Fri), thoda margin ke saath */
-const inSessionNow = () => {
-  const ist = new Date(new Date(Date.now()).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-  const day = ist.getDay();
-  const mins = ist.getHours() * 60 + ist.getMinutes();
-  return day >= 1 && day <= 5 && mins >= 9 * 60 + 15 && mins <= 15 * 60 + 35;
-};
 
 export type BannerKind = 'none' | 'connecting' | 'offline' | 'stale';
 
@@ -65,7 +58,7 @@ export function OfflineBanner() {
   }, []);
 
   const lastTxt = lastTickAt ? `Aakhri data: ${fmtIST(lastTickAt)} IST` : 'Abhi tak koi live data nahi mila';
-  const kind = bannerKind(status, (now - since.current) / 1000, lastTickAt, now, inSessionNow());
+  const kind = bannerKind(status, (now - since.current) / 1000, lastTickAt, now, isMarketSessionTime(now));
 
   // Peela (connecting / feed ruka) alerts header ki bell me pehle se hain; banner sirf asli OFFLINE par
   if (kind !== 'offline') return null;

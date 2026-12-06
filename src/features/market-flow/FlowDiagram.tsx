@@ -454,7 +454,7 @@ const SectorPills = memo(function SectorPills({ sectors, top, bottom, zeroY, x, 
     const total = Math.max(1, sector.count);
     const pct = sector.changePct ?? 0;
     return (
-      <li key={slot} style={{ top: y, height: h, '--i': slot } as React.CSSProperties}>
+      <li key={sector.id} style={{ top: y, height: h, '--i': slot } as React.CSSProperties}>
         <button type="button" className={`mf-pill ${pct > 0.0049 ? 'is-up' : pct < -0.0049 ? 'is-down' : 'is-flat'}`} data-sector={sector.id} style={heatStyle(sector.changePct, 3)}
           aria-label={`${sector.label}: median ${pctText(sector.changePct)}; ${sector.bullish} up, ${sector.bearish} down, ${sector.rangebound} flat of ${sector.count}`}
           onPointerEnter={event => { if (event.pointerType !== 'touch') focus.hoverSector(sector.id); }}
@@ -555,7 +555,7 @@ const DiagramTiles = memo(function DiagramTiles({ side, stocks, boxes, total }: 
         const noCandles = stock.candles.length < 2;
         const inline = b.h < 58;
         return (
-          <button key={slot} type="button" className={`mf-tile is-dg ${toneOf(stock)}${inline ? ' is-inline' : ''}`} data-tile="" data-sym={stock.symbol} data-sector={stock.sector}
+          <button key={stock.symbol} type="button" className={`mf-tile is-dg ${toneOf(stock)}${inline ? ' is-inline' : ''}`} data-tile="" data-sym={stock.symbol} data-sector={stock.sector}
             tabIndex={slot === 0 ? 0 : -1} style={{ left: b.x, top: b.y, width: b.w, height: b.h, '--i': slot, ...heatStyle(stock.changePct) } as React.CSSProperties}
             aria-label={`${stock.symbol}, ${side === 'bullish' ? 'up' : 'down'} ${pctText(Math.abs(stock.changePct ?? 0)).replace(/^\+/, '')}, ${buildUpText(stock)}, rank ${stock.rank} of ${total}`}>
             <TickFlash value={stock.changePct} />

@@ -30,6 +30,7 @@ const BASELINE_VOLUME_ESTIMATES: Record<string, number> = {
   BHARTIARTL: 6000000,
   ITC: 9000000,
   TATASTEEL: 25000000,
+  TMPV: 8000000,
   TATAMOTORS: 8000000,
 };
 
@@ -197,12 +198,14 @@ export function evaluateSmartMoney(
   const isGreen = ltp >= quote.open;
 
   if (oi > 0) {
-    const baselineOi = prevOi > 0 ? prevOi : prevOiSnapshot > 0 ? prevOiSnapshot : oi;
-    const oiDelta = baselineOi > 0 ? oi - baselineOi : 0;
-    const oiDeltaPct =
-      baselineOi > 0
-        ? Number(((oiDelta / baselineOi) * 100).toFixed(2))
-        : quote.oiChangePct || 0;
+    let oiDeltaPct = 0;
+    if (prevOi > 0) {
+      oiDeltaPct = Number((((oi - prevOi) / prevOi) * 100).toFixed(2));
+    } else if (quote.oiChangePct != null && Number.isFinite(quote.oiChangePct) && quote.oiChangePct !== 0) {
+      oiDeltaPct = Number(quote.oiChangePct.toFixed(2));
+    } else if (prevOiSnapshot > 0) {
+      oiDeltaPct = Number((((oi - prevOiSnapshot) / prevOiSnapshot) * 100).toFixed(2));
+    }
 
     let buildup: BuildupType = 'Neutral';
     let status: SignalAction = 'WAIT';

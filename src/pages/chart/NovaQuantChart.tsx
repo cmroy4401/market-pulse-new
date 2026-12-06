@@ -8,6 +8,11 @@ import { computeMtfHud, niceStep, toHA } from "../../utils/nova/novaMath";
 import { runFormula } from "../../utils/nova/novaParser";
 import { computeStandardPivots, computeStepTrail, detectOBFVG, detectStructure, detectTradeSignals, liquidityZones } from "../../utils/nova/novaSMC";
 import {
+  detectAutoDrawings, hideAutoDrawing, hitTestAutoDrawing, loadTlStore,
+  resetHiddenAutoDrawings, resolveActiveDrawings, togglePinAutoDrawing,
+  type AutoDrawing, type TlStoreEntry,
+} from "../../utils/nova/novaTrendlines";
+import {
   aggregateByTf, applyTick, AXIS_H, bucketStart, CALC_N, CHUNK_DAYS, clampView, defaultBarW, drawPill, drawRoundedRect,
   failMsg, fmtDay, fmtHM, fmtPrice, HIST_DAYS, IST_S, istYmdOf, layoutOf, mapRawCandles, MAX_BAR, mergeHistoryAndIntraday,
   mergeRaw, MIN_BAR, p2, prependOlder, priceWOf, RANGES, resolveInstrumentKey, srcOf, TF_SEC, timeTicks, windowOf,
@@ -54,6 +59,17 @@ function NovaQuantChartInner({ symbol = "NIFTY", name, onClose }: { symbol?: str
     try { localStorage.setItem("nova_theme", n); } catch {}
     return n;
   });
+
+  const [showTL, setShowTL] = useState(true);
+  const showTLRef = useRef(showTL);
+  showTLRef.current = showTL;
+  const [tlStore, setTlStore] = useState<TlStoreEntry>(() => loadTlStore(symbol, "5m"));
+  const [selectedTlId, setSelectedTlId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTlStore(loadTlStore(symbol, timeframe));
+    setSelectedTlId(null);
+  }, [symbol, timeframe]);
 
   const [showNova, setShowNova] = useState(true);
   const [showPOI, setShowPOI] = useState(true);
@@ -318,6 +334,21 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
     return urlFallback.chg;
   }, [quote?.changePct, candles, urlFallback.chg]);
 
+  const rawAutoDrawings = useMemo(
+    () => (showTL ? detectAutoDrawings(candles) : []),
+    [showTL, candles]
+  );
+  const activeDrawings = useMemo(
+    () => (showTL ? resolveActiveDrawings(rawAutoDrawings, tlStore, candles) : []),
+    [showTL, rawAutoDrawings, tlStore, candles]
+  );
+  const activeDrawingsRef = useRef<AutoDrawing[]>(activeDrawings);
+  activeDrawingsRef.current = activeDrawings;
+  const selectedDrawing = useMemo(
+    () => activeDrawings.find((d) => d.id === selectedTlId) || null,
+    [activeDrawings, selectedTlId]
+  );
+
   const ind = useMemo(() => {
     const n = candles.length;
     const off = Math.max(0, n - CALC_N);
@@ -510,6 +541,31 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           ctx.font = "bold 9px sans-serif"; ctx.fillText("+ POI", px + 5, py + 3);
         }
       }
+
+      // Auto Sideways Boxes & Parallel Channels — background fills (under candles)
+      if (showTL && activeDrawings.length) {
+        for (const d of activeDrawings) {
+          const sel = d.id === selectedTlId;
+          if (d.kind === "box") {
+            const x1 = X(d.iStart), x2 = X(d.iEnd), y1 = Y(d.top), y2 = Y(d.bot);
+            ctx.fillStyle = sel ? "rgba(245,158,11,0.20)" : dk ? "rgba(245,158,11,0.10)" : "rgba(245,158,11,0.12)";
+            ctx.fillRect(x1, y1, Math.max(4, x2 - x1), Math.max(4, y2 - y1));
+          } else if (d.kind === "channel") {
+            const eI = d.endIdx + 8;
+            const pEnd = d.p1 + d.slope * (eI - d.i1);
+            ctx.fillStyle = d.dir === "up"
+              ? (sel ? "rgba(16,185,129,0.18)" : "rgba(16,185,129,0.08)")
+              : (sel ? "rgba(244,63,94,0.18)" : "rgba(244,63,94,0.08)");
+            ctx.beginPath();
+            ctx.moveTo(X(d.i1), Y(d.p1));
+            ctx.lineTo(X(eI), Y(pEnd));
+            ctx.lineTo(X(eI), Y(pEnd + d.oppDelta));
+            ctx.lineTo(X(d.i1), Y(d.p1 + d.oppDelta));
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+      }
 if (showNova && showTrail && trail.vals.length) {
         let segStart = -1;
         const drawRibbonSeg = (s0: number, s1: number, isBull: boolean) => {
@@ -603,6 +659,98 @@ if (showNova && showTrail && trail.vals.length) {
           const bt = Math.round(Y(Math.max(k.o, k.c))), bb = Math.round(Y(Math.min(k.o, k.c)));
           ctx.fillRect(xc - Math.floor(bodyW / 2), bt, bodyW, Math.max(1, bb - bt));
         }
+      }
+
+      // Auto Trendlines, Parallel Channels & Sideways Box borders, touch dots & breakouts
+      if (showTL && activeDrawings.length) {
+        for (const d of activeDrawings) {
+          const sel = d.id === selectedTlId;
+          const pinTag = d.pinned ? "📌 " : "";
+          if (d.kind === "box") {
+            const x1 = X(d.iStart), x2 = X(d.iEnd), xExt = X(d.iEnd + 4);
+            const y1 = Y(d.top), y2 = Y(d.bot);
+            const col = sel ? "#fbbf24" : "#f59e0b";
+            ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.4 : 1.7; ctx.setLineDash([]);
+            ctx.strokeRect(x1, y1, Math.max(4, x2 - x1), Math.max(4, y2 - y1));
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath(); ctx.moveTo(x2, y1); ctx.lineTo(xExt, y1); ctx.moveTo(x2, y2); ctx.lineTo(xExt, y2); ctx.stroke();
+            ctx.setLineDash([]);
+            for (const tp of d.touches) {
+              ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X(tp.idx), Y(tp.price), sel ? 4 : 3, 0, Math.PI * 2); ctx.fill();
+            }
+            if (sel) {
+              ctx.fillStyle = "#ffffff"; ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+              for (const [hx, hy] of [[x1, y1], [x2, y1], [x1, y2], [x2, y2]]) {
+                ctx.beginPath(); ctx.arc(hx, hy, 4.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+              }
+            }
+            drawPill(ctx, `${pinTag}${d.label}`, Math.max(60, Math.min(chartW - 60, (x1 + x2) / 2)), Math.max(14, y1 - 11), "#d97706", "#fff", "bold 9px sans-serif", 6, 15);
+            if (d.breakout) {
+              const bx = X(d.breakout.idx), by = Y(d.breakout.price);
+              drawPill(ctx, d.breakout.dir === "up" ? "BOX BREAKOUT ↑" : "BOX BREAKDOWN ↓", Math.min(chartW - 58, bx), d.breakout.dir === "up" ? Math.max(14, by - 16) : Math.min(chartH - 14, by + 16), d.breakout.dir === "up" ? "#059669" : "#dc2626", "#fff", "bold 9.5px sans-serif", 6, 16);
+            }
+          } else if (d.kind === "channel") {
+            const eI = d.endIdx, extI = d.endIdx + 8;
+            const pEnd = d.p1 + d.slope * (eI - d.i1);
+            const pExt = d.p1 + d.slope * (extI - d.i1);
+            const col = d.dir === "up" ? (sel ? "#34d399" : "#10b981") : (sel ? "#fb7185" : "#f43f5e");
+            ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.6 : 1.8; ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(X(d.i1), Y(d.p1)); ctx.lineTo(X(eI), Y(pEnd));
+            ctx.moveTo(X(d.i1), Y(d.p1 + d.oppDelta)); ctx.lineTo(X(eI), Y(pEnd + d.oppDelta));
+            ctx.stroke();
+            ctx.setLineDash([5, 4]); ctx.lineWidth = sel ? 2 : 1.3;
+            ctx.beginPath();
+            ctx.moveTo(X(eI), Y(pEnd)); ctx.lineTo(X(extI), Y(pExt));
+            ctx.moveTo(X(eI), Y(pEnd + d.oppDelta)); ctx.lineTo(X(extI), Y(pExt + d.oppDelta));
+            ctx.stroke();
+            ctx.strokeStyle = d.dir === "up" ? "rgba(16,185,129,0.45)" : "rgba(244,63,94,0.45)";
+            ctx.lineWidth = 1; ctx.setLineDash([3, 4]);
+            ctx.beginPath(); ctx.moveTo(X(d.i1), Y(d.p1 + d.oppDelta / 2)); ctx.lineTo(X(extI), Y(pExt + d.oppDelta / 2)); ctx.stroke();
+            ctx.setLineDash([]);
+            for (const tp of d.touches) {
+              ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X(tp.idx), Y(tp.price), sel ? 4 : 3, 0, Math.PI * 2); ctx.fill();
+            }
+            if (sel) {
+              ctx.fillStyle = "#ffffff"; ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+              for (const [hx, hy] of [[X(d.i1), Y(d.p1)], [X(eI), Y(pEnd)], [X(d.i1), Y(d.p1 + d.oppDelta)], [X(eI), Y(pEnd + d.oppDelta)]]) {
+                ctx.beginPath(); ctx.arc(hx, hy, 4.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+              }
+            }
+            const topEnd = Math.max(pEnd, pEnd + d.oppDelta);
+            drawPill(ctx, `${pinTag}${d.label}`, Math.max(66, Math.min(chartW - 66, X(eI) - 24)), Math.max(14, Y(topEnd) - 12), d.dir === "up" ? "#059669" : "#e11d48", "#fff", "bold 9px sans-serif", 6, 15);
+            if (d.breakout) {
+              const bx = X(d.breakout.idx), by = Y(d.breakout.price);
+              drawPill(ctx, d.breakout.dir === "up" ? "CH BREAKOUT ↑" : "CH BREAKDOWN ↓", Math.min(chartW - 56, bx), d.breakout.dir === "up" ? Math.max(14, by - 16) : Math.min(chartH - 14, by + 16), d.breakout.dir === "up" ? "#059669" : "#dc2626", "#fff", "bold 9.5px sans-serif", 6, 16);
+            }
+          } else {
+            const eI = d.endIdx, extI = d.endIdx + 8;
+            const pEnd = d.p1 + d.slope * (eI - d.i1);
+            const pExt = d.p1 + d.slope * (extI - d.i1);
+            const isSup = d.role === "support";
+            const col = isSup ? (sel ? "#34d399" : "#10b981") : (sel ? "#fb7185" : "#f43f5e");
+            ctx.strokeStyle = col; ctx.lineWidth = sel ? 2.8 : 2; ctx.setLineDash([]);
+            ctx.beginPath(); ctx.moveTo(X(d.i1), Y(d.p1)); ctx.lineTo(X(eI), Y(pEnd)); ctx.stroke();
+            ctx.setLineDash([5, 4]); ctx.lineWidth = sel ? 2 : 1.4;
+            ctx.beginPath(); ctx.moveTo(X(eI), Y(pEnd)); ctx.lineTo(X(extI), Y(pExt)); ctx.stroke();
+            ctx.setLineDash([]);
+            for (const tp of d.touches) {
+              ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X(tp.idx), Y(tp.price), sel ? 4.2 : 3.2, 0, Math.PI * 2); ctx.fill();
+            }
+            if (sel) {
+              ctx.fillStyle = "#ffffff"; ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+              for (const [hx, hy] of [[X(d.i1), Y(d.p1)], [X(d.i2), Y(d.p2)], [X(eI), Y(pEnd)]]) {
+                ctx.beginPath(); ctx.arc(hx, hy, 4.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+              }
+            }
+            drawPill(ctx, `${pinTag}${d.label}`, Math.max(54, Math.min(chartW - 54, X(eI) - 18)), isSup ? Math.min(chartH - 14, Y(pEnd) + 12) : Math.max(14, Y(pEnd) - 12), isSup ? "#059669" : "#e11d48", "#fff", "bold 9px sans-serif", 6, 15);
+            if (d.breakout) {
+              const bx = X(d.breakout.idx), by = Y(d.breakout.price);
+              drawPill(ctx, d.breakout.dir === "up" ? "TL BREAKOUT ↑" : "TL BREAKDOWN ↓", Math.min(chartW - 56, bx), d.breakout.dir === "up" ? Math.max(14, by - 16) : Math.min(chartH - 14, by + 16), d.breakout.dir === "up" ? "#059669" : "#dc2626", "#fff", "bold 9.5px sans-serif", 6, 16);
+            }
+          }
+        }
+        ctx.lineWidth = 1;
       }
 
       if (showNova) {
@@ -743,11 +891,27 @@ if (showNova && showTrail && trail.vals.length) {
   drawRef.current = drawNow;
   useEffect(() => {
     scheduleDraw();
-  }, [series, chartType, theme, showNova, showPOI, showTrail, showHUD, indOuts, size, loading, error, ltp, isManualY, scheduleDraw]);
-  useEffect(() => { if (!TF_SEC[series.tf]) return; const id = window.setInterval(() => scheduleDraw(), 1000); return () => window.clearInterval(id); }, [series.tf, scheduleDraw]);
+  }, [series, chartType, theme, showTL, activeDrawings, selectedTlId, showNova, showPOI, showTrail, showHUD, indOuts, size, loading, error, ltp, isManualY, scheduleDraw]);
+  useEffect(() => { if (!TF_SEC[series.tf]) return undefined; const id = window.setInterval(() => scheduleDraw(), 1000); return () => window.clearInterval(id); }, [series.tf, scheduleDraw]);
 useEffect(() => {
+    if (!selectedTlId) return undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select")) return;
+      if (e.key === "Escape") {
+        setSelectedTlId(null);
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        setTlStore(hideAutoDrawing(symbol, timeframe, selectedTlId));
+        setSelectedTlId(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedTlId, symbol, timeframe]);
+
+  useEffect(() => {
     const cv = canvasRef.current;
-    if (!cv) return;
+    if (!cv) return undefined;
     const upd = () => setSize({ w: cv.clientWidth, h: cv.clientHeight });
     upd();
     const ro = new ResizeObserver(upd);
@@ -757,7 +921,7 @@ useEffect(() => {
 
   useEffect(() => {
     const cv = canvasRef.current;
-    if (!cv) return;
+    if (!cv) return undefined;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const n = seriesRef.current.list.length;
@@ -877,14 +1041,35 @@ useEffect(() => {
   };
 
   const endPointer = (e: React.PointerEvent<HTMLCanvasElement>, cancelled = false) => {
-    const p = ptrs.current.get(e.pointerId);
+    const p = localPt(e);
     ptrs.current.delete(e.pointerId);
     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch {}
     const st = g.current;
     if (ptrs.current.size === 0) {
       if (st.mode === "pan" && !cancelled) {
-        if (st.moved) { if (performance.now() - st.lastT < 90 && Math.abs(st.vel) > 0.003) runInertia(st.vel); }
-        else if (e.pointerType !== "mouse" && p) updateCross(p);
+        if (st.moved) {
+          if (performance.now() - st.lastT < 90 && Math.abs(st.vel) > 0.003) runInertia(st.vel);
+        } else {
+          // Clean click/tap: check if user clicked an Auto Trendline, Channel, or Sideways Box
+          let hit: AutoDrawing | null = null;
+          const n = seriesRef.current.list.length;
+          const chartW = chartWOf();
+          const { min: minP, max: maxP, chartH } = currentRangeRef.current;
+          if (showTLRef.current && activeDrawingsRef.current.length && n > 0 && chartW > 0 && maxP > minP && chartH > 0 && p.x < chartW && p.y <= chartH) {
+            const v = viewRef.current;
+            const { rightIdx } = windowOf(v, n, chartW);
+            const X = (i: number) => chartW - (rightIdx - i + 0.5) * v.barW;
+            const Y = (pr: number) => ((maxP - pr) / (maxP - minP)) * chartH;
+            hit = hitTestAutoDrawing(activeDrawingsRef.current, p.x, p.y, X, Y, 8, e.pointerType === "mouse" ? 11 : 18);
+          }
+          if (hit) {
+            setSelectedTlId(hit.id);
+            if (e.pointerType !== "mouse") updateCross(null);
+          } else {
+            setSelectedTlId(null);
+            if (e.pointerType !== "mouse") updateCross(p);
+          }
+        }
       }
       st.mode = "none"; st.panAxis = "none";
     } else if (ptrs.current.size === 1) { st.mode = "none"; st.panAxis = "none"; }
@@ -938,6 +1123,65 @@ const canvasArea = (
           if (e.clientX - r.left > chartWOf()) resetY(); else resetView();
         }}
       />
+
+      {/* Selected Auto Trendline / Channel / Sideways Box floating action bar */}
+      {showTL && selectedDrawing && (
+        <div className="absolute right-24 top-2 z-20 flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1 text-[11px] font-bold text-white shadow-xl backdrop-blur-sm">
+          <span
+            className={`h-2 w-2 rounded-full ${
+              selectedDrawing.kind === "box"
+                ? "bg-amber-400"
+                : selectedDrawing.kind === "channel"
+                  ? selectedDrawing.dir === "up" ? "bg-emerald-400" : "bg-rose-400"
+                  : selectedDrawing.role === "support" ? "bg-emerald-400" : "bg-rose-400"
+            }`}
+          />
+          <span className="max-w-[140px] truncate">{selectedDrawing.label}</span>
+          <button
+            type="button"
+            onClick={() => setTlStore(togglePinAutoDrawing(symbol, timeframe, selectedDrawing))}
+            className={`rounded px-2 py-0.5 text-[10px] font-bold transition-colors ${
+              selectedDrawing.pinned
+                ? "bg-amber-500 text-slate-950"
+                : "bg-slate-800 text-slate-200 hover:bg-slate-700"
+            }`}
+            title={selectedDrawing.pinned ? "Unpin saved drawing" : "Save / Pin permanently on this timeframe"}
+          >
+            {selectedDrawing.pinned ? "📌 Saved" : "📌 Save"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTlStore(hideAutoDrawing(symbol, timeframe, selectedDrawing.id));
+              setSelectedTlId(null);
+            }}
+            className="rounded bg-rose-600/90 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500"
+            title="Remove this line/box (saved in localStorage)"
+          >
+            🗑 Remove
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedTlId(null)}
+            className="rounded px-1 text-slate-400 hover:text-white"
+            aria-label="Close selection"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Restore hidden TL button (only shown if user removed any auto drawing on this timeframe) */}
+      {showTL && !selectedDrawing && tlStore.hiddenIds.length > 0 && (
+        <button
+          type="button"
+          onClick={() => setTlStore(resetHiddenAutoDrawings(symbol, timeframe))}
+          className="absolute right-24 top-2 z-20 rounded-md border border-slate-700 bg-slate-900/90 px-2 py-0.5 text-[10px] font-bold text-cyan-300 shadow hover:bg-slate-800"
+          title="Restore removed auto trendlines/channels/boxes"
+        >
+          ↺ Restore TL ({tlStore.hiddenIds.length})
+        </button>
+      )}
 
       {inds.length > 0 && (
         <div className="pointer-events-none absolute left-1 top-7 z-10 flex max-w-[78%] flex-col gap-0.5">
@@ -1017,6 +1261,7 @@ const canvasArea = (
     theme, toggleTheme, symbol, name, ltp, changePct: fallbackChgPct,
     loading, loadingOlder, error, onClose, timeframe, pickTf, chartType, setChartType,
     indCount: inds.length, onOpenInds: () => setPanelOpen(true),
+    showTL, setShowTL,
     showNova, setShowNova, showPOI, setShowPOI, showTrail, setShowTrail, showHUD, setShowHUD,
     activeRange, pickRange, barCount: candles.length, canvasArea, modalSlot,
   };

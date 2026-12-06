@@ -27,6 +27,8 @@ const AUTO_PALETTE = [
   { bg: 'rgba(236, 72, 153, 0.22)', fg: '#f472b6', ring: 'rgba(236, 72, 153, 0.5)' },
 ];
 
+const FAILED_MARK_URLS = new Set<string>();
+
 function autoPaletteFor(symbol: string) {
   let hash = 0;
   for (let i = 0; i < symbol.length; i += 1) {
@@ -61,44 +63,48 @@ export function SymbolMark({
 }: SymbolMarkProps) {
   const clean = (symbol || '').trim().toUpperCase();
   const monogram = symbolMonogram(symbol);
-  const [held, setHeld] = useState<string | null>(() => underlyingLogoUrl(symbol));
+  const initialHeld = clean ? underlyingLogoUrl(clean) : null;
+  const [held, setHeld] = useState<string | null>(initialHeld);
+  const [manifestReady, setManifestReady] = useState<boolean>(() => Boolean(initialHeld || src));
   const [idx, setIdx] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [wide, setWide] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    setHeld(underlyingLogoUrl(symbol));
+    const syncHeld = underlyingLogoUrl(symbol);
+    setHeld(syncHeld);
+    if (syncHeld || src) {
+      setManifestReady(true);
+      return undefined;
+    }
     void loadUnderlyingLogos().then(() => {
-      if (!cancelled) setHeld(underlyingLogoUrl(symbol));
+      if (cancelled) return;
+      setHeld(underlyingLogoUrl(symbol));
+      setManifestReady(true);
     });
     return () => {
       cancelled = true;
     };
-  }, [symbol]);
+  }, [symbol, src]);
 
   const sources = useMemo(() => {
+    if (!manifestReady && !src) return [];
     const list: string[] = [];
-    if (src) list.push(src);
-    if (held) list.push(held);
-    if (clean) {
-      list.push(
-        `/brand/underlyings/${clean}.png`,
-        `/brand/underlyings/${clean}.jpg`,
-        `/brand/underlyings/${clean}.svg`,
-      );
-      if (kind !== 'index' && !INDEX_SET.has(clean)) {
-        list.push(`https://assets.upstox.com/market-quote/images/one-symbol/${encodeURIComponent(clean)}.svg`);
-      }
+    if (src && !FAILED_MARK_URLS.has(src)) list.push(src);
+    if (held && !FAILED_MARK_URLS.has(held)) list.push(held);
+    if (clean && kind !== 'index' && !INDEX_SET.has(clean)) {
+      const upstoxUrl = `https://assets.upstox.com/market-quote/images/one-symbol/${encodeURIComponent(clean)}.svg`;
+      if (!FAILED_MARK_URLS.has(upstoxUrl)) list.push(upstoxUrl);
     }
     return Array.from(new Set(list));
-  }, [src, held, clean, kind]);
+  }, [manifestReady, src, held, clean, kind]);
 
   useEffect(() => {
     setIdx(0);
     setLoaded(false);
     setWide(false);
-  }, [symbol, src, held]);
+  }, [symbol, src, held, manifestReady]);
 
   const art = idx < sources.length ? sources[idx] : null;
   const hasArt = Boolean(art && loaded);
@@ -133,6 +139,7 @@ export function SymbolMark({
           aria-hidden="true"
           loading="lazy"
           onError={() => {
+            FAILED_MARK_URLS.add(art);
             setLoaded(false);
             setWide(false);
             setIdx((prev) => prev + 1);

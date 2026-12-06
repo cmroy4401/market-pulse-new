@@ -5,7 +5,11 @@ import type { FuturesSeries } from '../options-scanner/futuresModel';
 import { parseMarketFile, type ContractMarket } from '../options-scanner/contractScanModel';
 import { fetchSpotSeries } from './spotCandles';
 
-const API = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '');
+const API = (
+  import.meta.env.VITE_API_BASE ||
+  import.meta.env.VITE_BACKEND_URL ||
+  (typeof window !== 'undefined' && window.location.hostname === 'localhost' ? 'http://localhost:8787' : '')
+).replace(/\/+$/, '');
 
 export interface FeedStatus {
   provider: { id: string; label: string; alwaysLive: boolean };
@@ -16,22 +20,45 @@ export interface FeedStatus {
 
 let statusPromise: Promise<FeedStatus | null> | null = null;
 export function feedStatus(): Promise<FeedStatus | null> {
-  statusPromise ??= fetch(`${API}/api/status`, { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  if (!statusPromise) {
+    statusPromise = fetch(`${API}/api/status`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then((res) => {
+        if (!res) statusPromise = null;
+        return res;
+      });
+  }
   return statusPromise;
 }
 
 export function useFeedStatus(): FeedStatus | null {
   const [status, setStatus] = useState<FeedStatus | null>(null);
-  useEffect(() => { let live = true; void feedStatus().then(s => { if (live) setStatus(s); }); return () => { live = false; }; }, []);
+  useEffect(() => {
+    let live = true;
+    void feedStatus().then((s) => {
+      if (live) setStatus(s);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
   return status;
 }
 
-const moving = (status: FeedStatus | null) => Boolean(status?.provider.alwaysLive) || isMarketSessionTime(Date.now());
+const moving = (status: FeedStatus | null) =>
+  Boolean(status?.provider.alwaysLive) || isMarketSessionTime(Date.now());
 const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
 
 export async function fetchMarket(signal?: AbortSignal): Promise<ContractMarket | null> {
   const res = await fetch(`${API}/api/market`, { cache: 'no-store', signal });
-  if (!res.ok) throw new Error(res.status === 503 ? ((await res.json().catch(() => null))?.error ?? 'The market is still loading.') : `Market ${res.status}`);
+  if (!res.ok) {
+    throw new Error(
+      res.status === 503
+        ? ((await res.json().catch(() => null))?.error ?? 'The market is still loading.')
+        : `Market ${res.status}`,
+    );
+  }
   return parseMarketFile(await res.json());
 }
 
@@ -51,25 +78,40 @@ export function useMarketFeed() {
   useEffect(() => {
     const controller = new AbortController();
     fetchMarket(controller.signal)
-      .then(next => {
-        if (!next) return;
+      .then((next) => {
+        if (!next) {
+          setError('Invalid market data received.');
+          return;
+        }
         setError(null);
-        if (next.date < (statusRef.current?.session ?? getLatestTradingSessionDate(new Date()))) return;
-        setMarket(current => (current && next.at <= current.at ? current : next));
+        setMarket((current) => {
+          if (current && (next.date < current.date || (next.date === current.date && next.at <= current.at))) {
+            return current;
+          }
+          return next;
+        });
       })
-      .catch(err => { if (!controller.signal.aborted) setError(String(err?.message ?? err)); });
+      .catch((err) => {
+        if (!controller.signal.aborted) setError(String(err?.message ?? err));
+      });
     return () => controller.abort();
   }, [tick]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (!visible()) return;
-      if (!market || moving(statusRef.current)) setTick(value => value + 1);
+      if (!market || moving(statusRef.current)) setTick((value) => value + 1);
     }, market ? 60_000 : 5_000);
     return () => window.clearInterval(timer);
   }, [market]);
 
-  return { market, loading: !market, error, status, rescan: () => setTick(value => value + 1) };
+  return {
+    market,
+    loading: !market,
+    error,
+    status,
+    rescan: () => setTick((value) => value + 1),
+  };
 }
 
 const WORKERS = 2;
@@ -88,7 +130,7 @@ export function useSpotCandlesFeed(
   const [done, setDone] = useState(0);
   const [tick, setTick] = useState(0);
   const session = sessionDate ?? status?.session ?? getLatestTradingSessionDate(new Date());
-  const key = items.map(i => i.symbol).join(',');
+  const key = items.map((i) => i.symbol).join(',');
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const statusRef = useRef(status);
@@ -97,7 +139,7 @@ export function useSpotCandlesFeed(
   useEffect(() => {
     if (!enabled) return undefined;
     const timer = window.setInterval(() => {
-      if (visible() && moving(statusRef.current)) setTick(v => v + 1);
+      if (visible() && moving(statusRef.current)) setTick((v) => v + 1);
     }, 120_000);
     return () => window.clearInterval(timer);
   }, [enabled, status]);
@@ -120,7 +162,7 @@ export function useSpotCandlesFeed(
       if (pendingSeries.size) {
         const batch = new Map(pendingSeries);
         pendingSeries.clear();
-        setSeries(prev => {
+        setSeries((prev) => {
           const next = new Map(prev);
           batch.forEach((v, k) => next.set(k, v));
           return next;
@@ -129,7 +171,7 @@ export function useSpotCandlesFeed(
       if (pendingFail.size) {
         const fBatch = new Map(pendingFail);
         pendingFail.clear();
-        setFailed(prev => {
+        setFailed((prev) => {
           const next = new Set(prev);
           fBatch.forEach((isFail, sym) => (isFail ? next.add(sym) : next.delete(sym)));
           return next;
@@ -138,7 +180,7 @@ export function useSpotCandlesFeed(
       if (pendingDone > 0) {
         const inc = pendingDone;
         pendingDone = 0;
-        if (tick === 0) setDone(v => v + inc);
+        if (tick === 0) setDone((v) => v + inc);
       }
     };
 

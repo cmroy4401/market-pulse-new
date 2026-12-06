@@ -1236,11 +1236,9 @@
   .mf-dg__origin .is-halo { opacity: 0.35; }
 }
 
-/* ── Website finish (mrchartist.com) ─────────────────────────────────────
-   The wordmark in the title bar: Order Flow in Chartist Sans, the accent
-   word in Chartist Serif, the Mr. Chartist dot in wine (the brand mark's
-   only job). A plain desk with no coloured glow, and nothing lifts on hover,
-   as on the website. */
+/* ── Title bar wordmark ───────────────────────────────────────────────────
+   Order Flow wordmark in the title bar, accent word in serif, a wine dot.
+   A plain desk with no coloured glow, and nothing lifts on hover. */
 .ui-flow .ui-flow-pagebar.ui-pagebar::after { content: none; }
 .ui-flow .mf-brand {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
@@ -1250,9 +1248,7 @@
 .ui-flow .mf-brand__dot { width: 8px; height: 8px; border-radius: 50%; background: var(--brand-wine); flex: none; }
 .ui-flow .mf-brand__name { font: 600 15px/1 var(--font-display); letter-spacing: -0.02em; }
 .ui-flow .mf-brand__name em { font: italic 400 18px/1 var(--font-accent); letter-spacing: 0; color: var(--brand-wine); }
-.ui-flow .mf-brand__by { font: 500 12px/1 var(--font-sans); color: var(--text-muted); padding-left: 8px; border-left: 1px solid var(--line); }
 .ui-flow .mf-brand:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
-@media (max-width: 1100px) { .ui-flow .mf-brand__by { display: none; } }
 @media (max-width: 760px) {
   .ui-flow .mf-brand { position: static; transform: none; padding: 4px 6px; margin-right: auto; }
   .ui-flow .mf-brand__name { font-size: 14px; }

@@ -138,7 +138,8 @@ function NovaQuantChartInner({ symbol = "NIFTY", name, onClose }: { symbol?: str
       syncTimer.current = window.setTimeout(() => { syncTimer.current = 0; setView(viewRef.current); }, 160);
     }
   }, [chartWOf, scheduleDraw]);
-const quote = useMarketStore((s) => s.quotes[(symbol || "").toUpperCase().trim()] || s.quotes[symbol || ""] || null);
+
+  const quote = useMarketStore((s) => s.quotes[(symbol || "").toUpperCase().trim()] || s.quotes[symbol || ""] || null);
   const instrumentKey = useMemo(() => resolveInstrumentKey(symbol || "NIFTY", name), [symbol, name]);
   const urlFallback = useMemo(() => {
     if (typeof window === "undefined") return { ltp: 0, chg: 0 };
@@ -323,7 +324,8 @@ const quote = useMarketStore((s) => s.quotes[(symbol || "").toUpperCase().trim()
     }, 5000);
     return () => { clearInterval(id); if (tickTimer.current) clearTimeout(tickTimer.current); };
   }, [symbol, pushTick]);
-const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0;
+
+  const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0;
   const fallbackChgPct = useMemo(() => {
     if (quote?.changePct != null && Number.isFinite(quote.changePct)) return quote.changePct;
     if (candles.length >= 2) {
@@ -356,6 +358,8 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
     [showFib, candles]
   );
 
+  const intraday = series.tf !== "D" && series.tf !== "W" && series.tf !== "M";
+
   const ind = useMemo(() => {
     const n = candles.length;
     const off = Math.max(0, n - CALC_N);
@@ -364,7 +368,7 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
     const s0 = detectStructure(tail);
     const o0 = detectOBFVG(tail);
     const z0 = liquidityZones(tail);
-    const sg0 = detectTradeSignals(tail, s0.labels, t0, o0);
+    const sg0 = detectTradeSignals(tail, s0.labels, t0, o0, intraday);
     const pad = <T,>(v: T) => Array.from({ length: off }, () => v);
     return {
       trail: { vals: [...pad(NaN as number), ...t0.vals], baseVals: [...pad(NaN as number), ...t0.baseVals], dir: [...pad("bull" as "bull" | "bear"), ...t0.dir] },
@@ -375,13 +379,12 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
       signals: sg0.signals.map((s) => ({ ...s, idx: s.idx + off })),
       plan: sg0.plan ? { ...sg0.plan, startIdx: sg0.plan.startIdx + off } : null,
     };
-  }, [candles]);
+  }, [candles, intraday]);
 
   const { trail, structs, patterns, obfvg, zones, signals, plan } = ind;
   const pivots = useMemo(() => computeStandardPivots(candles), [candles]);
   const hudStats = useMemo(() => computeMtfHud(candles, series.tf), [candles, series.tf]);
   const totalVol = useMemo(() => candles.reduce((a, c) => a + (c.v || 0), 0), [candles]);
-  const intraday = series.tf !== "D" && series.tf !== "W" && series.tf !== "M";
   const indOuts = useMemo(() => inds.filter((i) => i.visible).map((inst) => ({ inst, pane: isPaneInd(inst), out: computeInd(inst, candles, intraday) })), [inds, candles, intraday]);
   const haCandles = useMemo(() => (chartType === "ha" ? toHA(candles) : candles), [candles, chartType]);
 
@@ -623,7 +626,8 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
           }
         }
       }
-// Independent crisp TRAIL line only
+
+      // Independent crisp TRAIL line only
       if (showTrail && trail.vals.length) {
         ctx.lineWidth = 1.6; ctx.beginPath();
         let started = false;
@@ -964,7 +968,8 @@ const ltp = quote?.ltp || candles[candles.length - 1]?.c || urlFallback.ltp || 0
     scheduleDraw();
   }, [series, chartType, theme, showTL, showFib, autoFib, activeDrawings, selectedTlId, showNova, showPOI, showTrail, showHUD, indOuts, size, loading, error, ltp, isManualY, scheduleDraw]);
   useEffect(() => { if (!TF_SEC[series.tf]) return undefined; const id = window.setInterval(() => scheduleDraw(), 1000); return () => window.clearInterval(id); }, [series.tf, scheduleDraw]);
-useEffect(() => {
+
+  useEffect(() => {
     if (!selectedTlId) return undefined;
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLElement && e.target.closest("input, textarea, select")) return;
@@ -1187,7 +1192,8 @@ useEffect(() => {
     if (o.hist && vals.length < 3 && Number.isFinite(o.hist.v[legIdx])) vals.push({ text: fmtNum(o.hist.v[legIdx]), color: "#64748b" });
     return vals;
   };
-const canvasArea = (
+
+  const canvasArea = (
     <div className="relative min-h-0 flex-1 overflow-hidden bg-white">
       <canvas
         ref={canvasRef}

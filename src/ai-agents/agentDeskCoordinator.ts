@@ -21,6 +21,14 @@ import {
   CarbonJudgeReport,
   recordAgentOutcomeFeedback,
 } from './carbonJudgeAgent';
+import {
+  runNewsSentimentAgent,
+  NewsAgentReport,
+} from './newsSentimentAgent';
+import {
+  runSelfImprovementAgent,
+  SelfImprovementReport,
+} from './selfImprovementAgent';
 import { fnoUniverseSyncAgent } from './fnoUniverseSyncAgent';
 import { systemHealthDoctorAgent } from './systemHealthDoctorAgent';
 
@@ -29,6 +37,8 @@ export interface AiTradingDeskReport {
   generatedAtIst: string;
   scanner: ScannerAgentReport;
   flow: OrderFlowAgentReport;
+  news: NewsAgentReport;
+  evolve: SelfImprovementReport;
   backtest: BacktestAgentReport;
   committee: CommitteeAgentReport;
   optionPlan: OptionBuyingPlan;
@@ -37,9 +47,8 @@ export interface AiTradingDeskReport {
 }
 
 /**
- * Runs the full 6-step Hedge-Fund Trading Agents pipeline on any Stock or Index:
- * SCAN (39/23 strategies) -> FLOW (Sector + RS + Buyers%) -> REPLAY (5-Gate Backtest)
- * -> COMMITTEE (Bull vs Bear Debate) -> RISK (Option Lot Size) -> JUDGE (Verdict + Self-Learning).
+ * Runs the complete 10-Agent Hedge-Fund Option-Buying Pipeline:
+ * SCAN -> FLOW -> NEWS -> SELF-IMPROVE (v1.0->v2.1) -> REPLAY -> COMMITTEE -> OPTION PLAN -> RISK -> JUDGE
  */
 export function runAiTradingDesk(params: {
   symbol: string;
@@ -57,7 +66,7 @@ export function runAiTradingDesk(params: {
   const spotLtp = quote?.ltp || params.candles[params.candles.length - 1]?.close || 0;
   const spotChangePct = quote?.changePct ?? 0;
 
-  // Step 1: Chart & 39/23 Strategy Scanner Agent
+  // 1. Scanner Agent (39 Intraday / 23 Swing Strategies)
   const scanner = runScannerAgent({
     symbol: sym,
     quote,
@@ -68,7 +77,7 @@ export function runAiTradingDesk(params: {
     forcedStrategy: params.forcedStrategy,
   });
 
-  // Step 2: Order Flow, Sector Tailwind & Relative Strength Agent
+  // 2. Order Flow, Sector Tailwind & Relative Strength Agent
   const flow = runOrderFlowAgent({
     symbol: sym,
     targetBias: scanner.bias,
@@ -76,13 +85,30 @@ export function runAiTradingDesk(params: {
     candles: params.candles,
   });
 
-  // Step 3: Walk-Forward Backtest & 5-Gate Robustness Validator
-  const backtest = runBacktestAgent(scanner.selection.bestStrategy);
+  // 3. News & Events Monitor Agent
+  const news = runNewsSentimentAgent({
+    symbol: sym,
+    quote,
+    targetBias: scanner.bias,
+  });
 
-  // Step 4: Bull (BUY CE) vs Bear (BUY PE) Committee Debate
+  // 4. Controlled 7-Step Self-Improvement Loop (v1.0 -> v2.1 Keep or Revert)
+  const evolve = runSelfImprovementAgent({
+    symbol: sym,
+    candles: params.candles,
+    baseReport: scanner.selection.bestStrategy,
+    mode: params.mode,
+    tfMin: params.tfMin,
+    exitMode: params.exitMode,
+  });
+
+  // 5. Backtest Agent validates the active (promoted or baseline) report
+  const backtest = runBacktestAgent(evolve.activeReport ?? scanner.selection.bestStrategy);
+
+  // 6. Bull (BUY CE) vs Bear (BUY PE) Committee Debate
   const committee = runCommitteeAgent({ scanner, flow, backtest });
 
-  // Step 5: Option Buying Plan (always CE or PE premium — never short/sell)
+  // 7. ATM Option Buying Plan (always CE or PE premium — never selling/shorting)
   const targetSide: 'CE' | 'PE' =
     committee.winner !== 'SPLIT'
       ? committee.winner
@@ -92,7 +118,7 @@ export function runAiTradingDesk(params: {
           ? 'CE'
           : 'PE';
 
-  const activeT = scanner.selection.activeTrade;
+  const activeT = evolve.validatedActiveTrade ?? scanner.selection.activeTrade;
   const spotRiskPts = activeT
     ? Math.abs(activeT.entryPrice - activeT.stopPrice)
     : undefined;
@@ -106,16 +132,18 @@ export function runAiTradingDesk(params: {
     liveAtm: params.liveAtm,
   });
 
-  // Step 6: Risk & Budget Manager Agent (Lot Size & 1-2% Risk Cap)
+  // 8. Risk & Budget Manager Agent (Lot Size & 1-2% Risk Cap)
   const risk = runRiskManagerAgent(optionPlan, params.riskProfile);
 
-  // Step 7: Carbon Judge Agent (Final Verdict + Self-Learning Weight)
+  // 9. Carbon Judge Agent (Final Verdict + News + Self-Improvement)
   const judge = runCarbonJudgeAgent({
     scanner,
     flow,
     backtest,
     committee,
     risk,
+    news,
+    evolve,
   });
 
   const generatedAtIst = new Date().toLocaleTimeString('en-IN', {
@@ -131,6 +159,8 @@ export function runAiTradingDesk(params: {
     generatedAtIst,
     scanner,
     flow,
+    news,
+    evolve,
     backtest,
     committee,
     optionPlan,

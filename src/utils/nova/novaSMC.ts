@@ -1,6 +1,6 @@
 // src/utils/nova/novaSMC.ts
 import type { Candle, Side } from '../../types/nova.types';
-import { atrS, emaS, toMs } from './novaMath';
+import { atrS, emaS, istDayKey, toMs } from './novaMath';
 
 export function computeStepTrail(candles: Candle[]) {
   if (candles.length < 5) {
@@ -309,54 +309,77 @@ export interface TradePlanOverlay {
 }
 
 /**
- * Early Top / Bottom Reversal Signal Engine (Zero Late Chasing):
- * 1. Top Rejection / Liquidity Sweep / Shooting Star / Bearish Turn near Swing High -> ★ SELL BEFORE the drop
- * 2. Bottom Rejection / Liquidity Sweep / Hammer / Bullish Turn near Swing Low -> ★ BUY BEFORE the rally
- * 3. Anti-Late-Chasing Guard: Never signals SELL after price already dumped > 1.35*ATR, or BUY after price already rallied > 1.35*ATR
+ * Session-Aware Intraday + Swing Signal Engine:
+ * - Intraday timeframes (1m..1h) par har naye trading day ki shuruat fresh hoti hai (pichle din ke signals aaj ke signal ko block nahi karte).
+ * - Pichle din ka ENTRY / SL / T1 / T2 / T3 aaj ke session par carry-over nahi hota.
+ * - Subah ke pehle 1–3 candles ke baad hi agar Top Rejection / Bottom Reversal ya Opening Impulse Breakout aaye, to aaj ka fresh BUY/SELL milta hai.
  */
 export function detectTradeSignals(
   candles: Candle[],
   _structs: StructureLabel[],
   trail: { vals: number[]; dir: ('bull' | 'bear')[] },
-  obfvg?: ReturnType<typeof detectOBFVG>
+  obfvg?: ReturnType<typeof detectOBFVG>,
+  intraday = true
 ): { signals: TradeSignalMark[]; plan: TradePlanOverlay | null } {
   const raw: TradeSignalMark[] = [];
   const n = candles.length;
-  if (n < 14) return { signals: raw, plan: null };
+  if (n < 5) return { signals: raw, plan: null };
 
   const atr = atrS(candles, 14);
   const zonesList = obfvg ? [...obfvg.obs, ...obfvg.fvgs] : [];
+  const dayKeys = candles.map((c) => istDayKey(c.t));
 
-  for (let i = 10; i < n; i++) {
+  // Find index where each session day starts
+  const sessionStartFor = new Array<number>(n).fill(0);
+  let curDayStart = 0;
+  for (let i = 0; i < n; i++) {
+    if (i > 0 && dayKeys[i] !== dayKeys[i - 1]) {
+      curDayStart = i;
+    }
+    sessionStartFor[i] = intraday ? curDayStart : 0;
+  }
+
+  for (let i = 2; i < n; i++) {
     const c = candles[i];
     const prev = candles[i - 1];
-    const prev2 = candles[i - 2];
+    const prev2 = candles[Math.max(0, i - 2)];
     const barRange = Math.max(c.h - c.l, 1e-6);
     const body = Math.abs(c.c - c.o);
     const curAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : barRange;
 
-    // 10-bar window extremes (excluding current bar) and 3-bar local extremes (including current bar)
-    let priorHi10 = -Infinity;
-    let priorLo10 = Infinity;
-    for (let k = i - 10; k < i; k++) {
-      if (candles[k].h > priorHi10) priorHi10 = candles[k].h;
-      if (candles[k].l < priorLo10) priorLo10 = candles[k].l;
-    }
+    const sessStart = sessionStartFor[i];
+    const barsInSession = i - sessStart + 1;
 
+    // Intraday session ke pehle 3 bars me bhi kaam karega (window = same session if >= 2 bars, else fallback 6 bars)
+    const winStart =
+      intraday && barsInSession >= 2
+        ? Math.max(sessStart, i - 10)
+        : Math.max(0, i - 8);
+
+    let priorHi = -Infinity;
+    let priorLo = Infinity;
+    for (let k = winStart; k < i; k++) {
+      if (candles[k].h > priorHi) priorHi = candles[k].h;
+      if (candles[k].l < priorLo) priorLo = candles[k].l;
+    }
+    if (!Number.isFinite(priorHi)) priorHi = prev.h;
+    if (!Number.isFinite(priorLo)) priorLo = prev.l;
+
+    const recentStart = intraday ? Math.max(sessStart, i - 3) : Math.max(0, i - 3);
     let recentHi4 = c.h;
     let recentLo4 = c.l;
-    for (let k = Math.max(0, i - 3); k <= i; k++) {
+    for (let k = recentStart; k <= i; k++) {
       if (candles[k].h > recentHi4) recentHi4 = candles[k].h;
       if (candles[k].l < recentLo4) recentLo4 = candles[k].l;
     }
 
-    const waveSpan = Math.max(recentHi4, priorHi10) - Math.min(recentLo4, priorLo10);
-    if (waveSpan < curAtr * 1.4) continue; // Ignore dead flat sideways chop
+    const waveSpan = Math.max(recentHi4, priorHi) - Math.min(recentLo4, priorLo);
+    const minWaveReq = intraday && barsInSession <= 4 ? curAtr * 0.75 : curAtr * 1.15;
+    if (waveSpan < minWaveReq) continue;
 
     const upperWick = c.h - Math.max(c.o, c.c);
     const lowerWick = Math.min(c.o, c.c) - c.l;
 
-    // Check if touching any active OB/FVG
     const touchesBearZone = zonesList.some(
       (z) => !z.bull && i > z.start && i <= z.end && c.h >= z.bot && c.c <= z.top
     );
@@ -364,29 +387,35 @@ export function detectTradeSignals(
       (z) => z.bull && i > z.start && i <= z.end && c.l <= z.top && c.c >= z.bot
     );
 
-    // ── EARLY TOP SELL CHECK (Must be right at the top, BEFORE a big drop!) ──
-    const nearWaveTop = recentHi4 >= priorHi10 - curAtr * 0.25 || touchesBearZone;
+    const trailFlipBull = i > 0 && trail.dir[i] === 'bull' && trail.dir[i - 1] === 'bear';
+    const trailFlipBear = i > 0 && trail.dir[i] === 'bear' && trail.dir[i - 1] === 'bull';
+
+    // ── 1. EARLY TOP SELL / OPENING REJECTION / TRAIL BREAKDOWN ──
+    const nearWaveTop = recentHi4 >= priorHi - curAtr * 0.3 || touchesBearZone;
     const dropFromTop = recentHi4 - c.c;
-    const notLateSell = dropFromTop <= curAtr * 1.35; // Anti-Late-Chasing Guard!
+    const notLateSell = dropFromTop <= curAtr * 1.65;
 
-    if (nearWaveTop && notLateSell) {
-      // Case A: Shooting-Star / Pin-Bar / Liquidity Sweep at the Top (like 15:10 candle @ 25,741.5!)
+    if ((nearWaveTop && notLateSell) || (trailFlipBear && c.c < c.o && body >= curAtr * 0.35)) {
       const isTopPinBar =
-        c.h >= priorHi10 - curAtr * 0.15 &&
-        upperWick >= barRange * 0.42 &&
-        upperWick >= curAtr * 0.35 &&
-        c.c <= c.l + barRange * 0.55;
+        c.h >= priorHi - curAtr * 0.2 &&
+        upperWick >= barRange * 0.38 &&
+        upperWick >= curAtr * 0.3 &&
+        c.c <= c.l + barRange * 0.58;
 
-      // Case B: First Bearish Reversal / Engulfing Candle right at the Top (before falling far)
       const isTopBearTurn =
-        (c.h >= priorHi10 - curAtr * 0.2 || prev.h >= priorHi10 - curAtr * 0.2 || touchesBearZone) &&
+        (c.h >= priorHi - curAtr * 0.25 || prev.h >= priorHi - curAtr * 0.25 || touchesBearZone) &&
         c.c < c.o &&
-        body >= barRange * 0.45 &&
-        body >= curAtr * 0.3 &&
-        (c.c < prev.l || (prev.c > prev.o && c.c < prev.o) || (prev.h - Math.max(prev.o, prev.c) >= (prev.h - prev.l) * 0.4 && c.c < prev.c));
+        body >= barRange * 0.42 &&
+        body >= curAtr * 0.28 &&
+        (c.c < prev.l ||
+          (prev.c > prev.o && c.c < prev.o) ||
+          (prev.h - Math.max(prev.o, prev.c) >= (prev.h - prev.l) * 0.38 && c.c < prev.c));
 
-      if (isTopPinBar || isTopBearTurn) {
-        const isAPlus = isTopPinBar || touchesBearZone || c.h >= priorHi10;
+      const isBearBreak =
+        trailFlipBear && c.c < c.o && c.c < prev.l && body >= barRange * 0.45 && dropFromTop <= curAtr * 2.0;
+
+      if (isTopPinBar || isTopBearTurn || isBearBreak) {
+        const isAPlus = isTopPinBar || touchesBearZone || c.h >= priorHi;
         raw.push({
           idx: i,
           price: c.h,
@@ -394,35 +423,45 @@ export function detectTradeSignals(
           kind: isAPlus ? '★ SELL' : 'SELL',
           bull: false,
           grade: isAPlus ? 'A+' : 'STD',
-          reason: isTopPinBar ? 'Top liquidity sweep / shooting star' : 'Top bearish reversal',
+          reason: isTopPinBar
+            ? 'Top liquidity sweep / shooting star'
+            : isBearBreak
+              ? 'Trend breakdown'
+              : 'Top bearish reversal',
         });
         continue;
       }
     }
 
-    // ── EARLY BOTTOM BUY CHECK (Must be right at the bottom, BEFORE a big rally!) ──
-    const nearWaveBot = recentLo4 <= priorLo10 + curAtr * 0.25 || touchesBullZone;
+    // ── 2. EARLY BOTTOM BUY / OPENING REVERSAL / TRAIL BREAKOUT ──
+    const nearWaveBot = recentLo4 <= priorLo + curAtr * 0.3 || touchesBullZone;
     const riseFromBot = c.c - recentLo4;
-    const notLateBuy = riseFromBot <= curAtr * 1.35; // Anti-Late-Chasing Guard!
+    const notLateBuy = riseFromBot <= curAtr * 1.65;
 
-    if (nearWaveBot && notLateBuy) {
-      // Case A: Hammer / Pin-Bar / Liquidity Sweep at the Bottom (like 14:20 candle @ 25,682!)
+    if ((nearWaveBot && notLateBuy) || (trailFlipBull && c.c > c.o && body >= curAtr * 0.35)) {
       const isBotHammer =
-        c.l <= priorLo10 + curAtr * 0.15 &&
-        lowerWick >= barRange * 0.42 &&
-        lowerWick >= curAtr * 0.35 &&
-        c.c >= c.l + barRange * 0.45;
+        c.l <= priorLo + curAtr * 0.2 &&
+        lowerWick >= barRange * 0.38 &&
+        lowerWick >= curAtr * 0.3 &&
+        c.c >= c.l + barRange * 0.42;
 
-      // Case B: First Bullish Reversal / Engulfing Candle right at the Bottom (like 14:25 candle @ 25,685!)
       const isBotBullTurn =
-        (c.l <= priorLo10 + curAtr * 0.2 || prev.l <= priorLo10 + curAtr * 0.2 || prev2.l <= priorLo10 + curAtr * 0.2 || touchesBullZone) &&
+        (c.l <= priorLo + curAtr * 0.25 ||
+          prev.l <= priorLo + curAtr * 0.25 ||
+          prev2.l <= priorLo + curAtr * 0.25 ||
+          touchesBullZone) &&
         c.c > c.o &&
-        body >= barRange * 0.45 &&
-        body >= curAtr * 0.3 &&
-        (c.c > prev.h || (prev.c < prev.o && c.c > prev.o) || (Math.min(prev.o, prev.c) - prev.l >= (prev.h - prev.l) * 0.4 && c.c > prev.c));
+        body >= barRange * 0.42 &&
+        body >= curAtr * 0.28 &&
+        (c.c > prev.h ||
+          (prev.c < prev.o && c.c > prev.o) ||
+          (Math.min(prev.o, prev.c) - prev.l >= (prev.h - prev.l) * 0.38 && c.c > prev.c));
 
-      if (isBotHammer || isBotBullTurn) {
-        const isAPlus = isBotHammer || touchesBullZone || c.l <= priorLo10;
+      const isBullBreak =
+        trailFlipBull && c.c > c.o && c.c > prev.h && body >= barRange * 0.45 && riseFromBot <= curAtr * 2.0;
+
+      if (isBotHammer || isBotBullTurn || isBullBreak) {
+        const isAPlus = isBotHammer || touchesBullZone || c.l <= priorLo;
         raw.push({
           idx: i,
           price: c.l,
@@ -430,32 +469,43 @@ export function detectTradeSignals(
           kind: isAPlus ? '★ BUY' : 'BUY',
           bull: true,
           grade: isAPlus ? 'A+' : 'STD',
-          reason: isBotHammer ? 'Bottom liquidity sweep / hammer' : 'Bottom bullish reversal',
+          reason: isBotHammer
+            ? 'Bottom liquidity sweep / hammer'
+            : isBullBreak
+              ? 'Trend breakout'
+              : 'Bottom bullish reversal',
         });
         continue;
       }
     }
   }
 
-  // Deduplicate & keep clean spacing (if two consecutive bars at the same turn trigger, keep the EARLIEST one!)
+  // Deduplicate: Naye din (new session day) par pichle din ka signal cooldown reset ho jayega!
   raw.sort((a, b) => a.idx - b.idx);
   const cleaned: TradeSignalMark[] = [];
   for (const s of raw) {
     const prev = cleaned[cleaned.length - 1];
     if (prev) {
-      if (prev.side === s.side && s.idx - prev.idx < 8) {
-        // Keep the earliest entry at the turn; only upgrade grade if needed
-        if (s.grade === 'A+' && prev.grade !== 'A+') prev.grade = 'A+';
-        continue;
+      const sameDay = dayKeys[s.idx] === dayKeys[prev.idx];
+      if (sameDay) {
+        if (prev.side === s.side && s.idx - prev.idx < 6) {
+          if (s.grade === 'A+' && prev.grade !== 'A+') prev.grade = 'A+';
+          continue;
+        }
+        if (prev.side !== s.side && s.idx - prev.idx < 3) continue;
       }
-      if (prev.side !== s.side && s.idx - prev.idx < 5) continue;
     }
     cleaned.push(s);
   }
-  const finalSignals = cleaned.slice(-8);
+  const finalSignals = cleaned.slice(-10);
 
-  // Active ENTRY / SL / T1 / T2 / T3 anchored on the latest Early BUY/SELL signal
-  const latestSignal = finalSignals[finalSignals.length - 1];
+  // Active ENTRY / SL / T1 / T2 / T3:
+  // Intraday chart par SIRF AAJ KE DIN (latestDayKey) ke signal ka plan dikhao, pichle din ka nahi!
+  const latestDay = dayKeys[n - 1];
+  const latestSignal = [...finalSignals]
+    .reverse()
+    .find((s) => !intraday || dayKeys[s.idx] === latestDay);
+
   let plan: TradePlanOverlay | null = null;
   if (latestSignal && candles[latestSignal.idx]) {
     const idx = latestSignal.idx;
@@ -466,7 +516,8 @@ export function detectTradeSignals(
     const maxDist = Math.max(curAtr * 2.0, base * 0.005);
 
     let swingRisk = latestSignal.side === 'BUY' ? c.l : c.h;
-    for (let k = Math.max(0, idx - 3); k <= idx; k++) {
+    const riskStart = intraday ? Math.max(sessionStartFor[idx], idx - 3) : Math.max(0, idx - 3);
+    for (let k = riskStart; k <= idx; k++) {
       if (latestSignal.side === 'BUY') swingRisk = Math.min(swingRisk, candles[k].l);
       else swingRisk = Math.max(swingRisk, candles[k].h);
     }

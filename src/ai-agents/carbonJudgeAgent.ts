@@ -4,6 +4,8 @@ import type { OrderFlowAgentReport } from './orderFlowAgent';
 import type { BacktestAgentReport } from './backtestAgent';
 import type { CommitteeAgentReport } from './committeeAgent';
 import type { RiskAgentReport } from './riskManagerAgent';
+import type { NewsAgentReport } from './newsSentimentAgent';
+import type { SelfImprovementReport } from './selfImprovementAgent';
 
 export type JudgeVerdictCode =
   | 'BUY_CE_FULL'
@@ -16,7 +18,7 @@ export interface StrategyMemoryStats {
   wins: number;
   losses: number;
   netR: number;
-  trustAdjustment: number; // Self-learned weight (-25 to +20)
+  trustAdjustment: number;
   lastUpdated: number;
 }
 
@@ -24,8 +26,8 @@ export interface CarbonJudgeReport {
   agent: 'JUDGE';
   verdict: JudgeVerdictCode;
   actionSide: 'CE' | 'PE' | 'NONE';
-  headline: string; // e.g., "★ BUY CE · GO FULL" or "▼ BUY PE · GO SMALLER"
-  confidencePct: number; // 0-100
+  headline: string;
+  confidencePct: number;
   selfLearningNote: string;
   reasons: string[];
 }
@@ -53,11 +55,6 @@ function writeMemory(mem: Record<string, StrategyMemoryStats>) {
   }
 }
 
-/**
- * Self-Improvement Feedback Hook:
- * Call this whenever a tracked setup closes (TARGET_HIT or SL_HIT) in the Journal.
- * Automatically boosts winning strategies and penalizes / cools down losing strategies!
- */
 export function recordAgentOutcomeFeedback(
   strategyName: string,
   outcome: 'WIN' | 'LOSS',
@@ -92,54 +89,58 @@ export function getAllStrategyMemory(): Record<string, StrategyMemoryStats> {
   return readMemory();
 }
 
-/**
- * AGENT 8 (CARBON JUDGE — FINAL PM DECISION + SELF-LEARNING):
- * Combines Scanner, Flow, Walk-Forward Backtest, Bull/Bear Committee, Risk Manager,
- * and Self-Learned Live Memory to issue one disciplined Option Buying decision.
- */
 export function runCarbonJudgeAgent(params: {
   scanner: ScannerAgentReport;
   flow: OrderFlowAgentReport;
   backtest: BacktestAgentReport;
   committee: CommitteeAgentReport;
   risk: RiskAgentReport;
+  news?: NewsAgentReport;
+  evolve?: SelfImprovementReport;
 }): CarbonJudgeReport {
-  const { scanner, flow, backtest, committee, risk } = params;
+  const { scanner, flow, backtest, committee, risk, news, evolve } = params;
   const reasons: string[] = [];
 
-  // Pull self-learned performance weight for this strategy
   const mem = readMemory()[scanner.autoPickedStrategy];
   const trustDelta = mem?.trustAdjustment ?? 0;
   const liveTotal = mem ? mem.wins + mem.losses : 0;
   const liveWinPct = liveTotal > 0 ? Math.round((mem!.wins / liveTotal) * 100) : null;
 
   const selfLearningNote =
-    liveTotal > 0
-      ? `Self-Learning Memory (${scanner.autoPickedStrategy}): ${mem!.wins}W-${mem!.losses}L (${liveWinPct}% live win, ${
-          mem!.netR >= 0 ? '+' : ''
-        }${mem!.netR}R) · Weight ${trustDelta >= 0 ? '+' : ''}${trustDelta}`
-      : `Self-Learning Active: Tracking "${scanner.autoPickedStrategy}" outcomes to auto-adjust trust weight`;
+    evolve?.promoted
+      ? `${evolve.summary}${liveTotal > 0 ? ` · Live ${mem!.wins}W-${mem!.losses}L (${liveWinPct}%)` : ''}`
+      : liveTotal > 0
+        ? `Live Memory (${scanner.autoPickedStrategy}): ${mem!.wins}W-${mem!.losses}L (${liveWinPct}% win, ${
+            mem!.netR >= 0 ? '+' : ''
+          }${mem!.netR}R)`
+        : evolve?.summary || `Tracking "${scanner.autoPickedStrategy}" outcomes continuously`;
 
-  // Calculate total Confidence Score (0-100)
   let confidence = 40;
 
-  if (scanner.selection.activeTrade) {
+  if (evolve?.validatedActiveTrade || scanner.selection.activeTrade) {
     confidence += 18;
-    reasons.push(`Active live trigger on "${scanner.autoPickedStrategy}"`);
+    reasons.push(
+      `Active trigger on "${scanner.autoPickedStrategy}" (${evolve?.activeVersion || 'v1.0'})`
+    );
   } else {
     confidence -= 10;
     reasons.push('No fresh live bar trigger yet (watching level)');
   }
 
   if (backtest.status === 'PASS') {
-    confidence += 18;
+    confidence += 16;
     reasons.push(`Walk-forward ${backtest.walkForwardLabel} passed (${backtest.winRate}% win)`);
   } else if (backtest.status === 'WARN') {
     confidence += 6;
     reasons.push(`Walk-forward partial (${backtest.gatesPassed}/5 gates) — size down`);
   } else {
-    confidence -= 18;
+    confidence -= 16;
     reasons.push(`Backtest gate failed (${backtest.gatesPassed}/5)`);
+  }
+
+  if (evolve?.promoted) {
+    confidence += 6;
+    reasons.push(`Self-Improvement Loop promoted ${evolve.activeVersion}`);
   }
 
   if (committee.winner === scanner.bias && scanner.bias !== 'NEUTRAL') {
@@ -160,20 +161,28 @@ export function runCarbonJudgeAgent(params: {
     reasons.push(`Sector ${flow.sectorName} not supporting move`);
   }
 
+  // News & Event Risk adjustment
+  if (news) {
+    if (news.status === 'TAILWIND') {
+      confidence += 5;
+      reasons.push(`News Tailwind: ${news.summary}`);
+    } else if (news.status === 'CAUTION') {
+      confidence -= 10;
+      reasons.push(`News/Event Caution: ${news.summary}`);
+    } else if (news.status === 'HEADWIND') {
+      confidence -= 8;
+      reasons.push(`News Headwind: ${news.summary}`);
+    }
+  }
+
   if (risk.status === 'OVER_LIMIT') {
-    confidence -= 12;
+    confidence -= 10;
     reasons.push(`1 Lot risk (${risk.riskPctOfCapital}%) exceeds capital cap`);
   }
 
-  // Apply Self-Improvement learned weight
   confidence += trustDelta;
-  if (liveTotal >= 3 && liveWinPct !== null && liveWinPct < 35) {
-    reasons.push(`Self-Learning Penalty: "${scanner.autoPickedStrategy}" struggling live (${liveWinPct}% win)`);
-  }
-
   confidence = Math.max(5, Math.min(98, Math.round(confidence)));
 
-  // Determine final Option Buying Verdict (CE or PE only, or SKIP)
   const dir: 'CE' | 'PE' | 'NONE' =
     committee.winner === 'CE' || (committee.winner === 'SPLIT' && scanner.bias === 'CE')
       ? 'CE'
@@ -184,10 +193,16 @@ export function runCarbonJudgeAgent(params: {
   let verdict: JudgeVerdictCode = 'SKIP';
   let headline = '⏸ SKIP / WAIT · NO CLEAR EDGE';
 
-  if (dir !== 'NONE' && confidence >= 72 && backtest.status === 'PASS' && risk.status === 'SAFE') {
+  if (
+    dir !== 'NONE' &&
+    confidence >= 72 &&
+    backtest.status === 'PASS' &&
+    risk.status === 'SAFE' &&
+    news?.status !== 'CAUTION'
+  ) {
     verdict = dir === 'CE' ? 'BUY_CE_FULL' : 'BUY_PE_FULL';
     headline = dir === 'CE' ? '★ BUY CE · GO FULL' : '★ BUY PE · GO FULL';
-  } else if (dir !== 'NONE' && confidence >= 52) {
+  } else if (dir !== 'NONE' && confidence >= 50) {
     verdict = dir === 'CE' ? 'BUY_CE_SMALL' : 'BUY_PE_SMALL';
     headline = dir === 'CE' ? '▲ BUY CE · GO SMALLER' : '▼ BUY PE · GO SMALLER';
   } else {

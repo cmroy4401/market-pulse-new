@@ -99,23 +99,23 @@ function buildAiSetupForSymbol(
         : 'WAITING_RETEST';
 
   const entryPrice =
-    existing?.entryPrice && existing.entryPrice > 0.5 && existing.entryPrice < 2000
+    existing?.entryPrice && existing.entryPrice > 0.5 && existing.entryPrice < 5000
       ? existing.entryPrice
       : optionPlan.entryPremium;
   const sl =
-    existing?.stopLoss && existing.stopLoss > 0.05 && existing.stopLoss < 2000
+    existing?.stopLoss && existing.stopLoss > 0.05 && existing.stopLoss < 5000
       ? existing.stopLoss
       : optionPlan.stopLossPremium;
   const t1 =
-    existing?.target1 && existing.target1 > 0.5 && existing.target1 < 2500
+    existing?.target1 && existing.target1 > 0.5 && existing.target1 < 6000
       ? existing.target1
       : optionPlan.target1Premium;
   const t2 =
-    existing?.target2 && existing.target2 > 0.5 && existing.target2 < 3000
+    existing?.target2 && existing.target2 > 0.5 && existing.target2 < 7000
       ? existing.target2
       : optionPlan.target2Premium;
   const t3 =
-    existing?.target3 && existing.target3 > 0.5 && existing.target3 < 3500
+    existing?.target3 && existing.target3 > 0.5 && existing.target3 < 8000
       ? existing.target3
       : optionPlan.target3Premium;
 
@@ -159,7 +159,10 @@ function buildAiSetupForSymbol(
     (stage === 'WAITING_RETEST' ? '@ Watching' : isMarketOpen ? '@ Live' : '@ Closed');
 
   const isLiveTrade = stage === 'TRIGGERED' || stage === 'TARGET_HIT' || stage === 'SL_HIT';
-  const highestRR = Math.max(existing?.highestRR ?? (isLiveTrade ? currentRR : 0), isLiveTrade ? currentRR : 0);
+  const highestRR = Math.max(
+    existing?.highestRR ?? (isLiveTrade ? currentRR : 0),
+    isLiveTrade ? currentRR : 0
+  );
 
   const setup: MasterTradeSetup = {
     id,
@@ -195,11 +198,16 @@ function buildAiSetupForSymbol(
     aiVerdictHeadline: judge.headline,
     aiConfidencePct: judge.confidencePct,
     isLiveOptionPremium: optionPlan.isLivePremium,
+    autoStrategyName: evolve.baseStrategy,
+    strategiesTested: scanner.totalTested,
+    strategiesPassed: scanner.passedCount,
+    strategiesFailed: scanner.failedCount,
+    winRate: backtest.winRate,
+    netR: backtest.totalR,
+    walkForwardLabel: backtest.walkForwardLabel,
+    optionPlan,
+    topReports: scanner.selection.rankedReports.slice(0, 12),
   };
-
-  if (stage === 'TRIGGERED' || stage === 'TARGET_HIT' || stage === 'SL_HIT') {
-    saveJournalRecord(setup);
-  }
 
   const verdictWeight =
     sideMatch && (judge.verdict === 'BUY_CE_FULL' || judge.verdict === 'BUY_PE_FULL')
@@ -330,6 +338,21 @@ export const IntradayBooster: React.FC = () => {
       topReadySetups: ready,
     };
   }, [quotes, topGainers, topLosers, isMarketOpen]);
+
+  // Persist triggered/completed setups outside render (StrictMode-safe)
+  useEffect(() => {
+    const all = [
+      ...institutionalSetups.inflow,
+      ...institutionalSetups.outflow,
+      ...indexOptionSetups.inflow,
+      ...indexOptionSetups.outflow,
+    ];
+    for (const s of all) {
+      if (s.stage === 'TRIGGERED' || s.stage === 'TARGET_HIT' || s.stage === 'SL_HIT') {
+        saveJournalRecord(s);
+      }
+    }
+  }, [institutionalSetups, indexOptionSetups]);
 
   const onOpenStock = (symbol: string, name?: string) => {
     setFocus(symbol);

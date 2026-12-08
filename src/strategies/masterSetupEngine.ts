@@ -9,7 +9,7 @@ import { buildOptionBuyingPlan, LiveAtmQuote, OptionBuyingPlan } from './optionP
 import { StrategyBacktestReport } from './walkForwardBacktester';
 
 export interface MasterTradeSetup extends ActionableTradeSetup {
-  /** Primary fields used by OptionSetupCard, IntradayBooster & AI Desk */
+  /** Fields used by IntradayBooster & OptionSetupCard */
   autoPickedStrategy: string;
   strategyVersion: string;
   strategyWinRate: number;
@@ -22,7 +22,7 @@ export interface MasterTradeSetup extends ActionableTradeSetup {
   aiVerdictHeadline: string;
   aiConfidencePct: number;
   isLiveOptionPremium: boolean;
-  /** Optional detailed/legacy fields */
+  /** Optional extended metadata from multi-strategy engine */
   autoStrategyName?: string;
   strategiesTested?: number;
   strategiesPassed?: number;
@@ -35,8 +35,8 @@ export interface MasterTradeSetup extends ActionableTradeSetup {
 }
 
 export interface MasterSetupPool {
-  inflow: MasterTradeSetup[];
-  outflow: MasterTradeSetup[];
+  inflow: MasterTradeSetup[]; // Top BUY CE setups (Bullish)
+  outflow: MasterTradeSetup[]; // Top BUY PE setups (Bearish)
 }
 
 interface CandidateItem {
@@ -231,7 +231,8 @@ export function computeMasterOptionSetups(params: {
           ? existing.target3
           : optionPlan.target3Premium;
 
-      const livePremNow = side === 'CE' ? liveAtm?.ceLtp ?? 0 : liveAtm?.peLtp ?? 0;
+      const livePremNow =
+        side === 'CE' ? liveAtm?.ceLtp ?? 0 : liveAtm?.peLtp ?? 0;
       const markPrice = livePremNow > 0.5 ? livePremNow : optionPlan.entryPremium;
 
       const riskUnit = Math.max(0.5, entryPrice - sl);
@@ -266,13 +267,11 @@ export function computeMasterOptionSetups(params: {
       const winRate = best?.winRate ?? 0;
       const netR = best?.totalR ?? 0;
       const wfPassed = best?.walkForwardPassed ?? 0;
-      const wfLabel = best
-        ? `${best.walkForwardPassed}/${best.walkForwardTotal} WF`
-        : 'Live Scan';
-      const gatesPassed = best?.passed ? 5 : wfPassed >= 2 ? 4 : 2;
-      const confidencePct = Math.min(
-        95,
-        Math.max(42, Math.round(50 + winRate * 0.3 + wfPassed * 6))
+      const wfLabel = best ? `${wfPassed}/${best.walkForwardTotal} WF` : 'Live Scan';
+      const gatesPassed = best ? Math.min(5, (best.passed ? 4 : 2) + (wfPassed >= 2 ? 1 : 0)) : 2;
+      const confidence = Math.max(
+        40,
+        Math.min(95, Math.round(50 + (c.isLiveTriggered ? 20 : 0) + (best?.passed ? 15 : 0) + wfPassed * 3))
       );
 
       const timestamp =
@@ -303,7 +302,8 @@ export function computeMasterOptionSetups(params: {
         pnlPct: isLiveTrade ? pnlPct : 0,
         setupTag,
         buildup:
-          c.quote.buildup || (side === 'CE' ? 'Long Buildup' : 'Short Buildup'),
+          c.quote.buildup ||
+          (side === 'CE' ? 'Long Buildup' : 'Short Buildup'),
         volumeSurgeRatio: Number(
           Math.max(1.0, Math.abs(c.displacementScore)).toFixed(2)
         ),
@@ -319,8 +319,12 @@ export function computeMasterOptionSetups(params: {
         optionCapitalInr: optionPlan.capitalPerLot,
         optionMaxRiskInr: optionPlan.maxRiskPerLot,
         aiVerdictHeadline:
-          stage === 'TRIGGERED' ? `★ BUY ${side} · GO FULL` : `⏸ WAIT · ${side}`,
-        aiConfidencePct: confidencePct,
+          stage === 'TRIGGERED'
+            ? side === 'CE'
+              ? '▲ BUY CE'
+              : '▼ BUY PE'
+            : '⏸ WATCHING',
+        aiConfidencePct: confidence,
         isLiveOptionPremium: optionPlan.isLivePremium,
         autoStrategyName: autoStratName,
         strategiesTested: c.selection.totalTested,

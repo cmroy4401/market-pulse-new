@@ -9,6 +9,10 @@ import type {
   TradePlanOverlay,
   TradeSignalMark,
 } from './novaSMC';
+import {
+  type ChartStrategyOverlayData,
+  renderStrategyTradesOverlay,
+} from './novaStrategyOverlay';
 import { fmtIndNum as fmtNum } from './novaIndicators';
 import {
   AXIS_H,
@@ -51,6 +55,8 @@ export interface RenderChartParams {
   showNova: boolean;
   showPOI: boolean;
   showTrail: boolean;
+  showStrat?: boolean;
+  stratOverlay?: ChartStrategyOverlayData | null;
   pivots: PivotLevel[];
   autoFib: AutoFibResult | null;
   activeDrawings: AutoDrawing[];
@@ -920,6 +926,20 @@ export function renderNovaChartCanvas(
         ctx.fillText(sig.kind, px + pw / 2, py + 0.5);
         ctx.restore();
       }
+    }
+
+    // 10B. Auto-Picked Strategy Backtest Trades Overlay (STRAT)
+    if (p.showStrat && p.stratOverlay) {
+      renderStrategyTradesOverlay({
+        ctx,
+        overlay: p.stratOverlay,
+        start,
+        end,
+        chartW,
+        chartH,
+        X,
+        Y,
+      });
     }
 
     // 11. LTP Line + Timer Badge

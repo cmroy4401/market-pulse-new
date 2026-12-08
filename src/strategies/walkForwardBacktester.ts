@@ -37,6 +37,7 @@ export interface StrategyBacktestReport {
   passed: boolean;
   verdictNote: string;
   latestActiveTrade: BacktestTrade | null; // Live SIGNAL or OPEN trade on latest session
+  latestDayTrade: BacktestTrade | null; // Any trade on the latest session (including CLOSED after hitting Target/SL/EOD)
 }
 
 const EXIT_RR: Record<ExitMode, number | null> = {
@@ -55,7 +56,6 @@ const INDEX_SET = new Set(['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY', 'MIDCPNIF
 export function indianRoundTripCostFrac(symbol: string): number {
   const sym = symbol.toUpperCase();
   if (INDEX_SET.has(sym)) {
-    // Index F&O / Options execution friction proxy
     return 0.00079; // ~0.079%
   }
   return 0.00094; // ~0.094% for F&O stocks
@@ -112,7 +112,7 @@ function simulateSingleTrade(
     if (mode === 'trail') {
       peak = Math.max(peak, f.h[j]);
       if (peak >= entry + risk) {
-        curStop = Math.max(curStop, entry); // Move to Breakeven (BE) after +1R
+        curStop = Math.max(curStop, entry);
       }
       curStop = Math.max(curStop, peak - 2.5 * f.atr[j]);
     }
@@ -160,12 +160,14 @@ export function runStrategyBacktest(
     for (let i = 2; i < g.n; i++) {
       if (!signal[i]) continue;
 
-      // Intraday entry window: 09:20 to 14:30 IST (avoid opening 1st bar noise & late 14:30+ traps)
-      if (isIntraday && (g.mins[i] < 555 + g.tfMin || g.mins[i] > 870)) continue;
+      // Intraday entry window: 09:20 to 14:45 IST
+      if (isIntraday && (g.mins[i] < 555 + g.tfMin || g.mins[i] > 885)) continue;
 
-      // Intraday trend alignment filter (Price > VWAP & EMA21 >= EMA50 in trade's direction)
+      // Fast intraday trend alignment (Price aligned with VWAP + EMA9/EMA21) so reversals trigger cleanly
       if (requireTrend && isIntraday) {
-        const trendOk = g.c[i] > g.vwap[i] && g.ema21[i] >= g.ema50[i] * (g.sign > 0 ? 0.998 : 1.002);
+        const trendOk =
+          g.c[i] > g.vwap[i] &&
+          g.ema9[i] >= g.ema21[i] * (g.sign > 0 ? 0.999 : 1.001);
         if (!trendOk) continue;
       }
 
@@ -178,7 +180,7 @@ export function runStrategyBacktest(
 
       const entryIdx = i + 1;
 
-      // Case 1: Signal fired on the VERY LATEST candle -> Live SIGNAL for next open!
+      // Case 1: Signal fired on the VERY LATEST candle -> Live SIGNAL for next open
       if (entryIdx >= g.n) {
         const e = g.c[i];
         const risk = e - s;
@@ -210,7 +212,6 @@ export function runStrategyBacktest(
         continue;
       }
 
-      // Same-day check for intraday
       if (isIntraday && g.day[entryIdx] !== d) continue;
 
       const e = g.o[entryIdx];
@@ -292,7 +293,6 @@ export function runStrategyBacktest(
   const profitFactor =
     lossSum > 0 ? Number((winSum / lossSum).toFixed(2)) : winSum > 0 ? 5.0 : 0;
 
-  // Walk-Forward 3-Window Consistency Check (splits closed trades into 3 chronological windows)
   let wfPassed = 0;
   const wfTotal = 3;
   if (closedCount >= 3) {
@@ -306,7 +306,6 @@ export function runStrategyBacktest(
     wfPassed = 2;
   }
 
-  // Find latest active trade (SIGNAL or OPEN on the latest trading day)
   const latestDay = fBull.day[fBull.n - 1];
   const latestActiveTrade =
     [...allTrades]
@@ -317,7 +316,11 @@ export function runStrategyBacktest(
           fBull.day[t.entryIdx] === latestDay
       ) || null;
 
-  // Robustness Gate Verdict (PASS vs FAIL)
+  const latestDayTrade =
+    [...allTrades]
+      .reverse()
+      .find((t) => fBull.day[t.entryIdx] === latestDay) || null;
+
   let passed = false;
   let verdictNote = 'No trades in history';
 
@@ -351,5 +354,6 @@ export function runStrategyBacktest(
     passed,
     verdictNote,
     latestActiveTrade,
+    latestDayTrade,
   };
 }

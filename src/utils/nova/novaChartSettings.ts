@@ -12,6 +12,7 @@ export interface ChartSavedPrefs {
   showTrail: boolean;
   showPivots: boolean;
   showHUD: boolean;
+  showStrat: boolean;
 }
 
 const PREFS_KEY = 'nova_chart_prefs_v1';
@@ -34,6 +35,7 @@ export function getDefaultChartPrefs(): ChartSavedPrefs {
     showTrail: false,
     showPivots: true,
     showHUD: true,
+    showStrat: false,
   };
 }
 
@@ -62,6 +64,7 @@ export function loadChartPrefs(): ChartSavedPrefs {
       showTrail: typeof p.showTrail === 'boolean' ? p.showTrail : def.showTrail,
       showPivots: typeof p.showPivots === 'boolean' ? p.showPivots : def.showPivots,
       showHUD: typeof p.showHUD === 'boolean' ? p.showHUD : def.showHUD,
+      showStrat: typeof p.showStrat === 'boolean' ? p.showStrat : def.showStrat,
     };
   } catch {
     return def;
@@ -89,6 +92,7 @@ export function areChartPrefsEqual(a: ChartSavedPrefs, b: ChartSavedPrefs): bool
     a.showPOI === b.showPOI &&
     a.showTrail === b.showTrail &&
     a.showPivots === b.showPivots &&
-    a.showHUD === b.showHUD
+    a.showHUD === b.showHUD &&
+    a.showStrat === b.showStrat
   );
 }

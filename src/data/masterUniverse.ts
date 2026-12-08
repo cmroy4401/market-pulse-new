@@ -25,7 +25,7 @@ const DEFAULT_INDEX_LOTS: Record<string, number> = {
   BANKEX: 30,
 };
 
-constCATALOGUE_SECTOR_TO_ID: Record<string, string> = {
+const CATALOGUE_SECTOR_TO_ID: Record<string, string> = {
   'banks-private': 'pvt_bank',
   'banks-psu': 'psu_bank',
   'nbfc-lending': 'financial_services',

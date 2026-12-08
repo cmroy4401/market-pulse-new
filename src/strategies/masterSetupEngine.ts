@@ -9,25 +9,34 @@ import { buildOptionBuyingPlan, LiveAtmQuote, OptionBuyingPlan } from './optionP
 import { StrategyBacktestReport } from './walkForwardBacktester';
 
 export interface MasterTradeSetup extends ActionableTradeSetup {
-  /** The #1 winning strategy automatically selected by the backtest engine */
-  autoStrategyName: string;
-  /** How many of the 39 strategies passed vs failed on this symbol */
-  strategiesTested: number;
-  strategiesPassed: number;
-  strategiesFailed: number;
-  /** Historical walk-forward stats of the auto-picked strategy */
-  winRate: number;
-  netR: number;
-  walkForwardLabel: string; // e.g., "3/3 WF Pass"
-  /** Exact ATM Option Buying Plan (always BUY CE or BUY PE) */
-  optionPlan: OptionBuyingPlan;
-  /** Full top-ranked strategy breakdown for the Inspector Modal */
-  topReports: StrategyBacktestReport[];
+  /** Primary fields used by OptionSetupCard, IntradayBooster & AI Desk */
+  autoPickedStrategy: string;
+  strategyVersion: string;
+  strategyWinRate: number;
+  strategyNetR: number;
+  strategyGatesPassed: number;
+  optionContractLabel: string;
+  optionLotSize: number;
+  optionCapitalInr: number;
+  optionMaxRiskInr: number;
+  aiVerdictHeadline: string;
+  aiConfidencePct: number;
+  isLiveOptionPremium: boolean;
+  /** Optional detailed/legacy fields */
+  autoStrategyName?: string;
+  strategiesTested?: number;
+  strategiesPassed?: number;
+  strategiesFailed?: number;
+  winRate?: number;
+  netR?: number;
+  walkForwardLabel?: string;
+  optionPlan?: OptionBuyingPlan;
+  topReports?: StrategyBacktestReport[];
 }
 
 export interface MasterSetupPool {
-  inflow: MasterTradeSetup[]; // Top BUY CE setups (Bullish)
-  outflow: MasterTradeSetup[]; // Top BUY PE setups (Bearish)
+  inflow: MasterTradeSetup[];
+  outflow: MasterTradeSetup[];
 }
 
 interface CandidateItem {
@@ -54,10 +63,6 @@ const formatIstClock = (tsSec?: number) => {
   });
 };
 
-/**
- * Computes displacement = Intraday move from open / typical day range,
- * ensuring genuinely strong movers rank highest even before full 5m candle history arrives.
- */
 function calcDisplacement(q: Quote): number {
   const open = q.open || q.prevClose || q.ltp;
   if (!(open > 0) || !(q.ltp > 0)) return 0;
@@ -66,11 +71,6 @@ function calcDisplacement(q: Quote): number {
   return Number((fromOpenPct / Math.max(1.2, dayRangePct * 0.6)).toFixed(2));
 }
 
-/**
- * Evaluates a pool of symbols (Stocks or Indices), runs ALL 39 Intraday Strategies via
- * `autoSelectBestStrategy`, filters for clean Option Buying (`BUY CE` / `BUY PE`),
- * and builds exact ATM Option Premium Entry / SL / T1 / T2 / T3 plans.
- */
 export function computeMasterOptionSetups(params: {
   symbols: Array<{ symbol: string; name: string }>;
   quotes: Record<string, Quote>;
@@ -97,7 +97,6 @@ export function computeMasterOptionSetups(params: {
       .map((j) => j.id)
   );
 
-  // Step 1: Pre-filter to active moving symbols so 213-stock scan runs in < 25ms
   const activeSymbols = symbols
     .map((s) => ({ ...s, q: quotes[s.symbol] || quotes[s.symbol.toUpperCase()] }))
     .filter((x) => x.q && x.q.ltp > 0)
@@ -113,7 +112,6 @@ export function computeMasterOptionSetups(params: {
     const candles = getCandles(sym);
     const disp = calcDisplacement(q);
 
-    // Run ALL 39 Intraday strategies automatically on this symbol's 5m candles
     const selection = autoSelectBestStrategy(sym, candles, {
       mode: 'intraday',
       tfMin: 5,
@@ -123,7 +121,6 @@ export function computeMasterOptionSetups(params: {
     const activeTrade = selection.activeTrade;
     const bestStrat = selection.bestStrategy;
 
-    // Determine Option Buying direction: BUY CE (Bullish) vs BUY PE (Bearish)
     let side: 'CE' | 'PE' | null = null;
     if (activeTrade) {
       side = activeTrade.side;
@@ -181,12 +178,10 @@ export function computeMasterOptionSetups(params: {
       const activeT = c.selection.activeTrade;
       const liveAtm = getAtmPremium(c.symbol);
 
-      // Technical Spot Risk points from the auto-picked winning strategy
       const spotRiskPts = activeT
         ? Math.abs(activeT.entryPrice - activeT.stopPrice)
         : undefined;
 
-      // Always price the setup in ATM Option Premium (BUY CE or BUY PE)
       const optionPlan = buildOptionBuyingPlan({
         symbol: c.symbol,
         side,
@@ -211,33 +206,36 @@ export function computeMasterOptionSetups(params: {
         stage = existing.stage;
       }
 
-      const entryPrice = existing?.entryPrice && existing.entryPrice > 0.5 && stage !== 'WAITING_RETEST'
-        ? existing.entryPrice
-        : optionPlan.entryPremium;
+      const entryPrice =
+        existing?.entryPrice && existing.entryPrice > 0.5 && stage !== 'WAITING_RETEST'
+          ? existing.entryPrice
+          : optionPlan.entryPremium;
 
-      const sl = existing?.stopLoss && existing.stopLoss > 0 && stage !== 'WAITING_RETEST'
-        ? existing.stopLoss
-        : optionPlan.stopLossPremium;
+      const sl =
+        existing?.stopLoss && existing.stopLoss > 0 && stage !== 'WAITING_RETEST'
+          ? existing.stopLoss
+          : optionPlan.stopLossPremium;
 
-      const t1 = existing?.target1 && existing.target1 > 0 && stage !== 'WAITING_RETEST'
-        ? existing.target1
-        : optionPlan.target1Premium;
+      const t1 =
+        existing?.target1 && existing.target1 > 0 && stage !== 'WAITING_RETEST'
+          ? existing.target1
+          : optionPlan.target1Premium;
 
-      const t2 = existing?.target2 && existing.target2 > 0 && stage !== 'WAITING_RETEST'
-        ? existing.target2
-        : optionPlan.target2Premium;
+      const t2 =
+        existing?.target2 && existing.target2 > 0 && stage !== 'WAITING_RETEST'
+          ? existing.target2
+          : optionPlan.target2Premium;
 
-      const t3 = existing?.target3 && existing.target3 > 0 && stage !== 'WAITING_RETEST'
-        ? existing.target3
-        : optionPlan.target3Premium;
+      const t3 =
+        existing?.target3 && existing.target3 > 0 && stage !== 'WAITING_RETEST'
+          ? existing.target3
+          : optionPlan.target3Premium;
 
-      // Live option mark price
-      const livePremNow =
-        side === 'CE' ? liveAtm?.ceLtp ?? 0 : liveAtm?.peLtp ?? 0;
+      const livePremNow = side === 'CE' ? liveAtm?.ceLtp ?? 0 : liveAtm?.peLtp ?? 0;
       const markPrice = livePremNow > 0.5 ? livePremNow : optionPlan.entryPremium;
 
       const riskUnit = Math.max(0.5, entryPrice - sl);
-      const diff = markPrice - entryPrice; // Option BUYING: profit when premium goes UP
+      const diff = markPrice - entryPrice;
       const currentRR = Number((diff / riskUnit).toFixed(1));
       const pnlPct = entryPrice > 0 ? Number(((diff / entryPrice) * 100).toFixed(2)) : 0;
 
@@ -267,9 +265,15 @@ export function computeMasterOptionSetups(params: {
         best?.strategy || (side === 'CE' ? 'ORB 15m + Momentum' : 'ORB 15m Breakdown');
       const winRate = best?.winRate ?? 0;
       const netR = best?.totalR ?? 0;
+      const wfPassed = best?.walkForwardPassed ?? 0;
       const wfLabel = best
         ? `${best.walkForwardPassed}/${best.walkForwardTotal} WF`
         : 'Live Scan';
+      const gatesPassed = best?.passed ? 5 : wfPassed >= 2 ? 4 : 2;
+      const confidencePct = Math.min(
+        95,
+        Math.max(42, Math.round(50 + winRate * 0.3 + wfPassed * 6))
+      );
 
       const timestamp =
         existing?.timestamp ||
@@ -299,13 +303,25 @@ export function computeMasterOptionSetups(params: {
         pnlPct: isLiveTrade ? pnlPct : 0,
         setupTag,
         buildup:
-          c.quote.buildup ||
-          (side === 'CE' ? 'Long Buildup' : 'Short Buildup'),
+          c.quote.buildup || (side === 'CE' ? 'Long Buildup' : 'Short Buildup'),
         volumeSurgeRatio: Number(
           Math.max(1.0, Math.abs(c.displacementScore)).toFixed(2)
         ),
         exitReason,
         completedAt,
+        autoPickedStrategy: autoStratName,
+        strategyVersion: 'v1.0',
+        strategyWinRate: winRate,
+        strategyNetR: netR,
+        strategyGatesPassed: gatesPassed,
+        optionContractLabel: optionPlan.contractLabel,
+        optionLotSize: optionPlan.lotSize,
+        optionCapitalInr: optionPlan.capitalPerLot,
+        optionMaxRiskInr: optionPlan.maxRiskPerLot,
+        aiVerdictHeadline:
+          stage === 'TRIGGERED' ? `★ BUY ${side} · GO FULL` : `⏸ WAIT · ${side}`,
+        aiConfidencePct: confidencePct,
+        isLiveOptionPremium: optionPlan.isLivePremium,
         autoStrategyName: autoStratName,
         strategiesTested: c.selection.totalTested,
         strategiesPassed: c.selection.passedCount,

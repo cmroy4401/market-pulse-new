@@ -32,30 +32,23 @@ export interface AutoSelectionResult {
   passedCount: number;
   failedCount: number;
   activeTriggeredCount: number;
-  /** The #1 automatically selected winning strategy that has an active CE/PE setup today (or best overall) */
   bestStrategy: StrategyBacktestReport | null;
-  /** Live active BUY CE or BUY PE trade from the #1 winning strategy */
   activeTrade: BacktestTrade | null;
-  /** Top ranked strategies (both Passed & Failed) for full transparency / leaderboard */
   rankedReports: StrategyBacktestReport[];
 }
 
 function rankScore(r: StrategyBacktestReport): number {
-  const activeBonus = r.latestActiveTrade ? 150 : 0;
+  const activeBonus = r.latestActiveTrade ? 160 : 0;
+  const todayBonus = r.latestDayTrade ? 95 : 0;
   const passBonus = r.passed ? 100 : 0;
   const wfBonus = r.walkForwardPassed * 20;
   const pfBonus = Math.min(30, r.profitFactor * 10);
   const winBonus = r.winRate * 0.5;
   const netBonus = Math.max(-40, Math.min(80, r.totalR * 12));
   const ddPenalty = Math.min(25, r.maxDrawdownR * 3);
-  return activeBonus + passBonus + wfBonus + pfBonus + winBonus + netBonus - ddPenalty;
+  return activeBonus + todayBonus + passBonus + wfBonus + pfBonus + winBonus + netBonus - ddPenalty;
 }
 
-/**
- * Runs ALL 39 Intraday strategies (or 23 Swing strategies on Daily timeframe) on the given candles,
- * ranks every strategy by Walk-Forward Backtest & Net R, rejects failing ones,
- * and AUTOMATICALLY picks the #1 Winning Strategy & its active BUY CE / BUY PE setup.
- */
 export function autoSelectBestStrategy(
   symbol: string,
   candles: LabCandle[],
@@ -63,7 +56,6 @@ export function autoSelectBestStrategy(
     mode?: 'intraday' | 'swing';
     tfMin?: number;
     exitMode?: ExitMode;
-    /** Optional: if user wants to inspect one specific strategy manually */
     forcedStrategy?: string | null;
   }
 ): AutoSelectionResult {
@@ -87,7 +79,6 @@ export function autoSelectBestStrategy(
     };
   }
 
-  // Build Bullish (BUY CE) and Mirrored Bearish (BUY PE) feature frames ONCE for all strategies!
   const fBull = buildFeatures(candles, tfMin, 1);
   const fBear = buildFeatures(mirrorCandles(candles), tfMin, -1);
 
@@ -104,7 +95,6 @@ export function autoSelectBestStrategy(
     reports.push(report);
   }
 
-  // Sort by quality score (Passed + Active Live Setup + Highest Net R & Win Rate first)
   reports.sort((a, b) => rankScore(b) - rankScore(a));
 
   const passedCount = reports.filter((r) => r.passed).length;
@@ -116,16 +106,18 @@ export function autoSelectBestStrategy(
   if (options?.forcedStrategy && pool[options.forcedStrategy]) {
     bestStrategy = reports.find((r) => r.strategy === options.forcedStrategy) ?? reports[0] ?? null;
   } else {
-    // Priority 1: A PASSED strategy that has a LIVE active BUY CE / BUY PE setup today
+    // Priority 1: PASSED strategy with a LIVE open/signal trade right now
     const passedAndLive = reports.find((r) => r.passed && r.latestActiveTrade !== null);
-    // Priority 2: Any strategy with a live setup today whose Net R >= -0.2
-    const liveAcceptable = reports.find(
-      (r) => r.latestActiveTrade !== null && r.totalR >= -0.2
-    );
-    // Priority 3: Best PASSED strategy historically (so chart shows historical winning trades)
+    // Priority 2: PASSED strategy that actually triggered on TODAY's session (even if Target/SL already hit)
+    const passedToday = reports.find((r) => r.passed && r.latestDayTrade !== null);
+    // Priority 3: Any live trigger with acceptable net R
+    const liveAcceptable = reports.find((r) => r.latestActiveTrade !== null && r.totalR >= -0.2);
+    // Priority 4: Any positive strategy that triggered today
+    const todayPositive = reports.find((r) => r.latestDayTrade !== null && r.totalR > 0);
+    // Priority 5: Best historical passed strategy
     const bestHistorical = reports.find((r) => r.passed) ?? reports[0] ?? null;
 
-    bestStrategy = passedAndLive ?? liveAcceptable ?? bestHistorical;
+    bestStrategy = passedAndLive ?? passedToday ?? liveAcceptable ?? todayPositive ?? bestHistorical;
   }
 
   return {

@@ -309,13 +309,13 @@ export interface TradePlanOverlay {
 }
 
 /**
- * STRICT Liquidity Sweep (BSL / SSL) Signal Engine:
- * - No more spam signals on every small pullback candle!
- * - ★ SELL fires ONLY after price genuinely sweeps a real confirmed Swing High (BSL)
- *   or Previous Day High, and rejects/closes back BELOW it (or confirms a clean CHoCH down).
- * - ★ BUY fires ONLY after price genuinely sweeps a real confirmed Swing Low (SSL)
- *   or Previous Day Low, and reclaims/closes back ABOVE it.
- * - Enforces a strict 12-bar cooldown so max 2-4 clean high-conviction sweep signals appear per session.
+ * STRICT ICT / SMC Liquidity Sweep + Market Structure Shift (EMA9 Reclaim/Breakdown):
+ * 1. Never fades a runaway green rally on a tiny pause candle (blocks bogus ★ SELL in uptrend).
+ * 2. Never tries to catch a falling knife mid-downtrend (blocks bogus ★ BUY in downtrend).
+ * 3. Fires ★ SELL only on a real BSL Sweep + Bearish close BELOW EMA9 (and for counter-trend tops:
+ *    must sweep the 20-bar high + break below prev low with real bearish displacement).
+ * 4. Fires ★ BUY only on a real SSL Sweep + Bullish close ABOVE EMA9 (and for counter-trend bottoms:
+ *    must sweep the 20-bar low + break above prev high with real bullish displacement).
  */
 export function detectTradeSignals(
   candles: Candle[],
@@ -326,13 +326,16 @@ export function detectTradeSignals(
 ): { signals: TradeSignalMark[]; plan: TradePlanOverlay | null } {
   const raw: TradeSignalMark[] = [];
   const n = candles.length;
-  if (n < 15) return { signals: raw, plan: null };
+  if (n < 20) return { signals: raw, plan: null };
 
+  const closes = candles.map((c) => c.c);
+  const ema9 = emaS(closes, 9);
+  const ema21 = emaS(closes, 21);
   const atr = atrS(candles, 14);
   const zonesList = obfvg ? [...obfvg.obs, ...obfvg.fvgs] : [];
   const dayKeys = candles.map((c) => istDayKey(c.t));
 
-  // Track previous day's High & Low (PDH / PDL — prime institutional liquidity pools)
+  // Track previous day High / Low (PDH / PDL) & session start index
   const pdh = new Array<number>(n).fill(NaN);
   const pdl = new Array<number>(n).fill(NaN);
   const sessionStartFor = new Array<number>(n).fill(0);
@@ -359,7 +362,7 @@ export function detectTradeSignals(
     pdl[i] = prevDayLo;
   }
 
-  // Confirmed structural 3-bar swing highs (BSL) & swing lows (SSL)
+  // Confirmed 3-bar structural Swing Highs (BSL) & Swing Lows (SSL)
   const w = 3;
   const bslPool: Array<{ idx: number; price: number; used: boolean }> = [];
   const sslPool: Array<{ idx: number; price: number; used: boolean }> = [];
@@ -375,140 +378,176 @@ export function detectTradeSignals(
     if (isL) sslPool.push({ idx: i, price: candles[i].l, used: false });
   }
 
-  for (let i = 8; i < n; i++) {
+  for (let i = 10; i < n; i++) {
     const c = candles[i];
     const prev = candles[i - 1];
+    const prev2 = candles[i - 2];
     const barRange = Math.max(c.h - c.l, 1e-6);
     const body = Math.abs(c.c - c.o);
     const curAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : barRange;
+    const e9 = Number.isFinite(ema9[i]) ? ema9[i] : c.c;
+    const e21 = Number.isFinite(ema21[i]) ? ema21[i] : c.c;
     const upperWick = c.h - Math.max(c.o, c.c);
     const lowerWick = Math.min(c.o, c.c) - c.l;
 
-    // ── 1. BSL LIQUIDITY SWEEP → ★ SELL ──
-    // Find an untouched swing high (formed 5..70 bars ago) OR PDH that price just wicked above
+    // 20-bar High & Low (to identify true major tops/bottoms)
+    let high20 = -Infinity;
+    let low20 = Infinity;
+    for (let m = Math.max(0, i - 20); m <= i; m++) {
+      if (candles[m].h > high20) high20 = candles[m].h;
+      if (candles[m].l < low20) low20 = candles[m].l;
+    }
+
+    const maxH3 = Math.max(c.h, prev.h, prev2.h);
+    const minL3 = Math.min(c.l, prev.l, prev2.l);
+    const isBullTrend = e9 > e21 && trail.dir[i] === 'bull';
+    const isBearTrend = e9 < e21 && trail.dir[i] === 'bear';
+
+    // ── 1. BSL LIQUIDITY SWEEP + MSS → ★ SELL ──
     let sweptHigh: { price: number; poolRef?: (typeof bslPool)[0] } | null = null;
 
-    if (Number.isFinite(pdh[i]) && (c.h > pdh[i] || prev.h > pdh[i]) && c.c < pdh[i]) {
-      sweptHigh = { price: pdh[i] };
-    } else {
-      for (let k = bslPool.length - 1; k >= 0; k--) {
-        const s = bslPool[k];
-        if (s.used || s.idx + w > i - 2) continue;
-        if (i - s.idx > 75) break;
-        if (i - s.idx < 5) continue;
-        // Must actually be the highest swing between s.idx and i-2 (clean resting liquidity)
-        let brokenBefore = false;
-        for (let m = s.idx + 1; m < i - 1; m++) {
-          if (candles[m].c > s.price) {
-            brokenBefore = true;
-            break;
-          }
-        }
-        if (brokenBefore) {
-          s.used = true;
-          continue;
-        }
-        if ((c.h > s.price || prev.h > s.price) && c.c < s.price) {
-          sweptHigh = { price: s.price, poolRef: s };
+    // Check untouched BSL swing highs OR 20-bar top sweep OR PDH sweep
+    for (let k = bslPool.length - 1; k >= 0; k--) {
+      const s = bslPool[k];
+      if (s.used || s.idx + w > i - 2) continue;
+      if (i - s.idx > 75) break;
+      if (i - s.idx < 5) continue;
+      let brokenBefore = false;
+      for (let m = s.idx + 1; m < i - 2; m++) {
+        if (candles[m].c > s.price) {
+          brokenBefore = true;
           break;
         }
       }
+      if (brokenBefore) {
+        s.used = true;
+        continue;
+      }
+      if (maxH3 > s.price && c.c < s.price) {
+        sweptHigh = { price: s.price, poolRef: s };
+        break;
+      }
+    }
+
+    if (!sweptHigh && Number.isFinite(pdh[i]) && maxH3 > pdh[i] && c.c < pdh[i]) {
+      sweptHigh = { price: pdh[i] };
+    }
+
+    // Also detect clean 20-bar climax top sweep (e.g. 08 Dec 11:30 Sell Liquidity top)
+    if (!sweptHigh && maxH3 >= high20 - curAtr * 0.05 && c.c < prev.l && c.c < e9) {
+      sweptHigh = { price: high20 };
     }
 
     if (sweptHigh) {
-      const strongRejection =
-        (c.c < c.o && body >= barRange * 0.35 && body >= curAtr * 0.25) ||
-        (upperWick >= barRange * 0.42 && c.c <= c.l + barRange * 0.5);
-      const notExtended = sweptHigh.price - c.c <= curAtr * 1.9;
-      const inBearZone = zonesList.some(
-        (z) => !z.bull && i > z.start && i <= z.end && c.h >= z.bot && c.c <= z.top
-      );
+      const bearishClose = c.c < c.o && body >= barRange * 0.38 && body >= curAtr * 0.3;
+      const belowFastEma = c.c < e9; // Mandatory: momentum MUST shift below EMA9!
+      const notExtended = maxH3 - c.c <= curAtr * 2.2;
 
-      if (strongRejection && notExtended) {
+      // Counter-trend top sell (during bull rally) needs STRICT major extreme + break below prev.l
+      const counterTrendOk =
+        !isBullTrend ||
+        (maxH3 >= high20 - curAtr * 0.15 &&
+          c.c < prev.l &&
+          (body >= curAtr * 0.45 || upperWick >= barRange * 0.4));
+
+      if (bearishClose && belowFastEma && notExtended && counterTrendOk) {
         if (sweptHigh.poolRef) sweptHigh.poolRef.used = true;
+        const inBearZone = zonesList.some(
+          (z) => !z.bull && i > z.start && i <= z.end && maxH3 >= z.bot && c.c <= z.top
+        );
         raw.push({
           idx: i,
-          price: Math.max(c.h, prev.h),
+          price: maxH3,
           side: 'SELL',
           kind: '★ SELL',
           bull: false,
-          grade: inBearZone || upperWick >= barRange * 0.42 ? 'A+' : 'STD',
-          reason: `BSL Liquidity Sweep @ ${sweptHigh.price.toFixed(1)}`,
+          grade: inBearZone || maxH3 >= high20 - curAtr * 0.1 ? 'A+' : 'STD',
+          reason: `BSL Sweep + MSS below EMA9 @ ${sweptHigh.price.toFixed(1)}`,
         });
         continue;
       }
     }
 
-    // ── 2. SSL LIQUIDITY SWEEP → ★ BUY ──
-    // Find an untouched swing low (formed 5..70 bars ago) OR PDL that price just wicked below
+    // ── 2. SSL LIQUIDITY SWEEP + MSS → ★ BUY ──
     let sweptLow: { price: number; poolRef?: (typeof sslPool)[0] } | null = null;
 
-    if (Number.isFinite(pdl[i]) && (c.l < pdl[i] || prev.l < pdl[i]) && c.c > pdl[i]) {
-      sweptLow = { price: pdl[i] };
-    } else {
-      for (let k = sslPool.length - 1; k >= 0; k--) {
-        const s = sslPool[k];
-        if (s.used || s.idx + w > i - 2) continue;
-        if (i - s.idx > 75) break;
-        if (i - s.idx < 5) continue;
-        let brokenBefore = false;
-        for (let m = s.idx + 1; m < i - 1; m++) {
-          if (candles[m].c < s.price) {
-            brokenBefore = true;
-            break;
-          }
-        }
-        if (brokenBefore) {
-          s.used = true;
-          continue;
-        }
-        if ((c.l < s.price || prev.l < s.price) && c.c > s.price) {
-          sweptLow = { price: s.price, poolRef: s };
+    for (let k = sslPool.length - 1; k >= 0; k--) {
+      const s = sslPool[k];
+      if (s.used || s.idx + w > i - 2) continue;
+      if (i - s.idx > 75) break;
+      if (i - s.idx < 5) continue;
+      let brokenBefore = false;
+      for (let m = s.idx + 1; m < i - 2; m++) {
+        if (candles[m].c < s.price) {
+          brokenBefore = true;
           break;
         }
       }
+      if (brokenBefore) {
+        s.used = true;
+        continue;
+      }
+      if (minL3 < s.price && c.c > s.price) {
+        sweptLow = { price: s.price, poolRef: s };
+        break;
+      }
+    }
+
+    if (!sweptLow && Number.isFinite(pdl[i]) && minL3 < pdl[i] && c.c > pdl[i]) {
+      sweptLow = { price: pdl[i] };
+    }
+
+    // Also detect clean 20-bar climax bottom sweep (e.g. 07 Dec 12:15 Buy Liquidity bottom)
+    if (!sweptLow && minL3 <= low20 + curAtr * 0.05 && c.c > prev.h && c.c > e9) {
+      sweptLow = { price: low20 };
     }
 
     if (sweptLow) {
-      const strongReclaim =
-        (c.c > c.o && body >= barRange * 0.35 && body >= curAtr * 0.25) ||
-        (lowerWick >= barRange * 0.42 && c.c >= c.l + barRange * 0.5);
-      const notExtended = c.c - sweptLow.price <= curAtr * 1.9;
-      const inBullZone = zonesList.some(
-        (z) => z.bull && i > z.start && i <= z.end && c.l <= z.top && c.c >= z.bot
-      );
+      const bullishClose = c.c > c.o && body >= barRange * 0.38 && body >= curAtr * 0.3;
+      const aboveFastEma = c.c > e9; // Mandatory: momentum MUST reclaim above EMA9!
+      const notExtended = c.c - minL3 <= curAtr * 2.2;
 
-      if (strongReclaim && notExtended) {
+      // Counter-trend bottom buy (during bear crash) needs STRICT major extreme + break above prev.h
+      const counterTrendOk =
+        !isBearTrend ||
+        (minL3 <= low20 + curAtr * 0.15 &&
+          c.c > prev.h &&
+          (body >= curAtr * 0.45 || lowerWick >= barRange * 0.4));
+
+      if (bullishClose && aboveFastEma && notExtended && counterTrendOk) {
         if (sweptLow.poolRef) sweptLow.poolRef.used = true;
+        const inBullZone = zonesList.some(
+          (z) => z.bull && i > z.start && i <= z.end && minL3 <= z.top && c.c >= z.bot
+        );
         raw.push({
           idx: i,
-          price: Math.min(c.l, prev.l),
+          price: minL3,
           side: 'BUY',
           kind: '★ BUY',
           bull: true,
-          grade: inBullZone || lowerWick >= barRange * 0.42 ? 'A+' : 'STD',
-          reason: `SSL Liquidity Sweep @ ${sweptLow.price.toFixed(1)}`,
+          grade: inBullZone || minL3 <= low20 + curAtr * 0.1 ? 'A+' : 'STD',
+          reason: `SSL Sweep + MSS above EMA9 @ ${sweptLow.price.toFixed(1)}`,
         });
         continue;
       }
     }
   }
 
-  // Strict Anti-Spam Deduplication: min 12 bars between ANY signals, 20 bars between same-side signals
+  // Strict Anti-Spam Deduplication
   raw.sort((a, b) => a.idx - b.idx);
   const cleaned: TradeSignalMark[] = [];
   for (const s of raw) {
     const prev = cleaned[cleaned.length - 1];
     if (prev && dayKeys[s.idx] === dayKeys[prev.idx]) {
       const gap = s.idx - prev.idx;
-      if (prev.side === s.side && gap < 20) continue;
-      if (prev.side !== s.side && gap < 10) continue;
+      if (prev.side === s.side && gap < 22) continue;
+      if (prev.side !== s.side && gap < 12) continue;
     }
     cleaned.push(s);
   }
   const finalSignals = cleaned.slice(-8);
 
-  // Active Trade Plan (ENTRY / SL / T1 / T2 / T3) for today's latest Liquidity Sweep signal
+  // Active Trade Plan (ENTRY / SL / T1 / T2 / T3) anchored to today's latest verified sweep signal
   const latestDay = dayKeys[n - 1];
   const latestSignal = [...finalSignals]
     .reverse()
@@ -520,10 +559,9 @@ export function detectTradeSignals(
     const c = candles[idx];
     const base = c.c;
     const curAtr = Number.isFinite(atr[idx]) && atr[idx] > 0 ? atr[idx] : base * 0.002;
-    const minDist = Math.max(curAtr * 0.7, base * 0.0012);
-    const maxDist = Math.max(curAtr * 2.4, base * 0.0055);
+    const minDist = Math.max(curAtr * 0.8, base * 0.0012);
+    const maxDist = Math.max(curAtr * 2.5, base * 0.0055);
 
-    // Place SL cleanly behind the sweep wick extreme
     let swingRisk = latestSignal.price;
     const riskStart = intraday ? Math.max(sessionStartFor[idx], idx - 2) : Math.max(0, idx - 2);
     for (let k = riskStart; k <= idx; k++) {

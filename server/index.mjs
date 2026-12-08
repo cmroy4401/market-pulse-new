@@ -1,6 +1,6 @@
 /**
  * Market Pulse Server (Node 22+ Plain ESM)
- * 
+ *
  * Endpoints:
  *   GET /api/status             - Provider health & WebSocket feed status
  *   GET /api/quotes             - Live quotes for all tracked instruments
@@ -9,15 +9,16 @@
  *   GET /api/candles/history    - Historical candle data for charts
  *   GET /api/candles/intraday   - Intraday 1m/30m candles for charts
  *   GET /api/instruments        - Tracked universe list
+ *   GET /api/news               - Latest Google News India RSS headlines for a symbol
  *   GET /api/stream             - Real-time Server-Sent Events (SSE) live ticks
  */
 
- 
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createProvider } from './providers/index.mjs';
 import { createFlowEngine } from './flowEngine.mjs';
+import { fetchSymbolNews } from './newsFeed.mjs';
 import { ALL_INSTRUMENTS, TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../src/data/instruments.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -157,6 +158,20 @@ async function handleRequest(req, res) {
     }
   }
 
+  // AI News & Events Agent (/api/news?sym=RELIANCE&name=Reliance+Industries)
+  if (pathname === '/api/news') {
+    const sym = (url.searchParams.get('sym') || url.searchParams.get('symbol') || 'NIFTY').toUpperCase().trim();
+    const name = url.searchParams.get('name') || '';
+    const headlines = await fetchSymbolNews(sym, name, 8);
+    return sendJson(res, 200, {
+      success: true,
+      symbol: sym,
+      count: headlines.length,
+      headlines,
+      timestamp: Date.now(),
+    });
+  }
+
   if (pathname === '/api/quotes') {
     const quotes = Object.fromEntries(quoteCache);
     return sendJson(res, 200, {
@@ -176,6 +191,7 @@ async function handleRequest(req, res) {
     }
     return sendJson(res, 200, { success: true, quote });
   }
+
   if (pathname === '/api/options/atm') {
     const premiums = provider.getAtmPremiums ? provider.getAtmPremiums() : {};
     return sendJson(res, 200, {
@@ -265,6 +281,7 @@ async function handleRequest(req, res) {
         '/api/status',
         '/api/market',
         '/api/futures/:symbol',
+        '/api/news',
         '/api/quotes',
         '/api/quotes/:symbol',
         '/api/options/atm',
@@ -297,6 +314,11 @@ server.listen(PORT, HOST, async () => {
       log(`Initial snapshot seeded with ${quoteCache.size} quotes.`);
     }
 
+    // Seed Live ATM CE/PE Option Premiums immediately after quotes arrive
+    provider.refreshAtmOptionPremiums?.()
+      .then((prems) => log(`Initial ATM option premiums loaded: ${Object.keys(prems || {}).length} symbols.`))
+      .catch((err) => log('Initial ATM premiums warning:', err?.message || err));
+
     provider.startFeed?.(batch => {
       for (const [sym, q] of Object.entries(batch)) {
         quoteCache.set(sym, q);
@@ -312,6 +334,15 @@ server.listen(PORT, HOST, async () => {
         log('Background snapshot update warning:', err?.message || err);
       }
     }, 60_000);
+
+    // Keep Live ATM Option Premiums fresh every 30 seconds
+    setInterval(async () => {
+      try {
+        await provider.refreshAtmOptionPremiums?.();
+      } catch (err) {
+        log('Background ATM premiums warning:', err?.message || err);
+      }
+    }, 30_000);
 
   } catch (err) {
     log('Startup warning:', err?.message || err);

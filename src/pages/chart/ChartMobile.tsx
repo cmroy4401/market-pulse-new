@@ -34,6 +34,9 @@ export const ChartMobile: React.FC<ChartShellProps> = ({
   setShowTL,
   showFib,
   setShowFib,
+  showStrat,
+  setShowStrat,
+  onOpenResearch,
   hasUnsavedPrefs,
   justSaved,
   onSavePrefs,
@@ -65,6 +68,13 @@ export const ChartMobile: React.FC<ChartShellProps> = ({
           {loadingOlder && <span className="text-[10px] text-slate-400">history…</span>}
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onOpenResearch}
+            className="rounded bg-blue-600 px-2 py-1 text-[11px] font-bold text-white"
+          >
+            INFO
+          </button>
           <button
             type="button"
             onClick={onSavePrefs}
@@ -194,6 +204,15 @@ export const ChartMobile: React.FC<ChartShellProps> = ({
           }`}
         >
           HUD
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowStrat((v) => !v)}
+          className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-bold ${
+            showStrat ? 'bg-teal-600 text-white' : 'bg-slate-100'
+          }`}
+        >
+          STRAT
         </button>
       </div>
     </header>

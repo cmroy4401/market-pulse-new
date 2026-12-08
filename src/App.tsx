@@ -12,6 +12,10 @@ import { IndicesGrid, IndicesTicker } from './components/layout/IndicesBar';
 import { MobileNav } from './components/layout/MobileNav';
 import Profile from './pages/profile/Profile';
 import { upstoxFeed } from './services/upstoxFeed';
+import {
+  bootBackgroundAiAgents,
+  stopBackgroundAiAgents,
+} from './ai-agents/agentDeskCoordinator';
 
 const IntradayBooster = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
@@ -85,7 +89,11 @@ export default function App() {
 
   useEffect(() => {
     upstoxFeed.start();
-    return () => upstoxFeed.disconnect();
+    bootBackgroundAiAgents();
+    return () => {
+      upstoxFeed.disconnect();
+      stopBackgroundAiAgents();
+    };
   }, []);
 
   if (chartSymbol) {

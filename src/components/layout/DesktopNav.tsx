@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom';
-import { BarChart2, Crosshair, TrendingUp, User, Zap } from 'lucide-react';
+import { BarChart2, Cpu, TrendingUp, User, Zap } from 'lucide-react';
 
 export const DesktopNav = () => {
   const navClass = ({ isActive }: { isActive: boolean }) =>
@@ -23,9 +23,9 @@ export const DesktopNav = () => {
         <TrendingUp size={15} />
         <span>STOCKS</span>
       </NavLink>
-      <NavLink to="/signal" className={navClass}>
-        <Crosshair size={15} />
-        <span>SIGNAL ENGINE</span>
+      <NavLink to="/agents" className={navClass}>
+        <Cpu size={15} />
+        <span>AI AGENTS</span>
       </NavLink>
       <NavLink to="/profile" className={navClass}>
         <User size={15} />

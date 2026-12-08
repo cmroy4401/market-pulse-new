@@ -33,6 +33,9 @@ export interface ChartShellProps {
   setShowTL: React.Dispatch<React.SetStateAction<boolean>>;
   showFib: boolean;
   setShowFib: React.Dispatch<React.SetStateAction<boolean>>;
+  showStrat: boolean;
+  setShowStrat: React.Dispatch<React.SetStateAction<boolean>>;
+  onOpenResearch: () => void;
   hasUnsavedPrefs: boolean;
   justSaved: boolean;
   onSavePrefs: () => void;
@@ -74,6 +77,9 @@ export const ChartDesktop: React.FC<ChartShellProps> = ({
   setShowTL,
   showFib,
   setShowFib,
+  showStrat,
+  setShowStrat,
+  onOpenResearch,
   hasUnsavedPrefs,
   justSaved,
   onSavePrefs,
@@ -204,6 +210,24 @@ export const ChartDesktop: React.FC<ChartShellProps> = ({
           }`}
         >
           HUD
+        </button>
+        <button
+          type="button"
+          onClick={() => setShowStrat((v) => !v)}
+          title="Auto-Picked Strategy Backtest Trades & R:R Boxes"
+          className={`rounded px-2 py-0.5 text-xs font-bold ${
+            showStrat ? 'bg-teal-600 text-white' : 'bg-slate-100'
+          }`}
+        >
+          STRAT
+        </button>
+        <button
+          type="button"
+          onClick={onOpenResearch}
+          title="Company Research Note, Valuation, Drivers & SWOT"
+          className="rounded bg-blue-600 px-2 py-0.5 text-xs font-bold text-white"
+        >
+          INFO
         </button>
         <button
           type="button"

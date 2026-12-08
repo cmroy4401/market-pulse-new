@@ -1,8 +1,11 @@
 // src/pages/intraday/IntradayMobile.tsx
 import React, { useState } from 'react';
-import type { ActionableTradeSetup } from '../../types/signal.types';
+import { Cpu, Zap } from 'lucide-react';
+import type { MasterTradeSetup } from '../../strategies/masterSetupEngine';
 import { StockLogoBadge } from '../../components/common/StockLogoBadge';
-import type { IntradayViewProps, MoverEntry } from './IntradayBooster';
+import type { IntradayViewProps } from './IntradayBooster';
+import { MoverRowCard, type MoverEntry } from './MoverRowCard';
+import { OptionSetupCard } from './OptionSetupCard';
 
 type MoversTab = 'GAINERS' | 'LOSERS';
 type InstTab = 'INFLOW' | 'OUTFLOW';
@@ -14,65 +17,55 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
   totalTracked,
   topGainers,
   topLosers,
+  maxGainerPct,
+  maxLoserPct,
+  topReadySetups,
   institutionalSetups,
   indexOptionSetups,
   focus,
+  isMarketOpen,
   onOpenStock,
+  onInspectAi,
 }) => {
   const [activeMoverTab, setActiveMoverTab] = useState<MoversTab>('GAINERS');
   const [activeInstTab, setActiveInstTab] = useState<InstTab>('INFLOW');
   const [activeIndexTab, setActiveIndexTab] = useState<IndexTab>('CE');
 
-  const renderMoverRows = (list: MoverEntry[], side: 'up' | 'down') => (
+  const renderMoverRows = (
+    list: MoverEntry[],
+    side: 'up' | 'down',
+    maxPct: number
+  ) => (
     <div className="space-y-2">
       {SLOTS.map((index) => {
         const entry = list[index];
-        const hasData = Boolean(entry && entry.quote);
-        const isFocused = hasData && focus === entry.item.symbol;
-        const pct = hasData ? entry.quote.changePct ?? 0 : 0;
-        const ltp = hasData ? entry.quote.ltp ?? 0 : 0;
-        const prevClose = hasData ? entry.quote.prevClose ?? 0 : 0;
-        const chg = hasData ? (prevClose > 0 ? ltp - prevClose : (ltp * pct) / 100) : 0;
-
         return (
-          <div
+          <MoverRowCard
             key={`${side}-${index}`}
-            onClick={() => hasData && onOpenStock(entry.item.symbol, entry.item.name)}
-            className={`relative flex items-center justify-between px-3 py-2.5 rounded-xl border select-none ${
-              isFocused
-                ? 'sp-row-active bg-emerald-950/30 border-emerald-500/45'
-                : side === 'up'
-                ? 'sp-row bg-[#0a0f1a] border-emerald-500/20'
-                : 'sp-row bg-[#0a0f1a] border-rose-500/20'
-            } ${hasData ? 'cursor-pointer' : 'opacity-50'}`}
-          >
-            <div className="relative z-10 flex items-center gap-2">
-              <span className="text-[11px] font-mono font-bold text-slate-500 w-4">{index + 1}.</span>
-              {hasData ? (
-                <StockLogoBadge symbol={entry.item.symbol} />
-              ) : (
-                <span className="w-5 h-5 rounded-md bg-slate-800 border border-slate-700 text-[9px] text-slate-500 flex items-center justify-center">
-                  --
-                </span>
-              )}
-              <span className="text-xs font-bold tracking-wide text-slate-100">
-                {hasData ? entry.item.symbol : '--'}
-              </span>
-            </div>
-            <div className="relative z-10 text-right">
-              <div className="text-xs font-mono font-bold text-white">{hasData ? ltp.toFixed(2) : '--'}</div>
-              <div className={`text-[10px] font-mono font-bold ${side === 'up' ? 'text-emerald-400' : 'text-rose-400'}`}>
-                {hasData ? `${side === 'up' ? '+' : ''}${chg.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)` : '--'}
-              </div>
-            </div>
-          </div>
+            index={index}
+            entry={entry}
+            side={side}
+            isFocused={Boolean(entry && focus === entry.item.symbol)}
+            maxPct={maxPct}
+            compact
+            onOpenChart={onOpenStock}
+            onInspectAi={onInspectAi}
+          />
         );
       })}
     </div>
   );
 
-  const renderSetupList = (title: string, side: 'CE' | 'PE', list: ActionableTradeSetup[]) => (
-    <div className={`rounded-2xl p-3 space-y-2.5 ${side === 'CE' ? 'sp-card-bull' : 'sp-card-bear'}`}>
+  const renderSetupList = (
+    title: string,
+    side: 'CE' | 'PE',
+    list: MasterTradeSetup[]
+  ) => (
+    <div
+      className={`rounded-2xl p-3 space-y-2.5 ${
+        side === 'CE' ? 'sp-card-bull' : 'sp-card-bear'
+      }`}
+    >
       <div className="flex items-center justify-between pb-2 border-b border-slate-800/60">
         <div className="flex items-center gap-2">
           <span
@@ -84,82 +77,38 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
           >
             {side}
           </span>
-          <span className="text-xs font-black uppercase tracking-wide text-white">{title}</span>
+          <span className="text-xs font-black uppercase tracking-wide text-white">
+            {title}
+          </span>
         </div>
-        <span className="text-[10px] font-mono text-slate-500">{list.length ? `${list.length} setups` : 'watching'}</span>
+        <span className="text-[10px] font-mono text-slate-400">
+          {list.length ? `${list.length} setups` : 'watching'}
+        </span>
       </div>
 
       {list.length === 0 ? (
-        <div className="text-xs text-slate-600 py-8 text-center border border-dashed border-slate-800 rounded-xl">
+        <div className="text-xs text-slate-500 py-8 text-center border border-dashed border-slate-800 rounded-xl">
           Waiting for confirmed setups…
         </div>
       ) : (
-        list.map((card, idx) => {
-          const isWait = card.stage === 'WAITING_RETEST';
-          const isBull = side === 'CE';
-          return (
-            <div
-              key={card.id || `${side}-${idx}`}
-              className={`rounded-xl border p-3 ${
-                isWait
-                  ? 'bg-[#080d16] border-slate-800'
-                  : isBull
-                  ? 'bg-emerald-950/20 border-emerald-500/30'
-                  : 'bg-rose-950/20 border-rose-500/30'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[11px] font-mono text-slate-500">#{idx + 1}</span>
-                  <StockLogoBadge symbol={card.symbol} />
-                  <div className="min-w-0">
-                    <div className="text-sm font-black text-white tracking-wide truncate">{card.symbol}</div>
-                    <div className="text-[10px] text-amber-300/90 font-mono">{card.timestamp}</div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <span
-                    className={`px-2 py-0.5 rounded text-[10px] font-black border ${
-                      isWait
-                        ? 'bg-slate-900 text-slate-400 border-slate-700'
-                        : isBull
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                        : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
-                    }`}
-                  >
-                    {isWait ? 'WAIT' : `BUY ${side}`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onOpenStock(card.symbol, card.name)}
-                    className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-600/50"
-                  >
-                    Chart
-                  </button>
-                </div>
-              </div>
-
-              {isWait ? (
-                <p className="mt-2 text-[11px] text-slate-400">{card.setupTag || 'Retest watch'} — confirm ke baad promote</p>
-              ) : (
-                <div className="mt-2.5 grid grid-cols-5 gap-1 text-center font-mono text-[10px] bg-black/35 rounded-lg p-2 border border-slate-800/80">
-                  <div><div className="text-slate-500 text-[9px]">Entry</div><div className="font-bold text-white">{card.entryPrice > 0 ? card.entryPrice.toFixed(1) : '--'}</div></div>
-                  <div><div className="text-rose-400 text-[9px]">SL</div><div className="font-bold text-rose-400">{card.stopLoss > 0 ? card.stopLoss.toFixed(1) : '--'}</div></div>
-                  <div><div className="text-emerald-400 text-[9px]">T1</div><div className="font-bold text-emerald-400">{card.target1 > 0 ? card.target1.toFixed(1) : '--'}</div></div>
-                  <div><div className="text-emerald-400 text-[9px]">T2</div><div className="font-bold text-emerald-400">{card.target2 > 0 ? card.target2.toFixed(1) : '--'}</div></div>
-                  <div><div className="text-emerald-300 text-[9px]">T3</div><div className="font-bold text-emerald-300">{card.target3 > 0 ? card.target3.toFixed(1) : '--'}</div></div>
-                </div>
-              )}
-              {card.setupTag && !isWait && <div className="mt-1.5 text-[10px] text-slate-500">{card.setupTag}</div>}
-            </div>
-          );
-        })
+        list.map((setup, idx) => (
+          <OptionSetupCard
+            key={setup.id || `${side}-${idx}`}
+            setup={setup}
+            index={idx}
+            side={side}
+            compact
+            onOpenChart={onOpenStock}
+            onInspectAi={onInspectAi}
+          />
+        ))
       )}
     </div>
   );
 
   return (
-    <div className="px-2 py-3 space-y-5 select-none">
+    <div className="px-2 py-3 space-y-5 select-none pb-20">
+      {/* Hero */}
       <div
         className="relative overflow-hidden rounded-2xl border border-emerald-500/30 px-4 py-3"
         style={{
@@ -170,10 +119,18 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
         <div className="flex items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2 mb-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-300/90">Live · Mobile</span>
+              <span
+                className={`w-2 h-2 rounded-full animate-pulse ${
+                  isMarketOpen ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+              />
+              <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-emerald-300/90">
+                10 AI Agents · 39 Strats
+              </span>
             </div>
-            <h1 className="text-lg font-black uppercase tracking-[0.14em] text-white">Market Movers</h1>
+            <h1 className="text-lg font-black uppercase tracking-[0.12em] text-white">
+              Intraday Booster
+            </h1>
           </div>
           <span className="text-[10px] font-mono font-bold text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-full shrink-0">
             {totalTracked} stocks
@@ -181,14 +138,79 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
         </div>
       </div>
 
-      {/* 1. MOVERS */}
+      {/* 0. 1-GLANCE AI TOP PICKS */}
+      <section className="rounded-2xl border border-cyan-500/30 bg-[#080f1d] p-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Zap size={14} className="text-cyan-400" />
+            <h2 className="text-xs font-black uppercase tracking-wider text-white">
+              1-Glance Ready Picks
+            </h2>
+          </div>
+          <span className="text-[10px] font-mono text-cyan-300">
+            {topReadySetups.length > 0 ? `${topReadySetups.length} ready` : 'Scanning…'}
+          </span>
+        </div>
+
+        {topReadySetups.length === 0 ? (
+          <div className="text-[11px] text-slate-400 py-2.5 px-3 rounded-xl bg-black/30 border border-dashed border-slate-800">
+            Scanning 213 F&amp;O stocks &amp; 39 strategies — high-confidence trades will appear here automatically.
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-2">
+            {topReadySetups.map((s) => {
+              const isCE = s.type === 'CE';
+              return (
+                <div
+                  key={`mob-ready-${s.id}`}
+                  onClick={() => onInspectAi(s.symbol, s.name, s)}
+                  className={`rounded-xl border p-2.5 active:scale-[0.98] transition-all ${
+                    isCE
+                      ? 'bg-emerald-950/25 border-emerald-500/40'
+                      : 'bg-rose-950/25 border-rose-500/40'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <StockLogoBadge symbol={s.symbol} />
+                      <span className="text-xs font-black text-white truncate">
+                        {s.symbol}
+                      </span>
+                    </div>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-black shrink-0 ${
+                        isCE
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {s.type} {s.aiConfidencePct}%
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] font-mono text-amber-300 truncate">
+                    {s.optionContractLabel} · ₹{s.entryPrice.toFixed(1)}
+                  </div>
+                  <div className="mt-0.5 flex items-center justify-between text-[9px] font-mono text-slate-400">
+                    <span className="truncate">★ {s.autoPickedStrategy}</span>
+                    <Cpu size={10} className="text-cyan-300 shrink-0" />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 1. MARKET MOVERS */}
       <section>
         <div className="mb-2 grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-900/80 border border-slate-800">
           <button
             type="button"
             onClick={() => setActiveMoverTab('GAINERS')}
             className={`py-2 text-xs font-black uppercase rounded-lg ${
-              activeMoverTab === 'GAINERS' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-slate-500'
+              activeMoverTab === 'GAINERS'
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-500'
             }`}
           >
             Top Gainers
@@ -197,7 +219,9 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
             type="button"
             onClick={() => setActiveMoverTab('LOSERS')}
             className={`py-2 text-xs font-black uppercase rounded-lg ${
-              activeMoverTab === 'LOSERS' ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30' : 'text-slate-500'
+              activeMoverTab === 'LOSERS'
+                ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                : 'text-slate-500'
             }`}
           >
             Top Losers
@@ -205,9 +229,13 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
         </div>
 
         {activeMoverTab === 'GAINERS' ? (
-          <div className="sp-card-bull overflow-hidden p-3">{renderMoverRows(topGainers, 'up')}</div>
+          <div className="sp-card-bull overflow-hidden p-3">
+            {renderMoverRows(topGainers, 'up', maxGainerPct)}
+          </div>
         ) : (
-          <div className="sp-card-bear overflow-hidden p-3">{renderMoverRows(topLosers, 'down')}</div>
+          <div className="sp-card-bear overflow-hidden p-3">
+            {renderMoverRows(topLosers, 'down', maxLoserPct)}
+          </div>
         )}
       </section>
 
@@ -221,7 +249,9 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
             type="button"
             onClick={() => setActiveInstTab('INFLOW')}
             className={`py-2 text-xs font-black uppercase rounded-lg ${
-              activeInstTab === 'INFLOW' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-slate-500'
+              activeInstTab === 'INFLOW'
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-500'
             }`}
           >
             Inflow (CE)
@@ -230,7 +260,9 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
             type="button"
             onClick={() => setActiveInstTab('OUTFLOW')}
             className={`py-2 text-xs font-black uppercase rounded-lg ${
-              activeInstTab === 'OUTFLOW' ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30' : 'text-slate-500'
+              activeInstTab === 'OUTFLOW'
+                ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                : 'text-slate-500'
             }`}
           >
             Outflow (PE)
@@ -243,13 +275,17 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
 
       {/* 3. INDEX OPTIONS */}
       <section className="space-y-3">
-        <h2 className="sp-section-title text-base font-black uppercase tracking-[0.1em] text-cyan-100">Index Options</h2>
+        <h2 className="sp-section-title text-base font-black uppercase tracking-[0.1em] text-cyan-100">
+          Index Options
+        </h2>
         <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-900/80 border border-slate-800">
           <button
             type="button"
             onClick={() => setActiveIndexTab('CE')}
             className={`py-2 text-xs font-black uppercase rounded-lg ${
-              activeIndexTab === 'CE' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'text-slate-500'
+              activeIndexTab === 'CE'
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'text-slate-500'
             }`}
           >
             Index CE
@@ -258,7 +294,9 @@ export const IntradayMobile: React.FC<IntradayViewProps> = ({
             type="button"
             onClick={() => setActiveIndexTab('PE')}
             className={`py-2 text-xs font-black uppercase rounded-lg ${
-              activeIndexTab === 'PE' ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30' : 'text-slate-500'
+              activeIndexTab === 'PE'
+                ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                : 'text-slate-500'
             }`}
           >
             Index PE

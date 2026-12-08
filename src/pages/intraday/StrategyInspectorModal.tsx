@@ -9,11 +9,16 @@ import {
   Newspaper,
   Sparkles,
   BarChart2,
+  BookOpen,
 } from 'lucide-react';
 import { useMarketStore } from '../../store/useMarketStore';
 import { signalEngine } from '../../services/signalEngine';
 import { upstoxFeed } from '../../services/upstoxFeed';
-import { runAiTradingDesk } from '../../ai-agents/agentDeskCoordinator';
+import {
+  recordAgentOutcomeFeedback,
+  runAiTradingDesk,
+} from '../../ai-agents/agentDeskCoordinator';
+import { generateCompanyResearchNote } from '../../strategies/companyResearchNote';
 import type { MasterTradeSetup } from '../../strategies/masterSetupEngine';
 import { StockLogoBadge } from '../../components/common/StockLogoBadge';
 
@@ -25,7 +30,7 @@ interface StrategyInspectorModalProps {
   onOpenChart: (symbol: string, name?: string) => void;
 }
 
-type InspectorTab = 'VERDICT' | 'EVOLVE' | 'STRATEGIES';
+type InspectorTab = 'VERDICT' | 'EVOLVE' | 'STRATEGIES' | 'RESEARCH';
 
 export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
   symbol,
@@ -36,12 +41,14 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<InspectorTab>('VERDICT');
   const [seedTick, setSeedTick] = useState(0);
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const quotes = useMarketStore((s) => s.quotes);
   const sym = symbol.toUpperCase().trim();
   const quote = quotes[sym] || null;
 
   useEffect(() => {
     let alive = true;
+    setFeedbackMsg(null);
     void signalEngine.seedSymbol(sym).then(() => {
       if (alive) setSeedTick((v) => v + 1);
     });
@@ -50,9 +57,12 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
     };
   }, [sym]);
 
-  const report = useMemo(() => {
+  const candles = useMemo(() => {
     void seedTick;
-    const candles = signalEngine.getCandles(sym);
+    return signalEngine.getCandles(sym);
+  }, [sym, quotes, seedTick]);
+
+  const report = useMemo(() => {
     const liveAtm = upstoxFeed.getAtmPremium(sym);
     return runAiTradingDesk({
       symbol: sym,
@@ -63,7 +73,12 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
       tfMin: 5,
       exitMode: 'rr2',
     });
-  }, [sym, quotes, seedTick]);
+  }, [sym, quotes, candles, seedTick]);
+
+  const research = useMemo(
+    () => generateCompanyResearchNote(sym, quotes, candles),
+    [sym, quotes, candles]
+  );
 
   const { judge, scanner, flow, news, evolve, backtest, committee, optionPlan, risk } = report;
   const isCE = judge.actionSide === 'CE' || (judge.actionSide === 'NONE' && optionPlan.side === 'CE');
@@ -76,6 +91,15 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
       : 'bg-rose-500/20 text-rose-300 border-rose-500/45';
 
   const ranked = scanner.selection.rankedReports;
+
+  const handlePaperFeedback = (outcome: 'WIN' | 'LOSS') => {
+    const realizedR = outcome === 'WIN' ? 2.0 : -1.0;
+    const stats = recordAgentOutcomeFeedback(evolve.baseStrategy, outcome, realizedR);
+    setSeedTick((v) => v + 1);
+    setFeedbackMsg(
+      `Saved ${outcome}: ${stats.wins}W-${stats.losses}L (Trust ${stats.trustAdjustment >= 0 ? '+' : ''}${stats.trustAdjustment}%)`
+    );
+  };
 
   return (
     <div
@@ -181,6 +205,18 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
           >
             <ShieldCheck size={13} />
             <span>39 Strategies ({scanner.passedCount} Pass / {scanner.failedCount} Fail)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('RESEARCH')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap flex items-center gap-1.5 ${
+              activeTab === 'RESEARCH'
+                ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/40'
+                : 'text-slate-400 hover:text-white bg-slate-900/70 border border-slate-800'
+            }`}
+          >
+            <BookOpen size={13} />
+            <span>Research ({research.score}/100)</span>
           </button>
         </div>
 
@@ -320,9 +356,30 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
                 </div>
               </div>
 
-              {/* Self-Learning Note */}
-              <div className="bg-slate-900/70 border border-slate-800 rounded-xl px-3.5 py-2.5 text-[11px] text-slate-300">
-                <b className="text-emerald-300">Judge &amp; Self-Learning:</b> {judge.selfLearningNote}
+              {/* Self-Learning Judge & Paper Feedback */}
+              <div className="bg-slate-900/70 border border-slate-800 rounded-xl px-3.5 py-2.5 text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <b className="text-emerald-300">Judge &amp; Self-Learning:</b> {judge.selfLearningNote}
+                  {feedbackMsg && (
+                    <span className="ml-2 text-cyan-300 font-mono">· {feedbackMsg}</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handlePaperFeedback('WIN')}
+                    className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/35 text-[10px] font-bold"
+                  >
+                    ✓ Paper Win
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePaperFeedback('LOSS')}
+                    className="px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border border-rose-500/35 text-[10px] font-bold"
+                  >
+                    ✗ Paper Loss
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -396,7 +453,6 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
                 )}
               </div>
 
-              {/* 5 Robustness Gates */}
               <div className="bg-[#0d1526] border border-slate-800 rounded-xl p-3.5 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-black uppercase text-white">
@@ -505,6 +561,143 @@ export const StrategyInspectorModal: React.FC<StrategyInspectorModalProps> = ({
                   </table>
                 </div>
               )}
+            </div>
+          )}
+
+          {activeTab === 'RESEARCH' && (
+            <div className="space-y-3">
+              {/* Score & Summary */}
+              <div className="bg-[#0d1526] border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      {research.sectorName} · Lot {research.lotSize}
+                    </div>
+                    <h3 className="text-sm font-black text-white">{research.name}</h3>
+                  </div>
+                  <div className="text-right">
+                    <span
+                      className={`text-lg font-black font-mono ${
+                        research.score >= 70
+                          ? 'text-emerald-400'
+                          : research.score >= 50
+                            ? 'text-amber-300'
+                            : 'text-rose-400'
+                      }`}
+                    >
+                      {research.score}/100
+                    </span>
+                    <div className="text-[10px] font-bold uppercase text-slate-400">
+                      {research.grade}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1 text-xs text-slate-300 leading-relaxed">
+                  {research.summaryLines.map((line, i) => (
+                    <p key={i}>{line}</p>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
+                  {research.pillars.map((pl) => (
+                    <div key={pl.label} className="bg-black/35 rounded-lg p-2 border border-slate-800/80">
+                      <div className="text-[10px] text-slate-400 truncate">{pl.label}</div>
+                      <div className="text-xs font-mono font-bold text-white mt-0.5">
+                        {pl.score.toFixed(1)}/10
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Macro Drivers & Peers */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="bg-[#0d1526] border border-slate-800 rounded-xl p-3 space-y-1.5">
+                  <div className="text-[11px] font-black uppercase tracking-wider text-indigo-300">
+                    Macro &amp; Economy Drivers
+                  </div>
+                  {research.drivers.map((d) => (
+                    <div key={d.factor} className="text-[11px] border-b border-slate-800/60 pb-1 last:border-0">
+                      <span className="font-bold text-white">{d.factor}</span>{' '}
+                      <span
+                        className={
+                          d.effect === 'positive'
+                            ? 'text-emerald-400'
+                            : d.effect === 'negative'
+                              ? 'text-rose-400'
+                              : 'text-amber-300'
+                        }
+                      >
+                        ({d.effect})
+                      </span>
+                      <div className="text-slate-400">{d.why}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="bg-[#0d1526] border border-slate-800 rounded-xl p-3 space-y-1.5">
+                  <div className="text-[11px] font-black uppercase tracking-wider text-cyan-300">
+                    Sector Peers
+                  </div>
+                  {research.peers.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">No sector peers for index.</div>
+                  ) : (
+                    research.peers.map((pr) => (
+                      <div
+                        key={pr.symbol}
+                        onClick={() => onOpenChart(pr.symbol, pr.name)}
+                        className="flex items-center justify-between text-xs py-1 px-1.5 rounded hover:bg-slate-800/70 cursor-pointer"
+                      >
+                        <span className="font-bold text-white">{pr.symbol}</span>
+                        <span className="font-mono text-slate-300">
+                          ₹{pr.ltp.toFixed(1)}{' '}
+                          <b className={pr.changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                            ({pr.changePct >= 0 ? '+' : ''}
+                            {pr.changePct.toFixed(2)}%)
+                          </b>
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* SWOT */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                <div className="bg-emerald-950/20 border border-emerald-500/25 rounded-xl p-3">
+                  <div className="font-black text-emerald-400 uppercase mb-1">Strengths</div>
+                  <ul className="space-y-1 text-slate-300 list-disc pl-4">
+                    {research.swot.strengths.map((s, i) => (
+                      <li key={i}>{s}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="bg-rose-950/20 border border-rose-500/25 rounded-xl p-3">
+                  <div className="font-black text-rose-400 uppercase mb-1">Weaknesses</div>
+                  <ul className="space-y-1 text-slate-300 list-disc pl-4">
+                    {research.swot.weaknesses.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="bg-blue-950/20 border border-blue-500/25 rounded-xl p-3">
+                  <div className="font-black text-blue-400 uppercase mb-1">Opportunities</div>
+                  <ul className="space-y-1 text-slate-300 list-disc pl-4">
+                    {research.swot.opportunities.map((o, i) => (
+                      <li key={i}>{o}</li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="bg-amber-950/20 border border-amber-500/25 rounded-xl p-3">
+                  <div className="font-black text-amber-300 uppercase mb-1">Threats</div>
+                  <ul className="space-y-1 text-slate-300 list-disc pl-4">
+                    {research.swot.threats.map((t, i) => (
+                      <li key={i}>{t}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
             </div>
           )}
         </div>

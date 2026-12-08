@@ -4,12 +4,12 @@ import { IntradayBooster as IntradayBoosterComponent } from './components/Intrad
 import { MarketSectorFlow } from './components/MarketSectorFlow';
 import NovaQuantChart from './components/NovaQuantChart';
 import { OfflineBanner } from './components/OfflineBanner';
-import { SignalEngineTab } from './components/SignalEngineTab';
 import { StocksTab } from './components/StocksTab';
 import { AppHeader, MobileDateTimeBar } from './components/layout/AppHeader';
 import { DesktopNav } from './components/layout/DesktopNav';
 import { IndicesGrid, IndicesTicker } from './components/layout/IndicesBar';
 import { MobileNav } from './components/layout/MobileNav';
+import { AiAgentsPage } from './pages/agents/AiAgentsPage';
 import Profile from './pages/profile/Profile';
 import { upstoxFeed } from './services/upstoxFeed';
 import {
@@ -34,8 +34,6 @@ const Stocks = () => (
     <StocksTab />
   </div>
 );
-
-const SignalEngine = () => <SignalEngineTab />;
 
 function AppContent() {
   const location = useLocation();
@@ -72,7 +70,7 @@ function AppContent() {
           <Route path="/intraday" element={<IntradayBooster />} />
           <Route path="/market" element={<Market />} />
           <Route path="/stocks" element={<Stocks />} />
-          <Route path="/signal" element={<SignalEngine />} />
+          <Route path="/agents" element={<AiAgentsPage />} />
           <Route path="/profile" element={<Profile />} />
           <Route path="*" element={<Navigate to="/intraday" replace />} />
         </Routes>

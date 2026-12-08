@@ -9,6 +9,7 @@ import { computeMtfHud, toHA } from '../../utils/nova/novaMath';
 import { runFormula } from '../../utils/nova/novaParser';
 import { computeAccuratePivots } from '../../utils/nova/novaPivots';
 import { renderNovaChartCanvas } from '../../utils/nova/novaCanvasRenderer';
+import { computeChartStrategyOverlay } from '../../utils/nova/novaStrategyOverlay';
 import {
   areChartPrefsEqual,
   type ChartSavedPrefs,
@@ -52,6 +53,7 @@ import {
 import { ChartDesktop, type ChartShellProps } from './ChartDesktop';
 import { ChartMobile } from './ChartMobile';
 import { ChartIndicatorsModal } from './ChartIndicatorsModal';
+import { ChartResearchModal } from './ChartResearchModal';
 import { ChartHudOverlay } from './ChartHudOverlay';
 import { useChartData } from './useChartData';
 
@@ -97,7 +99,7 @@ function NovaQuantChartInner({
   const isMobile = useMediaQuery('(max-width: 768px)');
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // Saved user chart preferences (TRAIL, PIV, NOVA, POI, TL, FIB, HUD, TF, ChartType, Theme)
+  // Saved user chart preferences (TRAIL, PIV, NOVA, POI, TL, FIB, HUD, STRAT, TF, ChartType, Theme)
   const [savedPrefs, setSavedPrefs] = useState<ChartSavedPrefs>(() => loadChartPrefs());
   const [timeframe, setTimeframe] = useState<string>(() => savedPrefs.timeframe);
   const [chartType, setChartType] = useState<ChartType>(() => savedPrefs.chartType);
@@ -109,6 +111,8 @@ function NovaQuantChartInner({
   const [showTrail, setShowTrail] = useState<boolean>(() => savedPrefs.showTrail);
   const [showPivots, setShowPivots] = useState<boolean>(() => savedPrefs.showPivots);
   const [showHUD, setShowHUD] = useState<boolean>(() => savedPrefs.showHUD);
+  const [showStrat, setShowStrat] = useState<boolean>(() => savedPrefs.showStrat);
+  const [showResearch, setShowResearch] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
 
   const currentPrefs: ChartSavedPrefs = useMemo(
@@ -123,8 +127,21 @@ function NovaQuantChartInner({
       showTrail,
       showPivots,
       showHUD,
+      showStrat,
     }),
-    [timeframe, chartType, theme, showTL, showFib, showNova, showPOI, showTrail, showPivots, showHUD]
+    [
+      timeframe,
+      chartType,
+      theme,
+      showTL,
+      showFib,
+      showNova,
+      showPOI,
+      showTrail,
+      showPivots,
+      showHUD,
+      showStrat,
+    ]
   );
   const hasUnsavedPrefs = useMemo(
     () => !areChartPrefsEqual(currentPrefs, savedPrefs),
@@ -322,6 +339,13 @@ function NovaQuantChartInner({
     [showPivots, candles, series.tf]
   );
 
+  const intraday = series.tf !== 'D' && series.tf !== 'W' && series.tf !== 'M';
+
+  const stratOverlay = useMemo(
+    () => (showStrat ? computeChartStrategyOverlay(symbol, series.tf, candles) : null),
+    [showStrat, symbol, series.tf, candles]
+  );
+
   const ind = useMemo(() => {
     const n = candles.length;
     const off = Math.max(0, n - CALC_N);
@@ -330,7 +354,7 @@ function NovaQuantChartInner({
     const s0 = detectStructure(tail);
     const o0 = detectOBFVG(tail);
     const z0 = liquidityZones(tail);
-    const sg0 = detectTradeSignals(tail, s0.labels, t0, o0);
+    const sg0 = detectTradeSignals(tail, s0.labels, t0, o0, intraday);
     const pad = <T,>(v: T) => Array.from({ length: off }, () => v);
     return {
       trail: {
@@ -356,11 +380,10 @@ function NovaQuantChartInner({
       signals: sg0.signals.map((s) => ({ ...s, idx: s.idx + off })),
       plan: sg0.plan ? { ...sg0.plan, startIdx: sg0.plan.startIdx + off } : null,
     };
-  }, [candles]);
+  }, [candles, intraday]);
 
   const hudStats = useMemo(() => computeMtfHud(candles, series.tf), [candles, series.tf]);
   const totalVol = useMemo(() => candles.reduce((a, c) => a + (c.v || 0), 0), [candles]);
-  const intraday = series.tf !== 'D' && series.tf !== 'W' && series.tf !== 'M';
   const indOuts = useMemo(
     () =>
       inds
@@ -403,6 +426,8 @@ function NovaQuantChartInner({
       showNova,
       showPOI,
       showTrail,
+      showStrat,
+      stratOverlay,
       pivots,
       autoFib,
       activeDrawings,
@@ -436,6 +461,8 @@ function NovaQuantChartInner({
     showPOI,
     showTrail,
     showHUD,
+    showStrat,
+    stratOverlay,
     indOuts,
     size,
     loading,
@@ -907,27 +934,42 @@ function NovaQuantChartInner({
   );
 
   const modalSlot = (
-    <ChartIndicatorsModal
-      open={panelOpen}
-      onClose={() => setPanelOpen(false)}
-      inds={inds}
-      editUid={editUid}
-      setEditUid={setEditUid}
-      cName={cName}
-      setCName={setCName}
-      cFormula={cFormula}
-      setCFormula={setCFormula}
-      cPane={cPane}
-      setCPane={setCPane}
-      cErr={cErr}
-      setCErr={setCErr}
-      cEditUid={cEditUid}
-      setCEditUid={setCEditUid}
-      addBuiltin={addBuiltin}
-      patchInd={patchInd}
-      removeInd={removeInd}
-      saveCustom={saveCustom}
-    />
+    <>
+      <ChartIndicatorsModal
+        open={panelOpen}
+        onClose={() => setPanelOpen(false)}
+        inds={inds}
+        editUid={editUid}
+        setEditUid={setEditUid}
+        cName={cName}
+        setCName={setCName}
+        cFormula={cFormula}
+        setCFormula={setCFormula}
+        cPane={cPane}
+        setCPane={setCPane}
+        cErr={cErr}
+        setCErr={setCErr}
+        cEditUid={cEditUid}
+        setCEditUid={setCEditUid}
+        addBuiltin={addBuiltin}
+        patchInd={patchInd}
+        removeInd={removeInd}
+        saveCustom={saveCustom}
+      />
+      <ChartResearchModal
+        open={showResearch}
+        symbol={symbol}
+        onClose={() => setShowResearch(false)}
+        onOpenPeerChart={(peerSym, peerName) => {
+          setShowResearch(false);
+          useMarketStore.getState().openChart({
+            symbol: peerSym,
+            name: peerName || peerSym,
+            exchange: 'NSE',
+          });
+        }}
+      />
+    </>
   );
 
   const shellProps: ChartShellProps = {
@@ -961,6 +1003,9 @@ function NovaQuantChartInner({
     setShowTrail,
     showHUD,
     setShowHUD,
+    showStrat,
+    setShowStrat,
+    onOpenResearch: () => setShowResearch(true),
     hasUnsavedPrefs,
     justSaved,
     onSavePrefs: handleSavePrefs,

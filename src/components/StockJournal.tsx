@@ -56,7 +56,7 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
               INSTITUTIONAL STOCK JOURNAL
             </h2>
             <p className="text-xs text-gray-400 font-medium">
-              Daily automated log of all algorithmic SMC / FVG / Retest setups.
+              Daily automated log with exact setup trigger time (@Time) &amp; Target/SL completion time.
             </p>
           </div>
         </div>
@@ -158,8 +158,8 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
             const isCE = trade.type === 'CE';
             const rrLabel =
               trade.currentRR >= 0
-                ? `1:${trade.currentRR.toFixed(1)} RUNNING`
-                : `${trade.currentRR.toFixed(1)}R RUNNING`;
+                ? `@ Running · 1:${trade.currentRR.toFixed(1)}`
+                : `@ Running · ${trade.currentRR.toFixed(1)}R`;
             return (
               <div
                 key={trade.id}
@@ -180,9 +180,25 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
                     <span className="text-sm font-black text-white font-mono">
                       {trade.symbol}
                     </span>
-                    <span className="text-[10px] text-amber-300 font-mono px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 font-semibold">
+                    <span className="text-[10px] text-amber-300 font-mono px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 font-bold">
                       {trade.timestamp}
                     </span>
+                    {trade.stage === 'TRIGGERED' && (
+                      <span className="text-[10px] text-blue-300 font-mono px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 font-bold">
+                        @ Running
+                      </span>
+                    )}
+                    {trade.completedAt && (
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded font-bold ${
+                          trade.stage === 'TARGET_HIT'
+                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                        }`}
+                      >
+                        {trade.stage === 'TARGET_HIT' ? '✓ Hit' : '✗ SL'} @ {trade.completedAt}
+                      </span>
+                    )}
                     <span className="text-[10px] text-gray-400 bg-gray-800/70 px-2 py-0.5 rounded">
                       {trade.setupTag}
                     </span>
@@ -213,9 +229,11 @@ export const StockJournal: React.FC<StockJournalProps> = ({ onClose }) => {
                     >
                       {trade.stage === 'TRIGGERED'
                         ? rrLabel
-                        : trade.stage === 'WAITING_RETEST'
-                        ? 'RETESTING'
-                        : trade.stage}
+                        : trade.stage === 'TARGET_HIT'
+                        ? `TARGET HIT ${trade.completedAt ? `@ ${trade.completedAt}` : ''}`
+                        : trade.stage === 'SL_HIT'
+                        ? `SL HIT ${trade.completedAt ? `@ ${trade.completedAt}` : ''}`
+                        : 'RETESTING'}
                     </span>
                   </div>
 

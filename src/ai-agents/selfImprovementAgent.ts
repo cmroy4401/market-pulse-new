@@ -117,10 +117,11 @@ function saveExperimentTable(key: string, rows: ExperimentRow[]) {
   if (typeof window === 'undefined') return;
   try {
     const all = getStoredExperiments();
-    all[key] = rows;
+    all[key] = rows.slice(0, 12); // per-symbol max 12 experiment rows
     const keys = Object.keys(all);
-    if (keys.length > 40) {
-      for (const k of keys.slice(0, keys.length - 40)) delete all[k];
+    // Max 25 symbols — oldest keys first (Object.keys insertion order)
+    if (keys.length > 25) {
+      for (const k of keys.slice(0, keys.length - 25)) delete all[k];
     }
     localStorage.setItem(EXP_STORAGE_KEY, JSON.stringify(all));
   } catch {

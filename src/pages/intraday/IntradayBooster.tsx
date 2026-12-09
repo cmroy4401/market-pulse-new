@@ -9,6 +9,7 @@ import { signalEngine } from '../../services/signalEngine';
 import { getStoredJournal, saveJournalRecord } from '../../services/journalDb';
 import { upstoxFeed } from '../../services/upstoxFeed';
 import { runAiTradingDesk } from '../../ai-agents/agentDeskCoordinator';
+import { buildOptionBuyingPlan } from '../../strategies/optionPremiumCalc';
 import type { MasterTradeSetup } from '../../strategies/masterSetupEngine';
 import { useMediaQuery } from '../../hooks/useMediaQuery';
 import type { MoverEntry } from './MoverRowCard';
@@ -38,6 +39,24 @@ const CORE_INDEX_INFOS = TRACKED_INDICES.filter(
   (x) => x.symbol === 'NIFTY' || x.symbol === 'BANKNIFTY' || x.symbol === 'SENSEX'
 );
 
+const formatIstClock = (tsSecOrMs?: number): string => {
+  const ms = tsSecOrMs
+    ? tsSecOrMs > 1e12
+      ? tsSecOrMs
+      : tsSecOrMs * 1000
+    : Date.now();
+  const str = new Date(ms).toLocaleTimeString('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+  return `@ ${str}`;
+};
+
+const hasRealClockTime = (ts?: string): boolean =>
+  Boolean(ts && /\d{1,2}:\d{2}/.test(ts));
+
 function useThrottledQuotes<T>(value: T, ms: number): T {
   const [held, setHeld] = useState(value);
   const last = useRef(0);
@@ -63,7 +82,6 @@ function buildAiSetupForSymbol(
   side: 'CE' | 'PE',
   quotes: Record<string, Quote>,
   todayStr: string,
-  isMarketOpen: boolean,
   completedIds: Set<string>,
   journalMap: Map<string, ReturnType<typeof getStoredJournal>[number]>
 ): { setup: MasterTradeSetup; sortScore: number } | null {
@@ -86,17 +104,44 @@ function buildAiSetupForSymbol(
   });
 
   const existing = journalMap.get(id);
-  const { judge, scanner, evolve, backtest, optionPlan, risk } = desk;
+  const { judge, scanner, evolve, backtest, risk } = desk;
   const sideMatch = judge.actionSide === side;
   const activeTrade = evolve.validatedActiveTrade ?? scanner.selection.activeTrade;
-  const hasTrigger = Boolean(activeTrade && activeTrade.side === side);
+  const lastDayTrade =
+    evolve.activeReport?.latestDayTrade ?? scanner.selection.bestStrategy?.latestDayTrade ?? null;
+  const matchingTrade =
+    activeTrade && activeTrade.side === side
+      ? activeTrade
+      : lastDayTrade && lastDayTrade.side === side
+        ? lastDayTrade
+        : null;
+  const hasTrigger = Boolean(matchingTrade);
+
+  // Always build option plan for the requested column side ('CE' in CE column, 'PE' in PE column)
+  const spotRiskPts = matchingTrade
+    ? Math.abs(matchingTrade.entryPrice - matchingTrade.stopPrice)
+    : undefined;
+
+  const optionPlan =
+    desk.optionPlan.side === side
+      ? desk.optionPlan
+      : buildOptionBuyingPlan({
+          symbol,
+          side,
+          spotLtp: Math.max(1, quote.ltp),
+          spotChangePct: quote.changePct ?? 0,
+          spotRiskPts,
+          liveAtm,
+        });
 
   let stage: SetupStage =
     existing?.stage === 'TRIGGERED' || existing?.stage === 'TARGET_HIT' || existing?.stage === 'SL_HIT'
       ? existing.stage
       : sideMatch && (judge.verdict === 'BUY_CE_FULL' || judge.verdict === 'BUY_PE_FULL' || hasTrigger)
         ? 'TRIGGERED'
-        : 'WAITING_RETEST';
+        : hasTrigger && backtest.status !== 'FAIL'
+          ? 'TRIGGERED'
+          : 'WAITING_RETEST';
 
   const entryPrice =
     existing?.entryPrice && existing.entryPrice > 0.5 && existing.entryPrice < 5000
@@ -134,8 +179,8 @@ function buildAiSetupForSymbol(
   let exitReason = existing?.exitReason;
   let completedAt = existing?.completedAt;
   if (stage === 'TRIGGERED' && markPrice > 0) {
-    const nowTime = () =>
-      new Date().toLocaleTimeString('en-IN', {
+    const nowClock = () =>
+      new Date().toLocaleTimeString('en-US', {
         timeZone: 'Asia/Kolkata',
         hour: '2-digit',
         minute: '2-digit',
@@ -144,19 +189,33 @@ function buildAiSetupForSymbol(
     if (markPrice <= sl) {
       stage = 'SL_HIT';
       exitReason = 'Option SL Hit';
-      completedAt = nowTime();
+      completedAt = completedAt || nowClock();
     } else if (markPrice >= t3) {
       stage = 'TARGET_HIT';
       exitReason = 'Option T3 Achieved';
-      completedAt = nowTime();
+      completedAt = completedAt || nowClock();
     }
   }
 
+  // Exact Trigger Time (@ HH:MM AM/PM) — never leave "@ Live" on a triggered setup!
   const confirmedAt = signalEngine.getConfirmedTime(symbol);
-  const timestamp =
-    existing?.timestamp ||
-    confirmedAt ||
-    (stage === 'WAITING_RETEST' ? '@ Watching' : isMarketOpen ? '@ Live' : '@ Closed');
+  const tradeClock = matchingTrade?.entryTime ? formatIstClock(matchingTrade.entryTime) : null;
+
+  let timestamp = '@ Watching';
+  if (hasRealClockTime(existing?.timestamp)) {
+    timestamp = existing!.timestamp;
+  } else if (tradeClock) {
+    timestamp = tradeClock;
+  } else if (hasRealClockTime(confirmedAt)) {
+    timestamp = confirmedAt!;
+  } else if (stage !== 'WAITING_RETEST') {
+    timestamp = formatIstClock(Date.now());
+  }
+
+  // Lock this exact time into signalEngine so it stays consistent everywhere
+  if (stage !== 'WAITING_RETEST' && hasRealClockTime(timestamp)) {
+    signalEngine.setConfirmedTime(symbol, timestamp);
+  }
 
   const isLiveTrade = stage === 'TRIGGERED' || stage === 'TARGET_HIT' || stage === 'SL_HIT';
   const highestRR = Math.max(
@@ -193,8 +252,8 @@ function buildAiSetupForSymbol(
     strategyGatesPassed: backtest.gatesPassed,
     optionContractLabel: optionPlan.contractLabel,
     optionLotSize: optionPlan.lotSize,
-    optionCapitalInr: risk.capitalRequiredInr,
-    optionMaxRiskInr: risk.maxLossInr,
+    optionCapitalInr: optionPlan.capitalPerLot || risk.capitalRequiredInr,
+    optionMaxRiskInr: optionPlan.maxRiskPerLot || risk.maxLossInr,
     aiVerdictHeadline: judge.headline,
     aiConfidencePct: judge.confidencePct,
     isLiveOptionPremium: optionPlan.isLivePremium,
@@ -217,7 +276,7 @@ function buildAiSetupForSymbol(
         : 0;
   const sortScore =
     verdictWeight +
-    (hasTrigger ? 60 : 0) +
+    (hasTrigger ? 70 : 0) +
     judge.confidencePct +
     Math.min(30, Math.abs(quote.changePct ?? 0) * 5);
 
@@ -307,7 +366,6 @@ export const IntradayBooster: React.FC = () => {
           side,
           quotes,
           todayStr,
-          isMarketOpen,
           completedIds,
           journalMap
         );
@@ -337,9 +395,9 @@ export const IntradayBooster: React.FC = () => {
       indexOptionSetups: { inflow: idxCE, outflow: idxPE },
       topReadySetups: ready,
     };
-  }, [quotes, topGainers, topLosers, isMarketOpen]);
+  }, [quotes, topGainers, topLosers]);
 
-  // Persist triggered/completed setups outside render (StrictMode-safe)
+  // Persist ONLY triggered/completed setups with real clock timestamps to Journal
   useEffect(() => {
     const all = [
       ...institutionalSetups.inflow,

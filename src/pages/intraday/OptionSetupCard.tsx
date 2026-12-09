@@ -36,7 +36,7 @@ export const OptionSetupCard: React.FC<OptionSetupCardProps> = React.memo(
             </span>
             <StockLogoBadge symbol={setup.symbol} />
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-sm font-black text-white tracking-wide truncate">
                   {setup.symbol}
                 </span>
@@ -50,8 +50,28 @@ export const OptionSetupCard: React.FC<OptionSetupCardProps> = React.memo(
                   {setup.aiConfidencePct}% AI
                 </span>
               </div>
-              <div className="text-[10px] text-amber-300/90 font-mono truncate">
-                {setup.timestamp} · {setup.optionContractLabel}
+
+              {/* Exact Trigger Time (@ HH:MM AM/PM) + @ Running Status + Contract Label */}
+              <div className="mt-0.5 flex items-center gap-1.5 flex-wrap text-[10px] font-mono">
+                <span className="px-1.5 py-px rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">
+                  {setup.timestamp}
+                </span>
+                {setup.stage === 'TRIGGERED' && (
+                  <span className="px-1.5 py-px rounded bg-blue-500/20 text-blue-300 border border-blue-500/40 font-bold">
+                    @ Running
+                  </span>
+                )}
+                {setup.stage === 'TARGET_HIT' && (
+                  <span className="px-1.5 py-px rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold">
+                    ✓ Target Hit {setup.completedAt ? `@ ${setup.completedAt}` : ''}
+                  </span>
+                )}
+                {setup.stage === 'SL_HIT' && (
+                  <span className="px-1.5 py-px rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold">
+                    ✗ SL Hit {setup.completedAt ? `@ ${setup.completedAt}` : ''}
+                  </span>
+                )}
+                <span className="text-slate-300 truncate">{setup.optionContractLabel}</span>
               </div>
             </div>
           </div>

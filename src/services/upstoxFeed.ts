@@ -1,13 +1,15 @@
 // src/services/upstoxFeed.ts
-import { INITIAL_SECTORS_DATA } from '../data/sectorsData';
 import { useMarketStore } from '../store/useMarketStore';
 import type { Quote } from '../types/market.types';
 
+// Debug helper: sirf dev mode mein (production mein store window par expose nahi hoga)
 if (typeof window !== 'undefined' && import.meta.env.DEV) {
   (window as any).useMarketStore = useMarketStore;
 }
 
+/** SSE ticks ko itne ms tak jama karke ek hi baar store me dete hain (re-render kam => lag kam) */
 const TICK_FLUSH_MS = 300;
+/** Itni der tak server se koi message na aaye to stream ko stale maan kar reconnect karte hain */
 const STALE_AFTER_MS = 60_000;
 const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -32,60 +34,6 @@ export interface AtmOptionPremium {
 
 type QuoteBatchListener = (batch: Record<string, Quote>) => void;
 
-/**
- * Synthesizes live sector index quotes (NIFTY_PVT_BANK, NIFTY_AUTO, NIFTY_IT, etc.)
- * from their live constituent stocks whenever the backend does not send direct sector ticks.
- */
-function synthesizeSectorIndexQuotes(allQuotes: Record<string, Quote>): Record<string, Quote> {
-  const sectorQuotes: Record<string, Quote> = {};
-
-  for (const sector of INITIAL_SECTORS_DATA) {
-    if (!sector.indexSymbol) continue;
-
-    let sumPct = 0;
-    let sumLtp = 0;
-    let sumPrev = 0;
-    let sumOpen = 0;
-    let sumHigh = 0;
-    let sumLow = 0;
-    let sumVol = 0;
-    let liveCount = 0;
-
-    for (const st of sector.stocks) {
-      const q = allQuotes[st.symbol] || allQuotes[st.symbol.toUpperCase()];
-      if (q && q.ltp > 0) {
-        liveCount++;
-        sumPct += q.changePct ?? 0;
-        sumLtp += q.ltp;
-        sumPrev += q.prevClose > 0 ? q.prevClose : q.ltp;
-        sumOpen += q.open > 0 ? q.open : q.ltp;
-        sumHigh += q.high > 0 ? q.high : q.ltp;
-        sumLow += q.low > 0 ? q.low : q.ltp;
-        sumVol += q.volume || 0;
-      }
-    }
-
-    if (liveCount > 0) {
-      const avgPct = Number((sumPct / liveCount).toFixed(2));
-      const avgLtp = Number((sumLtp / liveCount).toFixed(2));
-      const avgPrev = Number((sumPrev / liveCount).toFixed(2));
-      sectorQuotes[sector.indexSymbol] = {
-        symbol: sector.indexSymbol,
-        ltp: avgLtp,
-        prevClose: avgPrev,
-        open: Number((sumOpen / liveCount).toFixed(2)),
-        high: Number((sumHigh / liveCount).toFixed(2)),
-        low: Number((sumLow / liveCount).toFixed(2)),
-        changePct: avgPct,
-        volume: sumVol,
-        buildup: avgPct > 0.15 ? 'Long Buildup' : avgPct < -0.15 ? 'Short Buildup' : 'Neutral',
-      };
-    }
-  }
-
-  return sectorQuotes;
-}
-
 class UpstoxLiveFeedEngine {
   private sse: EventSource | null = null;
   private reconnectTimeout: number | null = null;
@@ -108,6 +56,7 @@ class UpstoxLiveFeedEngine {
     return this.atmPremiumBySymbol.get(symbol.toUpperCase()) || null;
   }
 
+  /** Background services (jaise signalEngine) yahan subscribe kar sakti hain — bina circular import ke */
   public onQuotes(listener: QuoteBatchListener): () => void {
     this.quoteListeners.add(listener);
     return () => {
@@ -136,15 +85,10 @@ class UpstoxLiveFeedEngine {
     if (Object.keys(batch).length === 0) return;
     this.pendingTicks = {};
 
-    const currentQuotes = useMarketStore.getState().quotes;
-    const combined = { ...currentQuotes, ...batch };
-    const sectorBatch = synthesizeSectorIndexQuotes(combined);
-    const fullBatch = { ...batch, ...sectorBatch };
-
-    useMarketStore.getState().updateBatchQuotes(fullBatch);
+    useMarketStore.getState().updateBatchQuotes(batch);
     this.quoteListeners.forEach((fn) => {
       try {
-        fn(fullBatch);
+        fn(batch);
       } catch (e) {
         console.warn('[UpstoxFeed] quote listener error:', e);
       }
@@ -230,6 +174,11 @@ class UpstoxLiveFeedEngine {
       stream.onerror = () => {
         if (this.isDestroyed) return;
         const closed = stream.readyState === EventSource.CLOSED;
+        console.warn(
+          closed
+            ? '[UpstoxFeed] Backend SSE stream closed. Scheduling reconnect...'
+            : '[UpstoxFeed] Backend SSE stream disconnected. Reconnecting...'
+        );
         useMarketStore.getState().setConnectionStatus('disconnected', 'Backend stream reconnecting');
         if (closed) {
           stream.close();

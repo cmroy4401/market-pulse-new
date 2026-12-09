@@ -26,6 +26,9 @@ const PORT = Number(process.env.PORT || process.env.SERVER_PORT) || 8787;
 const HOST = process.env.HOST || '0.0.0.0';
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 
+const SSE_HEARTBEAT_MS = 20_000;
+const SESSION_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 const log = (...args) => console.log(new Date().toISOString(), '[Server]', ...args);
 
 const universe = Array.isArray(ALL_INSTRUMENTS) && ALL_INSTRUMENTS.length > 0
@@ -50,16 +53,27 @@ function broadcastToClients(batch) {
 }
 
 const candleCache = new Map();
+const candleInflight = new Map();
 async function cachedCandles(key, ttlMs, loader) {
   const hit = candleCache.get(key);
   if (hit && Date.now() - hit.at < ttlMs) return hit.value;
-  const value = await loader();
-  candleCache.set(key, { at: Date.now(), value });
-  if (candleCache.size > 400) {
-    const oldest = [...candleCache.entries()].sort((a, b) => a.at - b.at).slice(0, 100);
-    for (const [k] of oldest) candleCache.delete(k);
-  }
-  return value;
+
+  // Same key ki request already chal rahi ho to naya Upstox call nahi, wahi promise share karo
+  if (candleInflight.has(key)) return candleInflight.get(key);
+
+  const promise = (async () => {
+    const value = await loader();
+    candleCache.set(key, { at: Date.now(), value });
+    if (candleCache.size > 400) {
+      // entries() ka item [key, {at, value}] hota hai, isliye time a[1].at me hai
+      const oldest = [...candleCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 100);
+      for (const [k] of oldest) candleCache.delete(k);
+    }
+    return value;
+  })().finally(() => candleInflight.delete(key));
+
+  candleInflight.set(key, promise);
+  return promise;
 }
 const upstreamStatus = (err) => ([401, 403, 429].includes(err?.status) ? err.status : 502);
 
@@ -150,6 +164,9 @@ async function handleRequest(req, res) {
   if (futMatch) {
     const symbol = futMatch[1].toUpperCase().trim();
     const session = url.searchParams.get('session') || new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+    if (!SESSION_RE.test(session)) {
+      return sendJson(res, 400, { success: false, error: 'Invalid session. Use YYYY-MM-DD.' });
+    }
     try {
       const data = await flowEngine.getFutures(symbol, session);
       return sendJson(res, 200, data);
@@ -266,9 +283,10 @@ async function handleRequest(req, res) {
       res.write(`data: ${JSON.stringify(Object.fromEntries(quoteCache))}\n\n`);
     }
 
-    req.on('close', () => {
-      sseClients.delete(res);
-    });
+    const cleanup = () => sseClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return;
   }
 
@@ -296,7 +314,19 @@ async function handleRequest(req, res) {
   return sendJson(res, 404, { success: false, error: 'Route Not Found' });
 }
 
+// SSE heartbeat: proxy (Render/Cloudflare) idle connection na kaate, aur client ko stream zinda dikhe
+const heartbeatTimer = setInterval(() => {
+  if (sseClients.size === 0) return;
+  broadcastToClients({ type: 'ping', timestamp: Date.now() });
+}, SSE_HEARTBEAT_MS);
+
+let snapshotTimer = null;
+let atmTimer = null;
+
 server.listen(PORT, HOST, async () => {
+  if (CORS_ORIGIN === '*') {
+    log('Warning: CORS_ORIGIN set nahi hai (allow all). Production me apna Cloudflare domain set karo.');
+  }
   log(`Listening on http://${HOST}:${PORT}`);
   log(`Instruments loaded: ${universe.length} (${TRACKED_INDICES.length} indices, ${TRACKED_SECTOR_INDICES.length} sector indices, ${TRACKED_STOCKS.length} stocks)`);
 
@@ -327,7 +357,7 @@ server.listen(PORT, HOST, async () => {
     });
     log('Upstox WebSocket V3 live feed started.');
 
-    setInterval(async () => {
+    snapshotTimer = setInterval(async () => {
       try {
         await provider.fetchSnapshotQuotes?.();
       } catch (err) {
@@ -336,7 +366,7 @@ server.listen(PORT, HOST, async () => {
     }, 60_000);
 
     // Keep Live ATM Option Premiums fresh every 30 seconds
-    setInterval(async () => {
+    atmTimer = setInterval(async () => {
       try {
         await provider.refreshAtmOptionPremiums?.();
       } catch (err) {
@@ -350,15 +380,35 @@ server.listen(PORT, HOST, async () => {
   }
 });
 
+let shuttingDown = false;
 function handleShutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   log('Shutting down server gracefully...');
+
+  clearInterval(heartbeatTimer);
+  if (snapshotTimer) clearInterval(snapshotTimer);
+  if (atmTimer) clearInterval(atmTimer);
+
   try {
     provider.stopFeed?.();
   } catch {}
+
+  // Open SSE connections server.close() ko atka dete hain, isliye pehle unhe band karo
+  for (const client of sseClients) {
+    try {
+      client.end();
+    } catch {}
+  }
+  sseClients.clear();
+
   server.close(() => {
     log('Server stopped.');
     process.exit(0);
   });
+
+  // Safety: 5s me band na ho to force exit
+  setTimeout(() => process.exit(0), 5_000).unref();
 }
 
 process.on('SIGINT', handleShutdown);

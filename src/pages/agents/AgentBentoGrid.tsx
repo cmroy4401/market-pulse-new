@@ -1,7 +1,7 @@
 // src/pages/agents/AgentBentoGrid.tsx
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMarketStore } from '../../store/useMarketStore';
-import { ALL_FNO_FINAL_LIST, CORE_INDICES } from '../../constants/marketList';
+import { ALL_FNO_FINAL_LIST, CORE_INDICES } from '../../data/marketList';
 import type { AiAgentsViewProps } from './AiAgentsPage';
 import {
   AgentRadarSvg,
@@ -135,7 +135,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
   const { report, syncStatus, doctorReport, riskProfile, onOpenChart, onSelectSymbol } = props;
   const quotes = useMarketStore((s) => s.quotes);
 
-  // Live animation state: active step (0..11), tick counter, elapsed seconds, pause toggle
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
   const [tick, setTick] = useState<number>(1);
@@ -144,7 +143,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
   const effectiveIdx = pinnedIdx !== null ? pinnedIdx : activeIdx;
   const currentAgent = AGENT_STEPS[effectiveIdx];
 
-  // 650ms fast animation tick + 2.6s step cycle (just like the 26s video!)
   useEffect(() => {
     const t = setInterval(() => {
       setTick((prev) => {
@@ -158,7 +156,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
     return () => clearInterval(t);
   }, [pinnedIdx]);
 
-  // Typewriter animation for bottom prompt bar
   useEffect(() => {
     setTypedChars(0);
     const fullLen = currentAgent.prompt.length;
@@ -168,7 +165,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
     return () => clearInterval(timer);
   }, [effectiveIdx, currentAgent.prompt]);
 
-  // Scan ALL live quotes across the market to find the top real-time setups automatically!
   const marketSignals = useMemo<MarketSignalItem[]>(() => {
     const allItems = [...CORE_INDICES, ...ALL_FNO_FINAL_LIST];
     const stratNames = [
@@ -223,7 +219,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
 
     if (scored.length > 0) return scored.slice(0, 8);
 
-    // Fallback if market feed is initializing
     return [
       {
         symbol: 'NIFTY',
@@ -283,13 +278,11 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
   const topPick = marketSignals[0];
   const { scanner, flow, news, evolve, backtest, committee, risk } = report;
 
-  // Format timer like video: `T+ 0:18  0295`
   const elapsedSec = Math.floor((tick * 0.65) % 300);
   const mins = Math.floor(elapsedSec / 60);
   const secs = String(elapsedSec % 60).padStart(2, '0');
   const frameNum = String((tick * 17) % 9999).padStart(4, '0');
 
-  // Helper for each Agent Box frame (exact video styling)
   const boxClass = (idx: number) => {
     const isActive = effectiveIdx === idx;
     return `rounded-[4px] border transition-all duration-300 flex flex-col justify-between cursor-pointer overflow-hidden ${
@@ -326,7 +319,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
 
   return (
     <div className="bg-[#050608] text-slate-100 border border-white/15 rounded-lg p-3 sm:p-4 font-mono space-y-2 select-none shadow-2xl">
-      {/* ── 1. VIDEO TOP HEADER LINE (`CHATS · LOCKDOWN` style) ── */}
+      {/* ── 1. VIDEO TOP HEADER LINE ── */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/15 text-xs">
         <div className="flex items-center gap-2">
           <span className="font-black tracking-widest text-white text-sm">
@@ -359,9 +352,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           >
             {pinnedIdx !== null ? '⏸ PINNED (CLICK TO RESUME)' : '▶ AUTO-LOOP ON'}
           </button>
-          <span className="font-bold text-white">
-            STEP {currentAgent.id}
-          </span>
+          <span className="font-bold text-white">STEP {currentAgent.id}</span>
           <span className="text-slate-400">
             T+ {mins}:{secs}
           </span>
@@ -369,7 +360,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
         </div>
       </div>
 
-      {/* ── 2. TOP 5 LIVE HISTOGRAM TELEMETRY BOXES (Exact Video Top Row) ── */}
+      {/* ── 2. TOP 5 LIVE HISTOGRAM TELEMETRY BOXES ── */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 pt-1">
         {[
           {
@@ -440,7 +431,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
 
       {/* ── 3. VIDEO MIDDLE BAND: FLOATING BRACKET TAGS + GLOWING FIBER-OPTIC CANVAS ── */}
       <div className="relative py-1">
-        {/* Floating live market token tags in `[ brackets ]` just like the video */}
         <div className="flex flex-wrap items-center justify-around gap-2 text-[10px] text-slate-300 z-10 relative px-2">
           {marketSignals.slice(0, 6).map((sig) => (
             <button
@@ -458,16 +448,15 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           ))}
         </div>
 
-        {/* Animated Fiber-Optic Strands flowing from top boxes into the active AI Agent box */}
         <NeuralStrandCanvas
           activeAgentIndex={effectiveIdx}
           accentColor={currentAgent.accent}
         />
       </div>
 
-      {/* ── 4. MAIN 12-AI-AGENT GRID (4 Columns × 3 Rows — Exact Video Boxes!) ── */}
+      {/* ── 4. MAIN 12-AI-AGENT GRID ── */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5">
-        {/* BOX 01: alpha_scanner.ai (Video `prompt.run` live terminal style) */}
+        {/* BOX 01: alpha_scanner.ai */}
         <div onClick={() => setPinnedIdx(0)} className={boxClass(0)}>
           {boxHeader(0, 'alpha_scanner.ai', '39 STRAT · 213 F&O')}
           <div className="p-2.5 space-y-2 text-[10.5px]">
@@ -502,7 +491,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 02: radar_edge.ai (Video `guess.data` 5-Axis Pentagon Radar style) */}
+        {/* BOX 02: radar_edge.ai */}
         <div onClick={() => setPinnedIdx(1)} className={boxClass(1)}>
           {boxHeader(1, 'radar_edge.ai', `${topPick.confidence}% SURE`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -533,7 +522,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 03: order_flow.ai (Video `profile.cloud` Particle Swarm style) */}
+        {/* BOX 03: order_flow.ai */}
         <div onClick={() => setPinnedIdx(2)} className={boxClass(2)}>
           {boxHeader(2, 'order_flow.ai', `${flow.buyersVolPct}% BUYERS`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -550,7 +539,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 04: karpathy_evolve.ai (Video `chatgpt.data` Live Rule Toggles style) */}
+        {/* BOX 04: karpathy_evolve.ai */}
         <div onClick={() => setPinnedIdx(3)} className={boxClass(3)}>
           {boxHeader(3, 'karpathy_evolve.ai', evolve.activeVersion)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -588,7 +577,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 05: news_sentinel.ai (Video `claude.privacy` NLP Filter style) */}
+        {/* BOX 05: news_sentinel.ai */}
         <div onClick={() => setPinnedIdx(4)} className={boxClass(4)}>
           {boxHeader(4, 'news_sentinel.ai', news.status)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -619,7 +608,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 06: argon_debate.ai (Video `ask.account` Live Execution Script style) */}
+        {/* BOX 06: argon_debate.ai */}
         <div onClick={() => setPinnedIdx(5)} className={boxClass(5)}>
           {boxHeader(5, 'argon_debate.ai', committee.scoreLabel)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -648,7 +637,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 07: walk_forward.ai (Video `gemini.activity` 6x6 Animated Heatmap Grid style) */}
+        {/* BOX 07: walk_forward.ai */}
         <div onClick={() => setPinnedIdx(6)} className={boxClass(6)}>
           {boxHeader(6, 'walk_forward.ai', `${backtest.gatesPassed}/5 GATES`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -681,7 +670,9 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
                 })}
               </div>
               <div className="text-[9.5px] text-slate-300 flex justify-between">
-                <span>Win: {backtest.winRate}% · PF: {backtest.profitFactor}</span>
+                <span>
+                  Win: {backtest.winRate}% · PF: {backtest.profitFactor}
+                </span>
                 <span className="text-emerald-400">Cost: -0.08R/trade</span>
               </div>
             </div>
@@ -692,7 +683,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 08: universe_graph.ai (Video `memory.graph` Rotating 3D Cube style) */}
+        {/* BOX 08: universe_graph.ai */}
         <div onClick={() => setPinnedIdx(7)} className={boxClass(7)}>
           {boxHeader(7, 'universe_graph.ai', `${syncStatus.totalStocks} F&O`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -709,7 +700,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 09: atm_option_desk.ai (Video `temp.chat` Live Popping Option Order Bubbles) */}
+        {/* BOX 09: atm_option_desk.ai */}
         <div onClick={() => setPinnedIdx(8)} className={boxClass(8)}>
           {boxHeader(8, 'atm_option_desk.ai', 'ATM CE/PE DESK')}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -746,7 +737,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 10: risk_guardian.ai (Video `delete.map` Capital & Lot Code Map style) */}
+        {/* BOX 10: risk_guardian.ai */}
         <div onClick={() => setPinnedIdx(9)} className={boxClass(9)}>
           {boxHeader(9, 'risk_guardian.ai', `${risk.recommendedLots} LOT CAP`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -756,16 +747,26 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             <div className="bg-black/80 border border-white/15 rounded-[3px] p-2 space-y-1 text-[10px]">
               <div className="text-[9px] text-slate-400">RISK GUARDIAN · LIVE BUDGET</div>
               <div>
-                &quot;capital&quot;: <b className="text-white">&quot;₹{riskProfile.capitalInr.toLocaleString('en-IN')}&quot;</b>
+                &quot;capital&quot;:{' '}
+                <b className="text-white">
+                  &quot;₹{riskProfile.capitalInr.toLocaleString('en-IN')}&quot;
+                </b>
               </div>
               <div>
-                &quot;deploy_req&quot;: <b className="text-cyan-300">&quot;₹{risk.capitalRequiredInr.toLocaleString('en-IN')} ({risk.capitalPct}%)&quot;</b>
+                &quot;deploy_req&quot;:{' '}
+                <b className="text-cyan-300">
+                  &quot;₹{risk.capitalRequiredInr.toLocaleString('en-IN')} ({risk.capitalPct}%)&quot;
+                </b>
               </div>
               <div>
-                &quot;max_sl_loss&quot;: <b className="text-rose-400">&quot;-₹{risk.maxLossInr.toLocaleString('en-IN')} ({risk.riskPctOfCapital}%)&quot;</b>
+                &quot;max_sl_loss&quot;:{' '}
+                <b className="text-rose-400">
+                  &quot;-₹{risk.maxLossInr.toLocaleString('en-IN')} ({risk.riskPctOfCapital}%)&quot;
+                </b>
               </div>
               <div>
-                &quot;trail_rule&quot;: <b className="text-emerald-400">&quot;Move SL → Cost at T1&quot;</b>
+                &quot;trail_rule&quot;:{' '}
+                <b className="text-emerald-400">&quot;Move SL → Cost at T1&quot;</b>
               </div>
             </div>
           </div>
@@ -775,7 +776,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 11: system_doctor.ai (Video `recheck` Sweeping Crosshair Radar style) */}
+        {/* BOX 11: system_doctor.ai */}
         <div onClick={() => setPinnedIdx(10)} className={boxClass(10)}>
           {boxHeader(10, 'system_doctor.ai', `${doctorReport.healthScore}% HEALTH`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -792,7 +793,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 12: carbon_judge.ai (Video `lockdown` 5/5 Circular Gauge style) */}
+        {/* BOX 12: carbon_judge.ai */}
         <div onClick={() => setPinnedIdx(11)} className={boxClass(11)}>
           {boxHeader(11, 'carbon_judge.ai', `${topPick.confidence}% LOCKED`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
@@ -814,9 +815,8 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
         </div>
       </div>
 
-      {/* ── 5. BOTTOM 4-COLUMN TERMINAL DOCK (Exact Video Bottom Panel) ── */}
+      {/* ── 5. BOTTOM 4-COLUMN TERMINAL DOCK ── */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 pt-1">
-        {/* Col 1: RUN LOG · STREAM (4 cols) */}
         <div className="lg:col-span-4 bg-[#07090d] border border-white/15 rounded-[4px] p-2.5 space-y-1 text-[10px]">
           <div className="flex justify-between text-[9.5px] text-slate-400 border-b border-white/10 pb-1">
             <span className="font-bold text-white">RUN LOG · STREAM</span>
@@ -845,7 +845,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           ))}
         </div>
 
-        {/* Col 2: EXPOSURE (3 cols) */}
         <div className="lg:col-span-3 bg-[#07090d] border border-white/15 rounded-[4px] p-2.5 space-y-1 text-[10px]">
           <div className="flex justify-between text-[9.5px] text-slate-400 border-b border-white/10 pb-1">
             <span className="font-bold text-white">EXPOSURE · MARKET</span>
@@ -873,7 +872,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* Col 3: CHECKS · LIVE (3 cols) */}
         <div className="lg:col-span-3 bg-[#07090d] border border-white/15 rounded-[4px] p-2.5 space-y-1.5 text-[10px]">
           <div className="flex justify-between text-[9.5px] text-slate-400 border-b border-white/10 pb-1">
             <span className="font-bold text-white">CHECKS · LIVE</span>
@@ -899,7 +897,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           ))}
         </div>
 
-        {/* Col 4: GATES / LOCKED (2 cols) */}
         <div className="lg:col-span-2 bg-[#07090d] border border-white/15 rounded-[4px] p-2.5 flex flex-col justify-between text-[10px]">
           <div className="flex justify-between text-[9.5px] text-slate-400 border-b border-white/10 pb-1">
             <span className="font-bold text-white">GATES / LOCKED</span>
@@ -926,7 +923,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
         </div>
       </div>
 
-      {/* ── 6. VIDEO BOTTOM TYPEWRITER COMMAND LINE (`you > ... █`) ── */}
+      {/* ── 6. VIDEO BOTTOM TYPEWRITER COMMAND LINE ── */}
       <div className="pt-1 px-1 flex items-center justify-between text-[11px] text-slate-300 border-t border-white/10">
         <div className="truncate">
           <span className="text-emerald-400 font-bold">ai.desk &gt; </span>

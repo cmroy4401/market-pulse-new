@@ -1,21 +1,33 @@
-import { useEffect } from 'react';
+import { Suspense, lazy, useEffect } from 'react';
 import { BrowserRouter as Router, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { IntradayBooster as IntradayBoosterComponent } from './components/IntradayBooster';
-import { MarketSectorFlow } from './components/MarketSectorFlow';
-import NovaQuantChart from './components/NovaQuantChart';
 import { OfflineBanner } from './components/OfflineBanner';
-import { StocksTab } from './components/StocksTab';
 import { AppHeader, MobileDateTimeBar } from './components/layout/AppHeader';
 import { DesktopNav } from './components/layout/DesktopNav';
 import { IndicesGrid, IndicesTicker } from './components/layout/IndicesBar';
 import { MobileNav } from './components/layout/MobileNav';
-import { AiAgentsPage } from './pages/agents/AiAgentsPage';
-import Profile from './pages/profile/Profile';
 import { upstoxFeed } from './services/upstoxFeed';
 import {
   bootBackgroundAiAgents,
   stopBackgroundAiAgents,
 } from './ai-agents/agentDeskCoordinator';
+
+// Heavy pages ko alag chunk me rakha hai: sirf tab kholne par load honge (first load halka)
+const MarketSectorFlow = lazy(() =>
+  import('./components/MarketSectorFlow').then((m) => ({ default: m.MarketSectorFlow }))
+);
+const StocksTab = lazy(() => import('./components/StocksTab').then((m) => ({ default: m.StocksTab })));
+const AiAgentsPage = lazy(() =>
+  import('./pages/agents/AiAgentsPage').then((m) => ({ default: m.AiAgentsPage }))
+);
+const Profile = lazy(() => import('./pages/profile/Profile'));
+const NovaQuantChart = lazy(() => import('./components/NovaQuantChart'));
+
+const PageLoader = () => (
+  <div className="flex h-full min-h-[40vh] w-full items-center justify-center text-sm text-slate-400">
+    Loading...
+  </div>
+);
 
 const IntradayBooster = () => (
   <div className="p-3 md:p-6 text-white max-w-7xl mx-auto space-y-4">
@@ -65,6 +77,7 @@ function AppContent() {
       <DesktopNav />
       {isIntradayTab ? <IndicesGrid /> : <IndicesTicker />}
       <main className="flex-1 overflow-y-auto sp-scroll">
+        <Suspense fallback={<PageLoader />}>
         <Routes>
           <Route path="/" element={<Navigate to="/intraday" replace />} />
           <Route path="/intraday" element={<IntradayBooster />} />
@@ -74,6 +87,7 @@ function AppContent() {
           <Route path="/profile" element={<Profile />} />
           <Route path="*" element={<Navigate to="/intraday" replace />} />
         </Routes>
+        </Suspense>
       </main>
       <MobileNav />
     </div>
@@ -99,14 +113,16 @@ export default function App() {
       <div className="box-border flex h-[100dvh] w-screen flex-col overflow-hidden bg-slate-50">
         <OfflineBanner />
         <div className="min-h-0 flex-1">
-          <NovaQuantChart
-            symbol={chartSymbol}
-            name={chartName || chartSymbol}
-            onClose={() => {
-              if (window.opener) window.close();
-              else window.location.href = window.location.pathname;
-            }}
-          />
+          <Suspense fallback={<PageLoader />}>
+            <NovaQuantChart
+              symbol={chartSymbol}
+              name={chartName || chartSymbol}
+              onClose={() => {
+                if (window.opener) window.close();
+                else window.location.href = window.location.pathname;
+              }}
+            />
+          </Suspense>
         </div>
       </div>
     );

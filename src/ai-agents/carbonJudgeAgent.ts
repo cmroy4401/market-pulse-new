@@ -49,6 +49,14 @@ function readMemory(): Record<string, StrategyMemoryStats> {
 function writeMemory(mem: Record<string, StrategyMemoryStats>) {
   if (typeof window === 'undefined') return;
   try {
+    // Cap: max 80 strategies; purani (least recently updated) hatao
+    const entries = Object.entries(mem);
+    if (entries.length > 80) {
+      entries.sort((a, b) => (a[1].lastUpdated || 0) - (b[1].lastUpdated || 0));
+      const trimmed: Record<string, StrategyMemoryStats> = {};
+      for (const [k, v] of entries.slice(entries.length - 80)) trimmed[k] = v;
+      mem = trimmed;
+    }
     localStorage.setItem(MEMORY_KEY, JSON.stringify(mem));
   } catch {
     // ignore storage errors

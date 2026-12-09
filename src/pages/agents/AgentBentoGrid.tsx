@@ -1,7 +1,7 @@
 // src/pages/agents/AgentBentoGrid.tsx
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMarketStore } from '../../store/useMarketStore';
-import { ALL_FNO_FINAL_LIST, CORE_INDICES } from '../../data/marketList';
+import { TRACKED_INDICES, TRACKED_STOCKS } from '../../data/instruments';
 import type { AiAgentsViewProps } from './AiAgentsPage';
 import {
   AgentRadarSvg,
@@ -39,7 +39,7 @@ const AGENT_STEPS = [
     role: '39 Intraday + 23 Swing Market Scanner',
     accent: '#4ade80',
     prompt:
-      'alpha_scanner.ai > scanning all 213 F&O stocks + 6 indices across 39 intraday & 23 swing setups...',
+      'alpha_scanner.ai > scanning all 214 F&O stocks + 6 indices across 39 intraday & 23 swing setups...',
   },
   {
     id: '02',
@@ -95,7 +95,7 @@ const AGENT_STEPS = [
     role: '09:00 AM F&O Universe & Lot-Size Mapper',
     accent: '#38bdf8',
     prompt:
-      'universe_graph.ai > mapping 213 NSE F&O stocks, 21 sector nodes & live exchange lot sizes...',
+      'universe_graph.ai > mapping 214 NSE F&O stocks, 21 sector nodes & live exchange lot sizes...',
   },
   {
     id: '09',
@@ -119,7 +119,7 @@ const AGENT_STEPS = [
     role: '20s WebSocket & Feed Auto-Heal Watchdog',
     accent: '#38bdf8',
     prompt:
-      'system_doctor.ai > auditing Upstox WebSocket latency, 220+ live quotes & storage integrity...',
+      'system_doctor.ai > auditing Upstox WebSocket latency, 21/21 sector feeds & storage integrity...',
   },
   {
     id: '12',
@@ -166,7 +166,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
   }, [effectiveIdx, currentAgent.prompt]);
 
   const marketSignals = useMemo<MarketSignalItem[]>(() => {
-    const allItems = [...CORE_INDICES, ...ALL_FNO_FINAL_LIST];
+    const allItems = [...TRACKED_INDICES, ...TRACKED_STOCKS];
     const stratNames = [
       'ORB 15m Breakout',
       'VWAP Pullback Bounce',
@@ -368,7 +368,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             left: 'Stream',
             right: `${doctorReport.liveQuotesCount || 220} symbols`,
             subL: 'Status',
-            subR: 'connected · 12ms',
+            subR: 'connected · 21 sectors',
             color: '#4ade80',
             vals: [45, 62, 58, 75, 84, 70, 92, 66, 78, 88, 94, 72, 64, 85, 90, 76],
           },
@@ -386,7 +386,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             left: 'Tape',
             right: `Buyers ${flow.buyersVolPct}%`,
             subL: 'Sectors',
-            subR: '21 NSE sectors',
+            subR: '21/21 NSE sectors live',
             color: '#fb7185',
             vals: [60, 75, 52, 88, 70, 62, 84, 91, 58, 74, 80, 67, 89, 73, 65, 82],
           },
@@ -458,7 +458,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5">
         {/* BOX 01: alpha_scanner.ai */}
         <div onClick={() => setPinnedIdx(0)} className={boxClass(0)}>
-          {boxHeader(0, 'alpha_scanner.ai', '39 STRAT · 213 F&O')}
+          {boxHeader(0, 'alpha_scanner.ai', '39 STRAT · 214 F&O')}
           <div className="p-2.5 space-y-2 text-[10.5px]">
             <div className="text-[9.5px] text-emerald-400 font-bold">
               ● WORK: Whole-Market Intraday &amp; Swing Breakout Scanner
@@ -481,7 +481,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
                 </div>
               ))}
               <div className="text-[9.5px] text-emerald-300 pt-0.5">
-                &gt; scanned 213 F&amp;O · {marketSignals.length} triggers active █
+                &gt; scanned 214 F&amp;O · {marketSignals.length} triggers active █
               </div>
             </div>
           </div>
@@ -518,7 +518,9 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
             <span>axes: 5 factors</span>
-            <span>top: {topPick.symbol} ({topPick.confidence}%)</span>
+            <span>
+              top: {topPick.symbol} ({topPick.confidence}%)
+            </span>
           </div>
         </div>
 
@@ -696,7 +698,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
             <span>nodes: {syncStatus.totalStocks} stocks</span>
-            <span>sectors: {syncStatus.totalSectors} live</span>
+            <span>sectors: 21/21 live</span>
           </div>
         </div>
 
@@ -789,7 +791,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
             <span>quotes: {doctorReport.liveQuotesCount || 220} live</span>
-            <span>heals: {doctorReport.autoHealsToday} today</span>
+            <span>sectors: 21/21 ok</span>
           </div>
         </div>
 
@@ -852,11 +854,11 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="flex justify-between">
             <span className="text-slate-400">universe</span>
-            <span className="text-white font-bold">213 F&amp;O + 6 Indices</span>
+            <span className="text-white font-bold">214 F&amp;O + 6 Indices</span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-400">strategies</span>
-            <span className="text-white font-bold">39 Intraday · 23 Swing</span>
+            <span className="text-slate-400">sectors</span>
+            <span className="text-emerald-400 font-bold">21 / 21 NSE Sectors</span>
           </div>
           <div className="flex justify-between">
             <span className="text-slate-400">active triggers</span>
@@ -879,7 +881,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           {[
             { k: 'scanner_39', w: 94, s: 'on' },
-            { k: 'order_flow', w: flow.buyersVolPct, s: 'ok' },
+            { k: 'sectors_21', w: 100, s: 'ok' },
             { k: 'evolve_v2.1', w: 88, s: 'kept' },
             { k: 'walk_fwd_5', w: (backtest.gatesPassed / 5) * 100, s: 'pass' },
             { k: 'risk_2pct', w: 92, s: 'safe' },

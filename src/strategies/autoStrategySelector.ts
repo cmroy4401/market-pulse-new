@@ -37,9 +37,22 @@ export interface AutoSelectionResult {
   rankedReports: StrategyBacktestReport[];
 }
 
-function rankScore(r: StrategyBacktestReport): number {
-  const activeBonus = r.latestActiveTrade ? 160 : 0;
-  const todayBonus = r.latestDayTrade ? 95 : 0;
+function rankScore(r: StrategyBacktestReport, preferredSide?: 'CE' | 'PE' | null): number {
+  const activeSideMatch =
+    !preferredSide || r.latestActiveTrade?.side === preferredSide;
+  const daySideMatch =
+    !preferredSide || r.latestDayTrade?.side === preferredSide;
+
+  const activeBonus = r.latestActiveTrade
+    ? activeSideMatch
+      ? 180
+      : 45
+    : 0;
+  const todayBonus = r.latestDayTrade
+    ? daySideMatch
+      ? 110
+      : 30
+    : 0;
   const passBonus = r.passed ? 100 : 0;
   const wfBonus = r.walkForwardPassed * 20;
   const pfBonus = Math.min(30, r.profitFactor * 10);
@@ -57,11 +70,13 @@ export function autoSelectBestStrategy(
     tfMin?: number;
     exitMode?: ExitMode;
     forcedStrategy?: string | null;
+    preferredSide?: 'CE' | 'PE' | null;
   }
 ): AutoSelectionResult {
   const mode = options?.mode ?? 'intraday';
   const tfMin = options?.tfMin ?? (mode === 'swing' ? 1440 : 5);
   const exitMode: ExitMode = options?.exitMode ?? (mode === 'swing' ? 'rr3' : 'rr2');
+  const preferredSide = options?.preferredSide ?? null;
   const pool = mode === 'swing' ? ALL_SWING_STRATEGIES : ALL_INTRADAY_STRATEGIES;
   const names = Object.keys(pool);
 
@@ -95,7 +110,7 @@ export function autoSelectBestStrategy(
     reports.push(report);
   }
 
-  reports.sort((a, b) => rankScore(b) - rankScore(a));
+  reports.sort((a, b) => rankScore(b, preferredSide) - rankScore(a, preferredSide));
 
   const passedCount = reports.filter((r) => r.passed).length;
   const failedCount = reports.length - passedCount;
@@ -105,19 +120,40 @@ export function autoSelectBestStrategy(
 
   if (options?.forcedStrategy && pool[options.forcedStrategy]) {
     bestStrategy = reports.find((r) => r.strategy === options.forcedStrategy) ?? reports[0] ?? null;
-  } else {
-    // Priority 1: PASSED strategy with a LIVE open/signal trade right now
-    const passedAndLive = reports.find((r) => r.passed && r.latestActiveTrade !== null);
-    // Priority 2: PASSED strategy that actually triggered on TODAY's session (even if Target/SL already hit)
-    const passedToday = reports.find((r) => r.passed && r.latestDayTrade !== null);
-    // Priority 3: Any live trigger with acceptable net R
-    const liveAcceptable = reports.find((r) => r.latestActiveTrade !== null && r.totalR >= -0.2);
-    // Priority 4: Any positive strategy that triggered today
-    const todayPositive = reports.find((r) => r.latestDayTrade !== null && r.totalR > 0);
-    // Priority 5: Best historical passed strategy
+  } else if (preferredSide) {
+    const sidePassedLive = reports.find(
+      (r) => r.passed && r.latestActiveTrade?.side === preferredSide
+    );
+    const sidePassedToday = reports.find(
+      (r) => r.passed && r.latestDayTrade?.side === preferredSide
+    );
+    const sideAnyLive = reports.find(
+      (r) => r.latestActiveTrade?.side === preferredSide && r.totalR >= -0.25
+    );
+    const sideAnyToday = reports.find(
+      (r) => r.latestDayTrade?.side === preferredSide && r.totalR >= -0.25
+    );
+    const sideHistorical = reports.find(
+      (r) => r.passed && r.trades.some((t) => t.side === preferredSide)
+    );
     const bestHistorical = reports.find((r) => r.passed) ?? reports[0] ?? null;
 
-    bestStrategy = passedAndLive ?? passedToday ?? liveAcceptable ?? todayPositive ?? bestHistorical;
+    bestStrategy =
+      sidePassedLive ??
+      sidePassedToday ??
+      sideAnyLive ??
+      sideAnyToday ??
+      sideHistorical ??
+      bestHistorical;
+  } else {
+    const passedAndLive = reports.find((r) => r.passed && r.latestActiveTrade !== null);
+    const passedToday = reports.find((r) => r.passed && r.latestDayTrade !== null);
+    const liveAcceptable = reports.find((r) => r.latestActiveTrade !== null && r.totalR >= -0.2);
+    const todayPositive = reports.find((r) => r.latestDayTrade !== null && r.totalR > 0);
+    const bestHistorical = reports.find((r) => r.passed) ?? reports[0] ?? null;
+
+    bestStrategy =
+      passedAndLive ?? passedToday ?? liveAcceptable ?? todayPositive ?? bestHistorical;
   }
 
   return {

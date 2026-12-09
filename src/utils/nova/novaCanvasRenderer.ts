@@ -255,7 +255,7 @@ export function renderNovaChartCanvas(
     ctx.lineTo(chartW + 0.5, chartH);
     ctx.stroke();
 
-    // 1. Independent Standard Pivots (never affected by TRAIL or NOVA toggles)
+    // 1. Independent Standard Pivots
     if (p.showPivots && p.pivots.length) {
       let lastPillY = -999;
       for (const pv of p.pivots) {
@@ -483,8 +483,105 @@ export function renderNovaChartCanvas(
       ctx.lineWidth = 1;
     }
 
-    // 6. NOVA Plan Levels (ENTRY / SL / T1 / T2 / T3)
-    if (p.showNova && p.plan && p.plan.startIdx <= end) {
+    // 5B. Unified R:R Boxes for every ★ BUY / ★ SELL Signal (Red SL + Green Target Box)
+    if ((p.showNova || p.showStrat) && p.signals.length > 0) {
+      for (let sIdx = 0; sIdx < p.signals.length; sIdx++) {
+        const sig = p.signals[sIdx];
+        const isLatest = sIdx === p.signals.length - 1;
+        if (sig.endIdx < start - 4 || sig.idx > end + 4) continue;
+
+        const x1 = Math.max(0, X(sig.idx));
+        const x2 =
+          isLatest && sig.status === 'LIVE'
+            ? Math.max(x1 + 56, chartW - 8)
+            : Math.min(chartW - 4, Math.max(x1 + 18, X(sig.endIdx)));
+        const boxW = Math.max(12, x2 - x1);
+
+        const yEntry = Y(sig.entry);
+        const ySl = Y(sig.sl);
+        const yT1 = Y(sig.t1);
+        const yT2 = Y(sig.t2);
+        const yT3 = Y(sig.t3);
+        const yTarget = isLatest ? yT3 : yT2;
+
+        if (
+          !Number.isFinite(yEntry) ||
+          !Number.isFinite(ySl) ||
+          !Number.isFinite(yTarget)
+        ) {
+          continue;
+        }
+
+        // Green Reward Box (Entry -> Target)
+        const greenTop = Math.min(yEntry, yTarget);
+        const greenH = Math.max(4, Math.abs(yTarget - yEntry));
+        ctx.fillStyle = isLatest ? 'rgba(16, 185, 129, 0.16)' : 'rgba(16, 185, 129, 0.11)';
+        ctx.fillRect(x1, greenTop, boxW, greenH);
+        ctx.strokeStyle = isLatest ? 'rgba(16, 185, 129, 0.45)' : 'rgba(16, 185, 129, 0.28)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x1, greenTop, boxW, greenH);
+
+        // Red Risk Box (Entry -> SL)
+        const redTop = Math.min(yEntry, ySl);
+        const redH = Math.max(4, Math.abs(ySl - yEntry));
+        ctx.fillStyle = isLatest ? 'rgba(244, 63, 94, 0.17)' : 'rgba(244, 63, 94, 0.12)';
+        ctx.fillRect(x1, redTop, boxW, redH);
+        ctx.strokeStyle = isLatest ? 'rgba(244, 63, 94, 0.45)' : 'rgba(244, 63, 94, 0.28)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x1, redTop, boxW, redH);
+
+        // Internal T1 & T2 dashed guide lines inside the Green Box
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.35)';
+        ctx.setLineDash([4, 3]);
+        for (const yt of isLatest ? [yT1, yT2] : [yT1]) {
+          if (yt > 4 && yt < chartH - 4) {
+            ctx.beginPath();
+            ctx.moveTo(x1, yt);
+            ctx.lineTo(x1 + boxW, yt);
+            ctx.stroke();
+          }
+        }
+        ctx.setLineDash([]);
+
+        // Entry divider line inside the R:R Box
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(x1, yEntry);
+        ctx.lineTo(x1 + boxW, yEntry);
+        ctx.stroke();
+
+        // R:R Header Badge on top of the box
+        const sideTag = sig.side === 'BUY' ? 'CE' : 'PE';
+        const rText = `${sig.netR >= 0 ? '+' : ''}${sig.netR}R`;
+        const boxLabel =
+          sig.status === 'LIVE'
+            ? `● LIVE ${sideTag} · ${rText}`
+            : `${sideTag} ${rText}`;
+        const topBoxY = Math.max(16, Math.min(greenTop, redTop) - 10);
+        const pillColor =
+          sig.status === 'SL'
+            ? '#dc2626'
+            : sig.status === 'LIVE'
+              ? '#2563eb'
+              : '#059669';
+        drawPill(
+          ctx,
+          boxLabel,
+          Math.max(46, Math.min(chartW - 60, x1 + boxW / 2)),
+          topBoxY,
+          pillColor,
+          '#ffffff',
+          'bold 10px ui-monospace, monospace',
+          6,
+          16
+        );
+      }
+      ctx.lineWidth = 1;
+    }
+
+    // 6. NOVA Plan Levels (ENTRY / SL / T1 / T2 / T3) for Latest Signal
+    if ((p.showNova || p.showStrat) && p.plan && p.plan.startIdx <= end) {
       const rx0 = Math.max(0, X(Math.max(p.plan.startIdx, start)));
       const levels = [
         { price: p.plan.base, label: `ENTRY: ${fmtPrice(p.plan.base, pStep)}`, color: '#2563eb', dash: [4, 3] },
@@ -835,7 +932,7 @@ export function renderNovaChartCanvas(
       ctx.lineWidth = 1;
     }
 
-    // 10. NOVA Structure + ★ BUY / ★ SELL Signals
+    // 10. NOVA Structure + ★ BUY / ★ SELL Signal Badges
     if (p.showNova) {
       for (const s of p.structs) {
         if (s.idx < start || s.idx > end) continue;
@@ -928,8 +1025,9 @@ export function renderNovaChartCanvas(
       }
     }
 
-    // 10B. Auto-Picked Strategy Backtest Trades Overlay (STRAT)
-    if (p.showStrat && p.stratOverlay) {
+    // 10B. Top-Right Strategy Summary Pill & Non-Duplicate Historical Backtest Boxes
+    if ((p.showNova || p.showStrat) && p.stratOverlay) {
+      const renderedSignalIndices = new Set(p.signals.map((s) => s.idx));
       renderStrategyTradesOverlay({
         ctx,
         overlay: p.stratOverlay,
@@ -939,6 +1037,8 @@ export function renderNovaChartCanvas(
         chartH,
         X,
         Y,
+        skipIndices: renderedSignalIndices,
+        drawBoxes: Boolean(p.showStrat),
       });
     }
 

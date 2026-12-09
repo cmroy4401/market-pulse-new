@@ -82,17 +82,30 @@ function buildAiSetupForSymbol(
   side: 'CE' | 'PE',
   quotes: Record<string, Quote>,
   todayStr: string,
-  completedIds: Set<string>,
-  journalMap: Map<string, ReturnType<typeof getStoredJournal>[number]>
+  journalMap: Map<string, ReturnType<typeof getStoredJournal>[number]>,
+  isIndexSymbol = false
 ): { setup: MasterTradeSetup; sortScore: number } | null {
   const quote = quotes[symbol];
   if (!quote || !(quote.ltp > 0)) return null;
 
   const id = `${symbol}-${todayStr}-${side}`;
-  if (completedIds.has(id)) return null;
-
   const candles = signalEngine.getCandles(symbol);
   const liveAtm = upstoxFeed.getAtmPremium(symbol);
+
+  // First run unforced desk on indices so an index has ONE true dominant direction (CE or PE)
+  const unforcedDesk = isIndexSymbol
+    ? runAiTradingDesk({
+        symbol,
+        quotes,
+        candles,
+        liveAtm,
+        mode: 'intraday',
+        tfMin: 5,
+        exitMode: 'rr2',
+      })
+    : null;
+
+  // Then run side-specific desk so the card shows the #1 strategy for this column's side ('CE' or 'PE')
   const desk = runAiTradingDesk({
     symbol,
     quotes,
@@ -101,11 +114,29 @@ function buildAiSetupForSymbol(
     mode: 'intraday',
     tfMin: 5,
     exitMode: 'rr2',
+    preferredSide: side,
   });
 
   const existing = journalMap.get(id);
   const { judge, scanner, evolve, backtest, risk } = desk;
-  const sideMatch = judge.actionSide === side;
+
+  // Determine the symbol's dominant intraday direction so CE and PE never both show @ Running simultaneously
+  const dominantSide: 'CE' | 'PE' = unforcedDesk
+    ? unforcedDesk.judge.actionSide !== 'NONE'
+      ? unforcedDesk.judge.actionSide
+      : unforcedDesk.committee.winner !== 'SPLIT'
+        ? unforcedDesk.committee.winner
+        : (quote.changePct ?? 0) >= 0
+          ? 'CE'
+          : 'PE'
+    : judge.actionSide !== 'NONE'
+      ? judge.actionSide
+      : (quote.changePct ?? 0) >= 0
+        ? 'CE'
+        : 'PE';
+
+  const sideAlignedWithDominant = dominantSide === side;
+
   const activeTrade = evolve.validatedActiveTrade ?? scanner.selection.activeTrade;
   const lastDayTrade =
     evolve.activeReport?.latestDayTrade ?? scanner.selection.bestStrategy?.latestDayTrade ?? null;
@@ -117,7 +148,6 @@ function buildAiSetupForSymbol(
         : null;
   const hasTrigger = Boolean(matchingTrade);
 
-  // Always build option plan for the requested column side ('CE' in CE column, 'PE' in PE column)
   const spotRiskPts = matchingTrade
     ? Math.abs(matchingTrade.entryPrice - matchingTrade.stopPrice)
     : undefined;
@@ -134,51 +164,68 @@ function buildAiSetupForSymbol(
           liveAtm,
         });
 
-  let stage: SetupStage =
-    existing?.stage === 'TRIGGERED' || existing?.stage === 'TARGET_HIT' || existing?.stage === 'SL_HIT'
-      ? existing.stage
-      : sideMatch && (judge.verdict === 'BUY_CE_FULL' || judge.verdict === 'BUY_PE_FULL' || hasTrigger)
-        ? 'TRIGGERED'
-        : hasTrigger && backtest.status !== 'FAIL'
-          ? 'TRIGGERED'
-          : 'WAITING_RETEST';
+  // Only valid option premium records in journal are reused (ignore old spot-price records)
+  const validExisting =
+    existing &&
+    existing.entryPrice > 0.5 &&
+    existing.entryPrice < optionPlan.entryPremium * 2.4 &&
+    existing.stopLoss < existing.entryPrice
+      ? existing
+      : undefined;
+
+  let stage: SetupStage = 'WAITING_RETEST';
+  if (
+    sideAlignedWithDominant &&
+    (judge.verdict === 'BUY_CE_FULL' ||
+      judge.verdict === 'BUY_PE_FULL' ||
+      (hasTrigger && backtest.status !== 'FAIL') ||
+      (!isIndexSymbol && Math.abs(quote.changePct ?? 0) >= 1.5 && judge.confidencePct >= 55))
+  ) {
+    stage = 'TRIGGERED';
+  } else if (
+    validExisting?.stage === 'TRIGGERED' &&
+    sideAlignedWithDominant
+  ) {
+    stage = 'TRIGGERED';
+  }
 
   const entryPrice =
-    existing?.entryPrice && existing.entryPrice > 0.5 && existing.entryPrice < 5000
-      ? existing.entryPrice
+    validExisting?.entryPrice && stage !== 'WAITING_RETEST'
+      ? validExisting.entryPrice
       : optionPlan.entryPremium;
   const sl =
-    existing?.stopLoss && existing.stopLoss > 0.05 && existing.stopLoss < 5000
-      ? existing.stopLoss
+    validExisting?.stopLoss && stage !== 'WAITING_RETEST'
+      ? validExisting.stopLoss
       : optionPlan.stopLossPremium;
   const t1 =
-    existing?.target1 && existing.target1 > 0.5 && existing.target1 < 6000
-      ? existing.target1
+    validExisting?.target1 && stage !== 'WAITING_RETEST'
+      ? validExisting.target1
       : optionPlan.target1Premium;
   const t2 =
-    existing?.target2 && existing.target2 > 0.5 && existing.target2 < 7000
-      ? existing.target2
+    validExisting?.target2 && stage !== 'WAITING_RETEST'
+      ? validExisting.target2
       : optionPlan.target2Premium;
   const t3 =
-    existing?.target3 && existing.target3 > 0.5 && existing.target3 < 8000
-      ? existing.target3
+    validExisting?.target3 && stage !== 'WAITING_RETEST'
+      ? validExisting.target3
       : optionPlan.target3Premium;
 
-  const markPrice =
+  const liveSideLtp =
     liveAtm && (side === 'CE' ? liveAtm.ceLtp : liveAtm.peLtp) > 0.5
       ? side === 'CE'
         ? liveAtm.ceLtp
         : liveAtm.peLtp
-      : entryPrice;
+      : 0;
+  const markPrice = liveSideLtp > 0.5 ? liveSideLtp : entryPrice;
 
   const riskUnit = Math.max(0.05, Math.abs(entryPrice - sl));
   const diff = markPrice - entryPrice;
   const currentRR = Number((diff / riskUnit).toFixed(1));
   const pnlPct = entryPrice > 0 ? Number(((diff / entryPrice) * 100).toFixed(2)) : 0;
 
-  let exitReason = existing?.exitReason;
-  let completedAt = existing?.completedAt;
-  if (stage === 'TRIGGERED' && markPrice > 0) {
+  let exitReason = validExisting?.exitReason;
+  let completedAt = validExisting?.completedAt;
+  if (stage === 'TRIGGERED' && liveSideLtp > 0.5 && validExisting) {
     const nowClock = () =>
       new Date().toLocaleTimeString('en-US', {
         timeZone: 'Asia/Kolkata',
@@ -197,29 +244,28 @@ function buildAiSetupForSymbol(
     }
   }
 
-  // Exact Trigger Time (@ HH:MM AM/PM) — never leave "@ Live" on a triggered setup!
-  const confirmedAt = signalEngine.getConfirmedTime(symbol);
+  const confirmedAt = signalEngine.getConfirmedTime(`${symbol}-${side}`);
   const tradeClock = matchingTrade?.entryTime ? formatIstClock(matchingTrade.entryTime) : null;
 
   let timestamp = '@ Watching';
-  if (hasRealClockTime(existing?.timestamp)) {
-    timestamp = existing!.timestamp;
-  } else if (tradeClock) {
-    timestamp = tradeClock;
-  } else if (hasRealClockTime(confirmedAt)) {
-    timestamp = confirmedAt!;
-  } else if (stage !== 'WAITING_RETEST') {
-    timestamp = formatIstClock(Date.now());
-  }
-
-  // Lock this exact time into signalEngine so it stays consistent everywhere
-  if (stage !== 'WAITING_RETEST' && hasRealClockTime(timestamp)) {
-    signalEngine.setConfirmedTime(symbol, timestamp);
+  if (stage !== 'WAITING_RETEST') {
+    if (tradeClock) {
+      timestamp = tradeClock;
+    } else if (hasRealClockTime(validExisting?.timestamp)) {
+      timestamp = validExisting!.timestamp;
+    } else if (hasRealClockTime(confirmedAt)) {
+      timestamp = confirmedAt!;
+    } else {
+      timestamp = formatIstClock(Date.now());
+    }
+    if (hasRealClockTime(timestamp)) {
+      signalEngine.setConfirmedTime(`${symbol}-${side}`, timestamp);
+    }
   }
 
   const isLiveTrade = stage === 'TRIGGERED' || stage === 'TARGET_HIT' || stage === 'SL_HIT';
   const highestRR = Math.max(
-    existing?.highestRR ?? (isLiveTrade ? currentRR : 0),
+    validExisting?.highestRR ?? (isLiveTrade ? currentRR : 0),
     isLiveTrade ? currentRR : 0
   );
 
@@ -268,17 +314,13 @@ function buildAiSetupForSymbol(
     topReports: scanner.selection.rankedReports.slice(0, 12),
   };
 
-  const verdictWeight =
-    sideMatch && (judge.verdict === 'BUY_CE_FULL' || judge.verdict === 'BUY_PE_FULL')
-      ? 200
-      : sideMatch && (judge.verdict === 'BUY_CE_SMALL' || judge.verdict === 'BUY_PE_SMALL')
-        ? 120
-        : 0;
+  const triggerWeight = stage === 'TRIGGERED' ? 220 : hasTrigger ? 90 : 0;
   const sortScore =
-    verdictWeight +
-    (hasTrigger ? 70 : 0) +
+    triggerWeight +
+    (sideAlignedWithDominant ? 80 : 0) +
     judge.confidencePct +
-    Math.min(30, Math.abs(quote.changePct ?? 0) * 5);
+    backtest.winRate * 0.4 +
+    Math.min(35, Math.abs(quote.changePct ?? 0) * 6);
 
   return { setup, sortScore };
 }
@@ -292,6 +334,7 @@ export const IntradayBooster: React.FC = () => {
   const openChart = useMarketStore((s) => s.openChart);
   const connectionStatus = useMarketStore((s) => s.connectionStatus);
   const lastTickAt = useMarketStore((s) => s.lastTickAt);
+  const [seedVersion, setSeedVersion] = useState(0);
 
   const [inspectorTarget, setInspectorTarget] = useState<{
     symbol: string;
@@ -299,64 +342,81 @@ export const IntradayBooster: React.FC = () => {
     setup?: MasterTradeSetup | null;
   } | null>(null);
 
-  const { topGainers, topLosers, maxGainerPct, maxLoserPct } = useMemo(() => {
-    const activeList: MoverEntry[] = [];
-    for (const stock of TRACKED_STOCKS) {
-      const q = quotes[stock.symbol];
-      if (q && q.ltp > 0) activeList.push({ item: stock, quote: q });
-    }
-    if (activeList.length === 0) {
-      return { topGainers: [], topLosers: [], maxGainerPct: 1, maxLoserPct: 1 };
-    }
+  const { topGainers, topLosers, bullCandidates, bearCandidates, maxGainerPct, maxLoserPct } =
+    useMemo(() => {
+      const activeList: MoverEntry[] = [];
+      for (const stock of TRACKED_STOCKS) {
+        const q = quotes[stock.symbol];
+        if (q && q.ltp > 0) activeList.push({ item: stock, quote: q });
+      }
+      if (activeList.length === 0) {
+        return {
+          topGainers: [],
+          topLosers: [],
+          bullCandidates: [],
+          bearCandidates: [],
+          maxGainerPct: 1,
+          maxLoserPct: 1,
+        };
+      }
 
-    const gainers = [...activeList]
-      .filter((x) => (x.quote.changePct ?? 0) >= 0)
-      .sort((a, b) => (b.quote.changePct ?? 0) - (a.quote.changePct ?? 0))
-      .slice(0, 5);
+      const allGainers = [...activeList]
+        .filter((x) => (x.quote.changePct ?? 0) >= 0)
+        .sort((a, b) => (b.quote.changePct ?? 0) - (a.quote.changePct ?? 0));
 
-    const losers = [...activeList]
-      .filter((x) => (x.quote.changePct ?? 0) < 0)
-      .sort((a, b) => (a.quote.changePct ?? 0) - (b.quote.changePct ?? 0))
-      .slice(0, 5);
+      const allLosers = [...activeList]
+        .filter((x) => (x.quote.changePct ?? 0) < 0)
+        .sort((a, b) => (a.quote.changePct ?? 0) - (b.quote.changePct ?? 0));
 
-    const maxG = gainers.length
-      ? Math.max(...gainers.map((g) => Math.abs(g.quote.changePct ?? 0)), 0.01)
-      : 1;
-    const maxL = losers.length
-      ? Math.max(...losers.map((l) => Math.abs(l.quote.changePct ?? 0)), 0.01)
-      : 1;
+      const gainers = allGainers.slice(0, 5);
+      const losers = allLosers.slice(0, 5);
 
-    return { topGainers: gainers, topLosers: losers, maxGainerPct: maxG, maxLoserPct: maxL };
-  }, [quotes]);
+      const maxG = gainers.length
+        ? Math.max(...gainers.map((g) => Math.abs(g.quote.changePct ?? 0)), 0.01)
+        : 1;
+      const maxL = losers.length
+        ? Math.max(...losers.map((l) => Math.abs(l.quote.changePct ?? 0)), 0.01)
+        : 1;
 
-  // Seed 5m candles in background for top gainers/losers + core indices
+      return {
+        topGainers: gainers,
+        topLosers: losers,
+        bullCandidates: allGainers.slice(0, 12),
+        bearCandidates: allLosers.slice(0, 12),
+        maxGainerPct: maxG,
+        maxLoserPct: maxL,
+      };
+    }, [quotes]);
+
+  // Seed multi-day 5m candles in background for top gainers/losers + core indices
   useEffect(() => {
+    let alive = true;
     const syms = [
       ...CORE_INDEX_INFOS.map((i) => i.symbol),
-      ...topGainers.map((g) => g.item.symbol),
-      ...topLosers.map((l) => l.item.symbol),
+      ...bullCandidates.slice(0, 8).map((g) => g.item.symbol),
+      ...bearCandidates.slice(0, 8).map((l) => l.item.symbol),
     ];
-    syms.forEach((s) => {
-      void signalEngine.seedSymbol(s);
+    Promise.all(syms.map((s) => signalEngine.seedSymbol(s))).then(() => {
+      if (alive) setSeedVersion((v) => v + 1);
     });
-  }, [topGainers, topLosers]);
+    return () => {
+      alive = false;
+    };
+  }, [bullCandidates, bearCandidates]);
 
   const isMarketOpen = isMarketSessionTime(Date.now());
 
   const { institutionalSetups, indexOptionSetups, topReadySetups } = useMemo(() => {
+    void seedVersion;
     const todayStr = marketParts(Date.now()).dateKey;
     const journal = getStoredJournal();
     const journalMap = new Map(journal.map((j) => [j.id, j]));
-    const completedIds = new Set(
-      journal
-        .filter((j) => j.stage === 'TARGET_HIT' || j.stage === 'SL_HIT')
-        .map((j) => j.id)
-    );
 
     const pickSideSetups = (
       pool: Array<{ symbol: string; name: string }>,
       side: 'CE' | 'PE',
-      limit: number
+      limit: number,
+      isIndexPool = false
     ): MasterTradeSetup[] => {
       const scored: Array<{ setup: MasterTradeSetup; sortScore: number }> = [];
       for (const item of pool) {
@@ -366,8 +426,8 @@ export const IntradayBooster: React.FC = () => {
           side,
           quotes,
           todayStr,
-          completedIds,
-          journalMap
+          journalMap,
+          isIndexPool
         );
         if (built) scored.push(built);
       }
@@ -375,19 +435,24 @@ export const IntradayBooster: React.FC = () => {
       return scored.slice(0, limit).map((x, idx) => ({ ...x.setup, rank: idx + 1 }));
     };
 
-    const bullPool = topGainers.map((g) => ({ symbol: g.item.symbol, name: g.item.name }));
-    const bearPool = topLosers.map((l) => ({ symbol: l.item.symbol, name: l.item.name }));
+    const bullPool = bullCandidates.map((g) => ({ symbol: g.item.symbol, name: g.item.name }));
+    const bearPool = bearCandidates.map((l) => ({ symbol: l.item.symbol, name: l.item.name }));
 
-    const stockCE = pickSideSetups(bullPool, 'CE', 3);
-    const stockPE = pickSideSetups(bearPool, 'PE', 3);
+    const stockCE = pickSideSetups(bullPool, 'CE', 3, false);
+    const stockPE = pickSideSetups(bearPool, 'PE', 3, false);
 
     const idxPool = CORE_INDEX_INFOS.map((i) => ({ symbol: i.symbol, name: i.name }));
-    const idxCE = pickSideSetups(idxPool, 'CE', 3);
-    const idxPE = pickSideSetups(idxPool, 'PE', 3);
+    const idxCE = pickSideSetups(idxPool, 'CE', 3, true);
+    const idxPE = pickSideSetups(idxPool, 'PE', 3, true);
 
     const ready = [...stockCE, ...stockPE, ...idxCE, ...idxPE]
       .filter((s) => s.stage === 'TRIGGERED' || s.aiConfidencePct >= 65)
-      .sort((a, b) => b.aiConfidencePct - a.aiConfidencePct)
+      .sort(
+        (a, b) =>
+          (b.stage === 'TRIGGERED' ? 100 : 0) +
+          b.aiConfidencePct -
+          ((a.stage === 'TRIGGERED' ? 100 : 0) + a.aiConfidencePct)
+      )
       .slice(0, 4);
 
     return {
@@ -395,9 +460,8 @@ export const IntradayBooster: React.FC = () => {
       indexOptionSetups: { inflow: idxCE, outflow: idxPE },
       topReadySetups: ready,
     };
-  }, [quotes, topGainers, topLosers]);
+  }, [quotes, bullCandidates, bearCandidates, seedVersion]);
 
-  // Persist ONLY triggered/completed setups with real clock timestamps to Journal
   useEffect(() => {
     const all = [
       ...institutionalSetups.inflow,

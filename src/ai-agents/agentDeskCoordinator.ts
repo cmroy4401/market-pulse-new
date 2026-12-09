@@ -46,10 +46,6 @@ export interface AiTradingDeskReport {
   judge: CarbonJudgeReport;
 }
 
-/**
- * Runs the complete 10-Agent Hedge-Fund Option-Buying Pipeline:
- * SCAN -> FLOW -> NEWS -> SELF-IMPROVE (v1.0->v2.1) -> REPLAY -> COMMITTEE -> OPTION PLAN -> RISK -> JUDGE
- */
 export function runAiTradingDesk(params: {
   symbol: string;
   quotes: Record<string, Quote>;
@@ -59,6 +55,7 @@ export function runAiTradingDesk(params: {
   tfMin?: number;
   exitMode?: ExitMode;
   forcedStrategy?: string | null;
+  preferredSide?: 'CE' | 'PE' | null;
   riskProfile?: UserRiskProfile;
 }): AiTradingDeskReport {
   const sym = params.symbol.toUpperCase().trim();
@@ -75,6 +72,7 @@ export function runAiTradingDesk(params: {
     tfMin: params.tfMin,
     exitMode: params.exitMode,
     forcedStrategy: params.forcedStrategy,
+    preferredSide: params.preferredSide,
   });
 
   // 2. Order Flow, Sector Tailwind & Relative Strength Agent
@@ -110,15 +108,21 @@ export function runAiTradingDesk(params: {
 
   // 7. ATM Option Buying Plan (always CE or PE premium — never selling/shorting)
   const targetSide: 'CE' | 'PE' =
-    committee.winner !== 'SPLIT'
+    params.preferredSide ??
+    (committee.winner !== 'SPLIT'
       ? committee.winner
       : scanner.bias !== 'NEUTRAL'
         ? scanner.bias
         : spotChangePct >= 0
           ? 'CE'
-          : 'PE';
+          : 'PE');
 
-  const activeT = evolve.validatedActiveTrade ?? scanner.selection.activeTrade;
+  const activeT =
+    evolve.validatedActiveTrade ??
+    scanner.selection.activeTrade ??
+    evolve.activeReport?.latestDayTrade ??
+    scanner.selection.bestStrategy?.latestDayTrade ??
+    null;
   const spotRiskPts = activeT
     ? Math.abs(activeT.entryPrice - activeT.stopPrice)
     : undefined;

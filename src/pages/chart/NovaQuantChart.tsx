@@ -10,19 +10,8 @@ import { runFormula } from '../../utils/nova/novaParser';
 import { computeAccuratePivots } from '../../utils/nova/novaPivots';
 import { renderNovaChartCanvas } from '../../utils/nova/novaCanvasRenderer';
 import { computeChartStrategyOverlay } from '../../utils/nova/novaStrategyOverlay';
-import {
-  areChartPrefsEqual,
-  type ChartSavedPrefs,
-  loadChartPrefs,
-  saveChartPrefs,
-} from '../../utils/nova/novaChartSettings';
-import {
-  detectOBFVG,
-  detectStructure,
-  detectTradeSignals,
-  computeStepTrail,
-  liquidityZones,
-} from '../../utils/nova/novaSMC';
+import { areChartPrefsEqual, type ChartSavedPrefs, loadChartPrefs, saveChartPrefs } from '../../utils/nova/novaChartSettings';
+import { detectOBFVG, detectStructure, detectTradeSignals, computeStepTrail, liquidityZones } from '../../utils/nova/novaSMC';
 import {
   detectAutoDrawings,
   hideAutoDrawing,
@@ -59,10 +48,7 @@ import { useChartData } from './useChartData';
 
 export type { Candle };
 
-class ChartErrorBoundary extends Component<
-  { children: React.ReactNode },
-  { err: Error | null }
-> {
+class ChartErrorBoundary extends Component<{ children: React.ReactNode }, { err: Error | null }> {
   override state: { err: Error | null } = { err: null };
   static getDerivedStateFromError(err: Error) {
     return { err };
@@ -99,7 +85,6 @@ function NovaQuantChartInner({
   const isMobile = useMediaQuery('(max-width: 768px)');
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // Saved user chart preferences (TRAIL, PIV, NOVA, POI, TL, FIB, HUD, STRAT, TF, ChartType, Theme)
   const [savedPrefs, setSavedPrefs] = useState<ChartSavedPrefs>(() => loadChartPrefs());
   const [timeframe, setTimeframe] = useState<string>(() => savedPrefs.timeframe);
   const [chartType, setChartType] = useState<ChartType>(() => savedPrefs.chartType);
@@ -129,24 +114,9 @@ function NovaQuantChartInner({
       showHUD,
       showStrat,
     }),
-    [
-      timeframe,
-      chartType,
-      theme,
-      showTL,
-      showFib,
-      showNova,
-      showPOI,
-      showTrail,
-      showPivots,
-      showHUD,
-      showStrat,
-    ]
+    [timeframe, chartType, theme, showTL, showFib, showNova, showPOI, showTrail, showPivots, showHUD, showStrat]
   );
-  const hasUnsavedPrefs = useMemo(
-    () => !areChartPrefsEqual(currentPrefs, savedPrefs),
-    [currentPrefs, savedPrefs]
-  );
+  const hasUnsavedPrefs = useMemo(() => !areChartPrefsEqual(currentPrefs, savedPrefs), [currentPrefs, savedPrefs]);
 
   const handleSavePrefs = useCallback(() => {
     saveChartPrefs(currentPrefs);
@@ -160,9 +130,7 @@ function NovaQuantChartInner({
       const n = t === 'dark' ? 'light' : 'dark';
       try {
         localStorage.setItem('nova_theme', n);
-      } catch {
-        // ignore
-      }
+      } catch {}
       return n;
     });
   };
@@ -182,11 +150,7 @@ function NovaQuantChartInner({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const manualRangeRef = useRef<PriceRange | null>(null);
   const [isManualY, setIsManualY] = useState(false);
-  const currentRangeRef = useRef<{ min: number; max: number; chartH: number }>({
-    min: 0,
-    max: 1,
-    chartH: 1,
-  });
+  const currentRangeRef = useRef<{ min: number; max: number; chartH: number }>({ min: 0, max: 1, chartH: 1 });
   const paneTotalRef = useRef<number | null>(null);
   const [activeRange, setActiveRange] = useState<string | null>(null);
 
@@ -232,10 +196,7 @@ function NovaQuantChartInner({
         return;
       }
       const v = viewRef.current;
-      const idx = Math.max(
-        0,
-        Math.min(n - 1, Math.round(windowOf(v, n, chartW).rightIdx + 0.5 - (chartW - pt.x) / v.barW))
-      );
+      const idx = Math.max(0, Math.min(n - 1, Math.round(windowOf(v, n, chartW).rightIdx + 0.5 - (chartW - pt.x) / v.barW)));
       setHoverIdx((prev) => (prev === idx ? prev : idx));
     },
     [chartWOf, scheduleDraw]
@@ -262,22 +223,9 @@ function NovaQuantChartInner({
     setIsManualY(false);
   }, []);
 
-  const instrumentKey = useMemo(
-    () => resolveInstrumentKey(symbol || 'NIFTY', name),
-    [symbol, name]
-  );
+  const instrumentKey = useMemo(() => resolveInstrumentKey(symbol || 'NIFTY', name), [symbol, name]);
 
-  const {
-    series,
-    seriesRef,
-    candles,
-    loading,
-    loadingOlder,
-    error,
-    quote,
-    requestRange,
-    reloadChart,
-  } = useChartData({
+  const { series, seriesRef, candles, loading, loadingOlder, error, quote, requestRange, reloadChart } = useChartData({
     symbol,
     instrumentKey,
     timeframe,
@@ -314,36 +262,23 @@ function NovaQuantChartInner({
     return urlFallback.chg;
   }, [quote?.changePct, candles, urlFallback.chg]);
 
-  const rawAutoDrawings = useMemo(
-    () => (showTL ? detectAutoDrawings(candles) : []),
-    [showTL, candles]
-  );
+  const rawAutoDrawings = useMemo(() => (showTL ? detectAutoDrawings(candles) : []), [showTL, candles]);
   const activeDrawings = useMemo(
     () => (showTL ? resolveActiveDrawings(rawAutoDrawings, tlStore, candles) : []),
     [showTL, rawAutoDrawings, tlStore, candles]
   );
   const activeDrawingsRef = useRef<AutoDrawing[]>(activeDrawings);
   activeDrawingsRef.current = activeDrawings;
-  const selectedDrawing = useMemo(
-    () => activeDrawings.find((d) => d.id === selectedTlId) || null,
-    [activeDrawings, selectedTlId]
-  );
+  const selectedDrawing = useMemo(() => activeDrawings.find((d) => d.id === selectedTlId) || null, [activeDrawings, selectedTlId]);
 
-  const autoFib = useMemo(
-    () => (showFib ? computeAutoFib(candles, 140) : null),
-    [showFib, candles]
-  );
-
-  const pivots = useMemo(
-    () => (showPivots ? computeAccuratePivots(candles, series.tf) : []),
-    [showPivots, candles, series.tf]
-  );
-
+  const autoFib = useMemo(() => (showFib ? computeAutoFib(candles, 140) : null), [showFib, candles]);
+  const pivots = useMemo(() => (showPivots ? computeAccuratePivots(candles, series.tf) : []), [showPivots, candles, series.tf]);
   const intraday = series.tf !== 'D' && series.tf !== 'W' && series.tf !== 'M';
 
+  // Unified 39-Strategy + v2.1 Self-Improvement engine runs whenever NOVA or STRAT is active
   const stratOverlay = useMemo(
-    () => (showStrat ? computeChartStrategyOverlay(symbol, series.tf, candles) : null),
-    [showStrat, symbol, series.tf, candles]
+    () => (showNova || showStrat ? computeChartStrategyOverlay(symbol, series.tf, candles) : null),
+    [showNova, showStrat, symbol, series.tf, candles]
   );
 
   const ind = useMemo(() => {
@@ -354,7 +289,7 @@ function NovaQuantChartInner({
     const s0 = detectStructure(tail);
     const o0 = detectOBFVG(tail);
     const z0 = liquidityZones(tail);
-    const sg0 = detectTradeSignals(tail, s0.labels, t0, o0, intraday);
+    const sg0 = detectTradeSignals(tail, s0.labels, t0, o0, intraday, stratOverlay, off);
     const pad = <T,>(v: T) => Array.from({ length: off }, () => v);
     return {
       trail: {
@@ -377,30 +312,29 @@ function NovaQuantChartInner({
         sells: z0.sells.map((z) => ({ ...z, start: z.start + off })),
         buys: z0.buys.map((z) => ({ ...z, start: z.start + off })),
       },
-      signals: sg0.signals.map((s) => ({ ...s, idx: s.idx + off })),
-      plan: sg0.plan ? { ...sg0.plan, startIdx: sg0.plan.startIdx + off } : null,
+      signals: sg0.signals.map((s) => ({
+        ...s,
+        idx: s.idx + off,
+        endIdx: s.endIdx + off,
+      })),
+      plan: sg0.plan
+        ? {
+            ...sg0.plan,
+            startIdx: sg0.plan.startIdx + off,
+            endIdx: sg0.plan.endIdx + off,
+          }
+        : null,
     };
-  }, [candles, intraday]);
+  }, [candles, intraday, stratOverlay]);
 
   const hudStats = useMemo(() => computeMtfHud(candles, series.tf), [candles, series.tf]);
   const totalVol = useMemo(() => candles.reduce((a, c) => a + (c.v || 0), 0), [candles]);
   const indOuts = useMemo(
-    () =>
-      inds
-        .filter((i) => i.visible)
-        .map((inst) => ({ inst, pane: isPaneInd(inst), out: computeInd(inst, candles, intraday) })),
+    () => inds.filter((i) => i.visible).map((inst) => ({ inst, pane: isPaneInd(inst), out: computeInd(inst, candles, intraday) })),
     [inds, candles, intraday]
   );
-  const haCandles = useMemo(
-    () => (chartType === 'ha' ? toHA(candles) : candles),
-    [candles, chartType]
-  );
-
-  const legIdx = candles.length
-    ? hoverIdx != null
-      ? Math.min(candles.length - 1, hoverIdx)
-      : candles.length - 1
-    : -1;
+  const haCandles = useMemo(() => (chartType === 'ha' ? toHA(candles) : candles), [candles, chartType]);
+  const legIdx = candles.length ? (hoverIdx != null ? Math.min(candles.length - 1, hoverIdx) : candles.length - 1) : -1;
 
   drawRef.current = () => {
     const cv = canvasRef.current;
@@ -517,10 +451,7 @@ function NovaQuantChartInner({
         return;
       }
       const mx = Math.min(chartW, Math.max(0, e.clientX - cv.getBoundingClientRect().left));
-      const barW = Math.max(
-        MIN_BAR,
-        Math.min(MAX_BAR, v.barW * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)))
-      );
+      const barW = Math.max(MIN_BAR, Math.min(MAX_BAR, v.barW * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015))));
       const anchor = n - 1 + v.off + 0.5 - (chartW - mx) / v.barW;
       commitView({ barW, off: anchor - 0.5 + (chartW - mx) / barW - (n - 1) });
     };
@@ -594,9 +525,7 @@ function NovaQuantChartInner({
     stopInertia();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
+    } catch {}
     const p = localPt(e);
     ptrs.current.set(e.pointerId, p);
     const v = viewRef.current;
@@ -651,11 +580,7 @@ function NovaQuantChartInner({
         const gm = geomOf();
         const chartW = chartWOf();
         (e.currentTarget as HTMLCanvasElement).style.cursor =
-          gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14
-            ? 'row-resize'
-            : p.x > chartW
-              ? 'ns-resize'
-              : '';
+          gm.nP > 0 && Math.abs(p.y - gm.mainH) <= 14 ? 'row-resize' : p.x > chartW ? 'ns-resize' : '';
       }
       return;
     }
@@ -665,10 +590,7 @@ function NovaQuantChartInner({
     const v = viewRef.current;
     if (st.mode === 'resize') {
       const gm = geomOf();
-      paneTotalRef.current = Math.max(
-        48 * gm.nP,
-        Math.min(gm.H * 0.75, st.startPane - (p.y - st.startY))
-      );
+      paneTotalRef.current = Math.max(48 * gm.nP, Math.min(gm.H * 0.75, st.startPane - (p.y - st.startY)));
       scheduleDraw();
     } else if (st.mode === 'yzoom') {
       const factor = Math.max(0.1, Math.min(10, Math.exp((p.y - st.startY) / 160)));
@@ -703,13 +625,8 @@ function NovaQuantChartInner({
         }
         commitView({ ...v, off: st.startOff - dx / v.barW });
         if (st.startInMain && st.panAxis === 'xy') {
-          const shift =
-            (dy / Math.max(1, currentRangeRef.current.chartH)) *
-            (st.startRange.max - st.startRange.min);
-          manualRangeRef.current = {
-            min: st.startRange.min + shift,
-            max: st.startRange.max + shift,
-          };
+          const shift = (dy / Math.max(1, currentRangeRef.current.chartH)) * (st.startRange.max - st.startRange.min);
+          manualRangeRef.current = { min: st.startRange.min + shift, max: st.startRange.max + shift };
           if (!isManualY) setIsManualY(true);
           scheduleDraw();
         }
@@ -729,9 +646,7 @@ function NovaQuantChartInner({
     ptrs.current.delete(e.pointerId);
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
+    } catch {}
     const st = g.current;
     if (ptrs.current.size === 0) {
       if (st.mode === 'pan' && !cancelled) {
@@ -756,15 +671,7 @@ function NovaQuantChartInner({
             const { rightIdx } = windowOf(v, n, chartW);
             const X = (i: number) => chartW - (rightIdx - i + 0.5) * v.barW;
             const Y = (pr: number) => ((maxP - pr) / (maxP - minP)) * chartH;
-            hit = hitTestAutoDrawing(
-              activeDrawingsRef.current,
-              p.x,
-              p.y,
-              X,
-              Y,
-              8,
-              e.pointerType === 'mouse' ? 11 : 18
-            );
+            hit = hitTestAutoDrawing(activeDrawingsRef.current, p.x, p.y, X, Y, 8, e.pointerType === 'mouse' ? 11 : 18);
           }
           if (hit) {
             setSelectedTlId(hit.id);
@@ -917,9 +824,7 @@ function NovaQuantChartInner({
           setSelectedTlId(null);
         }}
         onClearSelectedDrawing={() => setSelectedTlId(null)}
-        onRestoreHiddenDrawings={() =>
-          setTlStore(resetHiddenAutoDrawings(symbol, timeframe))
-        }
+        onRestoreHiddenDrawings={() => setTlStore(resetHiddenAutoDrawings(symbol, timeframe))}
         onPatchInd={patchInd}
         onEditInd={(uid) => {
           setPanelOpen(true);
@@ -1019,11 +924,7 @@ function NovaQuantChartInner({
   return isMobile ? <ChartMobile {...shellProps} /> : <ChartDesktop {...shellProps} />;
 }
 
-export function NovaQuantChart(props: {
-  symbol?: string;
-  name?: string;
-  onClose?: () => void;
-}) {
+export function NovaQuantChart(props: { symbol?: string; name?: string; onClose?: () => void }) {
   return (
     <ChartErrorBoundary>
       <NovaQuantChartInner {...props} />

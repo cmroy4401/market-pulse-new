@@ -8,6 +8,20 @@ const ORB_PREFIX = 'intraday_orb_range_';
 let memoryCache: ActionableTradeSetup[] | null = null;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
+function isLegacyCorruptRecord(r: any): boolean {
+  if (!r || typeof r !== 'object') return true;
+  const tag = String(r.setupTag || '');
+  // Purge old 7-rule background spam records ("Retest watch ATM ...", "Premium CE ATM ...")
+  if (
+    tag.startsWith('Retest watch ATM') ||
+    tag.startsWith('Premium CE ATM') ||
+    tag.startsWith('Premium PE ATM')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function flushToStorage() {
   flushTimer = null;
   if (typeof window === 'undefined' || !memoryCache) return;
@@ -23,7 +37,14 @@ export function getStoredJournal(): ActionableTradeSetup[] {
   if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(JOURNAL_STORAGE_KEY);
-    memoryCache = raw ? JSON.parse(raw) : [];
+    const parsed = raw ? JSON.parse(raw) : [];
+    const cleaned = Array.isArray(parsed)
+      ? parsed.filter((r) => !isLegacyCorruptRecord(r))
+      : [];
+    memoryCache = cleaned;
+    if (Array.isArray(parsed) && cleaned.length !== parsed.length) {
+      localStorage.setItem(JOURNAL_STORAGE_KEY, JSON.stringify(cleaned));
+    }
     return memoryCache!;
   } catch {
     memoryCache = [];
@@ -33,12 +54,12 @@ export function getStoredJournal(): ActionableTradeSetup[] {
 
 /** In-memory turant update + disk par async write (UI bilkul block nahi hoga) */
 export function saveJournalRecord(entry: ActionableTradeSetup) {
+  if (isLegacyCorruptRecord(entry)) return;
   const records = [...getStoredJournal()];
   const existingIndex = records.findIndex((r) => r.id === entry.id);
 
   if (existingIndex >= 0) {
     const prev = records[existingIndex];
-    // Agar koi real change nahi hua to bewajah write mat karo
     if (
       prev.stage === entry.stage &&
       prev.currentLtp === entry.currentLtp &&
@@ -86,7 +107,6 @@ export function cleanupOldDailyKeys(todayDateStr: string) {
       if (!k) continue;
       if (k.startsWith(SIGNAL_PREFIX) && k !== keepSignal) keysToRemove.push(k);
       if (k.startsWith(ORB_PREFIX) && k !== keepOrb) keysToRemove.push(k);
-      // Legacy / accidental heavy keys
       if (k === 'sp_quotes_cache' || k === 'market_pulse_quotes_v1') keysToRemove.push(k);
     }
 

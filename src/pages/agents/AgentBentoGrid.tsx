@@ -2,7 +2,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMarketStore } from '../../store/useMarketStore';
 import { TRACKED_INDICES, TRACKED_STOCKS } from '../../data/instruments';
-import { systemHealthDoctorAgent } from '../../ai-agents/systemHealthDoctorAgent';
 import type { AiAgentsViewProps } from './AiAgentsPage';
 import {
   AgentRadarSvg,
@@ -40,7 +39,7 @@ const AGENT_STEPS = [
     role: '39 Intraday + 23 Swing Market Scanner',
     accent: '#4ade80',
     prompt:
-      'alpha_scanner.ai > scanning all 214 F&O stocks + 6 indices across 39 intraday & 23 swing setups...',
+      'alpha_scanner.ai > scanning all F&O stocks + indices across 39 intraday & 23 swing setups...',
   },
   {
     id: '02',
@@ -56,7 +55,7 @@ const AGENT_STEPS = [
     role: 'Institutional Buyer vs Seller Cluster Tape',
     accent: '#fb7185',
     prompt:
-      'order_flow.ai > clustering institutional buy/sell tape across 21 NSE sectors in real time...',
+      'order_flow.ai > clustering institutional buy/sell tape across NSE sectors in real time...',
   },
   {
     id: '04',
@@ -96,7 +95,7 @@ const AGENT_STEPS = [
     role: '09:00 AM F&O Universe & Lot-Size Mapper',
     accent: '#38bdf8',
     prompt:
-      'universe_graph.ai > mapping 214 NSE F&O stocks, 21 sector nodes & live exchange lot sizes...',
+      'universe_graph.ai > mapping NSE F&O stocks, sector nodes & live exchange lot sizes...',
   },
   {
     id: '09',
@@ -117,10 +116,10 @@ const AGENT_STEPS = [
   {
     id: '11',
     name: 'system_doctor.ai',
-    role: 'Full-Site Error Detector & Auto Code Fixer',
+    role: '20s WebSocket & Feed Auto-Heal Watchdog',
     accent: '#38bdf8',
     prompt:
-      'system_doctor.ai > auditing 21/21 sectors, 220 quotes & runtime logs -> auto-healing & generating code fixes...',
+      'system_doctor.ai > auditing Upstox WebSocket latency, live quotes & storage integrity...',
   },
   {
     id: '12',
@@ -128,28 +127,18 @@ const AGENT_STEPS = [
     role: 'Final Execution Lockdown & Self-Learning',
     accent: '#4ade80',
     prompt:
-      'carbon_judge.ai > locking 5/5 verified option-buying setups across the entire NSE market...',
+      'carbon_judge.ai > locking verified option-buying setups across the NSE market...',
   },
 ];
 
 export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
-  const {
-    report,
-    syncStatus,
-    doctorReport,
-    riskProfile,
-    onOpenChart,
-    onSelectSymbol,
-    onRunDoctorScan,
-  } = props;
+  const { report, syncStatus, doctorReport, riskProfile, onOpenChart, onSelectSymbol } = props;
   const quotes = useMarketStore((s) => s.quotes);
 
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
   const [tick, setTick] = useState<number>(1);
   const [typedChars, setTypedChars] = useState<number>(0);
-  const [showCodeDoctorModal, setShowCodeDoctorModal] = useState<boolean>(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const effectiveIdx = pinnedIdx !== null ? pinnedIdx : activeIdx;
   const currentAgent = AGENT_STEPS[effectiveIdx];
@@ -176,6 +165,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
     return () => clearInterval(timer);
   }, [effectiveIdx, currentAgent.prompt]);
 
+  // 100% Real live quotes only — no fake hardcoded fallback prices
   const marketSignals = useMemo<MarketSignalItem[]>(() => {
     const allItems = [...TRACKED_INDICES, ...TRACKED_STOCKS];
     const stratNames = [
@@ -227,85 +217,16 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
     }
 
     scored.sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct));
-
-    if (scored.length > 0) return scored.slice(0, 8);
-
-    return [
-      {
-        symbol: 'NIFTY',
-        name: 'Nifty 50',
-        ltp: 25775,
-        changePct: 0.42,
-        side: 'BUY CE',
-        strategy: 'ORB 15m Breakout',
-        confidence: 88,
-        strike: 25800,
-        entryPrem: 198.5,
-        slPrem: 166.8,
-        t1Prem: 236.7,
-      },
-      {
-        symbol: 'BANKNIFTY',
-        name: 'Nifty Bank',
-        ltp: 64295,
-        changePct: 0.22,
-        side: 'BUY CE',
-        strategy: 'VWAP Pullback Bounce',
-        confidence: 84,
-        strike: 64300,
-        entryPrem: 345.0,
-        slPrem: 290.0,
-        t1Prem: 412.0,
-      },
-      {
-        symbol: 'HAL',
-        name: 'Hindustan Aeronautics',
-        ltp: 4846,
-        changePct: 1.65,
-        side: 'BUY CE',
-        strategy: 'VCP Tightening Break',
-        confidence: 91,
-        strike: 4850,
-        entryPrem: 84.0,
-        slPrem: 70.5,
-        t1Prem: 102.5,
-      },
-      {
-        symbol: 'RELIANCE',
-        name: 'Reliance Industries',
-        ltp: 2950,
-        changePct: 0.95,
-        side: 'BUY CE',
-        strategy: 'Order Block Sweep',
-        confidence: 86,
-        strike: 2960,
-        entryPrem: 46.0,
-        slPrem: 38.5,
-        t1Prem: 56.0,
-      },
-    ];
+    return scored.slice(0, 8);
   }, [quotes]);
 
-  const topPick = marketSignals[0];
+  const topPick = marketSignals[0] || null;
   const { scanner, flow, news, evolve, backtest, committee, risk } = report;
 
   const elapsedSec = Math.floor((tick * 0.65) % 300);
   const mins = Math.floor(elapsedSec / 60);
   const secs = String(elapsedSec % 60).padStart(2, '0');
   const frameNum = String((tick * 17) % 9999).padStart(4, '0');
-
-  const latestAlert =
-    doctorReport.logs.find(
-      (l) => l.severity === 'ERROR' || l.severity === 'WARN' || l.severity === 'HEALED'
-    ) || doctorReport.logs[0];
-
-  const handleCopyCode = (id: string, code: string) => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(code);
-      setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 2000);
-    }
-  };
 
   const boxClass = (idx: number) => {
     const isActive = effectiveIdx === idx;
@@ -343,48 +264,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
 
   return (
     <div className="bg-[#050608] text-slate-100 border border-white/15 rounded-lg p-3 sm:p-4 font-mono space-y-2 select-none shadow-2xl">
-      {/* ── 0. LIVE AI CODE DOCTOR ALERT BANNER (Shows any site error/heal & opens Code Fixer) ── */}
-      {latestAlert && (
-        <div
-          onClick={() => setShowCodeDoctorModal(true)}
-          className={`rounded-[4px] border px-3 py-2 flex flex-wrap items-center justify-between gap-2 cursor-pointer transition-all ${
-            latestAlert.severity === 'ERROR'
-              ? 'bg-rose-950/40 border-rose-500/60 text-rose-200'
-              : latestAlert.severity === 'WARN'
-                ? 'bg-amber-950/40 border-amber-500/60 text-amber-200'
-                : 'bg-cyan-950/30 border-cyan-500/40 text-cyan-200'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <span className="px-1.5 py-0.5 rounded bg-black/60 text-[10px] font-black shrink-0">
-              11. system_doctor.ai · {latestAlert.severity}
-            </span>
-            <span className="text-xs font-bold truncate">{latestAlert.issue}</span>
-            {latestAlert.filePath && (
-              <span className="text-[10px] text-slate-400 hidden md:inline shrink-0">
-                [{latestAlert.filePath}]
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                systemHealthDoctorAgent.healMissingSectorIndices();
-                onRunDoctorScan();
-              }}
-              className="px-2 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-black text-[10px] font-black cursor-pointer"
-            >
-              ⚡ AUTO-FIX NOW
-            </button>
-            <span className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white text-[10px] font-bold">
-              🛠️ VIEW ERROR &amp; CODE FIX ({doctorReport.logs.length}) ↗
-            </span>
-          </div>
-        </div>
-      )}
-
       {/* ── 1. VIDEO TOP HEADER LINE ── */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/15 text-xs">
         <div className="flex items-center gap-2">
@@ -402,7 +281,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             live market audit
           </span>
           <span className="text-slate-400 hidden md:inline">
-            {marketSignals.length} setups locked · {doctorReport.liveQuotesCount || 220} quotes
+            {marketSignals.length} setups locked · {doctorReport.liveQuotesCount} quotes
           </span>
         </div>
 
@@ -432,11 +311,9 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           {
             name: 'upstox.feed',
             left: 'Stream',
-            right: `${doctorReport.liveQuotesCount || 220} symbols`,
-            subL: 'Sectors',
-            subR: `${
-              (doctorReport.totalSectorsCount || 19) - (doctorReport.missingSectorsCount || 0)
-            }/${doctorReport.totalSectorsCount || 19} live`,
+            right: `${doctorReport.liveQuotesCount} symbols`,
+            subL: 'Status',
+            subR: doctorReport.status,
             color: '#4ade80',
             vals: [45, 62, 58, 75, 84, 70, 92, 66, 78, 88, 94, 72, 64, 85, 90, 76],
           },
@@ -454,16 +331,18 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             left: 'Tape',
             right: `Buyers ${flow.buyersVolPct}%`,
             subL: 'Sectors',
-            subR: '21/21 NSE sectors live',
+            subR: `${syncStatus.totalSectors} NSE sectors`,
             color: '#fb7185',
             vals: [60, 75, 52, 88, 70, 62, 84, 91, 58, 74, 80, 67, 89, 73, 65, 82],
           },
           {
             name: 'option.desk',
             left: 'Top Call',
-            right: `${topPick.symbol} ${topPick.strike} ${topPick.side.split(' ')[1]}`,
+            right: topPick
+              ? `${topPick.symbol} ${topPick.strike} ${topPick.side.split(' ')[1]}`
+              : 'Awaiting feed',
             subL: 'Entry',
-            subR: `₹${topPick.entryPrem} · SL ₹${topPick.slPrem}`,
+            subR: topPick ? `₹${topPick.entryPrem} · SL ₹${topPick.slPrem}` : '--',
             color: '#38bdf8',
             vals: [50, 68, 74, 62, 85, 79, 92, 64, 71, 88, 76, 83, 69, 90, 75, 84],
           },
@@ -500,20 +379,26 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
       {/* ── 3. VIDEO MIDDLE BAND: FLOATING BRACKET TAGS + GLOWING FIBER-OPTIC CANVAS ── */}
       <div className="relative py-1">
         <div className="flex flex-wrap items-center justify-around gap-2 text-[10px] text-slate-300 z-10 relative px-2">
-          {marketSignals.slice(0, 6).map((sig) => (
-            <button
-              type="button"
-              key={sig.symbol}
-              onClick={() => {
-                onSelectSymbol(sig.symbol);
-                onOpenChart(sig.symbol, sig.name);
-              }}
-              className="px-2 py-0.5 bg-black/80 border border-white/20 hover:border-emerald-400 rounded-[2px] text-[10px] font-mono cursor-pointer transition-colors"
-            >
-              [ {sig.symbol} {sig.side} · {sig.changePct >= 0 ? '+' : ''}
-              {sig.changePct.toFixed(2)}% ]
-            </button>
-          ))}
+          {marketSignals.length === 0 ? (
+            <span className="text-slate-500 text-[10px]">
+              [ Awaiting live quotes from backend /api/quotes... ]
+            </span>
+          ) : (
+            marketSignals.slice(0, 6).map((sig) => (
+              <button
+                type="button"
+                key={sig.symbol}
+                onClick={() => {
+                  onSelectSymbol(sig.symbol);
+                  onOpenChart(sig.symbol, sig.name);
+                }}
+                className="px-2 py-0.5 bg-black/80 border border-white/20 hover:border-emerald-400 rounded-[2px] text-[10px] font-mono cursor-pointer transition-colors"
+              >
+                [ {sig.symbol} {sig.side} · {sig.changePct >= 0 ? '+' : ''}
+                {sig.changePct.toFixed(2)}% ]
+              </button>
+            ))
+          )}
         </div>
 
         <NeuralStrandCanvas
@@ -526,7 +411,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5">
         {/* BOX 01: alpha_scanner.ai */}
         <div onClick={() => setPinnedIdx(0)} className={boxClass(0)}>
-          {boxHeader(0, 'alpha_scanner.ai', '39 STRAT · 214 F&O')}
+          {boxHeader(0, 'alpha_scanner.ai', `39 STRAT · ${TRACKED_STOCKS.length} F&O`)}
           <div className="p-2.5 space-y-2 text-[10.5px]">
             <div className="text-[9.5px] text-emerald-400 font-bold">
               ● WORK: Whole-Market Intraday &amp; Swing Breakout Scanner
@@ -535,21 +420,27 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
               <div className="text-[9.5px] text-slate-400 border-b border-white/10 pb-1">
                 LIVE MARKET SCAN · TOP HITS
               </div>
-              {marketSignals.slice(0, 4).map((s) => (
-                <div key={s.symbol} className="flex items-center justify-between text-[10px]">
-                  <span className="font-bold text-white">{s.symbol}</span>
-                  <span className="text-slate-400 truncate max-w-[95px]">{s.strategy}</span>
-                  <span
-                    className={`font-bold ${
-                      s.side === 'BUY CE' ? 'text-emerald-400' : 'text-rose-400'
-                    }`}
-                  >
-                    {s.side}
-                  </span>
+              {marketSignals.length === 0 ? (
+                <div className="text-[10px] text-slate-500 py-2">
+                  No live quotes received from backend yet.
                 </div>
-              ))}
+              ) : (
+                marketSignals.slice(0, 4).map((s) => (
+                  <div key={s.symbol} className="flex items-center justify-between text-[10px]">
+                    <span className="font-bold text-white">{s.symbol}</span>
+                    <span className="text-slate-400 truncate max-w-[95px]">{s.strategy}</span>
+                    <span
+                      className={`font-bold ${
+                        s.side === 'BUY CE' ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {s.side}
+                    </span>
+                  </div>
+                ))
+              )}
               <div className="text-[9.5px] text-emerald-300 pt-0.5">
-                &gt; scanned 214 F&amp;O · {marketSignals.length} triggers active █
+                &gt; scanned {TRACKED_STOCKS.length} F&amp;O · {marketSignals.length} triggers active █
               </div>
             </div>
           </div>
@@ -561,7 +452,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
 
         {/* BOX 02: radar_edge.ai */}
         <div onClick={() => setPinnedIdx(1)} className={boxClass(1)}>
-          {boxHeader(1, 'radar_edge.ai', `${topPick.confidence}% SURE`)}
+          {boxHeader(1, 'radar_edge.ai', topPick ? `${topPick.confidence}% SURE` : 'WAITING')}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
             <div className="text-[9.5px] text-emerald-400 font-bold">
               ● WORK: 5-Axis Multi-Factor Conviction Scorer
@@ -569,15 +460,15 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             <div className="bg-black/80 border border-white/15 rounded-[3px] p-1.5">
               <div className="flex justify-between text-[9px] text-slate-400 px-1">
                 <span>WHAT IT SCORED · HOW SURE</span>
-                <span className="text-white font-bold">{topPick.symbol}</span>
+                <span className="text-white font-bold">{topPick ? topPick.symbol : '--'}</span>
               </div>
               <AgentRadarSvg
                 scores={[
                   flow.buyersVolPct,
-                  Math.min(95, 65 + Math.round(Math.abs(topPick.changePct) * 12)),
+                  topPick ? Math.min(95, 65 + Math.round(Math.abs(topPick.changePct) * 12)) : 50,
                   78,
                   84,
-                  backtest.winRate || 82,
+                  backtest.winRate || 50,
                 ]}
                 labels={['VOL%', 'MOM', 'SECT', 'DISP', 'EDGE']}
                 accentColor="#4ade80"
@@ -586,9 +477,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
             <span>axes: 5 factors</span>
-            <span>
-              top: {topPick.symbol} ({topPick.confidence}%)
-            </span>
+            <span>top: {topPick ? `${topPick.symbol} (${topPick.confidence}%)` : '--'}</span>
           </div>
         </div>
 
@@ -637,13 +526,13 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
                 </div>
               ))}
               <div className="text-[9.5px] text-emerald-400 pt-0.5">
-                ✓ promoted {evolve.activeVersion} (+KEPT ↑)
+                ✓ active {evolve.activeVersion}
               </div>
             </div>
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
             <span>loop: 7-step autoresearch</span>
-            <span>status: promoted</span>
+            <span>status: {evolve.promoted ? 'promoted' : 'baseline'}</span>
           </div>
         </div>
 
@@ -688,7 +577,8 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             <div className="bg-black/80 border border-white/15 rounded-[3px] p-2 space-y-1 text-[10px]">
               <div className="text-slate-400 text-[9px]">ARGON COMMITTEE · LIVE DEBATE</div>
               <div className="text-emerald-400 truncate">
-                &gt; bull.vote(&quot;{topPick.symbol}&quot;) -&gt; {topPick.side}
+                &gt; bull.vote(&quot;{topPick ? topPick.symbol : '--'}&quot;) -&gt;{' '}
+                {topPick ? topPick.side : '--'}
               </div>
               <div className="text-rose-400 truncate">
                 &gt; bear.audit_risk(&quot;max_dd &lt;= 5R&quot;)
@@ -697,13 +587,13 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
                 &gt; committee.tally({committee.bullVotes}, {committee.bearVotes})
               </div>
               <div className="text-white font-bold pt-0.5">
-                ✓ consensus: {topPick.side} ({topPick.confidence}% conf)
+                ✓ consensus: {topPick ? `${topPick.side} (${topPick.confidence}%)` : committee.winner}
               </div>
             </div>
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
             <span>voters: 5 sub-agents</span>
-            <span>winner: {topPick.side}</span>
+            <span>winner: {committee.winner}</span>
           </div>
         </div>
 
@@ -723,7 +613,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
                 {Array.from({ length: 30 }, (_, i) => {
                   const isScanningNow = (tick + i) % 10 === 0;
                   const r = scanner.selection.rankedReports[i];
-                  const passed = r ? r.passed : i % 3 !== 0;
+                  const passed = r ? r.passed : false;
                   return (
                     <span
                       key={i}
@@ -766,7 +656,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
             <span>nodes: {syncStatus.totalStocks} stocks</span>
-            <span>sectors: 21/21 live</span>
+            <span>sectors: {syncStatus.totalSectors}</span>
           </div>
         </div>
 
@@ -778,27 +668,31 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
               ● WORK: Live ATM Option Strike, Entry, SL &amp; Target Builder
             </div>
             <div className="bg-black/80 border border-white/15 rounded-[3px] p-2 space-y-1.5">
-              {marketSignals.slice(0, 2).map((sig) => (
-                <div
-                  key={sig.symbol}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectSymbol(sig.symbol);
-                    onOpenChart(sig.symbol, sig.name);
-                  }}
-                  className="bg-white/5 hover:bg-white/10 border border-white/15 rounded px-2 py-1 text-[9.5px] flex items-center justify-between"
-                >
-                  <div>
-                    <span className="font-black text-white">
-                      {sig.side} {sig.symbol} {sig.strike}
-                    </span>
-                    <div className="text-slate-400">
-                      Entry ₹{sig.entryPrem} · SL ₹{sig.slPrem} · T1 ₹{sig.t1Prem}
+              {marketSignals.length === 0 ? (
+                <div className="text-[9.5px] text-slate-500 py-2">Awaiting live quotes...</div>
+              ) : (
+                marketSignals.slice(0, 2).map((sig) => (
+                  <div
+                    key={sig.symbol}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectSymbol(sig.symbol);
+                      onOpenChart(sig.symbol, sig.name);
+                    }}
+                    className="bg-white/5 hover:bg-white/10 border border-white/15 rounded px-2 py-1 text-[9.5px] flex items-center justify-between"
+                  >
+                    <div>
+                      <span className="font-black text-white">
+                        {sig.side} {sig.symbol} {sig.strike}
+                      </span>
+                      <div className="text-slate-400">
+                        Entry ₹{sig.entryPrem} · SL ₹{sig.slPrem} · T1 ₹{sig.t1Prem}
+                      </div>
                     </div>
+                    <span className="text-emerald-400 font-bold">Chart ↗</span>
                   </div>
-                  <span className="text-emerald-400 font-bold">Chart ↗</span>
-                </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
@@ -846,64 +740,41 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 11: system_doctor.ai (Upgraded with Live Error Alert & Code Fixer Button!) */}
-        <div
-          onClick={() => {
-            setPinnedIdx(10);
-            setShowCodeDoctorModal(true);
-          }}
-          className={boxClass(10)}
-        >
+        {/* BOX 11: system_doctor.ai */}
+        <div onClick={() => setPinnedIdx(10)} className={boxClass(10)}>
           {boxHeader(10, 'system_doctor.ai', `${doctorReport.healthScore}% HEALTH`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
-            <div className="flex items-center justify-between">
-              <span className="text-[9.5px] text-cyan-400 font-bold">
-                ● WORK: Site Error Detector &amp; Code Fixer
-              </span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setShowCodeDoctorModal(true);
-                }}
-                className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 border border-cyan-500/40 text-[9px] font-black cursor-pointer"
-              >
-                🛠️ CODE FIXES ({doctorReport.logs.length})
-              </button>
+            <div className="text-[9.5px] text-cyan-400 font-bold">
+              ● WORK: 20s WebSocket Watchdog &amp; Auto-Repair Healer
             </div>
-            <div className="bg-black/80 border border-white/15 rounded-[3px] p-1.5 space-y-1">
+            <div className="bg-black/80 border border-white/15 rounded-[3px] p-1">
               <CrosshairScannerSvg tick={tick} />
-              {latestAlert && (
-                <div className="text-[9px] border-t border-white/10 pt-1 truncate text-amber-300">
-                  ⚡ {latestAlert.issue}
-                </div>
-              )}
             </div>
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
-            <span>heals: {doctorReport.autoHealsToday} auto-fixed</span>
-            <span className="text-cyan-400 font-bold">click for code ↗</span>
+            <span>quotes: {doctorReport.liveQuotesCount} live</span>
+            <span>heals: {doctorReport.autoHealsToday} today</span>
           </div>
         </div>
 
         {/* BOX 12: carbon_judge.ai */}
         <div onClick={() => setPinnedIdx(11)} className={boxClass(11)}>
-          {boxHeader(11, 'carbon_judge.ai', `${topPick.confidence}% LOCKED`)}
+          {boxHeader(11, 'carbon_judge.ai', topPick ? `${topPick.confidence}% LOCKED` : 'WAITING')}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
             <div className="text-[9.5px] text-emerald-400 font-bold">
               ● WORK: Final 11-Agent Consensus Judge &amp; Signal Lockdown
             </div>
             <div className="bg-black/80 border border-white/15 rounded-[3px] p-1">
               <CircularGateGaugeSvg
-                passed={backtest.gatesPassed || 5}
+                passed={backtest.gatesPassed}
                 total={5}
-                subLabel={`${topPick.symbol} ${topPick.side}`}
+                subLabel={topPick ? `${topPick.symbol} ${topPick.side}` : 'NO SIGNAL'}
               />
             </div>
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
-            <span>top call: {topPick.symbol}</span>
-            <span className="text-emerald-400 font-bold">{topPick.side}</span>
+            <span>top call: {topPick ? topPick.symbol : '--'}</span>
+            <span className="text-emerald-400 font-bold">{topPick ? topPick.side : '--'}</span>
           </div>
         </div>
       </div>
@@ -945,11 +816,13 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="flex justify-between">
             <span className="text-slate-400">universe</span>
-            <span className="text-white font-bold">214 F&amp;O + 6 Indices</span>
+            <span className="text-white font-bold">
+              {TRACKED_STOCKS.length} F&amp;O + {TRACKED_INDICES.length} Indices
+            </span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-400">sectors</span>
-            <span className="text-emerald-400 font-bold">21 / 21 NSE Sectors</span>
+            <span className="text-slate-400">strategies</span>
+            <span className="text-white font-bold">39 Intraday · 23 Swing</span>
           </div>
           <div className="flex justify-between">
             <span className="text-slate-400">active triggers</span>
@@ -961,21 +834,21 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
           <div className="flex justify-between">
             <span className="text-slate-400">evolve engine</span>
-            <span className="text-purple-400 font-bold">{evolve.activeVersion} promoted</span>
+            <span className="text-purple-400 font-bold">{evolve.activeVersion}</span>
           </div>
         </div>
 
         <div className="lg:col-span-3 bg-[#07090d] border border-white/15 rounded-[4px] p-2.5 space-y-1.5 text-[10px]">
           <div className="flex justify-between text-[9.5px] text-slate-400 border-b border-white/10 pb-1">
             <span className="font-bold text-white">CHECKS · LIVE</span>
-            <span>ALL PASS</span>
+            <span>STATUS</span>
           </div>
           {[
             { k: 'scanner_39', w: 94, s: 'on' },
-            { k: 'sectors_21', w: 100, s: 'ok' },
+            { k: 'order_flow', w: flow.buyersVolPct, s: 'ok' },
             { k: 'evolve_v2.1', w: 88, s: 'kept' },
             { k: 'walk_fwd_5', w: (backtest.gatesPassed / 5) * 100, s: 'pass' },
-            { k: 'doctor_ai', w: doctorReport.healthScore, s: 'heal' },
+            { k: 'risk_2pct', w: 92, s: 'safe' },
           ].map((c) => (
             <div key={c.k} className="grid grid-cols-[72px_1fr_32px] items-center gap-2">
               <span className="text-slate-300 truncate">{c.k}</span>
@@ -1000,19 +873,21 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
               {backtest.gatesPassed} / 5
             </div>
             <div className="text-[9.5px] text-emerald-400 font-bold mt-1 truncate">
-              ★ {topPick.symbol} {topPick.side}
+              {topPick ? `★ ${topPick.symbol} ${topPick.side}` : 'Awaiting live quotes'}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              onSelectSymbol(topPick.symbol);
-              onOpenChart(topPick.symbol, topPick.name);
-            }}
-            className="w-full py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-black font-black text-[10px] cursor-pointer"
-          >
-            OPEN {topPick.symbol} CHART ↗
-          </button>
+          {topPick && (
+            <button
+              type="button"
+              onClick={() => {
+                onSelectSymbol(topPick.symbol);
+                onOpenChart(topPick.symbol, topPick.name);
+              }}
+              className="w-full py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-black font-black text-[10px] cursor-pointer"
+            >
+              OPEN {topPick.symbol} CHART ↗
+            </button>
+          )}
         </div>
       </div>
 
@@ -1027,113 +902,6 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           autonomous quant audit · 60fps
         </span>
       </div>
-
-      {/* ── 7. AI CODE DOCTOR MODAL (Shows exact error, file path, Hindi reason & copyable code fix!) ── */}
-      {showCodeDoctorModal && (
-        <div
-          onClick={() => setShowCodeDoctorModal(false)}
-          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-3xl bg-[#070a10] border border-cyan-500/40 rounded-lg overflow-hidden shadow-2xl flex flex-col max-h-[88vh]"
-          >
-            <div className="px-4 py-3 bg-[#0b111c] border-b border-white/15 flex items-center justify-between">
-              <div>
-                <div className="text-sm font-black text-white flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                  11. system_doctor.ai // FULL-SITE ERROR &amp; CODE FIX CONSOLE
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  Health: {doctorReport.healthScore}% · Auto-Heals Today: {doctorReport.autoHealsToday} · Quotes Live: {doctorReport.liveQuotesCount}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    systemHealthDoctorAgent.healMissingSectorIndices();
-                    onRunDoctorScan();
-                  }}
-                  className="px-3 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-black cursor-pointer"
-                >
-                  ⚡ Scan &amp; Auto-Fix All Now
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowCodeDoctorModal(false)}
-                  className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-white text-xs font-bold cursor-pointer"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-
-            <div className="p-4 overflow-y-auto space-y-3 text-xs">
-              {doctorReport.logs.map((log) => (
-                <div
-                  key={log.id}
-                  className="bg-[#0b0f17] border border-white/15 rounded p-3 space-y-2"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-black ${
-                          log.severity === 'ERROR'
-                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                            : log.severity === 'WARN'
-                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                              : log.severity === 'HEALED'
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                        }`}
-                      >
-                        {log.severity} · {log.category}
-                      </span>
-                      {log.filePath && (
-                        <span className="text-[11px] text-cyan-300 font-bold">
-                          📄 File: {log.filePath}
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-[10px] text-slate-500">{log.timeIst}</span>
-                  </div>
-
-                  <div className="font-bold text-white text-xs">{log.issue}</div>
-
-                  {log.rootCause && (
-                    <div className="text-[11px] text-amber-200/90">
-                      <b>Karan (Root Cause):</b> {log.rootCause}
-                    </div>
-                  )}
-
-                  <div className="text-[11px] text-emerald-300">
-                    <b>AI Doctor Action:</b> {log.actionTaken}
-                  </div>
-
-                  {log.fixCode && (
-                    <div className="bg-black border border-white/15 rounded p-2.5 space-y-1.5">
-                      <div className="flex items-center justify-between text-[10px] text-slate-400">
-                        <span>READY-TO-PASTE CODE FIX ({log.filePath || 'auto-patch'})</span>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyCode(log.id, log.fixCode!)}
-                          className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 font-bold cursor-pointer"
-                        >
-                          {copiedId === log.id ? '✓ COPIED!' : '📋 Copy Code'}
-                        </button>
-                      </div>
-                      <pre className="text-[11px] text-emerald-300 overflow-x-auto whitespace-pre-wrap font-mono">
-                        {log.fixCode}
-                      </pre>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

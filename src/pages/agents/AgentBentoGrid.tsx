@@ -2,6 +2,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMarketStore } from '../../store/useMarketStore';
 import { TRACKED_INDICES, TRACKED_STOCKS } from '../../data/instruments';
+import { systemHealthDoctorAgent } from '../../ai-agents/systemHealthDoctorAgent';
 import type { AiAgentsViewProps } from './AiAgentsPage';
 import {
   AgentRadarSvg,
@@ -116,10 +117,10 @@ const AGENT_STEPS = [
   {
     id: '11',
     name: 'system_doctor.ai',
-    role: '20s WebSocket & Feed Auto-Heal Watchdog',
+    role: 'Full-Site Error Detector & Auto Code Fixer',
     accent: '#38bdf8',
     prompt:
-      'system_doctor.ai > auditing Upstox WebSocket latency, 21/21 sector feeds & storage integrity...',
+      'system_doctor.ai > auditing 21/21 sectors, 220 quotes & runtime logs -> auto-healing & generating code fixes...',
   },
   {
     id: '12',
@@ -132,13 +133,23 @@ const AGENT_STEPS = [
 ];
 
 export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
-  const { report, syncStatus, doctorReport, riskProfile, onOpenChart, onSelectSymbol } = props;
+  const {
+    report,
+    syncStatus,
+    doctorReport,
+    riskProfile,
+    onOpenChart,
+    onSelectSymbol,
+    onRunDoctorScan,
+  } = props;
   const quotes = useMarketStore((s) => s.quotes);
 
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
   const [tick, setTick] = useState<number>(1);
   const [typedChars, setTypedChars] = useState<number>(0);
+  const [showCodeDoctorModal, setShowCodeDoctorModal] = useState<boolean>(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const effectiveIdx = pinnedIdx !== null ? pinnedIdx : activeIdx;
   const currentAgent = AGENT_STEPS[effectiveIdx];
@@ -283,6 +294,19 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
   const secs = String(elapsedSec % 60).padStart(2, '0');
   const frameNum = String((tick * 17) % 9999).padStart(4, '0');
 
+  const latestAlert =
+    doctorReport.logs.find(
+      (l) => l.severity === 'ERROR' || l.severity === 'WARN' || l.severity === 'HEALED'
+    ) || doctorReport.logs[0];
+
+  const handleCopyCode = (id: string, code: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(code);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 2000);
+    }
+  };
+
   const boxClass = (idx: number) => {
     const isActive = effectiveIdx === idx;
     return `rounded-[4px] border transition-all duration-300 flex flex-col justify-between cursor-pointer overflow-hidden ${
@@ -319,6 +343,48 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
 
   return (
     <div className="bg-[#050608] text-slate-100 border border-white/15 rounded-lg p-3 sm:p-4 font-mono space-y-2 select-none shadow-2xl">
+      {/* ── 0. LIVE AI CODE DOCTOR ALERT BANNER (Shows any site error/heal & opens Code Fixer) ── */}
+      {latestAlert && (
+        <div
+          onClick={() => setShowCodeDoctorModal(true)}
+          className={`rounded-[4px] border px-3 py-2 flex flex-wrap items-center justify-between gap-2 cursor-pointer transition-all ${
+            latestAlert.severity === 'ERROR'
+              ? 'bg-rose-950/40 border-rose-500/60 text-rose-200'
+              : latestAlert.severity === 'WARN'
+                ? 'bg-amber-950/40 border-amber-500/60 text-amber-200'
+                : 'bg-cyan-950/30 border-cyan-500/40 text-cyan-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <span className="px-1.5 py-0.5 rounded bg-black/60 text-[10px] font-black shrink-0">
+              11. system_doctor.ai · {latestAlert.severity}
+            </span>
+            <span className="text-xs font-bold truncate">{latestAlert.issue}</span>
+            {latestAlert.filePath && (
+              <span className="text-[10px] text-slate-400 hidden md:inline shrink-0">
+                [{latestAlert.filePath}]
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                systemHealthDoctorAgent.healMissingSectorIndices();
+                onRunDoctorScan();
+              }}
+              className="px-2 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-black text-[10px] font-black cursor-pointer"
+            >
+              ⚡ AUTO-FIX NOW
+            </button>
+            <span className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white text-[10px] font-bold">
+              🛠️ VIEW ERROR &amp; CODE FIX ({doctorReport.logs.length}) ↗
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* ── 1. VIDEO TOP HEADER LINE ── */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/15 text-xs">
         <div className="flex items-center gap-2">
@@ -367,8 +433,10 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             name: 'upstox.feed',
             left: 'Stream',
             right: `${doctorReport.liveQuotesCount || 220} symbols`,
-            subL: 'Status',
-            subR: 'connected · 21 sectors',
+            subL: 'Sectors',
+            subR: `${
+              (doctorReport.totalSectorsCount || 19) - (doctorReport.missingSectorsCount || 0)
+            }/${doctorReport.totalSectorsCount || 19} live`,
             color: '#4ade80',
             vals: [45, 62, 58, 75, 84, 70, 92, 66, 78, 88, 94, 72, 64, 85, 90, 76],
           },
@@ -778,20 +846,43 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           </div>
         </div>
 
-        {/* BOX 11: system_doctor.ai */}
-        <div onClick={() => setPinnedIdx(10)} className={boxClass(10)}>
+        {/* BOX 11: system_doctor.ai (Upgraded with Live Error Alert & Code Fixer Button!) */}
+        <div
+          onClick={() => {
+            setPinnedIdx(10);
+            setShowCodeDoctorModal(true);
+          }}
+          className={boxClass(10)}
+        >
           {boxHeader(10, 'system_doctor.ai', `${doctorReport.healthScore}% HEALTH`)}
           <div className="p-2.5 space-y-1.5 text-[10.5px]">
-            <div className="text-[9.5px] text-cyan-400 font-bold">
-              ● WORK: 20s WebSocket Watchdog &amp; Auto-Repair Healer
+            <div className="flex items-center justify-between">
+              <span className="text-[9.5px] text-cyan-400 font-bold">
+                ● WORK: Site Error Detector &amp; Code Fixer
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowCodeDoctorModal(true);
+                }}
+                className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 border border-cyan-500/40 text-[9px] font-black cursor-pointer"
+              >
+                🛠️ CODE FIXES ({doctorReport.logs.length})
+              </button>
             </div>
-            <div className="bg-black/80 border border-white/15 rounded-[3px] p-1">
+            <div className="bg-black/80 border border-white/15 rounded-[3px] p-1.5 space-y-1">
               <CrosshairScannerSvg tick={tick} />
+              {latestAlert && (
+                <div className="text-[9px] border-t border-white/10 pt-1 truncate text-amber-300">
+                  ⚡ {latestAlert.issue}
+                </div>
+              )}
             </div>
           </div>
           <div className="px-2.5 py-1 border-t border-white/10 text-[9.5px] text-slate-400 flex justify-between">
-            <span>quotes: {doctorReport.liveQuotesCount || 220} live</span>
-            <span>sectors: 21/21 ok</span>
+            <span>heals: {doctorReport.autoHealsToday} auto-fixed</span>
+            <span className="text-cyan-400 font-bold">click for code ↗</span>
           </div>
         </div>
 
@@ -884,7 +975,7 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
             { k: 'sectors_21', w: 100, s: 'ok' },
             { k: 'evolve_v2.1', w: 88, s: 'kept' },
             { k: 'walk_fwd_5', w: (backtest.gatesPassed / 5) * 100, s: 'pass' },
-            { k: 'risk_2pct', w: 92, s: 'safe' },
+            { k: 'doctor_ai', w: doctorReport.healthScore, s: 'heal' },
           ].map((c) => (
             <div key={c.k} className="grid grid-cols-[72px_1fr_32px] items-center gap-2">
               <span className="text-slate-300 truncate">{c.k}</span>
@@ -936,6 +1027,113 @@ export const AgentBentoGrid: React.FC<AgentBentoGridProps> = ({ props }) => {
           autonomous quant audit · 60fps
         </span>
       </div>
+
+      {/* ── 7. AI CODE DOCTOR MODAL (Shows exact error, file path, Hindi reason & copyable code fix!) ── */}
+      {showCodeDoctorModal && (
+        <div
+          onClick={() => setShowCodeDoctorModal(false)}
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-3xl bg-[#070a10] border border-cyan-500/40 rounded-lg overflow-hidden shadow-2xl flex flex-col max-h-[88vh]"
+          >
+            <div className="px-4 py-3 bg-[#0b111c] border-b border-white/15 flex items-center justify-between">
+              <div>
+                <div className="text-sm font-black text-white flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                  11. system_doctor.ai // FULL-SITE ERROR &amp; CODE FIX CONSOLE
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Health: {doctorReport.healthScore}% · Auto-Heals Today: {doctorReport.autoHealsToday} · Quotes Live: {doctorReport.liveQuotesCount}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    systemHealthDoctorAgent.healMissingSectorIndices();
+                    onRunDoctorScan();
+                  }}
+                  className="px-3 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-black cursor-pointer"
+                >
+                  ⚡ Scan &amp; Auto-Fix All Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCodeDoctorModal(false)}
+                  className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-white text-xs font-bold cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-3 text-xs">
+              {doctorReport.logs.map((log) => (
+                <div
+                  key={log.id}
+                  className="bg-[#0b0f17] border border-white/15 rounded p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                          log.severity === 'ERROR'
+                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                            : log.severity === 'WARN'
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              : log.severity === 'HEALED'
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                        }`}
+                      >
+                        {log.severity} · {log.category}
+                      </span>
+                      {log.filePath && (
+                        <span className="text-[11px] text-cyan-300 font-bold">
+                          📄 File: {log.filePath}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[10px] text-slate-500">{log.timeIst}</span>
+                  </div>
+
+                  <div className="font-bold text-white text-xs">{log.issue}</div>
+
+                  {log.rootCause && (
+                    <div className="text-[11px] text-amber-200/90">
+                      <b>Karan (Root Cause):</b> {log.rootCause}
+                    </div>
+                  )}
+
+                  <div className="text-[11px] text-emerald-300">
+                    <b>AI Doctor Action:</b> {log.actionTaken}
+                  </div>
+
+                  {log.fixCode && (
+                    <div className="bg-black border border-white/15 rounded p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] text-slate-400">
+                        <span>READY-TO-PASTE CODE FIX ({log.filePath || 'auto-patch'})</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyCode(log.id, log.fixCode!)}
+                          className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-300 font-bold cursor-pointer"
+                        >
+                          {copiedId === log.id ? '✓ COPIED!' : '📋 Copy Code'}
+                        </button>
+                      </div>
+                      <pre className="text-[11px] text-emerald-300 overflow-x-auto whitespace-pre-wrap font-mono">
+                        {log.fixCode}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

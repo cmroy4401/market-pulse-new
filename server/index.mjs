@@ -19,8 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { createProvider } from './providers/index.mjs';
 import { createFlowEngine } from './flowEngine.mjs';
 import { fetchSymbolNews } from './newsFeed.mjs';
-import { ALL_INSTRUMENTS, TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../src/data/instruments.ts';
-
+import { ALL_INSTRUMENTS, TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../src/data/instruments.data.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT) || 8787;
 const HOST = process.env.HOST || '0.0.0.0';

@@ -298,7 +298,6 @@ export interface TradeSignalMark {
   bull: boolean;
   grade: 'A+' | 'STD';
   reason: string;
-  // Built-in R:R Box levels anchored to this exact signal candle
   entry: number;
   sl: number;
   t1: number;
@@ -319,14 +318,6 @@ export interface TradePlanOverlay {
   z3: number;
 }
 
-/**
- * UNIFIED 39-STRATEGY + SMC LIQUIDITY SWEEP SIGNAL ENGINE:
- * - Combines the #1 Auto-Picked Winning Strategy (from the 39 Intraday / 23 Swing strategies + v2.1 Self-Improvement)
- *   with Early Top/Bottom SMC Liquidity Sweeps into ONE unified signal stream!
- * - Every `★ BUY` / `★ SELL` signal has its own Red (SL Risk) + Green (Target Reward) R:R Box
- *   starting right at the signal candle (`idx` -> `endIdx`).
- * - Zero contradiction between `NOVA`, `STRAT`, and Intraday Booster!
- */
 export function detectTradeSignals(
   candles: Candle[],
   structs: StructureLabel[],
@@ -334,7 +325,7 @@ export function detectTradeSignals(
   obfvg?: ReturnType<typeof detectOBFVG>,
   intraday = true,
   stratOverlay?: ChartStrategyOverlayData | null,
-   sliceOffset = 0
+  sliceOffset = 0
 ): { signals: TradeSignalMark[]; plan: TradePlanOverlay | null } {
   const n = candles.length;
   if (n < 15) return { signals: [], plan: null };
@@ -355,7 +346,6 @@ export function detectTradeSignals(
     sessionStartFor[i] = intraday ? curDayStart : 0;
   }
 
-  // Confirmed 3-bar swing highs & lows (for Double Top / Double Bottom SSL/BSL sweeps)
   const w = 3;
   const swingHighs: Array<{ idx: number; price: number }> = [];
   const swingLows: Array<{ idx: number; price: number }> = [];
@@ -372,27 +362,22 @@ export function detectTradeSignals(
 
   type RawCandidate = {
     idx: number;
-    endIdx?: number;
     price: number;
     side: Side;
     kind: string;
     bull: boolean;
     grade: 'A+' | 'STD';
     reason: string;
-    priority: number; // 2 = Winning Strategy, 1 = SMC Sweep / CHoCH
+    priority: number;
     presetEntry?: number;
     presetSl?: number;
-    presetTarget?: number;
-    presetExitIdx?: number;
   };
 
   const candidates: RawCandidate[] = [];
 
-  // 1. Add trades from the #1 Auto-Picked Winning Strategy (39 Intraday / 23 Swing + v2.1)
   if (stratOverlay && stratOverlay.trades.length > 0) {
     for (const t of stratOverlay.trades) {
       const localEntryIdx = t.entryIdx - sliceOffset;
-      const localExitIdx = t.exitIdx - sliceOffset;
       if (localEntryIdx < 1 || localEntryIdx >= n) continue;
 
       const c = candles[localEntryIdx];
@@ -408,13 +393,10 @@ export function detectTradeSignals(
         priority: 2,
         presetEntry: t.entryPrice,
         presetSl: t.stopPrice,
-        presetTarget: t.targetPrice,
-        presetExitIdx: Math.max(localEntryIdx, Math.min(n - 1, localExitIdx)),
       });
     }
   }
 
-  // 2. Scan Early SMC Top/Bottom Liquidity Sweeps & CHoCH Reversals
   const chochByIdx = new Map<number, StructureLabel>();
   for (const s of structs) {
     if (s.kind === 'CHoCH' || s.kind === 'BOS') {
@@ -447,7 +429,6 @@ export function detectTradeSignals(
     const maxH2 = Math.max(c.h, prev.h);
     const minL2 = Math.min(c.l, prev.l);
 
-    // ── EARLY TOP ★ SELL (BSL Liquidity Sweep / Climax Top Rejection) ──
     const notOpeningDriveFade = !intraday || barsInSession >= 4 || e9 < e21;
     if (notOpeningDriveFade) {
       const atMajorTop = maxH2 >= high25 - curAtr * 0.12;
@@ -503,7 +484,6 @@ export function detectTradeSignals(
       }
     }
 
-    // ── EARLY BOTTOM ★ BUY (SSL Liquidity Sweep / Double Bottom / Climax Hammer) ──
     const atMajorBot = minL2 <= low25 + curAtr * 0.12;
     const deepPanicFlush = e21 - minL2 >= curAtr * 1.5;
     const climaxBotReversal =
@@ -568,9 +548,6 @@ export function detectTradeSignals(
     }
   }
 
-  // 3. Unified Deduplication:
-  // Sort chronologically; if two candidates land within 12 bars on the same day, keep the higher-priority one
-  // (so the #1 Winning Strategy from the 39 strategies never clashes with an opposite SMC signal).
   candidates.sort((a, b) => a.idx - b.idx || b.priority - a.priority);
 
   const cleaned: RawCandidate[] = [];
@@ -589,7 +566,6 @@ export function detectTradeSignals(
     cleaned.push(cand);
   }
 
-  // 4. Build Complete Red (SL) & Green (Target) R:R Box for EVERY unified signal!
   const finalSignals: TradeSignalMark[] = cleaned.slice(-12).map((s, sIdx, arr) => {
     const idx = s.idx;
     const c = candles[idx];
@@ -608,13 +584,9 @@ export function detectTradeSignals(
 
     const sl = entry - dirSign * dist;
     const t1 = entry + dirSign * dist * 1.2;
-    const t2 =
-      s.presetTarget && s.presetTarget > 0
-        ? s.presetTarget
-        : entry + dirSign * dist * 2.2;
+    const t2 = entry + dirSign * dist * 2.2;
     const t3 = entry + dirSign * dist * 3.2;
 
-    // Cap the R:R box before the end of the trading session OR before the next signal on the chart
     const nextSig = arr[sIdx + 1];
     let maxBar = n - 1;
     for (let k = idx + 1; k < n; k++) {
@@ -628,10 +600,11 @@ export function detectTradeSignals(
       }
     }
 
+    const isStillRunningLive =
+      (!intraday || dayKeys[n - 1] === dayKeys[idx]) && maxBar === n - 1;
     let endIdx = Math.max(idx + 1, maxBar);
-    let status: TradeSignalMark['status'] =
-      (!intraday || dayKeys[n - 1] === dayKeys[idx]) && maxBar === n - 1 ? 'LIVE' : 'WIN';
-    let bestPx = entry;
+    let status: TradeSignalMark['status'] = isStillRunningLive ? 'LIVE' : 'WIN';
+    let exitPx = candles[endIdx]?.c ?? entry;
 
     for (let k = idx + 1; k <= maxBar; k++) {
       const bar = candles[k];
@@ -639,37 +612,36 @@ export function detectTradeSignals(
         if (bar.l <= sl) {
           endIdx = k;
           status = 'SL';
-          bestPx = sl;
+          exitPx = sl;
           break;
         }
-        if (bar.h > bestPx) bestPx = bar.h;
         if (bar.h >= t3) {
           endIdx = k;
           status = 'WIN';
-          bestPx = t3;
+          exitPx = t3;
           break;
         }
       } else {
         if (bar.h >= sl) {
           endIdx = k;
           status = 'SL';
-          bestPx = sl;
+          exitPx = sl;
           break;
         }
-        if (bar.l < bestPx) bestPx = bar.l;
         if (bar.l <= t3) {
           endIdx = k;
           status = 'WIN';
-          bestPx = t3;
+          exitPx = t3;
           break;
         }
       }
     }
 
-    const netR =
-      status === 'SL'
-        ? -1.0
-        : Number((Math.abs(bestPx - entry) / Math.max(dist, 1e-6)).toFixed(2));
+    const rawR = ((exitPx - entry) * dirSign) / Math.max(dist, 1e-6);
+    const netR = status === 'SL' ? -1.0 : Number(rawR.toFixed(2));
+    if (status === 'WIN' && netR < 0) {
+      status = 'SL';
+    }
 
     return {
       idx: s.idx,
@@ -690,7 +662,6 @@ export function detectTradeSignals(
     };
   });
 
-  // 5. Latest Signal drives the ENTRY / SL / T1 / T2 / T3 lines (`plan`)
   const latestSignal = finalSignals.length > 0 ? finalSignals[finalSignals.length - 1] : null;
 
   const plan: TradePlanOverlay | null = latestSignal

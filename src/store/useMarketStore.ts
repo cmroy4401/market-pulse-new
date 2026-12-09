@@ -54,8 +54,9 @@ interface MarketState {
 }
 
 /**
- * persist pehle har quote batch par ~250 quotes ko JSON.stringify + localStorage.setItem karta tha
- * (har tick par main thread block -> phone par lag). Ab write 3 sec me ek baar hota hai.
+ * Settings jaise chhote data ke liye debounce enough hai.
+ * Quotes yahan persist NAHI hote — live SSE se aate hain; unhe likhne se
+ * localStorage bhar jata tha aur har few seconds JSON.stringify se UI lag hoti thi.
  */
 const WRITE_DELAY_MS = 3000;
 const pendingWrites = new Map<string, string>();
@@ -100,6 +101,30 @@ if (typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushWrites();
   });
+
+  // Ek baar purane bloated persist (jisme pure quotes the) ko chhota settings-only blob se replace karo
+  try {
+    const PERSIST_KEY = 'stockpulse-market-settings';
+    const raw = localStorage.getItem(PERSIST_KEY);
+    if (raw && raw.length > 8_000) {
+      const parsed = JSON.parse(raw);
+      const state = parsed?.state ?? parsed;
+      const slim = {
+        state: {
+          settings: {
+            ...(state?.settings || {}),
+            clientSecret: '',
+            accessToken: null,
+          },
+          focus: state?.focus || 'NIFTY',
+        },
+        version: parsed?.version ?? 0,
+      };
+      localStorage.setItem(PERSIST_KEY, JSON.stringify(slim));
+    }
+  } catch {
+    // ignore
+  }
 }
 
 const envToken: string | null = null;
@@ -228,22 +253,25 @@ export const useMarketStore = create<MarketState>()(
     {
       name: 'stockpulse-market-settings',
       storage: createJSONStorage(() => debouncedStorage),
+      // Sirf settings persist: quotes live feed se aate hain, disk pe rakhne ki zarurat nahi
       partialize: (state) => ({
         settings: { ...state.settings, clientSecret: '', accessToken: null },
-        quotes: state.quotes,
-        lastTickAt: state.lastTickAt,
+        focus: state.focus,
       }),
       merge: (persisted, current) => {
         const p = (persisted || {}) as Partial<MarketState>;
+        // Purane versions me quotes bhi save hote the — ignore, memory se start karo
         return {
           ...current,
-          ...p,
           settings: {
             ...DEFAULT_SETTINGS,
             ...(p.settings || {}),
             clientSecret: '',
             accessToken: (p.settings && p.settings.accessToken) || envToken,
           },
+          focus: typeof p.focus === 'string' && p.focus ? p.focus : current.focus,
+          quotes: {},
+          lastTickAt: null,
         };
       },
     }

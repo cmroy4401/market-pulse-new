@@ -1,12 +1,11 @@
-export interface InstrumentInfo {
-  symbol: string;
-  name: string;
-  instrumentKey: string;
-  isIndex?: boolean;
-}
+/**
+ * Shared instrument universe (plain ESM — no TypeScript).
+ * Server aur frontend dono yahi se data lete hain.
+ * Types frontend me instruments.ts se aate hain.
+ */
 
 // 1. F&O INDICES + VIX (6)
-export const TRACKED_INDICES: InstrumentInfo[] = [
+export const TRACKED_INDICES = [
   { symbol: 'NIFTY', name: 'Nifty 50', instrumentKey: 'NSE_INDEX|Nifty 50', isIndex: true },
   { symbol: 'BANKNIFTY', name: 'Bank Nifty', instrumentKey: 'NSE_INDEX|Nifty Bank', isIndex: true },
   { symbol: 'FINNIFTY', name: 'FinNifty', instrumentKey: 'NSE_INDEX|Nifty Fin Service', isIndex: true },
@@ -16,7 +15,7 @@ export const TRACKED_INDICES: InstrumentInfo[] = [
 ];
 
 // 1.2 OFFICIAL NSE SECTORAL INDICES (22)
-export const TRACKED_SECTOR_INDICES: InstrumentInfo[] = [
+export const TRACKED_SECTOR_INDICES = [
   { symbol: 'NIFTY_MEDIA', name: 'Nifty Media', instrumentKey: 'NSE_INDEX|Nifty Media', isIndex: true },
   { symbol: 'NIFTY_REALTY', name: 'Nifty Realty', instrumentKey: 'NSE_INDEX|Nifty Realty', isIndex: true },
   { symbol: 'NIFTY_DEFENCE', name: 'Nifty India Defence', instrumentKey: 'NSE_INDEX|Nifty Ind Defence', isIndex: true },
@@ -44,7 +43,7 @@ export const TRACKED_SECTOR_INDICES: InstrumentInfo[] = [
 
 
 // 2. ACTIVE NSE F&O STOCKS (213)
-export const TRACKED_STOCKS: InstrumentInfo[] = [
+export const TRACKED_STOCKS = [
   { symbol: '360ONE', name: '360 ONE WAM LIMITED', instrumentKey: 'NSE_EQ|INE466L01038' },
   { symbol: 'ABB', name: 'ABB INDIA LIMITED', instrumentKey: 'NSE_EQ|INE117A01022' },
   { symbol: 'ABCAPITAL', name: 'Aditya Birla Capital Limited', instrumentKey: 'NSE_EQ|INE674K01013' },
@@ -261,7 +260,7 @@ export const TRACKED_STOCKS: InstrumentInfo[] = [
   { symbol: 'ZYDUSLIFE', name: 'ZYDUS LIFESCIENCES LTD', instrumentKey: 'NSE_EQ|INE010B01027' },
 ];
 
-export const ALL_INSTRUMENTS: InstrumentInfo[] = [
+export const ALL_INSTRUMENTS = [
   ...TRACKED_INDICES,
   ...TRACKED_STOCKS,
 ];

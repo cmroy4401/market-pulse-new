@@ -143,7 +143,7 @@ export function runCarbonJudgeAgent(params: {
     reasons.push(`Self-Improvement Loop promoted ${evolve.activeVersion}`);
   }
 
-  if (committee.winner === scanner.bias && scanner.bias !== 'NEUTRAL') {
+  if (committee.winner === scanner.bias) {
     confidence += 14;
     reasons.push(`Committee aligned (${committee.scoreLabel})`);
   } else if (committee.winner === 'SPLIT') {

@@ -73,7 +73,7 @@ export function clearStoredJournal() {
   }
 }
 
-/** Purane dino ke ORB aur Signal keys auto-clean karta hai taaki localStorage full na ho */
+/** Purane dino ke ORB / Signal keys + known bloated leftovers auto-clean */
 export function cleanupOldDailyKeys(todayDateStr: string) {
   if (typeof window === 'undefined') return;
   try {
@@ -86,6 +86,8 @@ export function cleanupOldDailyKeys(todayDateStr: string) {
       if (!k) continue;
       if (k.startsWith(SIGNAL_PREFIX) && k !== keepSignal) keysToRemove.push(k);
       if (k.startsWith(ORB_PREFIX) && k !== keepOrb) keysToRemove.push(k);
+      // Legacy / accidental heavy keys
+      if (k === 'sp_quotes_cache' || k === 'market_pulse_quotes_v1') keysToRemove.push(k);
     }
 
     keysToRemove.forEach((k) => localStorage.removeItem(k));

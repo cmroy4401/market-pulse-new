@@ -2,9 +2,17 @@
 import { useMarketStore } from '../store/useMarketStore';
 import type { Quote } from '../types/market.types';
 
-if (typeof window !== 'undefined') {
+// Debug helper: sirf dev mode mein (production mein store window par expose nahi hoga)
+if (typeof window !== 'undefined' && import.meta.env.DEV) {
   (window as any).useMarketStore = useMarketStore;
 }
+
+/** SSE ticks ko itne ms tak jama karke ek hi baar store me dete hain (re-render kam => lag kam) */
+const TICK_FLUSH_MS = 300;
+/** Itni der tak server se koi message na aaye to stream ko stale maan kar reconnect karte hain */
+const STALE_AFTER_MS = 60_000;
+const RECONNECT_BASE_MS = 2_000;
+const RECONNECT_MAX_MS = 30_000;
 
 const BACKEND_URL = (
   import.meta.env.VITE_API_BASE ||
@@ -33,6 +41,12 @@ class UpstoxLiveFeedEngine {
   private isBackendMode: boolean = false;
   private isConnecting: boolean = false;
   private backendFailReason: string = '';
+  private reconnectAttempts: number = 0;
+
+  private pendingTicks: Record<string, Quote> = {};
+  private flushTimer: number | null = null;
+  private lastMessageAt: number = 0;
+  private staleTimer: number | null = null;
 
   private atmPremiumBySymbol: Map<string, AtmOptionPremium> = new Map();
   private atmPollTimer: number | null = null;
@@ -50,8 +64,32 @@ class UpstoxLiveFeedEngine {
     };
   }
 
-  private emitQuotes(batch: Record<string, Quote>) {
+  /**
+   * Ticks ko turant store me nahi likhte; pehle pendingTicks me merge karte hain
+   * (same symbol ka naya tick purane ko replace karta hai) aur TICK_FLUSH_MS baad ek baar flush.
+   * immediate=true sirf pehle snapshot ke liye.
+   */
+  private emitQuotes(batch: Record<string, Quote>, immediate = false) {
     if (!batch || Object.keys(batch).length === 0) return;
+    Object.assign(this.pendingTicks, batch);
+    if (immediate) {
+      this.flushTicks();
+      return;
+    }
+    if (this.flushTimer === null) {
+      this.flushTimer = window.setTimeout(() => this.flushTicks(), TICK_FLUSH_MS);
+    }
+  }
+
+  private flushTicks() {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    const batch = this.pendingTicks;
+    if (Object.keys(batch).length === 0) return;
+    this.pendingTicks = {};
+
     useMarketStore.getState().updateBatchQuotes(batch);
     this.quoteListeners.forEach((fn) => {
       try {
@@ -60,6 +98,30 @@ class UpstoxLiveFeedEngine {
         console.warn('[UpstoxFeed] quote listener error:', e);
       }
     });
+  }
+
+  private startStaleWatchdog() {
+    this.stopStaleWatchdog();
+    this.lastMessageAt = Date.now();
+    this.staleTimer = window.setInterval(() => {
+      if (this.isDestroyed || !this.sse) return;
+      if (Date.now() - this.lastMessageAt > STALE_AFTER_MS) {
+        console.warn('[UpstoxFeed] Stream stale (koi message nahi aaya). Reconnecting...');
+        this.sse.close();
+        this.sse = null;
+        this.isBackendMode = false;
+        useMarketStore.getState().setConnectionStatus('disconnected', 'Backend stream stale, reconnecting');
+        this.stopStaleWatchdog();
+        this.scheduleReconnect();
+      }
+    }, 10_000);
+  }
+
+  private stopStaleWatchdog() {
+    if (this.staleTimer !== null) {
+      clearInterval(this.staleTimer);
+      this.staleTimer = null;
+    }
   }
 
   private async connectToBackend(): Promise<boolean> {
@@ -77,7 +139,7 @@ class UpstoxLiveFeedEngine {
       if (quotesRes.ok) {
         const json = await quotesRes.json();
         if (json?.quotes && Object.keys(json.quotes).length > 0) {
-          this.emitQuotes(json.quotes);
+          this.emitQuotes(json.quotes, true);
         }
       }
       if (this.isDestroyed) return false;
@@ -96,13 +158,16 @@ class UpstoxLiveFeedEngine {
       stream.onopen = () => {
         console.log('[UpstoxFeed] Connected to Market Pulse Backend at', BACKEND_URL || window.location.origin);
         this.isBackendMode = true;
+        this.reconnectAttempts = 0;
+        this.startStaleWatchdog();
         useMarketStore.getState().setConnectionStatus('connected', null);
       };
 
       stream.onmessage = (event) => {
+        this.lastMessageAt = Date.now();
         try {
           const data = JSON.parse(event.data);
-          if (data?.type === 'connected') return;
+          if (data?.type === 'connected' || data?.type === 'ping') return;
           if (data && typeof data === 'object') {
             this.emitQuotes(data);
           }
@@ -124,6 +189,7 @@ class UpstoxLiveFeedEngine {
           stream.close();
           if (this.sse === stream) this.sse = null;
           this.isBackendMode = false;
+          this.stopStaleWatchdog();
           this.scheduleReconnect();
         }
       };
@@ -160,10 +226,13 @@ class UpstoxLiveFeedEngine {
 
   private scheduleReconnect() {
     if (this.reconnectTimeout !== null || this.isDestroyed) return;
+    // Exponential backoff: 2s, 4s, 8s ... max 30s
+    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempts);
+    this.reconnectAttempts += 1;
     this.reconnectTimeout = window.setTimeout(() => {
       this.reconnectTimeout = null;
       void this.connect();
-    }, 5000);
+    }, delay);
   }
 
   public async connect() {
@@ -206,6 +275,13 @@ class UpstoxLiveFeedEngine {
       clearInterval(this.atmPollTimer);
       this.atmPollTimer = null;
     }
+    this.stopStaleWatchdog();
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.pendingTicks = {};
+    this.reconnectAttempts = 0;
     if (this.sse) {
       this.sse.close();
       this.sse = null;

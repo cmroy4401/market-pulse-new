@@ -14,7 +14,7 @@ import {
   marketCloseMinuteFor,
   MARKET_OPEN_MINUTE,
 } from '../lib/marketSession';
-import { fetchIntradayCandles } from './candleApi';
+import { fetchHistoryCandles, fetchIntradayCandles } from './candleApi';
 import { upstoxFeed } from './upstoxFeed';
 import {
   getStoredJournal,
@@ -34,7 +34,6 @@ import {
   evaluateORB,
 } from '../strategies/ruleEvaluators';
 
-// Backwards-compatible re-exports taaki baaki sab files bina error ke chalti rahein
 export type {
   SignalAction,
   RuleCardState,
@@ -58,6 +57,8 @@ const getTodayDateStr = () => marketParts(Date.now()).dateKey;
 const getTodayKey = () => `${STORAGE_KEY_PREFIX}${getTodayDateStr()}`;
 const getTodayOrbKey = () => `${ORB_STORAGE_KEY_PREFIX}${getTodayDateStr()}`;
 
+const istYmd = (ms: number) => marketParts(ms).dateKey;
+
 class SignalEngineService {
   private confirmedTimestamps: Map<string, string> = new Map();
   private baselineOi: Map<string, number> = new Map();
@@ -69,13 +70,11 @@ class SignalEngineService {
   private seedQueueRunning = false;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private cumVolume: Map<string, number> = new Map();
-  private journalSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     cleanupOldDailyKeys(getTodayDateStr());
     this.loadPersistedData();
 
-    // Background mein SSE ticks aate hi signal engine khud process karega (UI render ke andar nahi)
     upstoxFeed.onQuotes((batch) => {
       for (const [sym, q] of Object.entries(batch)) {
         if (q && q.ltp > 0) {
@@ -83,7 +82,6 @@ class SignalEngineService {
           this.processQuote(q);
         }
       }
-      this.scheduleJournalSync();
       void this.runBackgroundSeed();
     });
   }
@@ -125,16 +123,11 @@ class SignalEngineService {
     }
   }
 
-  private scheduleJournalSync() {
-    if (typeof window === 'undefined' || this.journalSyncTimer) return;
-    this.journalSyncTimer = setTimeout(() => {
-      this.journalSyncTimer = null;
-      if (Object.keys(this.liveQuotesCache).length === 0) return;
-      computeActionableSetups(this.liveQuotesCache, TRACKED_STOCKS, true);
-      computeIndexOptionSetups(this.liveQuotesCache, true);
-    }, 3000);
-  }
-
+  /**
+   * Seeds 15 days of 5-minute historical candles + today's live intraday candles
+   * so Intraday Booster, AI Agents Desk, and NovaQuantChart share the exact same
+   * multi-day 5m dataset (eliminating "0% Win · +0R" and strategy mismatches).
+   */
   public async seedSymbol(symbol: string): Promise<void> {
     const clean = symbol.toUpperCase().trim();
     const key = INSTRUMENT_KEY_BY_SYMBOL.get(clean);
@@ -144,15 +137,33 @@ class SignalEngineService {
     const lastSeed = this.seededAt.get(clean) || 0;
     const existing = this.candleBuffers.get(clean) || [];
     if (this.seedInFlight.has(clean)) return;
-    if (existing.length >= 15 && now - lastSeed < 10 * 60_000) return;
-    if (lastSeed > 0 && now - lastSeed < 60_000) return;
+    if (existing.length >= 60 && now - lastSeed < 5 * 60_000) return;
+    if (lastSeed > 0 && now - lastSeed < 30_000) return;
 
     this.seedInFlight.add(clean);
     this.seededAt.set(clean, now);
 
     try {
-      const res = await fetchIntradayCandles(key, '1minute');
-      if (!res.ok || !Array.isArray(res.candles) || res.candles.length === 0) return;
+      const toDate = istYmd(now);
+      const fromDate = istYmd(now - 15 * 86_400_000);
+
+      const [histRes, intraRes] = await Promise.all([
+        fetchHistoryCandles(key, '1minute', toDate, fromDate).catch(() => ({
+          ok: false,
+          candles: [],
+        })),
+        fetchIntradayCandles(key, '1minute').catch(() => ({
+          ok: false,
+          candles: [],
+        })),
+      ]);
+
+      const combinedRaw = [
+        ...(histRes.ok && Array.isArray(histRes.candles) ? histRes.candles : []),
+        ...(intraRes.ok && Array.isArray(intraRes.candles) ? intraRes.candles : []),
+      ];
+
+      if (combinedRaw.length === 0) return;
 
       const todayKey = getTodayDateStr();
       const buckets = new Map<number, SignalCandle>();
@@ -160,7 +171,9 @@ class SignalEngineService {
       let orbLow = Infinity;
       let hasOrbCandles = false;
 
-      for (const row of res.candles) {
+      // Sort oldest -> newest before aggregating into 5m buckets
+      const parsedRows: Array<{ ms: number; o: number; h: number; l: number; c: number; v: number }> = [];
+      for (const row of combinedRaw) {
         if (!Array.isArray(row) || row.length < 5) continue;
         const rawTs = typeof row[0] === 'number' ? row[0] : Date.parse(String(row[0]));
         const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
@@ -170,33 +183,39 @@ class SignalEngineService {
         const c = Number(row[4]);
         const v = Number(row[5] ?? 0);
         if (!Number.isFinite(ms) || !(o > 0) || !(c > 0)) continue;
+        parsedRows.push({ ms, o, h, l, c, v: Number.isFinite(v) && v > 0 ? v : 0 });
+      }
 
-        const parts = marketParts(ms);
-        if (parts.dateKey !== todayKey) continue;
-        if (parts.minuteOfDay < MARKET_OPEN_MINUTE || parts.minuteOfDay > marketCloseMinuteFor(ms)) continue;
+      parsedRows.sort((a, b) => a.ms - b.ms);
 
-        if (parts.minuteOfDay >= 555 && parts.minuteOfDay < 570) {
-          orbHigh = Math.max(orbHigh, h);
-          orbLow = Math.min(orbLow, l);
+      for (const r of parsedRows) {
+        const parts = marketParts(r.ms);
+        if (parts.minuteOfDay < MARKET_OPEN_MINUTE || parts.minuteOfDay > marketCloseMinuteFor(r.ms)) {
+          continue;
+        }
+
+        if (parts.dateKey === todayKey && parts.minuteOfDay >= 555 && parts.minuteOfDay < 570) {
+          orbHigh = Math.max(orbHigh, r.h);
+          orbLow = Math.min(orbLow, r.l);
           hasOrbCandles = true;
         }
 
-        const sec = Math.floor(ms / 1000);
+        const sec = Math.floor(r.ms / 1000);
         const bucketTime = Math.floor(sec / 300) * 300;
         const prev = buckets.get(bucketTime);
         if (prev) {
-          prev.high = Math.max(prev.high, h);
-          prev.low = Math.min(prev.low, l);
-          prev.close = c;
-          prev.volume += Number.isFinite(v) && v > 0 ? v : 0;
+          prev.high = Math.max(prev.high, r.h);
+          prev.low = Math.min(prev.low, r.l);
+          prev.close = r.c;
+          prev.volume += r.v;
         } else {
           buckets.set(bucketTime, {
             time: bucketTime,
-            open: o,
-            high: h,
-            low: l,
-            close: c,
-            volume: Number.isFinite(v) && v > 0 ? v : 0,
+            open: r.o,
+            high: r.h,
+            low: r.l,
+            close: r.c,
+            volume: r.v,
           });
         }
       }
@@ -224,7 +243,7 @@ class SignalEngineService {
         }
         const merged = Array.from(buckets.values())
           .sort((a, b) => a.time - b.time)
-          .slice(-100);
+          .slice(-320);
         this.candleBuffers.set(clean, merged);
       }
     } catch {
@@ -238,20 +257,28 @@ class SignalEngineService {
     if (this.seedQueueRunning) return;
     this.seedQueueRunning = true;
     try {
-      const topMovers = Object.values(this.liveQuotesCache)
-        .filter((q) => q && q.ltp > 0 && INSTRUMENT_KEY_BY_SYMBOL.has(q.symbol.toUpperCase()))
-        .sort((a, b) => Math.abs(b.changePct ?? 0) - Math.abs(a.changePct ?? 0))
-        .slice(0, 30)
+      const allLive = Object.values(this.liveQuotesCache).filter(
+        (q) => q && q.ltp > 0 && INSTRUMENT_KEY_BY_SYMBOL.has(q.symbol.toUpperCase())
+      );
+      const topGainers = [...allLive]
+        .filter((q) => (q.changePct ?? 0) >= 0)
+        .sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))
+        .slice(0, 12)
+        .map((q) => q.symbol.toUpperCase());
+      const topLosers = [...allLive]
+        .filter((q) => (q.changePct ?? 0) < 0)
+        .sort((a, b) => (a.changePct ?? 0) - (b.changePct ?? 0))
+        .slice(0, 12)
         .map((q) => q.symbol.toUpperCase());
 
-      const targets = Array.from(new Set([...SEED_INDEX_SYMBOLS, ...topMovers]));
+      const targets = Array.from(new Set([...SEED_INDEX_SYMBOLS, ...topGainers, ...topLosers]));
       for (const sym of targets) {
         const existing = this.candleBuffers.get(sym) || [];
         const lastSeed = this.seededAt.get(sym) || 0;
-        if (existing.length >= 15 && Date.now() - lastSeed < 10 * 60_000) continue;
-        if (lastSeed > 0 && Date.now() - lastSeed < 60_000) continue;
+        if (existing.length >= 60 && Date.now() - lastSeed < 5 * 60_000) continue;
+        if (lastSeed > 0 && Date.now() - lastSeed < 30_000) continue;
         await this.seedSymbol(sym);
-        await new Promise((r) => setTimeout(r, 220));
+        await new Promise((r) => setTimeout(r, 180));
       }
     } finally {
       this.seedQueueRunning = false;
@@ -285,7 +312,6 @@ class SignalEngineService {
   }
 
   public isWithinMarketHours(): boolean {
-    // Weekend, NSE holiday aur CAS close (15:40) sab marketSession handle karta hai
     return isMarketSessionTime(Date.now());
   }
 
@@ -305,13 +331,11 @@ class SignalEngineService {
     const nowSec = Math.floor(Date.now() / 1000);
     const candleTime = Math.floor(nowSec / 300) * 300; // 5-min bucket
 
-    // quote.volume poore din ka cumulative volume hota hai -> candle volume = tick-to-tick difference
     const cum = quote.volume || 0;
     const prevCum = this.cumVolume.get(symbol);
     const volDelta = prevCum !== undefined && cum >= prevCum ? cum - prevCum : 0;
     if (cum > 0) this.cumVolume.set(symbol, cum);
 
-    // NOTE: quote.high / quote.low DAY ka high/low hai, candle ka nahi -> candle sirf LTP se banao
     const lastCandle = buffer[buffer.length - 1];
     if (lastCandle && lastCandle.time === candleTime) {
       lastCandle.high = Math.max(lastCandle.high, quote.ltp);
@@ -327,13 +351,13 @@ class SignalEngineService {
         close: quote.ltp,
         volume: volDelta,
       });
-      if (buffer.length > 100) buffer.shift();
+      if (buffer.length > 320) buffer.shift();
     }
     this.candleBuffers.set(symbol, buffer);
   }
 
   public getCandles(symbol: string): SignalCandle[] {
-    return this.candleBuffers.get(symbol) || [];
+    return this.candleBuffers.get(symbol.toUpperCase().trim()) || [];
   }
 
   private updateFormingOrb(symbol: string, quote: Quote, istMinutes: number) {
@@ -383,7 +407,6 @@ class SignalEngineService {
     }
     this.updateCandleBuffer(quote.symbol, quote);
     this.updateFormingOrb(quote.symbol, quote, mins);
-    // 09:30 ke baad kabhi bhi lock (pehle sirf 09:30-09:35 window tha)
     if (mins >= 570) {
       this.lockOpenOrbsIfNeeded();
     }
@@ -477,310 +500,17 @@ class SignalEngineService {
 
 export const signalEngine = new SignalEngineService();
 
-// -------------------------------------------------------------------------
-// THROTTLED ACTIONABLE SETUPS COMPUTATION (max 1 compute / 1500ms per pool)
-// -------------------------------------------------------------------------
-const setupCache = new Map<
-  string,
-  { at: number; liveCount: number; result: { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] } }
->();
-
 export function computeActionableSetups(
-  quotes: Record<string, Quote>,
-  trackedStocks: Array<{ symbol: string; name: string }>,
-  persist = false
+  _quotes: Record<string, Quote>,
+  _trackedStocks: Array<{ symbol: string; name: string }>,
+  _persist = false
 ): { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] } {
-  const cacheKey = `${trackedStocks.length}:${trackedStocks[0]?.symbol || ''}`;
-  const now = Date.now();
-  const liveCount = trackedStocks.reduce((acc, s) => acc + (quotes[s.symbol]?.ltp > 0 ? 1 : 0), 0);
-  const cached = setupCache.get(cacheKey);
-  if (!persist && cached && now - cached.at < 1500 && cached.liveCount === liveCount && liveCount > 0) {
-    return cached.result;
-  }
-
-  const isMarketHours = signalEngine.isWithinMarketHours();
-  const todayStr = getTodayDateStr();
-
-  const candidates: Array<{
-    stock: { symbol: string; name: string };
-    quote: Quote;
-    analysis: StockDetailedAnalysis;
-    score: number;
-    ceCount: number;
-    peCount: number;
-  }> = [];
-
-  trackedStocks.forEach((stock) => {
-    const q = quotes[stock.symbol];
-    if (q && q.ltp > 0) {
-      const analysis = signalEngine.analyzeStock(q);
-      const ceCount = analysis.rules.filter((r) => r.status === 'BUY CE').length;
-      const peCount = analysis.rules.filter((r) => r.status === 'BUY PE').length;
-      const isBullish = (q.changePct ?? 0) >= 0;
-
-      const isFullConfirm =
-        Boolean(analysis.confirmedAt) ||
-        analysis.overallStatus === 'BUY CE' ||
-        analysis.overallStatus === 'BUY PE';
-
-      const score =
-        (isFullConfirm ? 100 : 0) +
-        (analysis.confirmedAt ? 50 : 0) +
-        (isBullish ? ceCount * 15 : peCount * 15) +
-        (analysis.volumeSurgeRatio >= 1.5 ? 25 : 0) +
-        Math.min(25, Math.abs(q.changePct ?? 0) * 4);
-
-      candidates.push({ stock, quote: q, analysis, score, ceCount, peCount });
-    }
-  });
-
-  const journal = getStoredJournal();
-  const completedIds = new Set(
-    journal
-      .filter((j) => j.stage === 'TARGET_HIT' || j.stage === 'SL_HIT')
-      .map((j) => `${j.symbol}-${todayStr}-${j.type}`)
-  );
-
-  const INDEX_OPTS = new Set(['NIFTY', 'BANKNIFTY', 'SENSEX']);
-  const LOT: Record<string, number> = { NIFTY: 65, BANKNIFTY: 30, SENSEX: 20 };
-
-  const buildSetups = (list: typeof candidates, type: 'CE' | 'PE'): ActionableTradeSetup[] => {
-    const available = list.filter((c) => !completedIds.has(`${c.stock.symbol}-${todayStr}-${type}`));
-
-    const matchesSide = (c: (typeof candidates)[0]) =>
-      type === 'CE'
-        ? c.analysis.overallStatus === 'BUY CE' || Boolean(c.analysis.confirmedAt && (c.quote.changePct ?? 0) >= 0) || c.ceCount >= 3
-        : c.analysis.overallStatus === 'BUY PE' || Boolean(c.analysis.confirmedAt && (c.quote.changePct ?? 0) < 0) || c.peCount >= 3;
-
-    const isConfirmed = (c: (typeof candidates)[0]) =>
-      type === 'CE'
-        ? c.analysis.overallStatus === 'BUY CE' || (Boolean(c.analysis.confirmedAt) && (c.quote.changePct ?? 0) >= 0)
-        : c.analysis.overallStatus === 'BUY PE' || (Boolean(c.analysis.confirmedAt) && (c.quote.changePct ?? 0) < 0);
-
-    const isRetestWatch = (c: (typeof candidates)[0]) => {
-      if (isConfirmed(c)) return false;
-      return type === 'CE'
-        ? c.ceCount >= 1 || c.analysis.volumeSurgeRatio >= 1.3 || (c.quote.changePct ?? 0) >= 0.25
-        : c.peCount >= 1 || c.analysis.volumeSurgeRatio >= 1.3 || (c.quote.changePct ?? 0) <= -0.2;
-    };
-
-    const sortFn = (a: (typeof candidates)[0], b: (typeof candidates)[0]) =>
-      b.score - a.score || Math.abs(b.quote.changePct ?? 0) - Math.abs(a.quote.changePct ?? 0);
-
-    const confirmed = available.filter((c) => isConfirmed(c) && matchesSide(c)).sort(sortFn);
-    const confirmedSyms = new Set(confirmed.map((c) => c.stock.symbol));
-    const retestPool = available.filter((c) => isRetestWatch(c) && !confirmedSyms.has(c.stock.symbol)).sort(sortFn);
-    const usedSyms = new Set<string>(confirmedSyms);
-    const fillerPool = available.filter((c) => matchesSide(c) && !usedSyms.has(c.stock.symbol)).sort(sortFn);
-
-    const ordered: Array<{ item: (typeof candidates)[0]; rank: number; stage: SetupStage }> = [];
-
-    confirmed.slice(0, 2).forEach((item, i) => {
-      ordered.push({ item, rank: i + 1, stage: 'TRIGGERED' });
-      usedSyms.add(item.stock.symbol);
-    });
-
-    const need = 3 - ordered.length;
-    const watchSources = [
-      ...retestPool.filter((c) => !usedSyms.has(c.stock.symbol)),
-      ...fillerPool.filter((c) => !usedSyms.has(c.stock.symbol)),
-    ];
-
-    for (let i = 0; i < need && i < watchSources.length; i++) {
-      const item = watchSources[i];
-      usedSyms.add(item.stock.symbol);
-      ordered.push({ item, rank: ordered.length + 1, stage: isConfirmed(item) ? 'TRIGGERED' : 'WAITING_RETEST' });
-    }
-
-    if (ordered.length < 3 && confirmed.length > ordered.length) {
-      for (const item of confirmed) {
-        if (ordered.length >= 3) break;
-        if (usedSyms.has(item.stock.symbol)) continue;
-        usedSyms.add(item.stock.symbol);
-        ordered.push({ item, rank: ordered.length + 1, stage: 'TRIGGERED' });
-      }
-    }
-
-    const setups: ActionableTradeSetup[] = [];
-
-    ordered.forEach(({ item, rank, stage: initialStage }) => {
-      const ltp = item.quote.ltp;
-      const id = `${item.stock.symbol}-${todayStr}-${type}`;
-      const existing = journal.find((j) => j.id === id);
-
-      let stage: SetupStage = initialStage;
-      if (existing?.stage === 'WAITING_RETEST' && isConfirmed(item) && rank <= 2) stage = 'TRIGGERED';
-      if (existing?.stage === 'TRIGGERED' || existing?.stage === 'TARGET_HIT' || existing?.stage === 'SL_HIT') {
-        stage = existing.stage;
-      }
-
-      const symUpper = String(item.stock.symbol || '').toUpperCase();
-      const isIndexOpt = INDEX_OPTS.has(symUpper);
-      const atm = upstoxFeed.getAtmPremium(item.stock.symbol);
-      const livePremium = type === 'CE' ? atm?.ceLtp || 0 : atm?.peLtp || 0;
-      const strikeLabel = atm?.strike ? ` ATM ${atm.strike}` : '';
-
-      const existingLooksLikeSpot =
-        existing?.entryPrice != null &&
-        (livePremium > 0.5 ? existing.entryPrice > livePremium * 2.5 : isIndexOpt && existing.entryPrice > 500);
-
-      const premiumEntry =
-        existing?.entryPrice && existing.entryPrice > 0.5 && !existingLooksLikeSpot && !(isIndexOpt && existing.entryPrice > 500)
-          ? existing.entryPrice
-          : livePremium > 0.5
-          ? livePremium
-          : 0;
-
-      const usingPremium = premiumEntry > 0.5;
-      if (isIndexOpt && !usingPremium) stage = 'WAITING_RETEST';
-
-      const journalOk = existing && !existingLooksLikeSpot && !(isIndexOpt && (existing.entryPrice || 0) > 500) ? existing : undefined;
-      const PREMIUM_SL_PCT = isIndexOpt ? 0.17 : 0.28;
-
-      const entryPrice = usingPremium ? Number(premiumEntry.toFixed(2)) : isIndexOpt ? 0 : journalOk?.entryPrice ?? ltp;
-      const riskUnit = usingPremium
-        ? journalOk
-          ? Math.max(Math.abs(journalOk.entryPrice - journalOk.stopLoss), 0.05)
-          : Math.max(entryPrice * PREMIUM_SL_PCT, 0.05)
-        : isIndexOpt
-        ? 0
-        : journalOk
-        ? Math.max(Math.abs(journalOk.entryPrice - journalOk.stopLoss), 0.4)
-        : Math.max(entryPrice * 0.006, 0.4);
-
-      let sl = 0, t1 = 0, t2 = 0, t3 = 0;
-
-      if (usingPremium) {
-        sl = journalOk?.stopLoss ?? Number(Math.max(0.05, entryPrice - riskUnit).toFixed(2));
-        if (isIndexOpt) {
-          t1 = journalOk?.target1 ?? Number((entryPrice + riskUnit * 1.25).toFixed(2));
-          t2 = journalOk?.target2 ?? Number((entryPrice + riskUnit * 2.0).toFixed(2));
-          t3 = journalOk?.target3 ?? Number((entryPrice + riskUnit * 3.0).toFixed(2));
-        } else {
-          t1 = journalOk?.target1 ?? Number((entryPrice + entryPrice * 0.25).toFixed(2));
-          t2 = journalOk?.target2 ?? Number((entryPrice + entryPrice * 0.4).toFixed(2));
-          t3 = journalOk?.target3 ?? Number((entryPrice + entryPrice * 0.6).toFixed(2));
-        }
-      } else if (!isIndexOpt) {
-        sl = journalOk?.stopLoss ?? Number((type === 'CE' ? entryPrice - riskUnit : entryPrice + riskUnit).toFixed(2));
-        t1 = journalOk?.target1 ?? Number((type === 'CE' ? entryPrice + riskUnit : entryPrice - riskUnit).toFixed(2));
-        t2 = journalOk?.target2 ?? Number((type === 'CE' ? entryPrice + riskUnit * 2 : entryPrice - riskUnit * 2).toFixed(2));
-        t3 = journalOk?.target3 ?? Number((type === 'CE' ? entryPrice + riskUnit * 3 : entryPrice - riskUnit * 3).toFixed(2));
-      }
-
-      const markPrice = usingPremium && livePremium > 0 ? livePremium : ltp;
-      const timeTag =
-        existing?.timestamp ||
-        item.analysis.confirmedAt ||
-        (stage === 'WAITING_RETEST' ? '@ Watching' : isMarketHours ? '@ Live' : '@ Closed');
-
-      let currentRR = 0;
-      let pnlPct = 0;
-      if (riskUnit > 0 && entryPrice > 0) {
-        const diff = usingPremium || type === 'CE' ? markPrice - entryPrice : entryPrice - markPrice;
-        currentRR = Number((diff / riskUnit).toFixed(1));
-        pnlPct = Number(((diff / entryPrice) * 100).toFixed(2));
-      }
-
-      let exitReason = existing?.exitReason;
-      let completedAt = existing?.completedAt;
-      const nowTime = () =>
-        new Date().toLocaleTimeString('en-US', {
-          timeZone: 'Asia/Kolkata',
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: true,
-        });
-
-      if (stage === 'TRIGGERED') {
-        if (usingPremium) {
-          if (markPrice <= sl) { stage = 'SL_HIT'; exitReason = 'Premium SL Hit'; completedAt = nowTime(); }
-          else if (markPrice >= t3) { stage = 'TARGET_HIT'; exitReason = 'Premium T3 Hit'; completedAt = nowTime(); }
-        } else if (type === 'CE') {
-          if (markPrice <= sl) { stage = 'SL_HIT'; exitReason = 'Stop Loss Hit'; completedAt = nowTime(); }
-          else if (markPrice >= t3) { stage = 'TARGET_HIT'; exitReason = 'Target 3 Achieved'; completedAt = nowTime(); }
-        } else {
-          if (markPrice >= sl) { stage = 'SL_HIT'; exitReason = 'Stop Loss Hit'; completedAt = nowTime(); }
-          else if (markPrice <= t3) { stage = 'TARGET_HIT'; exitReason = 'Target 3 Achieved'; completedAt = nowTime(); }
-        }
-      }
-
-      const isLiveTrade = stage === 'TRIGGERED' || stage === 'TARGET_HIT' || stage === 'SL_HIT';
-      const highestRR = Math.max(existing?.highestRR ?? (isLiveTrade ? currentRR : 0), isLiveTrade ? currentRR : 0);
-
-      const lot = LOT[symUpper] || 0;
-      const lotHint = isIndexOpt && lot > 0 && usingPremium
-        ? ` · Lot ${lot} · ≈₹${Math.round(entryPrice * lot)}`
-        : isIndexOpt && lot > 0 ? ` · Lot ${lot}` : '';
-
-      const setupTag =
-        isIndexOpt && !usingPremium
-          ? `Awaiting ATM option premium${lotHint}`
-          : stage === 'WAITING_RETEST'
-          ? `Retest watch${strikeLabel}${lotHint}`
-          : usingPremium
-          ? `${isIndexOpt ? 'Index ' : ''}Premium ${type}${strikeLabel}${lotHint}`
-          : rank === 1 ? 'Institutional confirm #1' : rank === 2 ? 'Institutional confirm #2' : 'Institutional confirm';
-
-      const trade: ActionableTradeSetup = {
-        id,
-        symbol: item.stock.symbol,
-        name: item.stock.name,
-        type,
-        stage,
-        rank,
-        timestamp: timeTag,
-        entryPrice,
-        stopLoss: sl,
-        target1: t1,
-        target2: t2,
-        target3: t3,
-        currentLtp: usingPremium ? markPrice : ltp,
-        currentRR: isLiveTrade ? currentRR : 0,
-        highestRR: isLiveTrade ? highestRR : 0,
-        pnlPct: isLiveTrade ? pnlPct : 0,
-        setupTag,
-        buildup: item.analysis.buildup,
-        volumeSurgeRatio: item.analysis.volumeSurgeRatio,
-        exitReason,
-        completedAt,
-      };
-
-      if (persist) saveJournalRecord(trade);
-      setups.push(trade);
-    });
-
-    return setups;
-  };
-
-  const inflowCandidates = [...candidates]
-    .filter((x) => (x.quote.changePct ?? 0) >= 0 || x.ceCount >= 2 || x.analysis.overallStatus === 'BUY CE')
-    .sort((a, b) => b.score - a.score || (b.quote.changePct ?? 0) - (a.quote.changePct ?? 0));
-
-  const outflowCandidates = [...candidates]
-    .filter((x) => (x.quote.changePct ?? 0) < 0 || x.peCount >= 1 || x.analysis.overallStatus === 'BUY PE')
-    .sort((a, b) => b.score - a.score || (a.quote.changePct ?? 0) - (b.quote.changePct ?? 0));
-
-  const result = {
-    inflow: buildSetups(inflowCandidates, 'CE'),
-    outflow: buildSetups(outflowCandidates, 'PE'),
-  };
-
-  setupCache.set(cacheKey, { at: now, liveCount, result });
-  return result;
+  return { inflow: [], outflow: [] };
 }
 
 export function computeIndexOptionSetups(
-  quotes: Record<string, Quote>,
-  persist = false
+  _quotes: Record<string, Quote>,
+  _persist = false
 ): { inflow: ActionableTradeSetup[]; outflow: ActionableTradeSetup[] } {
-  return computeActionableSetups(
-    quotes,
-    [
-      { symbol: 'NIFTY', name: 'Nifty 50' },
-      { symbol: 'BANKNIFTY', name: 'Bank Nifty' },
-      { symbol: 'SENSEX', name: 'Sensex' },
-    ],
-    persist
-  );
+  return { inflow: [], outflow: [] };
 }

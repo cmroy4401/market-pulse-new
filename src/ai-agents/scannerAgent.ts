@@ -23,11 +23,6 @@ export interface ScannerAgentReport {
   selection: AutoSelectionResult;
 }
 
-/**
- * AGENT 3 (SCAN): Runs all 39 Intraday (or 23 Swing) strategies automatically,
- * identifies the current price-action regime, counts CE vs PE triggers,
- * and hands the #1 winning strategy thesis to the Committee & Backtest agents.
- */
 export function runScannerAgent(params: {
   symbol: string;
   quote: Quote | null;
@@ -36,6 +31,7 @@ export function runScannerAgent(params: {
   tfMin?: number;
   exitMode?: ExitMode;
   forcedStrategy?: string | null;
+  preferredSide?: 'CE' | 'PE' | null;
 }): ScannerAgentReport {
   const mode = params.mode ?? 'intraday';
   const selection = autoSelectBestStrategy(params.symbol, params.candles, {
@@ -43,6 +39,7 @@ export function runScannerAgent(params: {
     tfMin: params.tfMin,
     exitMode: params.exitMode,
     forcedStrategy: params.forcedStrategy,
+    preferredSide: params.preferredSide,
   });
 
   const activeReports = selection.rankedReports.filter((r) => r.latestActiveTrade !== null);
@@ -51,24 +48,28 @@ export function runScannerAgent(params: {
 
   const active = selection.activeTrade;
   const best = selection.bestStrategy;
+  const dayTrade = best?.latestDayTrade ?? null;
   const chg = params.quote?.changePct ?? 0;
 
   let bias: 'CE' | 'PE' | 'NEUTRAL' = 'NEUTRAL';
   if (active) {
     bias = active.side;
+  } else if (dayTrade) {
+    bias = dayTrade.side;
   } else if (ceTriggers > peTriggers) {
     bias = 'CE';
   } else if (peTriggers > ceTriggers) {
     bias = 'PE';
-  } else if (chg >= 0.35) {
+  } else if (chg >= 0.25) {
     bias = 'CE';
-  } else if (chg <= -0.35) {
+  } else if (chg <= -0.25) {
     bias = 'PE';
+  } else if (params.preferredSide) {
+    bias = params.preferredSide;
   }
 
-  // Classify Regime from Auto-Picked Strategy & Candle Momentum
   let regime = 'Rangebound / Waiting';
-  if (best && active) {
+  if (best && (active || dayTrade)) {
     const s = best.strategy.toLowerCase();
     if (s.includes('orb') || s.includes('break') || s.includes('flag') || s.includes('vcp') || s.includes('squeeze')) {
       regime = bias === 'CE' ? 'Bullish Breakout Expansion' : 'Bearish Breakdown Expansion';
@@ -86,9 +87,10 @@ export function runScannerAgent(params: {
   }
 
   const autoPickedStrategy = best?.strategy || 'No Active Trigger';
+  const refTrade = active ?? dayTrade;
 
-  const thesis = active
-    ? `${autoPickedStrategy} triggered ${active.side === 'CE' ? 'BUY CE' : 'BUY PE'} @ ₹${active.entryPrice.toFixed(1)} (Spot SL ₹${active.stopPrice.toFixed(1)}). ${ceTriggers} CE vs ${peTriggers} PE active triggers across ${selection.totalTested} strategies.`
+  const thesis = refTrade
+    ? `${autoPickedStrategy} triggered ${refTrade.side === 'CE' ? 'BUY CE' : 'BUY PE'} @ ₹${refTrade.entryPrice.toFixed(1)} (Spot SL ₹${refTrade.stopPrice.toFixed(1)}). ${ceTriggers} CE vs ${peTriggers} PE active triggers across ${selection.totalTested} strategies.`
     : `Scanned ${selection.totalTested} strategies (${selection.passedCount} passed historical gate, ${selection.failedCount} rejected). Monitoring for fresh ${
         bias === 'PE' ? 'BUY PE' : 'BUY CE'
       } trigger.`;

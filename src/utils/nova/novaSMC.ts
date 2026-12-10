@@ -5,7 +5,7 @@ import type { ChartStrategyOverlayData } from './novaStrategyOverlay';
 import { detectCandlePatterns, type CandlePatternHit } from '../../strategies/candlePatterns';
 
 export function computeStepTrail(candles: Candle[]) {
-  if (candles.length < 5) {
+  if (candles.length < 15) {
     return { vals: [] as number[], baseVals: [] as number[], dir: [] as ('bull' | 'bear')[] };
   }
   const atrPeriod = 14;
@@ -91,8 +91,7 @@ interface ConfirmedSwing {
 }
 
 /**
- * Causal Alternating Swing Highs & Lows (zero look-ahead / no repainting).
- * Ensures pivots strictly alternate High <-> Low <-> High.
+ * Causal Alternating Swing Highs & Lows across the full candle series (zero look-ahead / no repainting).
  */
 function buildCausalAlternatingSwings(candles: Candle[], w = 2): {
   highs: ConfirmedSwing[];
@@ -135,7 +134,7 @@ function buildCausalAlternatingSwings(candles: Candle[], w = 2): {
 }
 
 /**
- * Causal SMC Structure + Full Candlestick Pattern Recognition (from candlePatterns.ts)
+ * Causal SMC Structure + High-Conviction Candlestick Patterns across all loaded candles
  */
 export function detectStructure(candles: Candle[]): {
   labels: StructureLabel[];
@@ -143,12 +142,12 @@ export function detectStructure(candles: Candle[]): {
 } {
   const labels: StructureLabel[] = [];
   const patterns: PatternTag[] = [];
-  if (candles.length < 12) return { labels, patterns };
+  if (candles.length < 30) return { labels, patterns };
 
   const { highs, lows } = buildCausalAlternatingSwings(candles, 2);
 
   const avg =
-    candles.slice(-30).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(30, candles.length) || 1;
+    candles.slice(-60).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(60, candles.length) || 1;
 
   for (let s = 1; s < highs.length; s++) {
     const bull = highs[s].p > highs[s - 1].p;
@@ -172,7 +171,6 @@ export function detectStructure(candles: Candle[]): {
     }
   }
 
-  // Causal BOS / CHoCH confirmation (fires ONLY at/after confirmedAt)
   let lastHigh: ConfirmedSwing | undefined;
   let lastLow: ConfirmedSwing | undefined;
   let bias: 'bull' | 'bear' | null = null;
@@ -213,10 +211,9 @@ export function detectStructure(candles: Candle[]): {
     }
   }
 
-  // Integrate 10+ Candlestick Patterns from candlePatterns.ts (only strength >= 2 so chart stays clean)
-  const candleHits = detectCandlePatterns(candles, 90, 14);
+  const candleHits = detectCandlePatterns(candles, Math.min(candles.length, 160), 10);
   for (const hit of candleHits) {
-    if (hit.strength < 2) continue;
+    if (hit.strength < 3) continue;
     patterns.push({
       idx: hit.idx,
       label: hit.shortLabel,
@@ -225,7 +222,7 @@ export function detectStructure(candles: Candle[]): {
     });
   }
 
-  return { labels: labels.slice(-34), patterns: patterns.slice(-10) };
+  return { labels: labels.slice(-36), patterns: patterns.slice(-6) };
 }
 
 export function detectOBFVG(candles: Candle[]) {
@@ -233,7 +230,7 @@ export function detectOBFVG(candles: Candle[]) {
   const obs: Z[] = [];
   const fvgs: Z[] = [];
   const pois: Array<{ idx: number; price: number; bull: boolean }> = [];
-  if (candles.length < 10) return { obs, fvgs, pois };
+  if (candles.length < 30) return { obs, fvgs, pois };
   const n = candles.length;
   const atr = atrS(candles, 14);
   const ranges = candles.map((c) => c.h - c.l).filter((r) => r > 0);
@@ -255,34 +252,33 @@ export function detectOBFVG(candles: Candle[]) {
     return limit;
   };
 
-  for (let i = 2; i < n - 1; i++) {
+  for (let i = 15; i < n - 1; i++) {
     const b = candles[i];
     const c = candles[i + 1];
     const localAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : avg;
     const bodyC = Math.abs(c.c - c.o);
 
-    // Order Block requires genuine displacement candle (>= 0.45 ATR) breaking prior bar extreme
-    if (b.c < b.o && c.c > c.o && c.c >= b.h && bodyC >= localAtr * 0.45) {
+    if (b.c < b.o && c.c > c.o && c.c >= b.h && bodyC >= localAtr * 0.5) {
       const top = Math.max(b.o, b.c);
       const bot = Math.min(b.l, b.o, b.c);
       obs.push({
         top,
         bot,
         start: i,
-        end: capEnd(i, 16, top, bot, true, localAtr),
+        end: capEnd(i, 18, top, bot, true, localAtr),
         kind: 'OB',
         bull: true,
       });
       pois.push({ idx: i, price: (top + bot) / 2, bull: true });
     }
-    if (b.c > b.o && c.c < c.o && c.c <= b.l && bodyC >= localAtr * 0.45) {
+    if (b.c > b.o && c.c < c.o && c.c <= b.l && bodyC >= localAtr * 0.5) {
       const top = Math.max(b.h, b.o, b.c);
       const bot = Math.min(b.o, b.c);
       obs.push({
         top,
         bot,
         start: i,
-        end: capEnd(i, 16, top, bot, false, localAtr),
+        end: capEnd(i, 18, top, bot, false, localAtr),
         kind: 'OB',
         bull: false,
       });
@@ -290,37 +286,37 @@ export function detectOBFVG(candles: Candle[]) {
     }
   }
 
-  for (let i = 1; i < n - 1; i++) {
+  for (let i = 15; i < n - 1; i++) {
     const left = candles[i - 1];
     const right = candles[i + 1];
     const localAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : avg;
-    if (left.h < right.l && right.l - left.h >= localAtr * 0.15) {
+    if (left.h < right.l && right.l - left.h >= localAtr * 0.2) {
       const top = right.l;
       const bot = left.h;
       fvgs.push({
         top,
         bot,
         start: i - 1,
-        end: capEnd(i, 15, top, bot, true, localAtr),
+        end: capEnd(i, 16, top, bot, true, localAtr),
         kind: 'FVG',
         bull: true,
       });
     }
-    if (left.l > right.h && left.l - right.h >= localAtr * 0.15) {
+    if (left.l > right.h && left.l - right.h >= localAtr * 0.2) {
       const top = left.l;
       const bot = right.h;
       fvgs.push({
         top,
         bot,
         start: i - 1,
-        end: capEnd(i, 15, top, bot, false, localAtr),
+        end: capEnd(i, 16, top, bot, false, localAtr),
         kind: 'FVG',
         bull: false,
       });
     }
   }
 
-  return { obs: obs.slice(-10), fvgs: fvgs.slice(-12), pois: pois.slice(-8) };
+  return { obs: obs.slice(-8), fvgs: fvgs.slice(-8), pois: pois.slice(-6) };
 }
 
 export function computeStandardPivots(candles: Candle[]) {
@@ -353,14 +349,13 @@ export function computeStandardPivots(candles: Candle[]) {
 }
 
 /**
- * Equal Highs (BSL / Sell Liquidity) & Equal Lows (SSL / Buy Liquidity) Liquidity Pools.
- * Clusters 2+ un-swept swing pivots within 0.35 ATR tolerance (or falls back to clearest un-swept swing pool).
+ * Equal Highs (BSL / Sell Liquidity) & Equal Lows (SSL / Buy Liquidity) Pools across all loaded candles.
  */
 export function liquidityZones(candles: Candle[]) {
   const sells: { top: number; bot: number; start: number }[] = [];
   const buys: { top: number; bot: number; start: number }[] = [];
   const zones: { top: number; bot: number; start: number; label: string; bull: boolean }[] = [];
-  if (candles.length < 15) return { sells, buys, zones };
+  if (candles.length < 30) return { sells, buys, zones };
 
   const n = candles.length;
   const atrArr = atrS(candles, 14);
@@ -419,7 +414,6 @@ export function liquidityZones(candles: Candle[]) {
       }
     }
 
-    // Fallback to clearest single un-swept major swing if no Equal High/Low cluster exists yet
     if (pools.length === 0 && pts.length > 0) {
       const unsweptPts = pts.filter((pt) => isUnswept(pt.i, pt.p, isHigh));
       const picked =
@@ -477,10 +471,14 @@ export interface TradeSignalMark {
   grade: 'A+' | 'STD';
   reason: string;
   entry: number;
-  sl: number;
+  sl: number; // Fixed Protected Initial SL (never flips into profit zone)
+  initialSl: number;
+  trailSl: number; // Separate ATR / Break-Even Trailing SL
   t1: number;
   t2: number;
   t3: number;
+  t1Hit: boolean;
+  t2Hit: boolean;
   netR: number;
   status: 'LIVE' | 'WIN' | 'SL';
 }
@@ -490,27 +488,38 @@ export interface TradePlanOverlay {
   endIdx: number;
   side: Side;
   base: number;
-  risk: number;
+  risk: number; // Fixed Initial SL
+  trail?: number; // Separate Trailing SL line
   z1: number;
   z2: number;
   z3: number;
 }
 
+/**
+ * Clean Structural Signal & R:R Engine across all loaded candles (900+ bars):
+ * - Requires >= 60 candles warm-up & starts evaluation only after EMA 50 warm-up (`bar 50`)
+ * - Protected Swing/OB Initial SL (Red Risk Box stays fixed on risk side forever)
+ * - Liquidity-Targeted TP + Mandatory Minimum 1.5 R:R Gate
+ * - Macro Trend (EMA 9/21/50 + StepTrail) + Discount/Premium Dealing Range filter
+ */
 export function detectTradeSignals(
   candles: Candle[],
   structs: StructureLabel[],
-  _trail: { vals: number[]; dir: ('bull' | 'bear')[] },
+  trail: { vals: number[]; dir: ('bull' | 'bear')[] },
   obfvg?: ReturnType<typeof detectOBFVG>,
   intraday = true,
   stratOverlay?: ChartStrategyOverlayData | null,
   sliceOffset = 0
 ): { signals: TradeSignalMark[]; plan: TradePlanOverlay | null } {
   const n = candles.length;
-  if (n < 15) return { signals: [], plan: null };
+  // Require minimum 60 historical candles so EMA 50, ATR 14, and causal Swings are fully warmed up
+  if (n < 60) return { signals: [], plan: null };
 
+  const warmupIdx = 50;
   const closes = candles.map((c) => c.c);
   const ema9 = emaS(closes, 9);
   const ema21 = emaS(closes, 21);
+  const ema50 = emaS(closes, 50);
   const atr = atrS(candles, 14);
   const zonesList = obfvg ? [...obfvg.obs, ...obfvg.fvgs] : [];
   const dayKeys = candles.map((c) => istDayKey(c.t));
@@ -524,13 +533,13 @@ export function detectTradeSignals(
     sessionStartFor[i] = intraday ? curDayStart : 0;
   }
 
-  // Index candlestick patterns by bar for fast confluence check
+  // Scan patterns across the full loaded candle array (900+ bars)
   const patternByIdx = new Map<number, CandlePatternHit>();
-  for (const hit of detectCandlePatterns(candles, Math.min(n, 240), 40)) {
+  for (const hit of detectCandlePatterns(candles, n, 80)) {
     patternByIdx.set(hit.idx, hit);
   }
 
-  // Causal swing confirmation (3 left + 3 right closed bars)
+  // Causal swing confirmation (3 left + 3 right closed bars -> zero repaint)
   const w = 3;
   const swingHighs: Array<{ idx: number; confirmedAt: number; price: number }> = [];
   const swingLows: Array<{ idx: number; confirmedAt: number; price: number }> = [];
@@ -545,6 +554,126 @@ export function detectTradeSignals(
     if (isL) swingLows.push({ idx: i, confirmedAt: i + w, price: candles[i].l });
   }
 
+  const getCausalSwingsBefore = (barIdx: number) => {
+    const confHighs = swingHighs.filter((s) => s.confirmedAt <= barIdx);
+    const confLows = swingLows.filter((s) => s.confirmedAt <= barIdx);
+    return { confHighs, confLows };
+  };
+
+  const findNearestOpposingLevel = (
+    barIdx: number,
+    entryPx: number,
+    side: Side,
+    curAtr: number
+  ): number | null => {
+    const { confHighs, confLows } = getCausalSwingsBefore(barIdx);
+    const minMeaningful = curAtr * 0.5;
+    let nearest: number | null = null;
+
+    if (side === 'BUY') {
+      for (let k = confHighs.length - 1; k >= Math.max(0, confHighs.length - 12); k--) {
+        const lvl = confHighs[k].price;
+        if (lvl > entryPx + minMeaningful && (nearest === null || lvl < nearest)) {
+          nearest = lvl;
+        }
+      }
+      for (const z of zonesList) {
+        if (!z.bull && z.start < barIdx && z.end >= barIdx - 4 && z.bot > entryPx + minMeaningful) {
+          if (nearest === null || z.bot < nearest) nearest = z.bot;
+        }
+      }
+    } else {
+      for (let k = confLows.length - 1; k >= Math.max(0, confLows.length - 12); k--) {
+        const lvl = confLows[k].price;
+        if (lvl < entryPx - minMeaningful && (nearest === null || lvl > nearest)) {
+          nearest = lvl;
+        }
+      }
+      for (const z of zonesList) {
+        if (z.bull && z.start < barIdx && z.end >= barIdx - 4 && z.top < entryPx - minMeaningful) {
+          if (nearest === null || z.top > nearest) nearest = z.top;
+        }
+      }
+    }
+    return nearest;
+  };
+
+  const computeProtectedSl = (
+    barIdx: number,
+    entryPx: number,
+    side: Side,
+    curAtr: number,
+    presetSl?: number
+  ): { initialSl: number; dist: number } => {
+    const { confHighs, confLows } = getCausalSwingsBefore(barIdx);
+    const prevBar = candles[Math.max(0, barIdx - 1)];
+    const curBar = candles[barIdx];
+    const buffer = curAtr * 0.3;
+
+    let rawSl: number;
+    if (presetSl && presetSl > 0 && (side === 'BUY' ? presetSl < entryPx : presetSl > entryPx)) {
+      rawSl = presetSl;
+    } else if (side === 'BUY') {
+      const recentLow =
+        confLows.length > 0 && barIdx - confLows[confLows.length - 1].idx <= 24
+          ? confLows[confLows.length - 1].price
+          : Math.min(curBar.l, prevBar.l);
+      rawSl = Math.min(recentLow, curBar.l, prevBar.l) - buffer;
+    } else {
+      const recentHigh =
+        confHighs.length > 0 && barIdx - confHighs[confHighs.length - 1].idx <= 24
+          ? confHighs[confHighs.length - 1].price
+          : Math.max(curBar.h, prevBar.h);
+      rawSl = Math.max(recentHigh, curBar.h, prevBar.h) + buffer;
+    }
+
+    const minDist = Math.max(curAtr * 1.35, entryPx * 0.0018);
+    const maxDist = Math.max(curAtr * 3.0, entryPx * 0.0085);
+    const rawDist = Math.abs(entryPx - rawSl);
+    const dist = Math.max(minDist, Math.min(maxDist, rawDist));
+    const initialSl = side === 'BUY' ? entryPx - dist : entryPx + dist;
+
+    return { initialSl, dist };
+  };
+
+  const passesMacroAndRangeFilter = (
+    barIdx: number,
+    side: Side,
+    isChochReversal: boolean
+  ): boolean => {
+    const c = candles[barIdx];
+    const curAtr = Number.isFinite(atr[barIdx]) && atr[barIdx] > 0 ? atr[barIdx] : c.h - c.l || 1;
+    const e9 = Number.isFinite(ema9[barIdx]) ? ema9[barIdx] : c.c;
+    const e21 = Number.isFinite(ema21[barIdx]) ? ema21[barIdx] : c.c;
+    const e50 = Number.isFinite(ema50[barIdx]) ? ema50[barIdx] : e21;
+    const trailDir = trail.dir[barIdx];
+
+    const { confHighs, confLows } = getCausalSwingsBefore(barIdx);
+    let inDiscount = true;
+    let inPremium = true;
+    if (confHighs.length > 0 && confLows.length > 0) {
+      const hi = confHighs[confHighs.length - 1].price;
+      const lo = confLows[confLows.length - 1].price;
+      if (hi > lo) {
+        const eq = (hi + lo) / 2;
+        inDiscount = c.c <= eq + curAtr * 0.35;
+        inPremium = c.c >= eq - curAtr * 0.35;
+      }
+    }
+
+    if (side === 'BUY') {
+      const trendBull = c.c > e9 && e9 >= e21 * 0.9994 && (c.c >= e50 * 0.998 || trailDir === 'bull');
+      const notOverstretched = c.c - e21 <= curAtr * 3.0;
+      if (!notOverstretched) return false;
+      return (trendBull && inDiscount) || (trendBull && c.c > e50) || (isChochReversal && c.c > e9 && trailDir === 'bull');
+    }
+
+    const trendBear = c.c < e9 && e9 <= e21 * 1.0006 && (c.c <= e50 * 1.002 || trailDir === 'bear');
+    const notOverstretched = e21 - c.c <= curAtr * 3.0;
+    if (!notOverstretched) return false;
+    return (trendBear && inPremium) || (trendBear && c.c < e50) || (isChochReversal && c.c < e9 && trailDir === 'bear');
+  };
+
   type RawCandidate = {
     idx: number;
     price: number;
@@ -554,39 +683,14 @@ export function detectTradeSignals(
     grade: 'A+' | 'STD';
     reason: string;
     priority: number;
-    presetEntry?: number;
-    presetSl?: number;
+    entry: number;
+    initialSl: number;
+    dist: number;
+    target2Cap: number | null;
   };
 
   const candidates: RawCandidate[] = [];
 
-  // 1. Auto-Picked Best Strategy Signals (including Re-Entry #2 from walkForwardBacktester)
-  if (stratOverlay && stratOverlay.trades.length > 0) {
-    for (const t of stratOverlay.trades) {
-      const localEntryIdx = t.entryIdx - sliceOffset;
-      if (localEntryIdx < 1 || localEntryIdx >= n) continue;
-
-      const c = candles[localEntryIdx];
-      const isBuy = t.side === 'CE';
-      const reTag = t.isReEntry ? ` #${t.attemptNo || 2}` : '';
-      candidates.push({
-        idx: localEntryIdx,
-        price: isBuy ? c.l : c.h,
-        side: isBuy ? 'BUY' : 'SELL',
-        kind: isBuy ? `★ BUY${reTag}` : `★ SELL${reTag}`,
-        bull: isBuy,
-        grade: stratOverlay.passed ? 'A+' : 'STD',
-        reason: `${stratOverlay.strategyName} (${stratOverlay.strategyVersion})${
-          t.isReEntry ? ' · RE-ENTRY' : ''
-        }`,
-        priority: 2,
-        presetEntry: t.entryPrice,
-        presetSl: t.stopPrice,
-      });
-    }
-  }
-
-  // 2. Causal Trend-Aligned SMC/ICT + Candlestick Confluence Signals
   const structByIdx = new Map<number, StructureLabel>();
   for (const s of structs) {
     if (s.kind === 'CHoCH' || s.kind === 'BOS') {
@@ -594,129 +698,199 @@ export function detectTradeSignals(
     }
   }
 
-  for (let i = 6; i < n; i++) {
+  const tryRegisterCandidate = (params: {
+    idx: number;
+    price: number;
+    side: Side;
+    kind: string;
+    grade: 'A+' | 'STD';
+    reason: string;
+    priority: number;
+    entry: number;
+    presetSl?: number;
+    isChochReversal?: boolean;
+  }) => {
+    const { idx, price, side, kind, grade, reason, priority, entry, presetSl, isChochReversal } = params;
+    if (idx < warmupIdx || idx >= n) return;
+    const c = candles[idx];
+    const curAtr = Number.isFinite(atr[idx]) && atr[idx] > 0 ? atr[idx] : Math.max(c.h - c.l, c.c * 0.002);
+
+    if (!passesMacroAndRangeFilter(idx, side, Boolean(isChochReversal))) return;
+
+    const { initialSl, dist } = computeProtectedSl(idx, entry, side, curAtr, presetSl);
+
+    const nearestOpp = findNearestOpposingLevel(idx, entry, side, curAtr);
+    let target2Cap: number | null = null;
+    if (nearestOpp !== null) {
+      const room = side === 'BUY' ? nearestOpp - entry : entry - nearestOpp;
+      if (room < dist * 1.5) {
+        const barRange = Math.max(c.h - c.l, 1e-6);
+        const body = Math.abs(c.c - c.o);
+        const brokeThrough =
+          body >= barRange * 0.65 &&
+          (side === 'BUY' ? c.c > nearestOpp : c.c < nearestOpp);
+        if (!brokeThrough) return;
+      } else if (room >= dist * 1.6 && room <= dist * 2.8) {
+        target2Cap = nearestOpp;
+      }
+    }
+
+    candidates.push({
+      idx,
+      price,
+      side,
+      kind,
+      bull: side === 'BUY',
+      grade,
+      reason,
+      priority,
+      entry,
+      initialSl,
+      dist,
+      target2Cap,
+    });
+  };
+
+  // 1. Auto-Picked Best Strategy Signals across all 900+ candles (post 50-bar warm-up)
+  if (stratOverlay && stratOverlay.trades.length > 0) {
+    for (const t of stratOverlay.trades) {
+      const localEntryIdx = t.entryIdx - sliceOffset;
+      if (localEntryIdx < warmupIdx || localEntryIdx >= n) continue;
+
+      const c = candles[localEntryIdx];
+      const isBuy = t.side === 'CE';
+      const reTag = t.isReEntry ? ` #${t.attemptNo || 2}` : '';
+      tryRegisterCandidate({
+        idx: localEntryIdx,
+        price: isBuy ? c.l : c.h,
+        side: isBuy ? 'BUY' : 'SELL',
+        kind: isBuy ? `★ BUY${reTag}` : `★ SELL${reTag}`,
+        grade: stratOverlay.passed ? 'A+' : 'STD',
+        reason: `${stratOverlay.strategyName} (${stratOverlay.strategyVersion})${
+          t.isReEntry ? ' · RE-ENTRY' : ''
+        }`,
+        priority: 2,
+        entry: t.entryPrice > 0 ? t.entryPrice : c.c,
+        presetSl: t.stopPrice,
+      });
+    }
+  }
+
+  // 2. Causal SMC/ICT + Candlestick Confluence Signals across all 900+ candles (post 50-bar warm-up)
+  for (let i = warmupIdx; i < n; i++) {
     const c = candles[i];
     const prev = candles[i - 1];
     const barRange = Math.max(c.h - c.l, 1e-6);
     const body = Math.abs(c.c - c.o);
     const curAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : barRange;
     const e9 = Number.isFinite(ema9[i]) ? ema9[i] : c.c;
-    const e21 = Number.isFinite(ema21[i]) ? ema21[i] : c.c;
     const upperWick = c.h - Math.max(c.o, c.c);
     const lowerWick = Math.min(c.o, c.c) - c.l;
     const barsInSession = i - sessionStartFor[i] + 1;
+    if (intraday && barsInSession < 4) continue;
 
     const maxH2 = Math.max(c.h, prev.h);
     const minL2 = Math.min(c.l, prev.l);
     const structBreak = structByIdx.get(i);
     const cPat = patternByIdx.get(i);
 
-    // ---- BEARISH SETUP (SELL / BUY PE) ----
-    const bearTrendAligned = c.c < e9 && e9 <= e21 * 1.0008;
+    // ---- BEARISH SETUP (SELL / PE) ----
     const bearChoch = Boolean(structBreak && !structBreak.bull && structBreak.kind === 'CHoCH');
-    const bearNotStretched = e21 - c.c <= curAtr * 3.2;
-
-    if ((bearTrendAligned || bearChoch) && bearNotStretched && (!intraday || barsInSession >= 3)) {
-      let sweptOldHigh = false;
-      for (let k = swingHighs.length - 1; k >= 0; k--) {
-        const sh = swingHighs[k];
-        if (sh.confirmedAt > i) continue;
-        if (i - sh.idx > 75) break;
-        if (
-          Math.abs(maxH2 - sh.price) <= curAtr * 0.35 &&
-          c.c < sh.price &&
-          c.c < c.o &&
-          body >= barRange * 0.42
-        ) {
-          sweptOldHigh = true;
-          break;
-        }
-      }
-
-      const inBearZone = zonesList.some(
-        (z) => !z.bull && i > z.start && i <= z.end && maxH2 >= z.bot && c.c <= z.top
-      );
-      const patBear = Boolean(cPat && !cPat.bull && cPat.strength >= 2);
-      const obBearReject =
-        inBearZone &&
+    let sweptOldHigh = false;
+    for (let k = swingHighs.length - 1; k >= 0; k--) {
+      const sh = swingHighs[k];
+      if (sh.confirmedAt > i) continue;
+      if (i - sh.idx > 120) break;
+      if (
+        maxH2 >= sh.price - curAtr * 0.2 &&
+        c.c < sh.price &&
         c.c < c.o &&
-        (body >= barRange * 0.45 || patBear) &&
-        (c.c < prev.l || upperWick >= barRange * 0.35 || patBear);
-
-      if (sweptOldHigh || obBearReject || (bearChoch && body >= curAtr * 0.45 && c.c < e9)) {
-        candidates.push({
-          idx: i,
-          price: Math.max(c.h, prev.h),
-          side: 'SELL',
-          kind: '★ SELL',
-          bull: false,
-          grade: inBearZone || sweptOldHigh || patBear ? 'A+' : 'STD',
-          reason: sweptOldHigh
-            ? 'BSL Sweep + Trend Reject'
-            : obBearReject
-              ? `Bearish OB/FVG${patBear ? ` + ${cPat!.shortLabel}` : ''}`
-              : 'Bearish CHoCH Breakdown',
-          priority: 1,
-        });
-        continue;
+        body >= barRange * 0.45
+      ) {
+        sweptOldHigh = true;
+        break;
       }
     }
 
-    // ---- BULLISH SETUP (BUY / BUY CE) ----
-    const bullTrendAligned = c.c > e9 && e9 >= e21 * 0.9992;
+    const inBearZone = zonesList.some(
+      (z) => !z.bull && i > z.start && i <= z.end && maxH2 >= z.bot && c.c <= z.top
+    );
+    const patBear = Boolean(cPat && !cPat.bull && cPat.strength >= 2);
+    const obBearReject =
+      inBearZone &&
+      c.c < c.o &&
+      (body >= barRange * 0.48 || patBear) &&
+      (c.c < prev.l || upperWick >= barRange * 0.35 || patBear);
+
+    if (sweptOldHigh || obBearReject || (bearChoch && body >= curAtr * 0.5 && c.c < e9)) {
+      tryRegisterCandidate({
+        idx: i,
+        price: Math.max(c.h, prev.h),
+        side: 'SELL',
+        kind: '★ SELL',
+        grade: inBearZone || sweptOldHigh || patBear ? 'A+' : 'STD',
+        reason: sweptOldHigh
+          ? 'BSL Sweep + Trend Reject'
+          : obBearReject
+            ? `Bearish OB/FVG${patBear ? ` + ${cPat!.shortLabel}` : ''}`
+            : 'Bearish CHoCH Breakdown',
+        priority: 1,
+        entry: c.c,
+        isChochReversal: bearChoch,
+      });
+      continue;
+    }
+
+    // ---- BULLISH SETUP (BUY / CE) ----
     const bullChoch = Boolean(structBreak && structBreak.bull && structBreak.kind === 'CHoCH');
-    const bullNotStretched = c.c - e21 <= curAtr * 3.2;
-
-    if ((bullTrendAligned || bullChoch) && bullNotStretched && (!intraday || barsInSession >= 3)) {
-      let sweptOldLow = false;
-      for (let k = swingLows.length - 1; k >= 0; k--) {
-        const sl = swingLows[k];
-        if (sl.confirmedAt > i) continue;
-        if (i - sl.idx > 75) break;
-        if (
-          minL2 <= sl.price + curAtr * 0.3 &&
-          c.c > sl.price &&
-          c.c > c.o &&
-          c.c > prev.h &&
-          body >= barRange * 0.42
-        ) {
-          sweptOldLow = true;
-          break;
-        }
-      }
-
-      const inBullZone = zonesList.some(
-        (z) => z.bull && i > z.start && i <= z.end && minL2 <= z.top && c.c >= z.bot
-      );
-      const patBull = Boolean(cPat && cPat.bull && cPat.strength >= 2);
-      const obBullReclaim =
-        inBullZone &&
+    let sweptOldLow = false;
+    for (let k = swingLows.length - 1; k >= 0; k--) {
+      const sl = swingLows[k];
+      if (sl.confirmedAt > i) continue;
+      if (i - sl.idx > 120) break;
+      if (
+        minL2 <= sl.price + curAtr * 0.2 &&
+        c.c > sl.price &&
         c.c > c.o &&
-        (body >= barRange * 0.45 || patBull) &&
-        (c.c > prev.h || lowerWick >= barRange * 0.35 || patBull);
-
-      if (sweptOldLow || obBullReclaim || (bullChoch && body >= curAtr * 0.45 && c.c > e9)) {
-        candidates.push({
-          idx: i,
-          price: Math.min(c.l, prev.l),
-          side: 'BUY',
-          kind: '★ BUY',
-          bull: true,
-          grade: inBullZone || sweptOldLow || patBull ? 'A+' : 'STD',
-          reason: sweptOldLow
-            ? 'SSL Sweep + Trend Reclaim'
-            : obBullReclaim
-              ? `Bullish OB/FVG${patBull ? ` + ${cPat!.shortLabel}` : ''}`
-              : 'Bullish CHoCH Reclaim',
-          priority: 1,
-        });
+        c.c > prev.h &&
+        body >= barRange * 0.45
+      ) {
+        sweptOldLow = true;
+        break;
       }
+    }
+
+    const inBullZone = zonesList.some(
+      (z) => z.bull && i > z.start && i <= z.end && minL2 <= z.top && c.c >= z.bot
+    );
+    const patBull = Boolean(cPat && cPat.bull && cPat.strength >= 2);
+    const obBullReclaim =
+      inBullZone &&
+      c.c > c.o &&
+      (body >= barRange * 0.48 || patBull) &&
+      (c.c > prev.h || lowerWick >= barRange * 0.35 || patBull);
+
+    if (sweptOldLow || obBullReclaim || (bullChoch && body >= curAtr * 0.5 && c.c > e9)) {
+      tryRegisterCandidate({
+        idx: i,
+        price: Math.min(c.l, prev.l),
+        side: 'BUY',
+        kind: '★ BUY',
+        grade: inBullZone || sweptOldLow || patBull ? 'A+' : 'STD',
+        reason: sweptOldLow
+          ? 'SSL Sweep + Trend Reclaim'
+          : obBullReclaim
+            ? `Bullish OB/FVG${patBull ? ` + ${cPat!.shortLabel}` : ''}`
+            : 'Bullish CHoCH Reclaim',
+        priority: 1,
+        entry: c.c,
+        isChochReversal: bullChoch,
+      });
     }
   }
 
   candidates.sort((a, b) => a.idx - b.idx || b.priority - a.priority);
 
-  // Deduplicate & cap controlled Re-Entry to max 2 attempts per side per day
   const cleaned: RawCandidate[] = [];
   const sideDayCount = new Map<string, number>();
 
@@ -724,7 +898,7 @@ export function detectTradeSignals(
     const prev = cleaned[cleaned.length - 1];
     if (prev && dayKeys[cand.idx] === dayKeys[prev.idx]) {
       const gap = cand.idx - prev.idx;
-      const minGap = prev.side === cand.side ? 14 : 10;
+      const minGap = prev.side === cand.side ? 18 : 12;
       if (gap < minGap) {
         if (cand.priority > prev.priority) {
           cleaned[cleaned.length - 1] = cand;
@@ -749,27 +923,18 @@ export function detectTradeSignals(
     cleaned.push(taggedCand);
   }
 
-  const finalSignals: TradeSignalMark[] = cleaned.slice(-12).map((s, sIdx, arr) => {
+  const finalSignals: TradeSignalMark[] = cleaned.slice(-14).map((s, sIdx, arr) => {
     const idx = s.idx;
-    const c = candles[idx];
     const dirSign = s.side === 'BUY' ? 1 : -1;
-    const curAtr = Number.isFinite(atr[idx]) && atr[idx] > 0 ? atr[idx] : c.c * 0.002;
+    const curAtr = Number.isFinite(atr[idx]) && atr[idx] > 0 ? atr[idx] : s.entry * 0.002;
+    const entry = s.entry;
+    const initialSl = s.initialSl;
+    const dist = s.dist;
 
-    const entry = s.presetEntry && s.presetEntry > 0 ? s.presetEntry : c.c;
-    // ATR × 1.8 protective floor so 1-candle liquidity wicks don't stop out good trades
-    const minDist = Math.max(curAtr * 1.4, entry * 0.002);
-    const maxDist = Math.max(curAtr * 2.8, entry * 0.008);
-
-    const rawDist =
-      s.presetSl && s.presetSl > 0
-        ? Math.abs(entry - s.presetSl)
-        : Math.max(Math.abs(entry - s.price) + curAtr * 0.25, curAtr * 1.8);
-    const dist = Math.max(minDist, Math.min(maxDist, rawDist));
-
-    const initialSl = entry - dirSign * dist;
     const t1 = entry + dirSign * dist * 1.2;
-    const t2 = entry + dirSign * dist * 2.2;
-    const t3 = entry + dirSign * dist * 3.2;
+    const t2Default = entry + dirSign * dist * 2.0;
+    const t2 = s.target2Cap !== null ? s.target2Cap : t2Default;
+    const t3 = entry + dirSign * dist * 3.0;
 
     const nextSig = arr[sIdx + 1];
     let maxBar = n - 1;
@@ -790,7 +955,7 @@ export function detectTradeSignals(
     let status: TradeSignalMark['status'] = isStillRunningLive ? 'LIVE' : 'WIN';
     let exitPx = candles[endIdx]?.c ?? entry;
 
-    let curSl = initialSl;
+    let trailSl = initialSl;
     let peakPx = entry;
     let t1Hit = false;
     let t2Hit = false;
@@ -800,9 +965,9 @@ export function detectTradeSignals(
       const barAtr = Number.isFinite(atr[k]) && atr[k] > 0 ? atr[k] : curAtr;
 
       if (s.side === 'BUY') {
-        if (bar.l <= curSl) {
+        if (bar.l <= trailSl) {
           endIdx = k;
-          exitPx = curSl;
+          exitPx = trailSl;
           status = t1Hit ? 'WIN' : 'SL';
           break;
         }
@@ -816,15 +981,15 @@ export function detectTradeSignals(
         if (peakPx >= t2) {
           t2Hit = true;
           t1Hit = true;
-          curSl = Math.max(curSl, t1, peakPx - 1.8 * barAtr);
+          trailSl = Math.max(trailSl, t1, peakPx - 1.8 * barAtr);
         } else if (peakPx >= t1) {
           t1Hit = true;
-          curSl = Math.max(curSl, entry, peakPx - 1.8 * barAtr);
+          trailSl = Math.max(trailSl, entry, peakPx - 1.8 * barAtr);
         }
       } else {
-        if (bar.h >= curSl) {
+        if (bar.h >= trailSl) {
           endIdx = k;
-          exitPx = curSl;
+          exitPx = trailSl;
           status = t1Hit ? 'WIN' : 'SL';
           break;
         }
@@ -838,10 +1003,10 @@ export function detectTradeSignals(
         if (peakPx <= t2) {
           t2Hit = true;
           t1Hit = true;
-          curSl = Math.min(curSl, t1, peakPx + 1.8 * barAtr);
+          trailSl = Math.min(trailSl, t1, peakPx + 1.8 * barAtr);
         } else if (peakPx <= t1) {
           t1Hit = true;
-          curSl = Math.min(curSl, entry, peakPx + 1.8 * barAtr);
+          trailSl = Math.min(trailSl, entry, peakPx + 1.8 * barAtr);
         }
       }
     }
@@ -865,10 +1030,14 @@ export function detectTradeSignals(
       grade: s.grade,
       reason: s.reason,
       entry,
-      sl: curSl,
+      sl: initialSl,
+      initialSl,
+      trailSl,
       t1,
       t2,
       t3,
+      t1Hit,
+      t2Hit,
       netR,
       status,
     };
@@ -882,7 +1051,8 @@ export function detectTradeSignals(
         endIdx: latestSignal.endIdx,
         side: latestSignal.side,
         base: latestSignal.entry,
-        risk: latestSignal.sl,
+        risk: latestSignal.initialSl,
+        trail: latestSignal.trailSl !== latestSignal.initialSl ? latestSignal.trailSl : undefined,
         z1: latestSignal.t1,
         z2: latestSignal.t2,
         z3: latestSignal.t3,

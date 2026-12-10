@@ -21,6 +21,8 @@ export interface BacktestTrade {
   costR: number;
   status: 'SIGNAL' | 'OPEN' | 'CLOSED';
   reason: string;
+  attemptNo?: number;
+  isReEntry?: boolean;
 }
 
 export interface StrategyBacktestReport {
@@ -37,7 +39,7 @@ export interface StrategyBacktestReport {
   passed: boolean;
   verdictNote: string;
   latestActiveTrade: BacktestTrade | null; // Live SIGNAL or OPEN trade on latest session
-  latestDayTrade: BacktestTrade | null; // Any trade on the latest session (including CLOSED after hitting Target/SL/EOD)
+  latestDayTrade: BacktestTrade | null; // Any trade on the latest session
 }
 
 const EXIT_RR: Record<ExitMode, number | null> = {
@@ -49,9 +51,11 @@ const EXIT_RR: Record<ExitMode, number | null> = {
 };
 
 const INDEX_SET = new Set(['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY', 'MIDCPNIFTY']);
+const MAX_ATTEMPTS_PER_SIDE_DAY = 2;
+const REENTRY_COOLDOWN_BARS = 2;
 
 /**
- * Full Indian round-trip cost fraction (brokerage + STT + NSE txn + SEBI + stamp + GST + slippage)
+ * Indian round-trip cost fraction (brokerage + STT + exchange + SEBI + stamp + GST + slippage)
  */
 export function indianRoundTripCostFrac(symbol: string): number {
   const sym = symbol.toUpperCase();
@@ -87,20 +91,35 @@ function simulateSingleTrade(
   mode: ExitMode
 ): { exitIdx: number; exitPx: number; reason: string; target: number } {
   const rr = EXIT_RR[mode];
-  const target = entry + (rr ?? 2.0) * risk;
+  const target = entry + (rr ?? 2.2) * risk;
+  const t1Level = entry + 1.2 * risk;
+  const t2Level = entry + 2.2 * risk;
+
   let curStop = stop;
   let peak = entry;
+  let t1Locked = false;
+  let t2Locked = false;
 
   for (let j = entryIdx; j <= maxExitIdx; j++) {
+    // 1. Check stop-loss / trailing stop first (conservative intra-bar ordering)
     if (f.l[j] <= curStop) {
       const fillPx = j > entryIdx ? Math.min(curStop, f.o[j]) : curStop;
+      const reason = t2Locked
+        ? 'T1 Lock Trail Hit'
+        : t1Locked
+          ? 'BE Cost Trail Hit'
+          : curStop > stop
+            ? 'ATR Trail Hit'
+            : 'SL Hit';
       return {
         exitIdx: j,
         exitPx: fillPx,
-        reason: curStop > stop ? 'Trail SL Hit' : 'SL Hit',
+        reason,
         target,
       };
     }
+
+    // 2. Check fixed target if not in pure trail/eod mode
     if (rr !== null && f.h[j] >= target) {
       return {
         exitIdx: j,
@@ -109,12 +128,20 @@ function simulateSingleTrade(
         target,
       };
     }
-    if (mode === 'trail') {
-      peak = Math.max(peak, f.h[j]);
-      if (peak >= entry + risk) {
-        curStop = Math.max(curStop, entry);
-      }
-      curStop = Math.max(curStop, peak - 2.5 * f.atr[j]);
+
+    // 3. Update peak and apply ATR × 1.8 + T1/T2 trailing SL
+    peak = Math.max(peak, f.h[j]);
+    const barAtr = Number.isFinite(f.atr[j]) && f.atr[j] > 0 ? f.atr[j] : risk / 1.8;
+
+    if (peak >= t2Level) {
+      t2Locked = true;
+      t1Locked = true;
+      curStop = Math.max(curStop, t1Level, peak - 1.8 * barAtr);
+    } else if (peak >= t1Level) {
+      t1Locked = true;
+      curStop = Math.max(curStop, entry, peak - 1.8 * barAtr);
+    } else if (mode === 'trail') {
+      curStop = Math.max(curStop, peak - 1.8 * barAtr);
     }
   }
 
@@ -154,37 +181,60 @@ export function runStrategyBacktest(
     const signNum = side === 'CE' ? 1 : -1;
     const { signal, stop } = fn(g);
     const exitByDay = computeSessionExitIndex(g, isIntraday);
-    const takenDays = new Set<number>();
+
+    // Controlled re-entry tracking: max 2 attempts per day/side with cooldown
+    const attemptsByDay = new Map<number, number>();
+    const lastExitByDay = new Map<number, number>();
     let busyUntil = -1;
 
     for (let i = 2; i < g.n; i++) {
       if (!signal[i]) continue;
+      if (i <= busyUntil) continue;
 
       // Intraday entry window: 09:20 to 14:45 IST
       if (isIntraday && (g.mins[i] < 555 + g.tfMin || g.mins[i] > 885)) continue;
 
-      // Fast intraday trend alignment (Price aligned with VWAP + EMA9/EMA21) so reversals trigger cleanly
+      const curAtr = Number.isFinite(g.atr[i]) && g.atr[i] > 0 ? g.atr[i] : g.rng[i];
+
+      // Intraday quality & trend alignment (symmetric for both CE and mirrored PE)
       if (requireTrend && isIntraday) {
-        const trendOk =
-          g.c[i] > g.vwap[i] &&
-          g.ema9[i] >= g.ema21[i] * (g.sign > 0 ? 0.999 : 1.001);
+        const emaTol = Math.abs(g.ema21[i]) * 0.001;
+        const trendOk = g.c[i] > g.vwap[i] && g.ema9[i] >= g.ema21[i] - emaTol;
         if (!trendOk) continue;
+
+        // Over-extension guard: skip if price already ran > 3.2 ATR past VWAP
+        if (g.c[i] - g.vwap[i] > 3.2 * curAtr) continue;
+
+        // Avoid dead-doji noise unless bar is an intentional reversal pattern
+        if (g.rng[i] > 0 && g.body[i] < 0.2 * g.rng[i]) continue;
       }
 
       const d = g.day[i];
-      if (isIntraday && takenDays.has(d)) continue;
-      if (!isIntraday && i <= busyUntil) continue;
+      const prevAttempts = attemptsByDay.get(d) || 0;
+      if (isIntraday && prevAttempts >= MAX_ATTEMPTS_PER_SIDE_DAY) continue;
 
-      const s = stop[i];
-      if (!Number.isFinite(s)) continue;
+      const prevExit = lastExitByDay.get(d);
+      if (isIntraday && prevExit !== undefined && i < prevExit + REENTRY_COOLDOWN_BARS) {
+        continue;
+      }
+
+      const rawStop = stop[i];
+      if (!Number.isFinite(rawStop)) continue;
 
       const entryIdx = i + 1;
+      const attemptNo = prevAttempts + 1;
+      const isReEntry = attemptNo > 1;
 
       // Case 1: Signal fired on the VERY LATEST candle -> Live SIGNAL for next open
       if (entryIdx >= g.n) {
         const e = g.c[i];
-        const risk = e - s;
-        if (risk <= 0) continue;
+        const rawRisk = e - rawStop;
+        if (rawRisk <= 0) continue;
+
+        const risk = Math.max(rawRisk, curAtr * 1.0);
+        const effStop = e - risk;
+        if (risk / Math.max(Math.abs(e), 1e-9) > 0.15) continue;
+
         const costR = (costFrac * Math.abs(e)) / risk;
         if (costR > maxCostR) continue;
 
@@ -199,15 +249,17 @@ export function runStrategyBacktest(
           entryTime: g.ts[i],
           exitTime: g.ts[i],
           entryPrice: Number((signNum * e).toFixed(2)),
-          stopPrice: Number((signNum * s).toFixed(2)),
+          stopPrice: Number((signNum * effStop).toFixed(2)),
           targetPrice: Number((signNum * target).toFixed(2)),
           exitPrice: Number((signNum * e).toFixed(2)),
           grossR: 0,
           netR: 0,
-          riskPct: Number(((risk / Math.abs(e)) * 100).toFixed(2)),
+          riskPct: Number(((risk / Math.max(Math.abs(e), 1e-9)) * 100).toFixed(2)),
           costR: Number(costR.toFixed(3)),
           status: 'SIGNAL',
-          reason: 'Live Trigger on Latest Bar',
+          reason: isReEntry ? 'Re-Entry Trigger on Latest Bar' : 'Live Trigger on Latest Bar',
+          attemptNo,
+          isReEntry,
         });
         continue;
       }
@@ -215,8 +267,13 @@ export function runStrategyBacktest(
       if (isIntraday && g.day[entryIdx] !== d) continue;
 
       const e = g.o[entryIdx];
-      const risk = e - s;
-      if (risk <= 0 || risk / Math.abs(e) > 0.15) continue;
+      const rawRisk = e - rawStop;
+      if (rawRisk <= 0) continue;
+
+      // Enforce minimum 1.0 ATR stop width so micro-stops don't cause false churn
+      const risk = Math.max(rawRisk, curAtr * 1.0);
+      const effStop = e - risk;
+      if (risk / Math.max(Math.abs(e), 1e-9) > 0.15) continue;
 
       const costR = (costFrac * Math.abs(e)) / risk;
       if (costR > maxCostR) continue;
@@ -226,8 +283,10 @@ export function runStrategyBacktest(
         : Math.min(entryIdx + 40, g.n - 1);
       if (maxExitIdx < entryIdx) continue;
 
-      takenDays.add(d);
-      const sim = simulateSingleTrade(g, entryIdx, s, e, risk, maxExitIdx, exitMode);
+      const sim = simulateSingleTrade(g, entryIdx, effStop, e, risk, maxExitIdx, exitMode);
+
+      attemptsByDay.set(d, attemptNo);
+      lastExitByDay.set(d, sim.exitIdx);
       busyUntil = sim.exitIdx;
 
       const grossR = (sim.exitPx - e) / risk;
@@ -246,15 +305,17 @@ export function runStrategyBacktest(
         entryTime: g.ts[entryIdx],
         exitTime: g.ts[sim.exitIdx],
         entryPrice: Number((signNum * e).toFixed(2)),
-        stopPrice: Number((signNum * s).toFixed(2)),
+        stopPrice: Number((signNum * effStop).toFixed(2)),
         targetPrice: Number((signNum * sim.target).toFixed(2)),
         exitPrice: Number((signNum * sim.exitPx).toFixed(2)),
         grossR: Number(grossR.toFixed(2)),
         netR: Number(netR.toFixed(2)),
-        riskPct: Number(((risk / Math.abs(e)) * 100).toFixed(2)),
+        riskPct: Number(((risk / Math.max(Math.abs(e), 1e-9)) * 100).toFixed(2)),
         costR: Number(costR.toFixed(3)),
         status: stillOpen ? 'OPEN' : 'CLOSED',
         reason: stillOpen ? 'Running Live' : sim.reason,
+        attemptNo,
+        isReEntry,
       });
     }
   };

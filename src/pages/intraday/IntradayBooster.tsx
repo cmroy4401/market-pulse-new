@@ -4,12 +4,22 @@ import { TRACKED_INDICES, TRACKED_STOCKS } from '../../data/instruments';
 import { useMarketStore } from '../../store/useMarketStore';
 import type { ConnectionStatus, Quote } from '../../types/market.types';
 import { isMarketSessionTime, marketParts } from '../../lib/marketSession';
-import type { SetupStage } from '../../types/signal.types';
-import { signalEngine } from '../../services/signalEngine';
+import type { ActionableTradeSetup, SetupStage } from '../../types/signal.types';
+import { signalEngine, type Candle as EngineCandle } from '../../services/signalEngine';
 import { getStoredJournal, saveJournalRecord } from '../../services/journalDb';
-import { upstoxFeed } from '../../services/upstoxFeed';
+import { upstoxFeed, type AtmOptionPremium } from '../../services/upstoxFeed';
+import { fetchMarket } from '../../features/market-flow/feed';
+import {
+  nearSeries,
+} from '../../features/market-flow/marketFlowModel';
+import type {
+  ContractMarket,
+  ContractQuote,
+  ContractSeries,
+} from '../../features/options-scanner/contractScanModel';
 import { runAiTradingDesk } from '../../ai-agents/agentDeskCoordinator';
-import { buildOptionBuyingPlan } from '../../strategies/optionPremiumCalc';
+import { masterUniverse } from '../../data/masterUniverse';
+import type { OptionBuyingPlan } from '../../strategies/optionPremiumCalc';
 import type { MasterTradeSetup } from '../../strategies/masterSetupEngine';
 import { useMediaQuery } from '../../hooks/useMediaQuery';
 import type { MoverEntry } from './MoverRowCard';
@@ -39,6 +49,26 @@ const CORE_INDEX_INFOS = TRACKED_INDICES.filter(
   (x) => x.symbol === 'NIFTY' || x.symbol === 'BANKNIFTY' || x.symbol === 'SENSEX'
 );
 
+const INDEX_OPTION_SET = new Set([
+  'NIFTY',
+  'BANKNIFTY',
+  'SENSEX',
+  'FINNIFTY',
+  'MIDCPNIFTY',
+]);
+
+const REENTRY_COOLDOWN_MS = 10 * 60_000;
+const MAX_ATTEMPTS_PER_SIDE_DAY = 2;
+
+interface TrailTrackerState {
+  strike: number;
+  peakPremium: number;
+  trailStop: number;
+  lastClosedAtMs: number;
+}
+
+const liveTrailTracker = new Map<string, TrailTrackerState>();
+
 const formatIstClock = (tsSecOrMs?: number): string => {
   const ms = tsSecOrMs
     ? tsSecOrMs > 1e12
@@ -56,6 +86,188 @@ const formatIstClock = (tsSecOrMs?: number): string => {
 
 const hasRealClockTime = (ts?: string): boolean =>
   Boolean(ts && /\d{1,2}:\d{2}/.test(ts));
+
+const parseIstClockTodayMs = (ts?: string): number | null => {
+  if (!ts) return null;
+  const m = ts.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const min = parseInt(m[2], 10);
+  const ampm = m[3].toUpperCase();
+  if (ampm === 'PM' && h < 12) h += 12;
+  if (ampm === 'AM' && h === 12) h = 0;
+  const dateKey = marketParts(Date.now()).dateKey;
+  const parsed = Date.parse(
+    `${dateKey}T${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}:00+05:30`
+  );
+  return Number.isFinite(parsed) ? parsed : null;
+};
+
+function calcSpotAtr5m(candles: EngineCandle[]): number {
+  if (!candles || candles.length < 3) return 0;
+  const recent = candles.slice(-20);
+  let sum = 0;
+  let cnt = 0;
+  for (let i = 1; i < recent.length; i++) {
+    const tr = Math.max(
+      recent[i].high - recent[i].low,
+      Math.abs(recent[i].high - recent[i - 1].close),
+      Math.abs(recent[i].low - recent[i - 1].close)
+    );
+    if (Number.isFinite(tr) && tr > 0) {
+      sum += tr;
+      cnt++;
+    }
+  }
+  return cnt > 0 ? sum / cnt : 0;
+}
+
+interface RealOptionSelection {
+  strike: number;
+  ltp: number;
+  delta: number | null;
+  iv: number | null;
+  spreadPct: number | null;
+  wallStrike: number | null;
+  moneynessTag: '1-ITM' | 'ATM';
+}
+
+function pickRealOptionContract(
+  symbol: string,
+  side: 'CE' | 'PE',
+  spotLtp: number,
+  series: ContractSeries | null,
+  liveAtm: AtmOptionPremium | null,
+  lockedStrike?: number
+): RealOptionSelection | null {
+  const isIndex = INDEX_OPTION_SET.has(symbol);
+  const maxSpread = isIndex ? 3.5 : 4.5;
+  const liveAny = liveAtm as (AtmOptionPremium & Record<string, unknown>) | null;
+
+  let chosenQuote: ContractQuote | null = null;
+  let moneynessTag: '1-ITM' | 'ATM' = isIndex ? '1-ITM' : 'ATM';
+  let wallStrike: number | null = null;
+
+  if (series && series.quotes.length > 0) {
+    const sideQuotes = series.quotes.filter((q) => q.side === side && q.ltp > 0.5);
+
+    // Find OI wall on the target side (Call wall >= spot for CE, Put wall <= spot for PE)
+    const wallCandidates = sideQuotes
+      .filter((q) => (side === 'CE' ? q.strike >= spotLtp : q.strike <= spotLtp) && q.oi > 0)
+      .sort((a, b) => b.oi - a.oi);
+    wallStrike = wallCandidates[0]?.strike ?? null;
+
+    if (lockedStrike && lockedStrike > 0) {
+      chosenQuote = sideQuotes.find((q) => q.strike === lockedStrike) ?? null;
+    } else if (sideQuotes.length > 0) {
+      if (isIndex) {
+        // Index: 1-Step ITM (CE: highest strike < spot, PE: lowest strike > spot)
+        const itmList = sideQuotes
+          .filter((q) => (side === 'CE' ? q.strike < spotLtp : q.strike > spotLtp))
+          .sort((a, b) => (side === 'CE' ? b.strike - a.strike : a.strike - b.strike));
+        if (itmList.length > 0) {
+          chosenQuote = itmList[0];
+          moneynessTag = '1-ITM';
+        } else {
+          const sortedAtm = [...sideQuotes].sort(
+            (a, b) => Math.abs(a.strike - spotLtp) - Math.abs(b.strike - spotLtp)
+          );
+          chosenQuote = sortedAtm[0] ?? null;
+          moneynessTag = 'ATM';
+        }
+      } else {
+        // Stocks: ATM (nearest strike to spot)
+        const sortedAtm = [...sideQuotes].sort(
+          (a, b) => Math.abs(a.strike - spotLtp) - Math.abs(b.strike - spotLtp)
+        );
+        chosenQuote = sortedAtm[0] ?? null;
+        moneynessTag = 'ATM';
+      }
+    }
+  }
+
+  // Spread & liquidity check when bid/ask exist
+  let spreadPct: number | null = null;
+  if (chosenQuote && chosenQuote.bid > 0 && chosenQuote.ask >= chosenQuote.bid) {
+    const mid = (chosenQuote.ask + chosenQuote.bid) / 2;
+    if (mid > 0) {
+      spreadPct = ((chosenQuote.ask - chosenQuote.bid) / mid) * 100;
+      if (spreadPct > maxSpread) return null;
+    }
+  }
+
+  // Check faster live /api/options/atm feed for matching strike
+  if (chosenQuote) {
+    let fastLtp = chosenQuote.ltp;
+    if (!isIndex && liveAtm && liveAtm.strike === chosenQuote.strike) {
+      const candidateLtp = side === 'CE' ? liveAtm.ceLtp : liveAtm.peLtp;
+      if (candidateLtp > 0.5) fastLtp = candidateLtp;
+    } else if (isIndex && liveAny) {
+      const itmStrikeKey = side === 'CE' ? 'itmCeStrike' : 'itmPeStrike';
+      const itmLtpKey = side === 'CE' ? 'itmCeLtp' : 'itmPeLtp';
+      if (Number(liveAny[itmStrikeKey]) === chosenQuote.strike && Number(liveAny[itmLtpKey]) > 0.5) {
+        fastLtp = Number(liveAny[itmLtpKey]);
+      } else if (liveAtm && liveAtm.strike === chosenQuote.strike) {
+        const candidateLtp = side === 'CE' ? liveAtm.ceLtp : liveAtm.peLtp;
+        if (candidateLtp > 0.5) fastLtp = candidateLtp;
+      }
+    }
+
+    const realDelta =
+      chosenQuote.delta != null && Number.isFinite(chosenQuote.delta)
+        ? Math.abs(chosenQuote.delta)
+        : null;
+
+    return {
+      strike: chosenQuote.strike,
+      ltp: fastLtp,
+      delta: realDelta,
+      iv: chosenQuote.iv,
+      spreadPct,
+      wallStrike,
+      moneynessTag,
+    };
+  }
+
+  // If /api/market is still warming up, use fast /api/options/atm ONLY when exact strike matches (no guessed prices!)
+  if (liveAtm) {
+    if (isIndex && liveAny) {
+      const itmStrike = Number(liveAny[side === 'CE' ? 'itmCeStrike' : 'itmPeStrike']);
+      const itmLtp = Number(liveAny[side === 'CE' ? 'itmCeLtp' : 'itmPeLtp']);
+      if (itmStrike > 0 && itmLtp > 0.5 && (!lockedStrike || lockedStrike === itmStrike)) {
+        return {
+          strike: itmStrike,
+          ltp: itmLtp,
+          delta: null,
+          iv: null,
+          spreadPct: null,
+          wallStrike: null,
+          moneynessTag: '1-ITM',
+        };
+      }
+    }
+    if (!isIndex) {
+      const atmLtp = side === 'CE' ? liveAtm.ceLtp : liveAtm.peLtp;
+      if (
+        liveAtm.strike > 0 &&
+        atmLtp > 0.5 &&
+        (!lockedStrike || lockedStrike === liveAtm.strike)
+      ) {
+        return {
+          strike: liveAtm.strike,
+          ltp: atmLtp,
+          delta: null,
+          iv: null,
+          spreadPct: null,
+          wallStrike: null,
+          moneynessTag: 'ATM',
+        };
+      }
+    }
+  }
+
+  return null;
+}
 
 function useThrottledQuotes<T>(value: T, ms: number): T {
   const [held, setHeld] = useState(value);
@@ -76,23 +288,77 @@ function useThrottledQuotes<T>(value: T, ms: number): T {
   return held;
 }
 
+function extractStrikeFromRecord(record?: ActionableTradeSetup): number | undefined {
+  if (!record) return undefined;
+  const anyRec = record as ActionableTradeSetup & { strike?: number; optionContractLabel?: string };
+  if (typeof anyRec.strike === 'number' && anyRec.strike > 0) return anyRec.strike;
+  const text = anyRec.optionContractLabel || record.setupTag || '';
+  const m = text.match(/(\d+(?:\.\d+)?)\s*(?:CE|PE)\b/i);
+  if (m) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  return undefined;
+}
+
 function buildAiSetupForSymbol(
   symbol: string,
   name: string,
   side: 'CE' | 'PE',
   quotes: Record<string, Quote>,
   todayStr: string,
-  journalMap: Map<string, ReturnType<typeof getStoredJournal>[number]>,
+  journalMap: Map<string, ActionableTradeSetup>,
+  series: ContractSeries | null,
   isIndexSymbol = false
 ): { setup: MasterTradeSetup; sortScore: number } | null {
   const quote = quotes[symbol];
   if (!quote || !(quote.ltp > 0)) return null;
 
-  const id = `${symbol}-${todayStr}-${side}`;
   const candles = signalEngine.getCandles(symbol);
+  // Zero ★ None / unbacked setups: require minimum 15 candles before emitting any setup
+  if (candles.length < 15) return null;
+
   const liveAtm = upstoxFeed.getAtmPremium(symbol);
 
-  // First run unforced desk on indices so an index has ONE true dominant direction (CE or PE)
+  // Determine attempt slot (#1 or controlled Re-Entry #2)
+  const id1 = `${symbol}-${todayStr}-${side}-1`;
+  const legacyId = `${symbol}-${todayStr}-${side}`;
+  const id2 = `${symbol}-${todayStr}-${side}-2`;
+
+  const existing1 = journalMap.get(id1) ?? journalMap.get(legacyId);
+  const existing2 = journalMap.get(id2);
+
+  let attemptNo = 1;
+  let activeId = id1;
+  let existing: ActionableTradeSetup | undefined = existing1;
+
+  if (existing2) {
+    if (existing2.stage === 'TARGET_HIT' || existing2.stage === 'SL_HIT') {
+      // Both attempts finished today — do not overtrade
+      return null;
+    }
+    attemptNo = 2;
+    activeId = id2;
+    existing = existing2;
+  } else if (existing1 && (existing1.stage === 'SL_HIT' || existing1.stage === 'TARGET_HIT')) {
+    if (existing1.stage === 'TARGET_HIT') {
+      // Attempt 1 already won cleanly today
+      return null;
+    }
+    // Attempt 1 hit SL: check cooldown before allowing Attempt #2 Re-Entry
+    const tracker = liveTrailTracker.get(id1);
+    const closedMs =
+      tracker?.lastClosedAtMs ?? parseIstClockTodayMs(existing1.completedAt) ?? 0;
+    if (closedMs > 0 && Date.now() - closedMs < REENTRY_COOLDOWN_MS) {
+      return null;
+    }
+    attemptNo = 2;
+    activeId = id2;
+    existing = undefined;
+  }
+
+  if (attemptNo > MAX_ATTEMPTS_PER_SIDE_DAY) return null;
+
   const unforcedDesk = isIndexSymbol
     ? runAiTradingDesk({
         symbol,
@@ -105,7 +371,6 @@ function buildAiSetupForSymbol(
       })
     : null;
 
-  // Then run side-specific desk so the card shows the #1 strategy for this column's side ('CE' or 'PE')
   const desk = runAiTradingDesk({
     symbol,
     quotes,
@@ -117,10 +382,18 @@ function buildAiSetupForSymbol(
     preferredSide: side,
   });
 
-  const existing = journalMap.get(id);
-  const { judge, scanner, evolve, backtest, risk } = desk;
+  const { judge, scanner, evolve, backtest } = desk;
+  const strategyName = evolve.baseStrategy;
 
-  // Determine the symbol's dominant intraday direction so CE and PE never both show @ Running simultaneously
+  // Never surface ★ None / unvalidated placeholder setups
+  if (
+    !strategyName ||
+    strategyName === 'None' ||
+    strategyName === 'No Active Trigger'
+  ) {
+    return null;
+  }
+
   const dominantSide: 'CE' | 'PE' = unforcedDesk
     ? unforcedDesk.judge.actionSide !== 'NONE'
       ? unforcedDesk.judge.actionSide
@@ -148,84 +421,138 @@ function buildAiSetupForSymbol(
         : null;
   const hasTrigger = Boolean(matchingTrade);
 
-  const spotRiskPts = matchingTrade
+  // For Re-Entry #2, require a fresh confirmed trigger that started AFTER Attempt #1 closed
+  if (attemptNo === 2) {
+    if (!activeTrade || activeTrade.side !== side || judge.confidencePct < 58) {
+      return null;
+    }
+    const prevClosedMs =
+      liveTrailTracker.get(id1)?.lastClosedAtMs ??
+      parseIstClockTodayMs(existing1?.completedAt) ??
+      0;
+    const newEntryMs =
+      activeTrade.entryTime > 1e12 ? activeTrade.entryTime : activeTrade.entryTime * 1000;
+    if (prevClosedMs > 0 && newEntryMs <= prevClosedMs) {
+      return null;
+    }
+  }
+
+  const lockedStrike = extractStrikeFromRecord(existing);
+  const realOpt = pickRealOptionContract(
+    symbol,
+    side,
+    quote.ltp,
+    series,
+    liveAtm,
+    lockedStrike
+  );
+
+  // Zero guessed fallback: if real Option Chain / Live ATM price isn't available or spread is bad, skip!
+  if (!realOpt) return null;
+
+  const spotAtr = calcSpotAtr5m(candles);
+  const techRiskPts = matchingTrade
     ? Math.abs(matchingTrade.entryPrice - matchingTrade.stopPrice)
-    : undefined;
+    : 0;
+  const spotRiskPts = Math.max(techRiskPts, spotAtr * 1.8);
 
-  const optionPlan =
-    desk.optionPlan.side === side
-      ? desk.optionPlan
-      : buildOptionBuyingPlan({
-          symbol,
-          side,
-          spotLtp: Math.max(1, quote.ltp),
-          spotChangePct: quote.changePct ?? 0,
-          spotRiskPts,
-          liveAtm,
-        });
+  const effectiveDelta =
+    realOpt.delta != null && realOpt.delta >= 0.15
+      ? realOpt.delta
+      : realOpt.moneynessTag === '1-ITM'
+        ? 0.62
+        : 0.52;
 
-  // Only valid option premium records in journal are reused (ignore old spot-price records)
+  const minFloorPct = isIndexSymbol ? 0.18 : 0.22;
+  const maxCapPct = 0.30;
+
+  let stage: SetupStage = existing?.stage ?? 'WAITING_RETEST';
+  if (stage === 'WAITING_RETEST') {
+    if (
+      sideAlignedWithDominant &&
+      (judge.verdict === 'BUY_CE_FULL' ||
+        judge.verdict === 'BUY_PE_FULL' ||
+        (hasTrigger && backtest.status !== 'FAIL') ||
+        (!isIndexSymbol && Math.abs(quote.changePct ?? 0) >= 1.5 && judge.confidencePct >= 55))
+    ) {
+      stage = 'TRIGGERED';
+    }
+  }
+
   const validExisting =
     existing &&
     existing.entryPrice > 0.5 &&
-    existing.entryPrice < optionPlan.entryPremium * 2.4 &&
+    existing.stopLoss > 0 &&
     existing.stopLoss < existing.entryPrice
       ? existing
       : undefined;
 
-  let stage: SetupStage = 'WAITING_RETEST';
-  if (
-    sideAlignedWithDominant &&
-    (judge.verdict === 'BUY_CE_FULL' ||
-      judge.verdict === 'BUY_PE_FULL' ||
-      (hasTrigger && backtest.status !== 'FAIL') ||
-      (!isIndexSymbol && Math.abs(quote.changePct ?? 0) >= 1.5 && judge.confidencePct >= 55))
-  ) {
-    stage = 'TRIGGERED';
-  } else if (
-    validExisting?.stage === 'TRIGGERED' &&
-    sideAlignedWithDominant
-  ) {
-    stage = 'TRIGGERED';
-  }
-
   const entryPrice =
-    validExisting?.entryPrice && stage !== 'WAITING_RETEST'
+    validExisting && stage !== 'WAITING_RETEST'
       ? validExisting.entryPrice
-      : optionPlan.entryPremium;
-  const sl =
-    validExisting?.stopLoss && stage !== 'WAITING_RETEST'
-      ? validExisting.stopLoss
-      : optionPlan.stopLossPremium;
+      : Number(realOpt.ltp.toFixed(2));
+
+  const rawOptRisk =
+    spotRiskPts > 0 ? spotRiskPts * effectiveDelta : entryPrice * minFloorPct;
+  const clampedOptRisk = Math.max(
+    entryPrice * minFloorPct,
+    Math.min(entryPrice * maxCapPct, rawOptRisk)
+  );
+  const initialSl = Number(Math.max(0.5, entryPrice - clampedOptRisk).toFixed(2));
+
+  const slInit =
+    validExisting && stage !== 'WAITING_RETEST'
+      ? Math.min(validExisting.stopLoss, entryPrice - 0.5)
+      : initialSl;
+
+  const riskDist = Math.max(0.5, entryPrice - (validExisting ? initialSl : slInit));
   const t1 =
-    validExisting?.target1 && stage !== 'WAITING_RETEST'
+    validExisting && stage !== 'WAITING_RETEST'
       ? validExisting.target1
-      : optionPlan.target1Premium;
+      : Number((entryPrice + riskDist * 1.2).toFixed(2));
   const t2 =
-    validExisting?.target2 && stage !== 'WAITING_RETEST'
+    validExisting && stage !== 'WAITING_RETEST'
       ? validExisting.target2
-      : optionPlan.target2Premium;
+      : Number((entryPrice + riskDist * 2.2).toFixed(2));
   const t3 =
-    validExisting?.target3 && stage !== 'WAITING_RETEST'
+    validExisting && stage !== 'WAITING_RETEST'
       ? validExisting.target3
-      : optionPlan.target3Premium;
+      : Number((entryPrice + riskDist * 3.2).toFixed(2));
 
-  const liveSideLtp =
-    liveAtm && (side === 'CE' ? liveAtm.ceLtp : liveAtm.peLtp) > 0.5
-      ? side === 'CE'
-        ? liveAtm.ceLtp
-        : liveAtm.peLtp
-      : 0;
-  const markPrice = liveSideLtp > 0.5 ? liveSideLtp : entryPrice;
+  const markPrice = Number(realOpt.ltp.toFixed(2));
+  let activeSl = slInit;
 
-  const riskUnit = Math.max(0.05, Math.abs(entryPrice - sl));
-  const diff = markPrice - entryPrice;
-  const currentRR = Number((diff / riskUnit).toFixed(1));
-  const pnlPct = entryPrice > 0 ? Number(((diff / entryPrice) * 100).toFixed(2)) : 0;
-
+  // Live Peak - 1.8 × ATR & T1 -> Cost / T2 -> T1 Trailing SL (only on locked strike!)
   let exitReason = validExisting?.exitReason;
   let completedAt = validExisting?.completedAt;
-  if (stage === 'TRIGGERED' && liveSideLtp > 0.5 && validExisting) {
+
+  if (stage === 'TRIGGERED' && (!lockedStrike || lockedStrike === realOpt.strike)) {
+    const prevTrack = liveTrailTracker.get(activeId);
+    const peakPremium = Math.max(
+      prevTrack?.peakPremium ?? entryPrice,
+      entryPrice,
+      markPrice
+    );
+    const optAtrMove = Math.max(
+      riskDist * 0.65,
+      spotAtr > 0 ? spotAtr * 1.8 * effectiveDelta : riskDist
+    );
+
+    let trailStop = prevTrack?.trailStop ?? activeSl;
+    if (peakPremium >= t2) {
+      trailStop = Math.max(trailStop, t1, peakPremium - optAtrMove);
+    } else if (peakPremium >= t1) {
+      trailStop = Math.max(trailStop, entryPrice, peakPremium - optAtrMove);
+    }
+    activeSl = Number(Math.min(peakPremium, Math.max(activeSl, trailStop)).toFixed(2));
+
+    liveTrailTracker.set(activeId, {
+      strike: realOpt.strike,
+      peakPremium,
+      trailStop: activeSl,
+      lastClosedAtMs: prevTrack?.lastClosedAtMs ?? 0,
+    });
+
     const nowClock = () =>
       new Date().toLocaleTimeString('en-US', {
         timeZone: 'Asia/Kolkata',
@@ -233,33 +560,60 @@ function buildAiSetupForSymbol(
         minute: '2-digit',
         hour12: true,
       });
-    if (markPrice <= sl) {
-      stage = 'SL_HIT';
-      exitReason = 'Option SL Hit';
-      completedAt = completedAt || nowClock();
-    } else if (markPrice >= t3) {
+
+    if (markPrice >= t3) {
       stage = 'TARGET_HIT';
       exitReason = 'Option T3 Achieved';
       completedAt = completedAt || nowClock();
+      liveTrailTracker.set(activeId, {
+        strike: realOpt.strike,
+        peakPremium,
+        trailStop: activeSl,
+        lastClosedAtMs: Date.now(),
+      });
+    } else if (markPrice <= activeSl) {
+      if (peakPremium >= t2) {
+        stage = 'TARGET_HIT';
+        exitReason = 'T1 Lock Trail Hit';
+      } else if (peakPremium >= t1) {
+        stage = 'TARGET_HIT';
+        exitReason = 'BE Cost Trail Hit';
+      } else {
+        stage = 'SL_HIT';
+        exitReason = 'Option SL Hit';
+      }
+      completedAt = completedAt || nowClock();
+      liveTrailTracker.set(activeId, {
+        strike: realOpt.strike,
+        peakPremium,
+        trailStop: activeSl,
+        lastClosedAtMs: Date.now(),
+      });
     }
   }
 
-  const confirmedAt = signalEngine.getConfirmedTime(`${symbol}-${side}`);
+  const denomRisk = Math.max(0.5, entryPrice - initialSl);
+  const diff = markPrice - entryPrice;
+  const currentRR = Number((diff / denomRisk).toFixed(1));
+  const pnlPct = entryPrice > 0 ? Number(((diff / entryPrice) * 100).toFixed(2)) : 0;
+
+  const confirmKey = `${symbol}-${side}-${attemptNo}`;
+  const confirmedAt = signalEngine.getConfirmedTime(confirmKey);
   const tradeClock = matchingTrade?.entryTime ? formatIstClock(matchingTrade.entryTime) : null;
 
   let timestamp = '@ Watching';
   if (stage !== 'WAITING_RETEST') {
-    if (tradeClock) {
-      timestamp = tradeClock;
-    } else if (hasRealClockTime(validExisting?.timestamp)) {
+    if (hasRealClockTime(validExisting?.timestamp)) {
       timestamp = validExisting!.timestamp;
+    } else if (tradeClock) {
+      timestamp = tradeClock;
     } else if (hasRealClockTime(confirmedAt)) {
       timestamp = confirmedAt!;
     } else {
       timestamp = formatIstClock(Date.now());
     }
     if (hasRealClockTime(timestamp)) {
-      signalEngine.setConfirmedTime(`${symbol}-${side}`, timestamp);
+      signalEngine.setConfirmedTime(confirmKey, timestamp);
     }
   }
 
@@ -269,8 +623,33 @@ function buildAiSetupForSymbol(
     isLiveTrade ? currentRR : 0
   );
 
+  const lotSize = series?.lot || masterUniverse.getLotSize(symbol);
+  const contractLabel = `${symbol} ${realOpt.strike} ${side} (${realOpt.moneynessTag})`;
+  const capitalPerLot = Math.round(entryPrice * lotSize);
+  const maxRiskPerLot = Math.round(Math.max(0.5, entryPrice - activeSl) * lotSize);
+
+  const optionPlan: OptionBuyingPlan = {
+    symbol,
+    side,
+    isIndex: isIndexSymbol,
+    strike: realOpt.strike,
+    contractLabel,
+    lotSize,
+    entryPremium: entryPrice,
+    stopLossPremium: activeSl,
+    target1Premium: t1,
+    target2Premium: t2,
+    target3Premium: t3,
+    capitalPerLot,
+    maxRiskPerLot,
+    isLivePremium: true,
+  };
+
+  const reEntryPrefix = attemptNo > 1 ? '↻ RE-ENTRY #2 · ' : '';
+  const deltaInfo = realOpt.delta != null ? ` · Δ${realOpt.delta.toFixed(2)}` : '';
+
   const setup: MasterTradeSetup = {
-    id,
+    id: activeId,
     symbol,
     name,
     type: side,
@@ -278,7 +657,7 @@ function buildAiSetupForSymbol(
     rank: 1,
     timestamp,
     entryPrice,
-    stopLoss: sl,
+    stopLoss: activeSl,
     target1: t1,
     target2: t2,
     target3: t3,
@@ -286,24 +665,24 @@ function buildAiSetupForSymbol(
     currentRR: isLiveTrade ? currentRR : 0,
     highestRR: isLiveTrade ? highestRR : 0,
     pnlPct: isLiveTrade ? pnlPct : 0,
-    setupTag: `${evolve.baseStrategy} (${evolve.activeVersion}) · ${judge.headline}`,
+    setupTag: `${reEntryPrefix}${strategyName} (${evolve.activeVersion}) · ${contractLabel}${deltaInfo}`,
     buildup: desk.scanner.selection.bestStrategy ? desk.flow.summary : 'Neutral',
     volumeSurgeRatio: quote.volumeSurgeRatio ?? 1.0,
     exitReason,
     completedAt,
-    autoPickedStrategy: evolve.baseStrategy,
+    autoPickedStrategy: `${reEntryPrefix}${strategyName}`,
     strategyVersion: evolve.activeVersion,
     strategyWinRate: backtest.winRate,
     strategyNetR: backtest.totalR,
     strategyGatesPassed: backtest.gatesPassed,
-    optionContractLabel: optionPlan.contractLabel,
-    optionLotSize: optionPlan.lotSize,
-    optionCapitalInr: optionPlan.capitalPerLot || risk.capitalRequiredInr,
-    optionMaxRiskInr: optionPlan.maxRiskPerLot || risk.maxLossInr,
+    optionContractLabel: contractLabel,
+    optionLotSize: lotSize,
+    optionCapitalInr: capitalPerLot,
+    optionMaxRiskInr: maxRiskPerLot,
     aiVerdictHeadline: judge.headline,
     aiConfidencePct: judge.confidencePct,
-    isLiveOptionPremium: optionPlan.isLivePremium,
-    autoStrategyName: evolve.baseStrategy,
+    isLiveOptionPremium: true,
+    autoStrategyName: strategyName,
     strategiesTested: scanner.totalTested,
     strategiesPassed: scanner.passedCount,
     strategiesFailed: scanner.failedCount,
@@ -335,12 +714,50 @@ export const IntradayBooster: React.FC = () => {
   const connectionStatus = useMarketStore((s) => s.connectionStatus);
   const lastTickAt = useMarketStore((s) => s.lastTickAt);
   const [seedVersion, setSeedVersion] = useState(0);
+  const [marketData, setMarketData] = useState<ContractMarket | null>(null);
+  const seedQueueBusy = useRef(false);
 
   const [inspectorTarget, setInspectorTarget] = useState<{
     symbol: string;
     name?: string;
     setup?: MasterTradeSetup | null;
   } | null>(null);
+
+  // Fetch shared Option Chain + Greeks (/api/market) every 55s
+  useEffect(() => {
+    let active = true;
+    const loadChain = async () => {
+      try {
+        const res = await fetchMarket();
+        if (active && res) setMarketData(res);
+      } catch {
+        // Backend warming up or unreachable — keep previous real marketData
+      }
+    };
+    void loadChain();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void loadChain();
+    }, 55_000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  const seriesBySymbol = useMemo(() => {
+    const m = new Map<string, ContractSeries>();
+    if (!marketData) return m;
+    const seen = new Set<string>();
+    for (const s of marketData.series) {
+      if (seen.has(s.symbol)) continue;
+      const near = nearSeries(marketData, s.symbol);
+      if (near) {
+        m.set(s.symbol.toUpperCase(), near);
+        seen.add(s.symbol);
+      }
+    }
+    return m;
+  }, [marketData]);
 
   const { topGainers, topLosers, bullCandidates, bearCandidates, maxGainerPct, maxLoserPct } =
     useMemo(() => {
@@ -388,19 +805,45 @@ export const IntradayBooster: React.FC = () => {
       };
     }, [quotes]);
 
-  // Seed multi-day 5m candles in background for top gainers/losers + core indices
+  // 2-Worker Rate-Limit Safe Seed Queue (no Promise.all burst!)
   useEffect(() => {
+    if (seedQueueBusy.current) return;
     let alive = true;
-    const syms = [
-      ...CORE_INDEX_INFOS.map((i) => i.symbol),
-      ...bullCandidates.slice(0, 8).map((g) => g.item.symbol),
-      ...bearCandidates.slice(0, 8).map((l) => l.item.symbol),
-    ];
-    Promise.all(syms.map((s) => signalEngine.seedSymbol(s))).then(() => {
-      if (alive) setSeedVersion((v) => v + 1);
-    });
+    seedQueueBusy.current = true;
+
+    const syms = Array.from(
+      new Set([
+        ...CORE_INDEX_INFOS.map((i) => i.symbol),
+        ...bullCandidates.slice(0, 8).map((g) => g.item.symbol),
+        ...bearCandidates.slice(0, 8).map((l) => l.item.symbol),
+      ])
+    ).filter((sym) => signalEngine.getCandles(sym).length < 60);
+
+    if (syms.length === 0) {
+      seedQueueBusy.current = false;
+      return undefined;
+    }
+
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < syms.length && alive) {
+        const sym = syms[cursor++];
+        await signalEngine.seedSymbol(sym);
+        await new Promise((r) => setTimeout(r, 220));
+      }
+    };
+
+    void Promise.all([worker(), worker()])
+      .then(() => {
+        if (alive) setSeedVersion((v) => v + 1);
+      })
+      .finally(() => {
+        seedQueueBusy.current = false;
+      });
+
     return () => {
       alive = false;
+      seedQueueBusy.current = false;
     };
   }, [bullCandidates, bearCandidates]);
 
@@ -427,6 +870,7 @@ export const IntradayBooster: React.FC = () => {
           quotes,
           todayStr,
           journalMap,
+          seriesBySymbol.get(item.symbol.toUpperCase()) ?? null,
           isIndexPool
         );
         if (built) scored.push(built);
@@ -460,7 +904,7 @@ export const IntradayBooster: React.FC = () => {
       indexOptionSetups: { inflow: idxCE, outflow: idxPE },
       topReadySetups: ready,
     };
-  }, [quotes, bullCandidates, bearCandidates, seedVersion]);
+  }, [quotes, bullCandidates, bearCandidates, seriesBySymbol, seedVersion]);
 
   useEffect(() => {
     const all = [

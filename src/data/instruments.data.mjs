@@ -40,9 +40,7 @@ export const TRACKED_SECTOR_INDICES = [
   { symbol: 'NIFTY_INFRA', name: 'Nifty Infra', instrumentKey: 'NSE_INDEX|Nifty Infra', isIndex: true },
 ];
 
-
-
-// 2. ACTIVE NSE F&O STOCKS (213)
+// 2. ACTIVE NSE F&O STOCKS
 export const TRACKED_STOCKS = [
   { symbol: '360ONE', name: '360 ONE WAM LIMITED', instrumentKey: 'NSE_EQ|INE466L01038' },
   { symbol: 'ABB', name: 'ABB INDIA LIMITED', instrumentKey: 'NSE_EQ|INE117A01022' },
@@ -98,7 +96,7 @@ export const TRACKED_STOCKS = [
   { symbol: 'CROMPTON', name: 'CROMPT GREA CON ELEC LTD', instrumentKey: 'NSE_EQ|INE299U01018' },
   { symbol: 'CUMMINSIND', name: 'CUMMINS INDIA LTD', instrumentKey: 'NSE_EQ|INE298A01020' },
   { symbol: 'DABUR', name: 'DABUR INDIA LTD', instrumentKey: 'NSE_EQ|INE016A01026' },
-{ symbol: 'DALBHARAT', name: 'Dalmia Bharat Limited', instrumentKey: 'NSE_EQ|INE00R701025' },
+  { symbol: 'DALBHARAT', name: 'Dalmia Bharat Limited', instrumentKey: 'NSE_EQ|INE00R701025' },
   { symbol: 'DELHIVERY', name: 'DELHIVERY LIMITED', instrumentKey: 'NSE_EQ|INE148O01028' },
   { symbol: 'DIVISLAB', name: 'DIVI S LABORATORIES LTD', instrumentKey: 'NSE_EQ|INE361B01024' },
   { symbol: 'DIXON', name: 'DIXON TECHNO (INDIA) LTD', instrumentKey: 'NSE_EQ|INE935N01020' },
@@ -262,5 +260,6 @@ export const TRACKED_STOCKS = [
 
 export const ALL_INSTRUMENTS = [
   ...TRACKED_INDICES,
+  ...TRACKED_SECTOR_INDICES,
   ...TRACKED_STOCKS,
 ];

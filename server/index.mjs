@@ -3,13 +3,15 @@
  *
  * Endpoints:
  *   GET /api/status             - Provider health & WebSocket feed status
+ *   GET /api/market             - Option chain snapshot + Greeks (delta, iv, oi, bid, ask)
+ *   GET /api/futures/:symbol    - Futures candles & OI
  *   GET /api/quotes             - Live quotes for all tracked instruments
  *   GET /api/quotes/:symbol     - Single instrument quote
- *   GET /api/options/atm        - Live ATM CE/PE option premiums
+ *   GET /api/options/atm        - Live ATM & Index 1-Step ITM option premiums
  *   GET /api/candles/history    - Historical candle data for charts
  *   GET /api/candles/intraday   - Intraday 1m/30m candles for charts
  *   GET /api/instruments        - Tracked universe list
- *   GET /api/news               - Latest Google News India RSS headlines for a symbol
+ *   GET /api/news               - Latest financial news headlines for a symbol
  *   GET /api/stream             - Real-time Server-Sent Events (SSE) live ticks
  */
 
@@ -20,6 +22,7 @@ import { createProvider } from './providers/index.mjs';
 import { createFlowEngine } from './flowEngine.mjs';
 import { fetchSymbolNews } from './newsFeed.mjs';
 import { ALL_INSTRUMENTS, TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from '../src/data/instruments.data.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT) || 8787;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -57,14 +60,12 @@ async function cachedCandles(key, ttlMs, loader) {
   const hit = candleCache.get(key);
   if (hit && Date.now() - hit.at < ttlMs) return hit.value;
 
-  // Same key ki request already chal rahi ho to naya Upstox call nahi, wahi promise share karo
   if (candleInflight.has(key)) return candleInflight.get(key);
 
   const promise = (async () => {
     const value = await loader();
     candleCache.set(key, { at: Date.now(), value });
     if (candleCache.size > 400) {
-      // entries() ka item [key, {at, value}] hota hai, isliye time a[1].at me hai
       const oldest = [...candleCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 100);
       for (const [k] of oldest) candleCache.delete(k);
     }
@@ -74,6 +75,7 @@ async function cachedCandles(key, ttlMs, loader) {
   candleInflight.set(key, promise);
   return promise;
 }
+
 const upstreamStatus = (err) => ([401, 403, 429].includes(err?.status) ? err.status : 502);
 
 const getHeaders = (extra = {}) => ({
@@ -148,7 +150,6 @@ async function handleRequest(req, res) {
     });
   }
 
-  // Order Flow: Market Snapshot (/api/market)
   if (pathname === '/api/market') {
     try {
       const market = await flowEngine.getMarket();
@@ -158,7 +159,6 @@ async function handleRequest(req, res) {
     }
   }
 
-  // Order Flow: Futures Candles (/api/futures/:symbol)
   const futMatch = pathname.match(/^\/api\/futures\/([A-Za-z0-9&._%-]+)$/);
   if (futMatch) {
     const symbol = futMatch[1].toUpperCase().trim();
@@ -174,7 +174,6 @@ async function handleRequest(req, res) {
     }
   }
 
-  // AI News & Events Agent (/api/news?sym=RELIANCE&name=Reliance+Industries)
   if (pathname === '/api/news') {
     const sym = (url.searchParams.get('sym') || url.searchParams.get('symbol') || 'NIFTY').toUpperCase().trim();
     const name = url.searchParams.get('name') || '';
@@ -313,7 +312,6 @@ async function handleRequest(req, res) {
   return sendJson(res, 404, { success: false, error: 'Route Not Found' });
 }
 
-// SSE heartbeat: proxy (Render/Cloudflare) idle connection na kaate, aur client ko stream zinda dikhe
 const heartbeatTimer = setInterval(() => {
   if (sseClients.size === 0) return;
   broadcastToClients({ type: 'ping', timestamp: Date.now() });
@@ -321,10 +319,11 @@ const heartbeatTimer = setInterval(() => {
 
 let snapshotTimer = null;
 let atmTimer = null;
+let marketTimer = null;
 
 server.listen(PORT, HOST, async () => {
   if (CORS_ORIGIN === '*') {
-    log('Warning: CORS_ORIGIN set nahi hai (allow all). Production me apna Cloudflare domain set karo.');
+    log('Warning: CORS_ORIGIN set nahi hai (allow all). Production me apna domain set karo.');
   }
   log(`Listening on http://${HOST}:${PORT}`);
   log(`Instruments loaded: ${universe.length} (${TRACKED_INDICES.length} indices, ${TRACKED_SECTOR_INDICES.length} sector indices, ${TRACKED_STOCKS.length} stocks)`);
@@ -332,7 +331,7 @@ server.listen(PORT, HOST, async () => {
   try {
     log('Initializing Upstox provider...');
     await provider.init?.();
-    flowEngine.init().catch(() => {});
+    await flowEngine.init().catch(() => {});
     log('Provider initialized. Loading initial REST snapshot...');
 
     const initialQuotes = await provider.fetchSnapshotQuotes?.();
@@ -343,10 +342,14 @@ server.listen(PORT, HOST, async () => {
       log(`Initial snapshot seeded with ${quoteCache.size} quotes.`);
     }
 
-    // Seed Live ATM CE/PE Option Premiums immediately after quotes arrive
     provider.refreshAtmOptionPremiums?.()
-      .then((prems) => log(`Initial ATM option premiums loaded: ${Object.keys(prems || {}).length} symbols.`))
-      .catch((err) => log('Initial ATM premiums warning:', err?.message || err));
+      .then((prems) => log(`Initial ATM/ITM option premiums loaded: ${Object.keys(prems || {}).length} symbols.`))
+      .catch((err) => log('Initial option premiums warning:', err?.message || err));
+
+    // Pre-warm full Option Chain + Greeks (/api/market) in background on boot
+    flowEngine.getMarket()
+      .then((m) => log(`Option chain & Greeks pre-warmed: ${m?.series?.length || 0} series.`))
+      .catch((err) => log('Option chain pre-warm warning:', err?.message || err));
 
     provider.startFeed?.(batch => {
       for (const [sym, q] of Object.entries(batch)) {
@@ -364,15 +367,23 @@ server.listen(PORT, HOST, async () => {
       }
     }, 60_000);
 
-    // Keep Live ATM Option Premiums fresh every 30 seconds
+    // Refresh ATM (stocks) & 1-Step ITM (indices) premiums every 20 seconds
     atmTimer = setInterval(async () => {
       try {
         await provider.refreshAtmOptionPremiums?.();
       } catch (err) {
-        log('Background ATM premiums warning:', err?.message || err);
+        log('Background option premiums warning:', err?.message || err);
       }
-    }, 30_000);
+    }, 20_000);
 
+    // Keep /api/market (Option Chain + Greeks + OI Walls) warm in background
+    marketTimer = setInterval(async () => {
+      try {
+        await flowEngine.getMarket();
+      } catch (err) {
+        log('Background market chain refresh warning:', err?.message || err);
+      }
+    }, 60_000);
   } catch (err) {
     log('Startup warning:', err?.message || err);
     log('Server will continue running. Check UPSTOX_ACCESS_TOKEN in environment.');
@@ -388,12 +399,12 @@ function handleShutdown() {
   clearInterval(heartbeatTimer);
   if (snapshotTimer) clearInterval(snapshotTimer);
   if (atmTimer) clearInterval(atmTimer);
+  if (marketTimer) clearInterval(marketTimer);
 
   try {
     provider.stopFeed?.();
   } catch {}
 
-  // Open SSE connections server.close() ko atka dete hain, isliye pehle unhe band karo
   for (const client of sseClients) {
     try {
       client.end();
@@ -406,7 +417,6 @@ function handleShutdown() {
     process.exit(0);
   });
 
-  // Safety: 5s me band na ho to force exit
   setTimeout(() => process.exit(0), 5_000).unref();
 }
 

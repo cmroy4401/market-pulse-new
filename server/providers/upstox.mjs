@@ -3,9 +3,9 @@
  *
  * Handles:
  *  - Upstox token & rate-limited REST calls (token bucket)
- *  - NSE + BSE instrument master (nearest stock futures + option chain)
+ *  - NSE + BSE instrument master (nearest stock futures + option chain + official index keys)
  *  - Upstox V3 WebSocket binary Protobuf live feed (global WebSocket)
- *  - REST market snapshots (equity + indices + futures OI + ATM option premiums)
+ *  - REST market snapshots (equity + indices + sector indices + futures OI + ATM option premiums)
  *  - Historical & intraday candles for charts
  *
  * Env:
@@ -138,6 +138,7 @@ const protoRoot = protobuf.parse(UPSTOX_PROTO_SCHEMA).root;
 const FeedResponse = protoRoot.lookupType('com.upstox.marketdatafeeder.rpc.proto.FeedResponse');
 
 const round2 = value => Math.round(value * 100) / 100;
+const normAlpha = value => String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 /** IST domestic cash/F&O window: Mon-Fri, 09:15-15:30 IST. */
 export function isDomesticMarketOpen(nowMs = Date.now()) {
@@ -155,16 +156,26 @@ export function isDomesticMarketOpen(nowMs = Date.now()) {
 export function createUpstoxProvider(universe = []) {
   const getToken = () => process.env.UPSTOX_ACCESS_TOKEN || process.env.VITE_UPSTOX_ACCESS_TOKEN || '';
 
-  // Direct maps from src/data/instruments.ts
+  // Direct maps from src/data/instruments.ts (supports multiple symbols sharing one key, e.g. FINNIFTY & NIFTY_FIN_SERVICE)
   const bySymbol = new Map();
-  const keyToSymbol = new Map();
+  const keyToSymbols = new Map();
+
+  function addKeyMapping(instrumentKey, sym) {
+    if (!instrumentKey || !sym) return;
+    const raw = String(instrumentKey);
+    const upper = raw.toUpperCase();
+    const colon = upper.replace('|', ':');
+    for (const k of [raw, upper, colon]) {
+      if (!keyToSymbols.has(k)) keyToSymbols.set(k, new Set());
+      keyToSymbols.get(k).add(sym);
+    }
+  }
+
   for (const item of universe) {
     if (!item?.symbol || !item?.instrumentKey) continue;
     const sym = item.symbol.toUpperCase().trim();
-    bySymbol.set(sym, item);
-    keyToSymbol.set(item.instrumentKey, sym);
-    keyToSymbol.set(item.instrumentKey.toUpperCase(), sym);
-    keyToSymbol.set(item.instrumentKey.replace('|', ':').toUpperCase(), sym);
+    bySymbol.set(sym, { ...item });
+    addKeyMapping(item.instrumentKey, sym);
   }
 
   // F&O contract maps built from NSE.json.gz + BSE.json.gz
@@ -230,30 +241,37 @@ export function createUpstoxProvider(universe = []) {
     return body.data;
   }
 
-  function resolveSymbol(instrumentKey) {
-    if (!instrumentKey) return null;
+  function resolveSymbols(instrumentKey) {
+    if (!instrumentKey) return [];
     const upper = String(instrumentKey).toUpperCase();
 
     // 1. O(1) futures reverse map
     const futSym = futKeyToSymbol.get(instrumentKey) || futKeyToSymbol.get(upper);
-    if (futSym) return { symbol: futSym, isFuture: true };
+    if (futSym) return [{ symbol: futSym, isFuture: true }];
 
-    // 2. O(1) exact instrumentKey map (prevents sector bank indices colliding with BANKNIFTY)
+    // 2. O(1) exact instrumentKey map (supports multiple aliases for the same index key)
     const exact =
-      keyToSymbol.get(instrumentKey) ||
-      keyToSymbol.get(upper) ||
-      keyToSymbol.get(upper.replace('|', ':'));
-    if (exact) return { symbol: exact, isFuture: false };
+      keyToSymbols.get(instrumentKey) ||
+      keyToSymbols.get(upper) ||
+      keyToSymbols.get(upper.replace('|', ':'));
+    if (exact && exact.size > 0) {
+      return Array.from(exact).map(symbol => ({ symbol, isFuture: false }));
+    }
 
     // 3. Fallback index matching
-    if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) return { symbol: 'NIFTY', isFuture: false };
-    if (upper === 'NSE_INDEX|NIFTY BANK' || upper === 'NSE_INDEX:NIFTY BANK') return { symbol: 'BANKNIFTY', isFuture: false };
-    if (upper.includes('SENSEX')) return { symbol: 'SENSEX', isFuture: false };
-    if (upper.includes('MID SELECT') || upper.includes('MIDCPNIFTY')) return { symbol: 'MIDCPNIFTY', isFuture: false };
-    if (upper.includes('FIN SERVICE') || upper.includes('FINNIFTY')) return { symbol: 'FINNIFTY', isFuture: false };
-    if (upper.includes('INDIA VIX')) return { symbol: 'INDIAVIX', isFuture: false };
+    if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) return [{ symbol: 'NIFTY', isFuture: false }];
+    if (upper === 'NSE_INDEX|NIFTY BANK' || upper === 'NSE_INDEX:NIFTY BANK') return [{ symbol: 'BANKNIFTY', isFuture: false }];
+    if (upper.includes('SENSEX')) return [{ symbol: 'SENSEX', isFuture: false }];
+    if (upper.includes('MID SELECT') || upper.includes('MIDCPNIFTY')) return [{ symbol: 'MIDCPNIFTY', isFuture: false }];
+    if (upper.includes('FIN SERVICE') || upper.includes('FINNIFTY')) {
+      return [
+        { symbol: 'FINNIFTY', isFuture: false },
+        { symbol: 'NIFTY_FIN_SERVICE', isFuture: false },
+      ];
+    }
+    if (upper.includes('INDIA VIX')) return [{ symbol: 'INDIAVIX', isFuture: false }];
 
-    return null;
+    return [];
   }
 
   function resolveInstrumentKey(symbol) {
@@ -279,8 +297,16 @@ export function createUpstoxProvider(universe = []) {
         universe.filter(u => !u.isIndex).map(u => u.symbol.toUpperCase().trim()),
       );
       const trackedOptions = new Set([...trackedStocks, ...INDEX_OPTION_UNDERLYINGS]);
-      const now = Date.now();
+      const indexByAlpha = new Map();
+      for (const [sym, item] of bySymbol.entries()) {
+        if (!item.isIndex) continue;
+        const keyPart = String(item.instrumentKey || '').split('|')[1] || item.name || sym;
+        const alpha = normAlpha(keyPart);
+        if (!indexByAlpha.has(alpha)) indexByAlpha.set(alpha, []);
+        indexByAlpha.get(alpha).push(sym);
+      }
 
+      const now = Date.now();
       const futByUnderlying = new Map();
       const optRaw = new Map();
 
@@ -290,6 +316,25 @@ export function createUpstoxProvider(universe = []) {
         const rows = JSON.parse(gunzipSync(Buffer.from(await res.arrayBuffer())).toString('utf8'));
 
         for (const row of rows) {
+          // Verify exact official Upstox instrument_key casing for tracked NSE/BSE indices & sector indices
+          if ((row.segment === 'NSE_INDEX' || row.segment === 'BSE_INDEX') && row.instrument_key) {
+            const officialKey = String(row.instrument_key);
+            const matchedSet = keyToSymbols.get(officialKey.toUpperCase());
+            const alphaTargets =
+              matchedSet && matchedSet.size > 0
+                ? Array.from(matchedSet)
+                : indexByAlpha.get(normAlpha(row.trading_symbol || row.name || officialKey.split('|')[1] || '')) || [];
+
+            for (const sym of alphaTargets) {
+              const entry = bySymbol.get(sym);
+              if (entry && entry.instrumentKey !== officialKey) {
+                entry.instrumentKey = officialKey;
+              }
+              addKeyMapping(officialKey, sym);
+            }
+            continue;
+          }
+
           if (row.segment !== 'NSE_FO' && row.segment !== 'BSE_FO') continue;
           const sym = String(row.underlying_symbol || row.asset_symbol || '').toUpperCase().trim();
           if (!sym || !trackedOptions.has(sym)) continue;
@@ -378,9 +423,8 @@ export function createUpstoxProvider(universe = []) {
 
     for (const [instrumentKey, feedData] of Object.entries(incoming)) {
       if (!feedData) continue;
-      const match = resolveSymbol(instrumentKey);
-      if (!match) continue;
-      const { symbol, isFuture } = match;
+      const matches = resolveSymbols(instrumentKey);
+      if (matches.length === 0) continue;
 
       let ltp = 0;
       let prevClose = 0;
@@ -434,60 +478,62 @@ export function createUpstoxProvider(universe = []) {
         prevClose = Number(directLtpc.cp) || 0;
       }
 
-      if (ltp <= 0 && !(isFuture && oi > 0)) continue;
+      for (const { symbol, isFuture } of matches) {
+        if (ltp <= 0 && !(isFuture && oi > 0)) continue;
 
-      const old = tickBuffer[symbol] || quotes.get(symbol);
-      const effectivePrevClose = prevClose > 0 ? prevClose : old?.prevClose || ltp || old?.ltp || 0;
-      const effectiveLtp = ltp > 0 ? ltp : old?.ltp || 0;
-      const changePct =
-        effectivePrevClose > 0 && effectiveLtp > 0
-          ? round2(((effectiveLtp - effectivePrevClose) / effectivePrevClose) * 100)
-          : old?.changePct || 0;
+        const old = tickBuffer[symbol] || quotes.get(symbol);
+        const effectivePrevClose = prevClose > 0 ? prevClose : old?.prevClose || ltp || old?.ltp || 0;
+        const effectiveLtp = ltp > 0 ? ltp : old?.ltp || 0;
+        const changePct =
+          effectivePrevClose > 0 && effectiveLtp > 0
+            ? round2(((effectiveLtp - effectivePrevClose) / effectivePrevClose) * 100)
+            : old?.changePct || 0;
 
-      let nextOi = old?.oi;
-      let nextPrevOi = old?.prevOi;
-      let nextOiChangePct = old?.oiChangePct;
+        let nextOi = old?.oi;
+        let nextPrevOi = old?.prevOi;
+        let nextOiChangePct = old?.oiChangePct;
 
-      if (oi > 0) {
-        nextPrevOi = old?.prevOi > 0 ? old.prevOi : prevOiFromFeed > 0 ? prevOiFromFeed : old?.oi > 0 ? old.oi : oi;
-        nextOi = oi;
-        if (nextPrevOi > 0) nextOiChangePct = round2(((oi - nextPrevOi) / nextPrevOi) * 100);
+        if (oi > 0) {
+          nextPrevOi = old?.prevOi > 0 ? old.prevOi : prevOiFromFeed > 0 ? prevOiFromFeed : old?.oi > 0 ? old.oi : oi;
+          nextOi = oi;
+          if (nextPrevOi > 0) nextOiChangePct = round2(((oi - nextPrevOi) / nextPrevOi) * 100);
+        }
+
+        const nextQuote = isFuture
+          ? {
+              symbol,
+              ltp: old?.ltp || effectiveLtp,
+              open: old?.open || open || effectiveLtp,
+              high: old?.high || high || effectiveLtp,
+              low: old?.low || low || effectiveLtp,
+              prevClose: old?.prevClose || effectivePrevClose,
+              changePct: old?.changePct ?? changePct,
+              volume: old?.volume || volume || 0,
+              oi: nextOi,
+              prevOi: nextPrevOi,
+              oiChangePct: nextOiChangePct,
+              vwap: atp > 0 ? atp : old?.vwap,
+              avgVolume: old?.avgVolume,
+            }
+          : {
+              symbol,
+              ltp: effectiveLtp,
+              open: open || old?.open || effectiveLtp,
+              high: high || old?.high || effectiveLtp,
+              low: low || old?.low || effectiveLtp,
+              prevClose: effectivePrevClose,
+              changePct,
+              volume: volume || old?.volume || 0,
+              oi: nextOi,
+              prevOi: nextPrevOi,
+              oiChangePct: nextOiChangePct,
+              vwap: atp > 0 ? atp : old?.vwap,
+              avgVolume: old?.avgVolume,
+            };
+
+        quotes.set(symbol, nextQuote);
+        tickBuffer[symbol] = nextQuote;
       }
-
-      const nextQuote = isFuture
-        ? {
-            symbol,
-            ltp: old?.ltp || effectiveLtp,
-            open: old?.open || open || effectiveLtp,
-            high: old?.high || high || effectiveLtp,
-            low: old?.low || low || effectiveLtp,
-            prevClose: old?.prevClose || effectivePrevClose,
-            changePct: old?.changePct ?? changePct,
-            volume: old?.volume || volume || 0,
-            oi: nextOi,
-            prevOi: nextPrevOi,
-            oiChangePct: nextOiChangePct,
-            vwap: atp > 0 ? atp : old?.vwap,
-            avgVolume: old?.avgVolume,
-          }
-        : {
-            symbol,
-            ltp: effectiveLtp,
-            open: open || old?.open || effectiveLtp,
-            high: high || old?.high || effectiveLtp,
-            low: low || old?.low || effectiveLtp,
-            prevClose: effectivePrevClose,
-            changePct,
-            volume: volume || old?.volume || 0,
-            oi: nextOi,
-            prevOi: nextPrevOi,
-            oiChangePct: nextOiChangePct,
-            vwap: atp > 0 ? atp : old?.vwap,
-            avgVolume: old?.avgVolume,
-          };
-
-      quotes.set(symbol, nextQuote);
-      tickBuffer[symbol] = nextQuote;
     }
 
     scheduleFlush();
@@ -528,15 +574,26 @@ export function createUpstoxProvider(universe = []) {
         connectionStatus = 'connected';
         connectionError = null;
 
-        const indexKeys = universe.filter(u => u.isIndex).map(u => u.instrumentKey).filter(Boolean);
+        const indexKeys = Array.from(
+          new Set(
+            Array.from(bySymbol.values())
+              .filter(u => u.isIndex)
+              .map(u => u.instrumentKey)
+              .filter(Boolean),
+          ),
+        );
         if (indexKeys.length) {
           sendSub({ guid: 'mp_indices', method: 'sub', data: { mode: 'full', instrumentKeys: indexKeys } });
         }
 
-        const stockKeys = universe
-          .filter(u => !u.isIndex && u.instrumentKey?.includes('|'))
-          .map(u => u.instrumentKey);
-        const futKeys = Array.from(futKeyBySymbol.values());
+        const stockKeys = Array.from(
+          new Set(
+            Array.from(bySymbol.values())
+              .filter(u => !u.isIndex && u.instrumentKey?.includes('|'))
+              .map(u => u.instrumentKey),
+          ),
+        );
+        const futKeys = Array.from(new Set(futKeyBySymbol.values()));
         const allStreamKeys = [...stockKeys, ...futKeys];
 
         const CHUNK = 50;
@@ -721,7 +778,13 @@ export function createUpstoxProvider(universe = []) {
 
   async function fetchSnapshotQuotes() {
     const futOiPromise = fetchFuturesOi();
-    const allKeys = universe.map(u => u.instrumentKey).filter(Boolean);
+    const allKeys = Array.from(
+      new Set(
+        Array.from(bySymbol.values())
+          .map(u => u.instrumentKey)
+          .filter(Boolean),
+      ),
+    );
     const merged = {};
     const CHUNK = 300;
 
@@ -736,9 +799,9 @@ export function createUpstoxProvider(universe = []) {
           const ltp = Number(row.last_price) || 0;
           if (!(ltp > 0) || !ik) continue;
 
-          const match = resolveSymbol(ik) || resolveSymbol(dataKey);
-          if (!match) continue;
-          const { symbol } = match;
+          let matches = resolveSymbols(ik);
+          if (matches.length === 0) matches = resolveSymbols(dataKey);
+          if (matches.length === 0) continue;
 
           const ohlc = row.ohlc || {};
           const open = Number(ohlc.open) || 0;
@@ -754,24 +817,26 @@ export function createUpstoxProvider(universe = []) {
           const rawVwap = Number(row.average_price) || 0;
           const rawAvgVol = Number(row.average_volume) || Number(row.avg_volume) || 0;
 
-          const old = quotes.get(symbol);
-          const next = {
-            symbol,
-            ltp,
-            open: open || old?.open || ltp,
-            high: high || old?.high || ltp,
-            low: low || old?.low || ltp,
-            prevClose,
-            changePct,
-            volume: volume || old?.volume || 0,
-            oi: rawOi > 0 ? rawOi : old?.oi,
-            prevOi: old?.prevOi,
-            oiChangePct: old?.oiChangePct,
-            vwap: rawVwap > 0 ? rawVwap : old?.vwap,
-            avgVolume: rawAvgVol > 0 ? rawAvgVol : old?.avgVolume,
-          };
-          quotes.set(symbol, next);
-          merged[symbol] = next;
+          for (const { symbol } of matches) {
+            const old = quotes.get(symbol);
+            const next = {
+              symbol,
+              ltp,
+              open: open || old?.open || ltp,
+              high: high || old?.high || ltp,
+              low: low || old?.low || ltp,
+              prevClose,
+              changePct,
+              volume: volume || old?.volume || 0,
+              oi: rawOi > 0 ? rawOi : old?.oi,
+              prevOi: old?.prevOi,
+              oiChangePct: old?.oiChangePct,
+              vwap: rawVwap > 0 ? rawVwap : old?.vwap,
+              avgVolume: rawAvgVol > 0 ? rawAvgVol : old?.avgVolume,
+            };
+            quotes.set(symbol, next);
+            merged[symbol] = next;
+          }
         }
       } catch (err) {
         console.warn('[upstox] equity snapshot chunk failed:', err?.message || err);

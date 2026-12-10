@@ -1,16 +1,22 @@
 /**
- * All-in-One Indian Financial News Aggregator for AI News & Events Agent.
+ * All-in-One Indian & Global Financial News Aggregator for AI News & Events Agent.
  *
  * Sources (all free RSS, zero external packages, parallel with safe fallback):
- *  1. Direct Indian Finance RSS Pool (cached 5 min):
- *     - Moneycontrol (Latest + Markets)
+ *  1. Direct Finance RSS Pool (cached 5 min):
+ *     - Moneycontrol (Latest + Market Reports)
  *     - The Economic Times (Markets / Stocks)
  *     - LiveMint (Markets + Companies)
  *     - Financial Express (Markets)
- *  2. Direct Yahoo Finance RSS (per NSE stock / index):
- *     - feeds.finance.yahoo.com/rss/2.0/headline?s=SYMBOL.NS
- *  3. Google News India RSS (both Finance-domain prioritized + General NSE news):
- *     - Covers Moneycontrol, ET, LiveMint, Business Standard, FE, CNBC-TV18 & general India news.
+ *     - Bloomberg Markets
+ *     - Business Standard (Markets + Companies)
+ *     - CNBC-TV18 (Markets)
+ *     - The Hindu BusinessLine (Markets + Companies)
+ *     - NDTV Profit
+ *     - Zee Business (Companies)
+ *     - Business Today
+ *     - Investing.com India (Stocks)
+ *  2. Direct Yahoo Finance RSS (per NSE stock / index)
+ *  3. Google News India RSS (Finance-domain prioritized + General NSE news)
  */
 
 const POOL_TTL_MS = 5 * 60_000;
@@ -24,15 +30,32 @@ const DIRECT_FINANCE_FEEDS = [
   { source: 'LiveMint', url: 'https://www.livemint.com/rss/markets' },
   { source: 'LiveMint', url: 'https://www.livemint.com/rss/companies' },
   { source: 'Financial Express', url: 'https://www.financialexpress.com/market/feed/' },
+  { source: 'Bloomberg', url: 'https://feeds.bloomberg.com/markets/news.rss' },
+  { source: 'Business Standard', url: 'https://www.business-standard.com/rss/markets-106.rss' },
+  { source: 'Business Standard', url: 'https://www.business-standard.com/rss/companies-101.rss' },
+  { source: 'CNBC-TV18', url: 'https://www.cnbctv18.com/commonfeeds/v1/cne/rss/market.xml' },
+  { source: 'BusinessLine', url: 'https://www.thehindubusinessline.com/markets/feeder/default.rss' },
+  { source: 'BusinessLine', url: 'https://www.thehindubusinessline.com/companies/feeder/default.rss' },
+  { source: 'NDTV Profit', url: 'https://feeds.feedburner.com/ndtvprofit-latest' },
+  { source: 'Zee Business', url: 'https://www.zeebiz.com/companies.xml' },
+  { source: 'Business Today', url: 'https://www.businesstoday.in/rssfeeds/?id=home' },
+  { source: 'Investing.com India', url: 'https://in.investing.com/rss/news_25.rss' },
 ];
 
 const FINANCE_DOMAINS = [
+  'bloomberg.com',
   'moneycontrol.com',
   'economictimes.indiatimes.com',
   'livemint.com',
   'business-standard.com',
-  'financialexpress.com',
   'cnbctv18.com',
+  'thehindubusinessline.com',
+  'ndtvprofit.com',
+  'financialexpress.com',
+  'businesstoday.in',
+  'zeebiz.com',
+  'psuwatch.com',
+  'reuters.com',
 ];
 
 const YAHOO_INDEX_MAP = {
@@ -115,7 +138,7 @@ async function fetchRss(url, fallbackSource, timeoutMs = 6_000) {
   return parseRssXml(xml, fallbackSource);
 }
 
-/** 1. Shared Direct Indian Finance Pool (Moneycontrol + ET + LiveMint + FE) */
+/** 1. Shared Direct Finance & Business RSS Pool */
 async function getDirectFinancePool() {
   if (poolCache.items.length > 0 && Date.now() - poolCache.at < POOL_TTL_MS) {
     return poolCache.items;
@@ -136,7 +159,7 @@ async function getDirectFinancePool() {
 
     combined.sort((a, b) => b.ts - a.ts);
     if (combined.length > 0) {
-      poolCache = { at: Date.now(), items: combined.slice(0, 260) };
+      poolCache = { at: Date.now(), items: combined.slice(0, 450) };
     }
     return poolCache.items;
   })().finally(() => {
@@ -179,12 +202,11 @@ function buildMatchers(sym, name) {
           ? ['sensex', 'bse', 'nifty', 'stock market']
           : cleanSym === 'FINNIFTY'
             ? ['finnifty', 'financial services', 'nbfc', 'rbi', 'nifty']
-            : ['nifty', 'sensex', 'dalal street', 'fii', 'rbi', 'sebi'];
+            : ['nifty', 'sensex', 'dalal street', 'fii', 'rbi', 'sebi', 'rupee', 'crude'];
     for (const w of idxWords) patterns.push(new RegExp(`\\b${escapeRegExp(w)}\\b`, 'i'));
     return { patterns, shortName };
   }
 
-  // Whole-word match so short tickers like HAL, BEL, OIL, ITC never false-match
   if (cleanSym.length >= 2) {
     patterns.push(new RegExp(`\\b${escapeRegExp(cleanSym)}\\b`, 'i'));
   }
@@ -248,7 +270,6 @@ export async function fetchSymbolNews(sym, name = '', limit = 10) {
 
   const { patterns, shortName } = buildMatchers(cleanSym, name);
 
-  // Run all sources in parallel: Direct Indian RSS Pool + Yahoo Finance + Google Finance + Google General
   const [poolRes, yahooRes, googleFinRes, googleGenRes] = await Promise.allSettled([
     getDirectFinancePool(),
     fetchYahooFinanceNews(cleanSym),
@@ -262,7 +283,6 @@ export async function fetchSymbolNews(sym, name = '', limit = 10) {
   const googleFinItems = googleFinRes.status === 'fulfilled' ? googleFinRes.value : [];
   const googleGenItems = googleGenRes.status === 'fulfilled' ? googleGenRes.value : [];
 
-  // Merge all, sort newest first, and deduplicate by normalized title
   const merged = [...directMatches, ...yahooItems, ...googleFinItems, ...googleGenItems]
     .sort((a, b) => b.ts - a.ts);
 

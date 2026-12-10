@@ -1,3 +1,4 @@
+// src/utils/nova/novaChartHelpers.ts
 import { TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS } from "../../data/instruments";
 import type { Candle } from "../../types/nova.types";
 import { niceStep, toMs } from "./novaMath";
@@ -31,7 +32,8 @@ export const RANGES: { k: string; tf: string; days: number; span: number }[] = [
   { k: "ALL", tf: "M", days: 3650, span: 0 },
 ];
 
-export const CALC_N = 400;
+// Full 1200-bar window so all 900+ loaded candles are used by SMC & Strategy engines
+export const CALC_N = 1200;
 export const AXIS_H = 22;
 export const MIN_BAR = 1.2;
 export const MAX_BAR = 40;

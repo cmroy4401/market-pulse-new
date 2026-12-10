@@ -78,6 +78,37 @@ export interface RenderChartParams {
   indOuts: Array<{ inst: IndInst; pane: boolean; out: IndOut }>;
 }
 
+const snap = (v: number) => Math.round(v) + 0.5;
+
+/**
+ * Resolves vertical collisions among right-side price pills so labels never overlap.
+ */
+function resolveLabelYPositions<T extends { rawY: number }>(
+  items: T[],
+  minGapPx: number,
+  topBound: number,
+  botBound: number
+): Array<T & { drawY: number }> {
+  const sorted = items
+    .map((it) => ({
+      ...it,
+      drawY: Math.max(topBound, Math.min(botBound, it.rawY)),
+    }))
+    .sort((a, b) => a.drawY - b.drawY);
+
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].drawY - sorted[i - 1].drawY < minGapPx) {
+      sorted[i].drawY = Math.min(botBound, sorted[i - 1].drawY + minGapPx);
+    }
+  }
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    if (sorted[i + 1].drawY - sorted[i].drawY < minGapPx) {
+      sorted[i].drawY = Math.max(topBound, sorted[i + 1].drawY - minGapPx);
+    }
+  }
+  return sorted;
+}
+
 export function renderNovaChartCanvas(
   p: RenderChartParams
 ): { min: number; max: number; chartH: number } | null {
@@ -196,11 +227,6 @@ export function renderNovaChartCanvas(
       }
     };
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, 0, W, mainH);
-    ctx.clip();
-
     let minP: number;
     let maxP: number;
     if (p.manualRange) {
@@ -221,45 +247,38 @@ export function renderNovaChartCanvas(
     const Y = (price: number) => ((maxP - price) / (maxP - minP)) * chartH;
     const pStep = niceStep(maxP - minP, Math.max(8, Math.floor(chartH / 32)));
 
+    // -------------------------------------------------------------------------
+    // A. MAIN PLOT AREA (Strictly clipped to 0..chartW so nothing bleeds onto Price Axis)
+    // -------------------------------------------------------------------------
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, chartW, mainH);
+    ctx.clip();
+
+    // Horizontal & Vertical Grid Lines (0.5px snapped)
+    ctx.strokeStyle = TH.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
     for (let pr = Math.ceil(minP / pStep) * pStep; pr <= maxP + pStep * 0.01; pr += pStep) {
-      const y = Y(pr);
+      const y = snap(Y(pr));
       if (y < 2 || y > chartH - 2) continue;
-      ctx.strokeStyle = TH.grid;
-      ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(chartW, y);
-      ctx.stroke();
-      ctx.fillStyle = TH.axisTxt;
-      ctx.font = '11.5px ui-monospace, monospace';
-      ctx.fillText(fmtPrice(pr, pStep), chartW + 8, y + 4);
-      ctx.strokeStyle = TH.axisLine;
-      ctx.beginPath();
-      ctx.moveTo(chartW, y);
-      ctx.lineTo(chartW + 5, y);
-      ctx.stroke();
     }
-
-    ctx.strokeStyle = TH.grid;
     for (const tk of ticks) {
-      const gx = Math.round(X(tk.i)) + 0.5;
+      const gx = snap(X(tk.i));
       if (gx >= 0 && gx <= chartW) {
-        ctx.beginPath();
         ctx.moveTo(gx, 0);
         ctx.lineTo(gx, chartH);
-        ctx.stroke();
       }
     }
-    ctx.strokeStyle = TH.paneSep;
-    ctx.beginPath();
-    ctx.moveTo(chartW + 0.5, 0);
-    ctx.lineTo(chartW + 0.5, chartH);
     ctx.stroke();
 
     // 1. Independent Standard Pivots
     if (p.showPivots && p.pivots.length) {
       let lastPillY = -999;
       for (const pv of p.pivots) {
-        const y = Y(pv.price);
+        const y = snap(Y(pv.price));
         if (y < 4 || y > chartH - 4) continue;
         ctx.strokeStyle = pv.color + '88';
         ctx.lineWidth = pv.label === 'PP' ? 1.3 : 1;
@@ -270,12 +289,12 @@ export function renderNovaChartCanvas(
         ctx.stroke();
         ctx.setLineDash([]);
 
-        if (Math.abs(y - lastPillY) >= 19) {
+        if (Math.abs(y - lastPillY) >= 20) {
           ctx.fillStyle = pv.color;
-          ctx.font = 'bold 10.5px ui-monospace, monospace';
+          ctx.font = 'bold 10px ui-monospace, monospace';
           const tag = `${pv.label} ${fmtPrice(pv.price, pStep)}`;
           const tw = ctx.measureText(tag).width + 10;
-          drawRoundedRect(ctx, 4, y - 9, tw, 18, 3);
+          drawRoundedRect(ctx, 4, y - 8.5, tw, 17, 3);
           ctx.fill();
           ctx.fillStyle = '#fff';
           ctx.fillText(tag, 9, y + 3.5);
@@ -288,103 +307,84 @@ export function renderNovaChartCanvas(
     // 2. POI (Liquidity + Order Blocks + FVG)
     if (p.showPOI) {
       for (const z of p.zones.sells) {
-        const y1 = Y(z.top);
-        const y2 = Y(z.bot);
-        const x0 = Math.max(0, X(Math.max(z.start, start)));
-        ctx.fillStyle = 'rgba(239,68,68,0.05)';
-        ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-        ctx.strokeStyle = 'rgba(248,113,113,0.35)';
-        ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-        ctx.fillStyle = 'rgba(220,38,38,0.75)';
-        ctx.font = 'bold 9.5px sans-serif';
-        ctx.fillText('Sell Liquidity', Math.min(chartW - 82, x0 + 6), y1 + 11);
+        const y1 = Math.round(Y(z.top));
+        const y2 = Math.round(Y(z.bot));
+        const x0 = Math.max(0, Math.round(X(Math.max(z.start, start))));
+        const h = Math.max(4, y2 - y1);
+        ctx.fillStyle = 'rgba(239,68,68,0.045)';
+        ctx.fillRect(x0, y1, chartW - x0, h);
+        ctx.strokeStyle = 'rgba(248,113,113,0.30)';
+        ctx.strokeRect(x0 + 0.5, y1 + 0.5, Math.max(1, chartW - x0 - 1), h);
+        ctx.fillStyle = 'rgba(220,38,38,0.70)';
+        ctx.font = 'bold 9px sans-serif';
+        ctx.fillText('Sell Liquidity', Math.max(4, x0 + 6), y1 + 10);
       }
       for (const z of p.zones.buys) {
-        const y1 = Y(z.top);
-        const y2 = Y(z.bot);
-        const x0 = Math.max(0, X(Math.max(z.start, start)));
-        ctx.fillStyle = 'rgba(34,197,94,0.05)';
-        ctx.fillRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-        ctx.strokeStyle = 'rgba(74,222,128,0.35)';
-        ctx.strokeRect(x0, y1, chartW - x0, Math.max(4, y2 - y1));
-        ctx.fillStyle = 'rgba(22,163,74,0.75)';
-        ctx.font = 'bold 9.5px sans-serif';
-        ctx.fillText('Buy Liquidity', Math.min(chartW - 82, x0 + 6), y2 - 4);
+        const y1 = Math.round(Y(z.top));
+        const y2 = Math.round(Y(z.bot));
+        const x0 = Math.max(0, Math.round(X(Math.max(z.start, start))));
+        const h = Math.max(4, y2 - y1);
+        ctx.fillStyle = 'rgba(34,197,94,0.045)';
+        ctx.fillRect(x0, y1, chartW - x0, h);
+        ctx.strokeStyle = 'rgba(74,222,128,0.30)';
+        ctx.strokeRect(x0 + 0.5, y1 + 0.5, Math.max(1, chartW - x0 - 1), h);
+        ctx.fillStyle = 'rgba(22,163,74,0.70)';
+        ctx.font = 'bold 9px sans-serif';
+        ctx.fillText('Buy Liquidity', Math.max(4, x0 + 6), y2 - 4);
       }
       const drawZ = (z: (typeof p.obfvg.obs)[0]) => {
         if (z.end < start || z.start > end) return;
-        const x1 = Math.max(0, X(Math.max(z.start, start)) - barW * 0.4);
-        const x2 = Math.min(chartW, X(Math.min(z.end, end)) + barW * 0.4);
-        const w = Math.max(barW * 2, x2 - x1);
+        const x1 = Math.max(0, Math.round(X(Math.max(z.start, start)) - barW * 0.4));
+        const x2 = Math.min(chartW, Math.round(X(Math.min(z.end, end)) + barW * 0.4));
+        const w = Math.max(Math.round(barW * 2), x2 - x1);
         let y1 = Y(z.top);
         let y2 = Y(z.bot);
         if (y2 < -10 || y1 > chartH + 10) return;
         y1 = Math.max(0, Math.min(chartH, y1));
         y2 = Math.max(0, Math.min(chartH, y2));
-        const topY = Math.min(y1, y2);
+        const topY = Math.round(Math.min(y1, y2));
+        const boxH = Math.max(4, Math.round(Math.abs(y2 - y1)));
         ctx.fillStyle =
           z.kind === 'OB'
             ? z.bull
-              ? 'rgba(34,197,94,0.06)'
-              : 'rgba(239,68,68,0.06)'
+              ? 'rgba(34,197,94,0.055)'
+              : 'rgba(239,68,68,0.055)'
             : z.bull
-              ? 'rgba(14,165,233,0.05)'
-              : 'rgba(249,115,22,0.05)';
+              ? 'rgba(14,165,233,0.045)'
+              : 'rgba(249,115,22,0.045)';
         ctx.strokeStyle =
           z.kind === 'OB'
             ? z.bull
-              ? 'rgba(22,163,74,0.42)'
-              : 'rgba(239,68,68,0.42)'
+              ? 'rgba(22,163,74,0.36)'
+              : 'rgba(239,68,68,0.36)'
             : z.bull
-              ? 'rgba(2,132,199,0.38)'
-              : 'rgba(234,88,12,0.38)';
-        ctx.lineWidth = 0.9;
-        ctx.fillRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
-        ctx.strokeRect(x1, topY, w, Math.max(4, Math.abs(y2 - y1)));
-        ctx.font = 'bold 9px sans-serif';
-        ctx.fillStyle =
-          z.kind === 'OB'
-            ? z.bull
-              ? '#16a34a'
-              : '#dc2626'
-            : z.bull
-              ? '#0284c7'
-              : '#ea580c';
-        ctx.fillText(z.kind, x1 + 4, topY + 10);
+              ? 'rgba(2,132,199,0.32)'
+              : 'rgba(234,88,12,0.32)';
+        ctx.lineWidth = 1;
+        ctx.fillRect(x1, topY, w, boxH);
+        ctx.strokeRect(x1 + 0.5, topY + 0.5, w, boxH);
       };
       p.obfvg.obs.forEach(drawZ);
       p.obfvg.fvgs.forEach(drawZ);
-      for (const poi of p.obfvg.pois) {
-        if (poi.idx < start || poi.idx > end) continue;
-        const px = X(poi.idx);
-        const py = Y(poi.price);
-        if (py < 8 || py > chartH - 8) continue;
-        ctx.fillStyle = poi.bull ? '#2563eb' : '#db2777';
-        ctx.beginPath();
-        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.font = 'bold 9.5px sans-serif';
-        ctx.fillText('+ POI', px + 5, py + 3);
-      }
     }
 
-    // 3. Auto Fibonacci Retracement
+    // 3. Auto Fibonacci Retracement (0.5px snapped)
     if (p.showFib && p.autoFib) {
-      const fx0 = Math.max(0, X(Math.min(p.autoFib.startIdx, p.autoFib.endIdx)));
+      const fx0 = Math.max(0, Math.round(X(Math.min(p.autoFib.startIdx, p.autoFib.endIdx))));
       const fx1 = chartW;
-      const gyTop = Y(p.autoFib.goldenTop);
-      const gyBot = Y(p.autoFib.goldenBot);
+      const gyTop = Math.round(Y(p.autoFib.goldenTop));
+      const gyBot = Math.round(Y(p.autoFib.goldenBot));
       if (gyBot > 0 && gyTop < chartH) {
         ctx.fillStyle = p.autoFib.inGoldenZone
           ? dk
-            ? 'rgba(234,179,8,0.11)'
-            : 'rgba(234,179,8,0.10)'
+            ? 'rgba(234,179,8,0.10)'
+            : 'rgba(234,179,8,0.09)'
           : dk
-            ? 'rgba(234,179,8,0.05)'
-            : 'rgba(234,179,8,0.06)';
+            ? 'rgba(234,179,8,0.045)'
+            : 'rgba(234,179,8,0.05)';
         ctx.fillRect(fx0, gyTop, Math.max(0, fx1 - fx0), Math.max(2, gyBot - gyTop));
       }
-      ctx.strokeStyle = dk ? 'rgba(148,163,184,0.38)' : 'rgba(100,116,139,0.42)';
+      ctx.strokeStyle = dk ? 'rgba(148,163,184,0.35)' : 'rgba(100,116,139,0.38)';
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
@@ -394,10 +394,10 @@ export function renderNovaChartCanvas(
       ctx.setLineDash([]);
 
       for (const lv of p.autoFib.levels) {
-        const ly = Y(lv.price);
-        if (ly < 6 || ly > chartH - 6) continue;
-        ctx.strokeStyle = lv.color + (lv.isGolden ? 'bb' : lv.isExt ? '77' : '88');
-        ctx.lineWidth = lv.isGolden ? 1.4 : 1;
+        const ly = snap(Y(lv.price));
+        if (ly < 8 || ly > chartH - 8) continue;
+        ctx.strokeStyle = lv.color + (lv.isGolden ? 'aa' : lv.isExt ? '66' : '77');
+        ctx.lineWidth = lv.isGolden ? 1.3 : 1;
         ctx.setLineDash(lv.isExt ? [5, 4] : []);
         ctx.beginPath();
         ctx.moveTo(fx0, ly);
@@ -407,12 +407,12 @@ export function renderNovaChartCanvas(
 
         const txt = `${lv.label} (${fmtPrice(lv.price, pStep)})`;
         ctx.font = lv.isGolden
-          ? 'bold 11px ui-monospace, monospace'
-          : 'bold 10.5px ui-monospace, monospace';
+          ? 'bold 10.5px ui-monospace, monospace'
+          : 'bold 10px ui-monospace, monospace';
         const tw = ctx.measureText(txt).width;
         const lx = Math.max(fx0 + 4, fx1 - tw - 6);
         ctx.fillStyle = dk ? 'rgba(11,18,32,0.82)' : 'rgba(255,255,255,0.86)';
-        ctx.fillRect(lx - 3, ly - 12, tw + 6, 14);
+        ctx.fillRect(lx - 3, ly - 11.5, tw + 6, 13);
         ctx.fillStyle = lv.color;
         ctx.fillText(txt, lx, ly - 1.5);
       }
@@ -428,19 +428,19 @@ export function renderNovaChartCanvas(
           const x2 = X(d.iEnd);
           const y1 = Y(d.top);
           const y2 = Y(d.bot);
-          ctx.fillStyle = sel ? 'rgba(245,158,11,0.12)' : 'rgba(245,158,11,0.05)';
+          ctx.fillStyle = sel ? 'rgba(245,158,11,0.11)' : 'rgba(245,158,11,0.045)';
           ctx.fillRect(x1, y1, Math.max(4, x2 - x1), Math.max(4, y2 - y1));
         } else if (d.kind === 'channel') {
-          const eI = d.endIdx + 8;
+          const eI = d.breakout ? d.endIdx : d.endIdx + 6;
           const pEnd = d.p1 + d.slope * (eI - d.i1);
           ctx.fillStyle =
             d.dir === 'up'
               ? sel
-                ? 'rgba(16,185,129,0.10)'
-                : 'rgba(16,185,129,0.04)'
+                ? 'rgba(16,185,129,0.09)'
+                : 'rgba(16,185,129,0.035)'
               : sel
-                ? 'rgba(244,63,94,0.10)'
-                : 'rgba(244,63,94,0.04)';
+                ? 'rgba(244,63,94,0.09)'
+                : 'rgba(244,63,94,0.035)';
           ctx.beginPath();
           ctx.moveTo(X(d.i1), Y(d.p1));
           ctx.lineTo(X(eI), Y(pEnd));
@@ -483,141 +483,177 @@ export function renderNovaChartCanvas(
       ctx.lineWidth = 1;
     }
 
-    // 5B. Unified R:R Boxes for every ★ BUY / ★ SELL Signal (Red SL + Green Target Box)
-    if ((p.showNova || p.showStrat) && p.signals.length > 0) {
-      for (let sIdx = 0; sIdx < p.signals.length; sIdx++) {
-        const sig = p.signals[sIdx];
-        const isLatest = sIdx === p.signals.length - 1;
-        if (sig.endIdx < start - 4 || sig.idx > end + 4) continue;
+    // 5B. Single Clean Latest/Active R:R Box (Fixed Initial SL Red Box + Green Target Box)
+    const latestSig = p.signals.length > 0 ? p.signals[p.signals.length - 1] : null;
+    if ((p.showNova || p.showStrat) && latestSig && latestSig.endIdx >= start - 4 && latestSig.idx <= end + 4) {
+      const x1 = Math.max(0, Math.round(X(latestSig.idx)));
+      const x2 =
+        latestSig.status === 'LIVE'
+          ? Math.max(x1 + 56, chartW - 8)
+          : Math.min(chartW - 6, Math.max(x1 + 24, Math.round(X(latestSig.endIdx))));
+      const boxW = Math.max(14, x2 - x1);
 
-        const x1 = Math.max(0, X(sig.idx));
-        const x2 =
-          isLatest && sig.status === 'LIVE'
-            ? Math.max(x1 + 56, chartW - 8)
-            : Math.min(chartW - 4, Math.max(x1 + 18, X(sig.endIdx)));
-        const boxW = Math.max(12, x2 - x1);
+      const yEntry = Y(latestSig.entry);
+      const fixedInitialSl = latestSig.initialSl ?? latestSig.sl;
+      const yInitialSl = Y(fixedInitialSl);
+      const yT1 = Y(latestSig.t1);
+      const yT2 = Y(latestSig.t2);
+      const yT3 = Y(latestSig.t3);
 
-        const yEntry = Y(sig.entry);
-        const ySl = Y(sig.sl);
-        const yT1 = Y(sig.t1);
-        const yT2 = Y(sig.t2);
-        const yT3 = Y(sig.t3);
-        const yTarget = isLatest ? yT3 : yT2;
-
-        if (
-          !Number.isFinite(yEntry) ||
-          !Number.isFinite(ySl) ||
-          !Number.isFinite(yTarget)
-        ) {
-          continue;
-        }
-
-        // Green Reward Box (Entry -> Target)
-        const greenTop = Math.min(yEntry, yTarget);
-        const greenH = Math.max(4, Math.abs(yTarget - yEntry));
-        ctx.fillStyle = isLatest ? 'rgba(16, 185, 129, 0.16)' : 'rgba(16, 185, 129, 0.11)';
+      if (
+        Number.isFinite(yEntry) &&
+        Number.isFinite(yInitialSl) &&
+        Number.isFinite(yT3)
+      ) {
+        const greenTop = Math.round(Math.min(yEntry, yT3));
+        const greenH = Math.max(4, Math.round(Math.abs(yT3 - yEntry)));
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
         ctx.fillRect(x1, greenTop, boxW, greenH);
-        ctx.strokeStyle = isLatest ? 'rgba(16, 185, 129, 0.45)' : 'rgba(16, 185, 129, 0.28)';
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.42)';
         ctx.lineWidth = 1;
-        ctx.strokeRect(x1, greenTop, boxW, greenH);
+        ctx.strokeRect(x1 + 0.5, greenTop + 0.5, boxW, greenH);
 
-        // Red Risk Box (Entry -> SL)
-        const redTop = Math.min(yEntry, ySl);
-        const redH = Math.max(4, Math.abs(ySl - yEntry));
-        ctx.fillStyle = isLatest ? 'rgba(244, 63, 94, 0.17)' : 'rgba(244, 63, 94, 0.12)';
+        const redTop = Math.round(Math.min(yEntry, yInitialSl));
+        const redH = Math.max(4, Math.round(Math.abs(yInitialSl - yEntry)));
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.15)';
         ctx.fillRect(x1, redTop, boxW, redH);
-        ctx.strokeStyle = isLatest ? 'rgba(244, 63, 94, 0.45)' : 'rgba(244, 63, 94, 0.28)';
+        ctx.strokeStyle = 'rgba(244, 63, 94, 0.42)';
         ctx.lineWidth = 1;
-        ctx.strokeRect(x1, redTop, boxW, redH);
+        ctx.strokeRect(x1 + 0.5, redTop + 0.5, boxW, redH);
 
-        // Internal T1 & T2 dashed guide lines inside the Green Box
         ctx.strokeStyle = 'rgba(16, 185, 129, 0.35)';
         ctx.setLineDash([4, 3]);
-        for (const yt of isLatest ? [yT1, yT2] : [yT1]) {
-          if (yt > 4 && yt < chartH - 4) {
+        for (const yt of [yT1, yT2]) {
+          const sy = snap(yt);
+          if (sy > 4 && sy < chartH - 4) {
             ctx.beginPath();
-            ctx.moveTo(x1, yt);
-            ctx.lineTo(x1 + boxW, yt);
+            ctx.moveTo(x1, sy);
+            ctx.lineTo(x1 + boxW, sy);
             ctx.stroke();
           }
         }
         ctx.setLineDash([]);
 
-        // Entry divider line inside the R:R Box
-        ctx.strokeStyle = '#3b82f6';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(x1, yEntry);
-        ctx.lineTo(x1 + boxW, yEntry);
-        ctx.stroke();
+        if (
+          latestSig.trailSl != null &&
+          Math.abs(latestSig.trailSl - fixedInitialSl) > 1e-4
+        ) {
+          const yTrail = snap(Y(latestSig.trailSl));
+          if (yTrail > 4 && yTrail < chartH - 4) {
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 1.2;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath();
+            ctx.moveTo(x1, yTrail);
+            ctx.lineTo(x1 + boxW, yTrail);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
 
-        // R:R Header Badge on top of the box
-        const sideTag = sig.side === 'BUY' ? 'CE' : 'PE';
-        const rText = `${sig.netR >= 0 ? '+' : ''}${sig.netR}R`;
-        const boxLabel =
-          sig.status === 'LIVE'
-            ? `● LIVE ${sideTag} · ${rText}`
-            : `${sideTag} ${rText}`;
-        const topBoxY = Math.max(16, Math.min(greenTop, redTop) - 10);
-        const pillColor =
-          sig.status === 'SL'
-            ? '#dc2626'
-            : sig.status === 'LIVE'
-              ? '#2563eb'
-              : '#059669';
-        drawPill(
-          ctx,
-          boxLabel,
-          Math.max(46, Math.min(chartW - 60, x1 + boxW / 2)),
-          topBoxY,
-          pillColor,
-          '#ffffff',
-          'bold 10px ui-monospace, monospace',
-          6,
-          16
-        );
+        const syEntry = snap(yEntry);
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(x1, syEntry);
+        ctx.lineTo(x1 + boxW, syEntry);
+        ctx.stroke();
       }
       ctx.lineWidth = 1;
     }
 
-    // 6. NOVA Plan Levels (ENTRY / SL / T1 / T2 / T3) for Latest Signal
+    // 6. NOVA Plan Levels (ENTRY / Fixed SL / Optional TRAIL / T1 / T2 / T3) with Vertical Anti-Overlap
     if ((p.showNova || p.showStrat) && p.plan && p.plan.startIdx <= end) {
-      const rx0 = Math.max(0, X(Math.max(p.plan.startIdx, start)));
-      const levels = [
-        { price: p.plan.base, label: `ENTRY: ${fmtPrice(p.plan.base, pStep)}`, color: '#2563eb', dash: [4, 3] },
-        { price: p.plan.risk, label: `SL: ${fmtPrice(p.plan.risk, pStep)}`, color: '#dc2626', dash: [4, 3] },
-        { price: p.plan.z1, label: `T1: ${fmtPrice(p.plan.z1, pStep)}`, color: '#16a34a', dash: [] as number[] },
-        { price: p.plan.z2, label: `T2: ${fmtPrice(p.plan.z2, pStep)}`, color: '#16a34a', dash: [] as number[] },
-        { price: p.plan.z3, label: `T3: ${fmtPrice(p.plan.z3, pStep)}`, color: '#15803d', dash: [] as number[] },
+      const rx0 = Math.max(0, Math.round(X(Math.max(p.plan.startIdx, start))));
+      const rawLevels: Array<{
+        price: number;
+        rawY: number;
+        label: string;
+        color: string;
+        dash: number[];
+      }> = [
+        {
+          price: p.plan.base,
+          rawY: Y(p.plan.base),
+          label: `ENTRY: ${fmtPrice(p.plan.base, pStep)}`,
+          color: '#2563eb',
+          dash: [4, 3],
+        },
+        {
+          price: p.plan.risk,
+          rawY: Y(p.plan.risk),
+          label: `SL: ${fmtPrice(p.plan.risk, pStep)}`,
+          color: '#dc2626',
+          dash: [4, 3],
+        },
+        {
+          price: p.plan.z1,
+          rawY: Y(p.plan.z1),
+          label: `T1: ${fmtPrice(p.plan.z1, pStep)}`,
+          color: '#16a34a',
+          dash: [],
+        },
+        {
+          price: p.plan.z2,
+          rawY: Y(p.plan.z2),
+          label: `T2: ${fmtPrice(p.plan.z2, pStep)}`,
+          color: '#16a34a',
+          dash: [],
+        },
+        {
+          price: p.plan.z3,
+          rawY: Y(p.plan.z3),
+          label: `T3: ${fmtPrice(p.plan.z3, pStep)}`,
+          color: '#15803d',
+          dash: [],
+        },
       ];
-      for (const lv of levels) {
-        const ly = Y(lv.price);
-        if (ly < 4 || ly > chartH - 4) continue;
+
+      if (p.plan.trail != null && Math.abs(p.plan.trail - p.plan.risk) > 1e-4) {
+        rawLevels.push({
+          price: p.plan.trail,
+          rawY: Y(p.plan.trail),
+          label: `TRAIL: ${fmtPrice(p.plan.trail, pStep)}`,
+          color: '#d97706',
+          dash: [5, 3],
+        });
+      }
+
+      const visibleLevels = rawLevels.filter((lv) => lv.rawY >= 6 && lv.rawY <= chartH - 6);
+      const placedLevels = resolveLabelYPositions(visibleLevels, 22, 14, chartH - 14);
+
+      for (const lv of placedLevels) {
+        const ly = snap(lv.rawY);
+        const pillY = Math.round(lv.drawY);
+
         ctx.strokeStyle = lv.color;
-        ctx.lineWidth = 1.3;
+        ctx.lineWidth = 1.25;
         ctx.setLineDash(lv.dash);
         ctx.beginPath();
         ctx.moveTo(rx0, ly);
         ctx.lineTo(chartW, ly);
         ctx.stroke();
         ctx.setLineDash([]);
+
         ctx.fillStyle = lv.color;
         ctx.beginPath();
-        ctx.arc(chartW - 4, ly, 3.2, 0, Math.PI * 2);
+        ctx.arc(chartW - 4, ly, 3, 0, Math.PI * 2);
         ctx.fill();
-        ctx.font = 'bold 11.5px ui-monospace, monospace';
+
+        ctx.font = 'bold 11px ui-monospace, monospace';
         const tw = ctx.measureText(lv.label).width + 14;
         const nearFib = Boolean(
           p.showFib &&
             p.autoFib &&
-            p.autoFib.levels.some((fl) => Math.abs(Y(fl.price) - ly) < 16)
+            p.autoFib.levels.some((fl) => Math.abs(Y(fl.price) - pillY) < 16)
         );
-        const rightPad = nearFib ? 116 : 10;
+        const rightPad = nearFib ? 118 : 10;
         const bx = Math.max(rx0 + 4, chartW - tw - rightPad);
-        drawRoundedRect(ctx, bx, ly - 10.5, tw, 21, 5);
+
+        drawRoundedRect(ctx, bx, pillY - 10, tw, 20, 5);
         ctx.fill();
         ctx.fillStyle = '#ffffff';
-        ctx.fillText(lv.label, bx + 7, ly + 4);
+        ctx.fillText(lv.label, bx + 7, pillY + 3.5);
       }
       ctx.lineWidth = 1;
     }
@@ -629,7 +665,7 @@ export function renderNovaChartCanvas(
       for (const l of po.out.lines) strokeSeries(l.v, Y, l.color, l.w || 1.5, l.dash);
     }
 
-    // 8. Candles / Line / Area
+    // 8. Candles / Line / Area (Color-Batched + Odd-Width Centered Wicks)
     if (p.chartType === 'line' || p.chartType === 'area') {
       const i0 = Math.max(0, start - 1);
       const i1 = Math.min(n - 1, end + 1);
@@ -661,53 +697,90 @@ export function renderNovaChartCanvas(
       ctx.stroke();
       ctx.lineWidth = 1;
     } else {
-      const bodyW = Math.max(1, Math.round(barW * 0.72));
+      const rawBodyW = Math.max(1, Math.round(barW * 0.72));
+      // Odd integer width when barW >= 3 so 1px wick at xc + 0.5 sits dead-center
+      const bodyW = barW >= 3 ? rawBodyW | 1 : rawBodyW;
+      const halfBody = (bodyW - 1) >> 1;
       ctx.lineWidth = 1;
+
+      // Pass 1: Batch Bullish Wicks
+      ctx.strokeStyle = '#16a34a';
+      ctx.beginPath();
       for (let i = start; i <= end; i++) {
         const k = rc[i];
-        if (!k) continue;
+        if (!k || k.c < k.o) continue;
+        const wx = Math.round(X(i)) + 0.5;
+        ctx.moveTo(wx, Math.round(Y(k.h)));
+        ctx.lineTo(wx, Math.round(Y(k.l)));
+      }
+      ctx.stroke();
+
+      // Pass 2: Batch Bearish Wicks
+      ctx.strokeStyle = '#ef4444';
+      ctx.beginPath();
+      for (let i = start; i <= end; i++) {
+        const k = rc[i];
+        if (!k || k.c >= k.o) continue;
+        const wx = Math.round(X(i)) + 0.5;
+        ctx.moveTo(wx, Math.round(Y(k.h)));
+        ctx.lineTo(wx, Math.round(Y(k.l)));
+      }
+      ctx.stroke();
+
+      // Pass 3: Batch Bullish Bodies
+      ctx.fillStyle = '#22c55e';
+      for (let i = start; i <= end; i++) {
+        const k = rc[i];
+        if (!k || k.c < k.o) continue;
         const xc = Math.round(X(i));
-        const isUp = k.c >= k.o;
-        ctx.strokeStyle = isUp ? '#16a34a' : '#ef4444';
-        ctx.fillStyle = isUp ? '#22c55e' : '#f87171';
-        ctx.beginPath();
-        ctx.moveTo(xc + 0.5, Math.round(Y(k.h)));
-        ctx.lineTo(xc + 0.5, Math.round(Y(k.l)));
-        ctx.stroke();
-        const bt = Math.round(Y(Math.max(k.o, k.c)));
-        const bb = Math.round(Y(Math.min(k.o, k.c)));
-        ctx.fillRect(xc - Math.floor(bodyW / 2), bt, bodyW, Math.max(1, bb - bt));
+        const bt = Math.round(Y(k.c));
+        const bb = Math.round(Y(k.o));
+        ctx.fillRect(xc - halfBody, bt, bodyW, Math.max(1, bb - bt));
+      }
+
+      // Pass 4: Batch Bearish Bodies
+      ctx.fillStyle = '#f87171';
+      for (let i = start; i <= end; i++) {
+        const k = rc[i];
+        if (!k || k.c >= k.o) continue;
+        const xc = Math.round(X(i));
+        const bt = Math.round(Y(k.o));
+        const bb = Math.round(Y(k.c));
+        ctx.fillRect(xc - halfBody, bt, bodyW, Math.max(1, bb - bt));
       }
     }
 
-    // 9. Auto Trendlines, Channels & Boxes Borders
+    // 9. Clean Auto Trendlines, Channels & Boxes (Zero Noisy Pill Badges, Stop-At-Break respected)
     if (p.showTL && p.activeDrawings.length) {
       for (const d of p.activeDrawings) {
         const sel = d.id === p.selectedTlId;
-        const pinTag = d.pinned ? '📌 ' : '';
         if (d.kind === 'box') {
           const x1 = X(d.iStart);
           const x2 = X(d.iEnd);
-          const xExt = X(d.iEnd + 4);
           const y1 = Y(d.top);
           const y2 = Y(d.bot);
           const col = sel ? '#fbbf24' : '#f59e0b';
           ctx.strokeStyle = col;
-          ctx.lineWidth = sel ? 2.4 : 1.7;
+          ctx.lineWidth = sel ? 2.2 : 1.5;
           ctx.setLineDash([]);
           ctx.strokeRect(x1, y1, Math.max(4, x2 - x1), Math.max(4, y2 - y1));
-          ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          ctx.moveTo(x2, y1);
-          ctx.lineTo(xExt, y1);
-          ctx.moveTo(x2, y2);
-          ctx.lineTo(xExt, y2);
-          ctx.stroke();
-          ctx.setLineDash([]);
+
+          if (!d.breakout) {
+            const xExt = X(d.iEnd + 4);
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(x2, y1);
+            ctx.lineTo(xExt, y1);
+            ctx.moveTo(x2, y2);
+            ctx.lineTo(xExt, y2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
           for (const tp of d.touches) {
             ctx.fillStyle = col;
             ctx.beginPath();
-            ctx.arc(X(tp.idx), Y(tp.price), sel ? 4.2 : 3.2, 0, Math.PI * 2);
+            ctx.arc(X(tp.idx), Y(tp.price), sel ? 3.8 : 2.6, 0, Math.PI * 2);
             ctx.fill();
           }
           if (sel) {
@@ -721,44 +794,14 @@ export function renderNovaChartCanvas(
               [x2, y2],
             ]) {
               ctx.beginPath();
-              ctx.arc(hx, hy, 4.4, 0, Math.PI * 2);
+              ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
               ctx.fill();
               ctx.stroke();
             }
           }
-          drawPill(
-            ctx,
-            `${pinTag}${d.label}`,
-            Math.max(66, Math.min(chartW - 66, (x1 + x2) / 2)),
-            Math.max(14, y1 - 12),
-            '#d97706',
-            '#fff',
-            'bold 10.5px sans-serif',
-            7,
-            18
-          );
-          if (d.breakout) {
-            const bx = X(d.breakout.idx);
-            const by = Y(d.breakout.price);
-            drawPill(
-              ctx,
-              d.breakout.dir === 'up' ? 'BOX BREAKOUT ↑' : 'BOX BREAKDOWN ↓',
-              Math.min(chartW - 64, bx),
-              d.breakout.dir === 'up' ? Math.max(16, by - 18) : Math.min(chartH - 16, by + 18),
-              d.breakout.dir === 'up' ? '#059669' : '#dc2626',
-              '#fff',
-              'bold 10.5px sans-serif',
-              7,
-              18
-            );
-          }
         } else if (d.kind === 'channel') {
           const eI = d.endIdx;
-          const extI = d.endIdx + 8;
-          const midI = Math.floor((d.i1 + eI) / 2);
           const pEnd = d.p1 + d.slope * (eI - d.i1);
-          const pExt = d.p1 + d.slope * (extI - d.i1);
-          const pMid = d.p1 + d.slope * (midI - d.i1);
           const col =
             d.dir === 'up'
               ? sel
@@ -768,7 +811,7 @@ export function renderNovaChartCanvas(
                 ? '#fb7185'
                 : '#f43f5e';
           ctx.strokeStyle = col;
-          ctx.lineWidth = sel ? 2.6 : 1.9;
+          ctx.lineWidth = sel ? 2.4 : 1.7;
           ctx.setLineDash([]);
           ctx.beginPath();
           ctx.moveTo(X(d.i1), Y(d.p1));
@@ -776,16 +819,22 @@ export function renderNovaChartCanvas(
           ctx.moveTo(X(d.i1), Y(d.p1 + d.oppDelta));
           ctx.lineTo(X(eI), Y(pEnd + d.oppDelta));
           ctx.stroke();
-          ctx.setLineDash([5, 4]);
-          ctx.lineWidth = sel ? 2 : 1.4;
-          ctx.beginPath();
-          ctx.moveTo(X(eI), Y(pEnd));
-          ctx.lineTo(X(extI), Y(pExt));
-          ctx.moveTo(X(eI), Y(pEnd + d.oppDelta));
-          ctx.lineTo(X(extI), Y(pExt + d.oppDelta));
-          ctx.stroke();
+
+          const extI = d.breakout ? eI : eI + 6;
+          const pExt = d.p1 + d.slope * (extI - d.i1);
+          if (!d.breakout) {
+            ctx.setLineDash([5, 4]);
+            ctx.lineWidth = sel ? 1.8 : 1.2;
+            ctx.beginPath();
+            ctx.moveTo(X(eI), Y(pEnd));
+            ctx.lineTo(X(extI), Y(pExt));
+            ctx.moveTo(X(eI), Y(pEnd + d.oppDelta));
+            ctx.lineTo(X(extI), Y(pExt + d.oppDelta));
+            ctx.stroke();
+          }
+
           ctx.strokeStyle =
-            d.dir === 'up' ? 'rgba(16,185,129,0.40)' : 'rgba(244,63,94,0.40)';
+            d.dir === 'up' ? 'rgba(16,185,129,0.35)' : 'rgba(244,63,94,0.35)';
           ctx.lineWidth = 1;
           ctx.setLineDash([3, 4]);
           ctx.beginPath();
@@ -793,10 +842,11 @@ export function renderNovaChartCanvas(
           ctx.lineTo(X(extI), Y(pExt + d.oppDelta / 2));
           ctx.stroke();
           ctx.setLineDash([]);
+
           for (const tp of d.touches) {
             ctx.fillStyle = col;
             ctx.beginPath();
-            ctx.arc(X(tp.idx), Y(tp.price), sel ? 4.2 : 3.2, 0, Math.PI * 2);
+            ctx.arc(X(tp.idx), Y(tp.price), sel ? 3.8 : 2.6, 0, Math.PI * 2);
             ctx.fill();
           }
           if (sel) {
@@ -810,45 +860,14 @@ export function renderNovaChartCanvas(
               [X(eI), Y(pEnd + d.oppDelta)],
             ]) {
               ctx.beginPath();
-              ctx.arc(hx, hy, 4.4, 0, Math.PI * 2);
+              ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
               ctx.fill();
               ctx.stroke();
             }
           }
-          const topMid = Math.max(pMid, pMid + d.oppDelta);
-          drawPill(
-            ctx,
-            `${pinTag}${d.label}`,
-            Math.max(72, Math.min(chartW - 140, X(midI))),
-            Math.max(15, Y(topMid) - 13),
-            d.dir === 'up' ? '#059669' : '#e11d48',
-            '#fff',
-            'bold 10.5px sans-serif',
-            7,
-            18
-          );
-          if (d.breakout) {
-            const bx = X(d.breakout.idx);
-            const by = Y(d.breakout.price);
-            drawPill(
-              ctx,
-              d.breakout.dir === 'up' ? 'CH BREAKOUT ↑' : 'CH BREAKDOWN ↓',
-              Math.min(chartW - 64, bx),
-              d.breakout.dir === 'up' ? Math.max(16, by - 18) : Math.min(chartH - 16, by + 18),
-              d.breakout.dir === 'up' ? '#059669' : '#dc2626',
-              '#fff',
-              'bold 10.5px sans-serif',
-              7,
-              18
-            );
-          }
         } else {
           const eI = d.endIdx;
-          const extI = d.endIdx + 8;
-          const midI = Math.floor((d.i1 + eI) / 2);
           const pEnd = d.p1 + d.slope * (eI - d.i1);
-          const pExt = d.p1 + d.slope * (extI - d.i1);
-          const pMid = d.p1 + d.slope * (midI - d.i1);
           const isSup = d.role === 'support';
           const isHoriz = Math.abs(d.slope) < 1e-9;
           const col = isHoriz
@@ -867,23 +886,29 @@ export function renderNovaChartCanvas(
                 ? '#fb7185'
                 : '#f43f5e';
           ctx.strokeStyle = col;
-          ctx.lineWidth = sel ? 2.8 : isHoriz ? 1.7 : 2;
+          ctx.lineWidth = sel ? 2.5 : isHoriz ? 1.5 : 1.75;
           ctx.setLineDash(isHoriz ? [6, 3] : []);
           ctx.beginPath();
           ctx.moveTo(X(d.i1), Y(d.p1));
           ctx.lineTo(X(eI), Y(pEnd));
           ctx.stroke();
-          ctx.setLineDash([4, 4]);
-          ctx.lineWidth = sel ? 2 : 1.4;
-          ctx.beginPath();
-          ctx.moveTo(X(eI), Y(pEnd));
-          ctx.lineTo(X(extI), Y(pExt));
-          ctx.stroke();
+
+          if (!d.breakout) {
+            const extI = eI + 6;
+            const pExt = d.p1 + d.slope * (extI - d.i1);
+            ctx.setLineDash([4, 4]);
+            ctx.lineWidth = sel ? 1.8 : 1.2;
+            ctx.beginPath();
+            ctx.moveTo(X(eI), Y(pEnd));
+            ctx.lineTo(X(extI), Y(pExt));
+            ctx.stroke();
+          }
           ctx.setLineDash([]);
+
           for (const tp of d.touches) {
             ctx.fillStyle = col;
             ctx.beginPath();
-            ctx.arc(X(tp.idx), Y(tp.price), sel ? 4.2 : 3.2, 0, Math.PI * 2);
+            ctx.arc(X(tp.idx), Y(tp.price), sel ? 3.8 : 2.6, 0, Math.PI * 2);
             ctx.fill();
           }
           if (sel) {
@@ -896,61 +921,35 @@ export function renderNovaChartCanvas(
               [X(eI), Y(pEnd)],
             ]) {
               ctx.beginPath();
-              ctx.arc(hx, hy, 4.4, 0, Math.PI * 2);
+              ctx.arc(hx, hy, 4.2, 0, Math.PI * 2);
               ctx.fill();
               ctx.stroke();
             }
-          }
-          drawPill(
-            ctx,
-            `${pinTag}${d.label}`,
-            Math.max(64, Math.min(chartW - 140, X(midI))),
-            isSup ? Math.min(chartH - 15, Y(pMid) + 14) : Math.max(15, Y(pMid) - 14),
-            col,
-            '#fff',
-            'bold 10.5px sans-serif',
-            7,
-            18
-          );
-          if (d.breakout) {
-            const bx = X(d.breakout.idx);
-            const by = Y(d.breakout.price);
-            drawPill(
-              ctx,
-              d.breakout.dir === 'up' ? 'TL BREAKOUT ↑' : 'TL BREAKDOWN ↓',
-              Math.min(chartW - 64, bx),
-              d.breakout.dir === 'up' ? Math.max(16, by - 18) : Math.min(chartH - 16, by + 18),
-              d.breakout.dir === 'up' ? '#059669' : '#dc2626',
-              '#fff',
-              'bold 10.5px sans-serif',
-              7,
-              18
-            );
           }
         }
       }
       ctx.lineWidth = 1;
     }
 
-    // 10. NOVA Structure + ★ BUY / ★ SELL Signal Badges
+    // 10. NOVA Structure + Clean Signal Markers
     if (p.showNova) {
       for (const s of p.structs) {
         if (s.idx < start || s.idx > end) continue;
         const x = X(s.idx);
         if (s.kind === 'BOS' || s.kind === 'CHoCH') {
-          const ly = Y(s.level ?? s.price);
+          const ly = snap(Y(s.level ?? s.price));
           const x0 = s.fromIdx != null ? Math.max(0, X(s.fromIdx)) : Math.max(0, x - barW * 6);
-          ctx.strokeStyle = s.bull ? 'rgba(22,163,74,0.65)' : 'rgba(220,38,38,0.65)';
+          ctx.strokeStyle = s.bull ? 'rgba(22,163,74,0.60)' : 'rgba(220,38,38,0.60)';
           ctx.setLineDash([3, 3]);
           ctx.beginPath();
           ctx.moveTo(x0, ly);
           ctx.lineTo(x, ly);
           ctx.stroke();
           ctx.setLineDash([]);
-          ctx.font = 'bold 9px sans-serif';
+          ctx.font = 'bold 8.5px sans-serif';
           ctx.fillStyle = s.bull ? '#16a34a' : '#dc2626';
           ctx.textAlign = 'center';
-          ctx.fillText(s.kind, (x0 + x) / 2, s.bull ? ly - 4 : ly + 11);
+          ctx.fillText(s.kind, (x0 + x) / 2, s.bull ? ly - 4 : ly + 10);
           ctx.textAlign = 'left';
         } else {
           const y = Y(s.price);
@@ -959,75 +958,70 @@ export function renderNovaChartCanvas(
             s.kind,
             x,
             s.kind === 'HH' || s.kind === 'LH' ? y - 10 : y + 10,
-            s.bull ? 'rgba(22,163,74,0.8)' : 'rgba(220,38,38,0.8)',
+            s.bull ? 'rgba(22,163,74,0.75)' : 'rgba(220,38,38,0.75)',
             '#fff',
-            'bold 8.5px sans-serif',
+            'bold 8px sans-serif',
             4,
-            13
+            12
           );
         }
       }
-      for (const pt of p.patterns) {
-        if (pt.idx < start || pt.idx > end) continue;
-        ctx.font = 'bold 9.5px sans-serif';
-        ctx.fillStyle = pt.bull ? '#0284c7' : '#b91c1c';
-        ctx.textAlign = 'center';
-        ctx.fillText(pt.label, X(pt.idx), pt.bull ? Y(pt.price) + 22 : Y(pt.price) - 20);
-        ctx.textAlign = 'left';
-      }
 
-      for (const sig of p.signals) {
+      for (let sIdx = 0; sIdx < p.signals.length; sIdx++) {
+        const sig = p.signals[sIdx];
         if (sig.idx < start || sig.idx > end) continue;
+        const isLatest = sIdx === p.signals.length - 1;
         const x = X(sig.idx);
         const y = Y(sig.price);
         const isBuy = sig.side === 'BUY';
         const isAPlus = sig.grade === 'A+';
         const ay = isBuy ? Math.min(chartH - 22, y + 6) : Math.max(22, y - 6);
-        const py = isBuy ? Math.min(chartH - 14, ay + 21) : Math.max(14, ay - 21);
 
         ctx.save();
-        ctx.shadowColor = isBuy ? 'rgba(16,185,129,0.95)' : 'rgba(244,63,94,0.95)';
-        ctx.shadowBlur = isAPlus ? 15 : 8;
         ctx.fillStyle = isBuy ? '#10b981' : '#f43f5e';
         ctx.beginPath();
         if (isBuy) {
           ctx.moveTo(x, ay);
-          ctx.lineTo(x - 6, ay + 9);
-          ctx.lineTo(x + 6, ay + 9);
+          ctx.lineTo(x - 5.5, ay + 8.5);
+          ctx.lineTo(x + 5.5, ay + 8.5);
         } else {
           ctx.moveTo(x, ay);
-          ctx.lineTo(x - 6, ay - 9);
-          ctx.lineTo(x + 6, ay - 9);
+          ctx.lineTo(x - 5.5, ay - 8.5);
+          ctx.lineTo(x + 5.5, ay - 8.5);
         }
         ctx.closePath();
         ctx.fill();
 
-        ctx.font = isAPlus ? 'bold 12px sans-serif' : 'bold 11px sans-serif';
-        const padX = isAPlus ? 10 : 8;
-        const ph = isAPlus ? 22 : 19;
-        const pw = ctx.measureText(sig.kind).width + padX * 2;
-        const px = Math.max(4, Math.min(chartW - pw - 4, x - pw / 2));
-        ctx.fillStyle = isBuy ? '#059669' : '#e11d48';
-        drawRoundedRect(ctx, px, py - ph / 2, pw, ph, 6);
-        ctx.fill();
+        if (isLatest) {
+          const py = isBuy ? Math.min(chartH - 14, ay + 20) : Math.max(14, ay - 20);
+          ctx.shadowColor = isBuy ? 'rgba(16,185,129,0.85)' : 'rgba(244,63,94,0.85)';
+          ctx.shadowBlur = isAPlus ? 12 : 6;
+          ctx.font = 'bold 11px sans-serif';
+          const padX = 9;
+          const ph = 20;
+          const pw = ctx.measureText(sig.kind).width + padX * 2;
+          const px = Math.max(4, Math.min(chartW - pw - 4, x - pw / 2));
+          ctx.fillStyle = isBuy ? '#059669' : '#e11d48';
+          drawRoundedRect(ctx, px, py - ph / 2, pw, ph, 5);
+          ctx.fill();
 
-        if (isAPlus) {
-          ctx.strokeStyle = '#fde047';
-          ctx.lineWidth = 1.6;
-          ctx.stroke();
+          if (isAPlus) {
+            ctx.strokeStyle = '#fde047';
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+          }
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(sig.kind, px + pw / 2, py + 0.5);
         }
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = '#ffffff';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(sig.kind, px + pw / 2, py + 0.5);
         ctx.restore();
       }
     }
 
-    // 10B. Top-Right Strategy Summary Pill & Non-Duplicate Historical Backtest Boxes
+    // 10B. Top-Right Strategy Summary Pill Only
     if ((p.showNova || p.showStrat) && p.stratOverlay) {
-      const renderedSignalIndices = new Set(p.signals.map((s) => s.idx));
       renderStrategyTradesOverlay({
         ctx,
         overlay: p.stratOverlay,
@@ -1037,14 +1031,13 @@ export function renderNovaChartCanvas(
         chartH,
         X,
         Y,
-        skipIndices: renderedSignalIndices,
-        drawBoxes: Boolean(p.showStrat),
+        drawBoxes: false,
       });
     }
 
-    // 11. LTP Line + Timer Badge
+    // 11A. LTP Dashed Line inside Plot Area
     if (p.ltp > 0) {
-      const y = Y(p.ltp);
+      const y = snap(Y(p.ltp));
       if (y > 4 && y < chartH - 4) {
         const up = p.candles[n - 1] ? p.candles[n - 1].c >= p.candles[n - 1].o : true;
         ctx.strokeStyle = up ? 'rgba(15,118,110,0.45)' : 'rgba(185,28,28,0.45)';
@@ -1054,6 +1047,43 @@ export function renderNovaChartCanvas(
         ctx.lineTo(chartW, y);
         ctx.stroke();
         ctx.setLineDash([]);
+      }
+    }
+
+    ctx.restore(); // End of Main Plot Area Clip (0..chartW)
+
+    // -------------------------------------------------------------------------
+    // B. RIGHT-SIDE PRICE AXIS PANE (chartW..W)
+    // -------------------------------------------------------------------------
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(chartW, 0, priceW, mainH);
+    ctx.clip();
+
+    ctx.strokeStyle = TH.paneSep;
+    ctx.beginPath();
+    ctx.moveTo(chartW + 0.5, 0);
+    ctx.lineTo(chartW + 0.5, chartH);
+    ctx.stroke();
+
+    for (let pr = Math.ceil(minP / pStep) * pStep; pr <= maxP + pStep * 0.01; pr += pStep) {
+      const y = snap(Y(pr));
+      if (y < 8 || y > chartH - 8) continue;
+      ctx.fillStyle = TH.axisTxt;
+      ctx.font = '11.5px ui-monospace, monospace';
+      ctx.fillText(fmtPrice(pr, pStep), chartW + 8, y + 4);
+      ctx.strokeStyle = TH.axisLine;
+      ctx.beginPath();
+      ctx.moveTo(chartW, y);
+      ctx.lineTo(chartW + 5, y);
+      ctx.stroke();
+    }
+
+    // 11B. LTP Price Badge & Countdown Timer in Price Axis Gutter
+    if (p.ltp > 0) {
+      const y = Math.round(Y(p.ltp));
+      if (y > 4 && y < chartH - 4) {
+        const up = p.candles[n - 1] ? p.candles[n - 1].c >= p.candles[n - 1].o : true;
         ctx.fillStyle = up ? '#0f766e' : '#dc2626';
         ctx.fillRect(chartW + 1, y - 11, priceW - 2, 22);
         ctx.fillStyle = '#fff';
@@ -1086,28 +1116,14 @@ export function renderNovaChartCanvas(
         }
       }
     }
-    ctx.restore();
+    ctx.restore(); // End of Right-Side Price Axis Clip
 
-    // 12. Sub-Panes (RSI / MACD / Volume / etc.)
+    // -------------------------------------------------------------------------
+    // 12. SUB-PANES (RSI / MACD / Volume / etc. — Plot & Axis clipped separately)
+    // -------------------------------------------------------------------------
     panes.forEach((po, idx) => {
       const y0 = mainH + idx * paneH;
       const out = po.out;
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, y0, W, paneH);
-      ctx.clip();
-      ctx.fillStyle = TH.bg;
-      ctx.fillRect(0, y0, W, paneH);
-      ctx.strokeStyle = TH.axisLine;
-      ctx.beginPath();
-      ctx.moveTo(0, y0 + 0.5);
-      ctx.lineTo(W, y0 + 0.5);
-      ctx.stroke();
-      ctx.strokeStyle = TH.paneSep;
-      ctx.beginPath();
-      ctx.moveTo(chartW + 0.5, y0);
-      ctx.lineTo(chartW + 0.5, y0 + paneH);
-      ctx.stroke();
 
       let lo = Infinity;
       let hi = -Infinity;
@@ -1144,24 +1160,59 @@ export function renderNovaChartCanvas(
       const bot = y0 + paneH - 5;
       const Yp = (val: number) => bot - ((val - lo) / (hi - lo)) * (bot - top);
 
+      // Sub-pane Plot Clip (0..chartW)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, y0, chartW, paneH);
+      ctx.clip();
+      ctx.fillStyle = TH.bg;
+      ctx.fillRect(0, y0, chartW, paneH);
+      ctx.strokeStyle = TH.axisLine;
+      ctx.beginPath();
+      ctx.moveTo(0, y0 + 0.5);
+      ctx.lineTo(chartW, y0 + 0.5);
+      ctx.stroke();
+
       if (out.hist) {
         const h = out.hist;
-        const base = Yp(0);
-        const bw = Math.max(1, Math.round(barW * 0.7));
+        const base = Math.round(Yp(0));
+        const rawBw = Math.max(1, Math.round(barW * 0.7));
+        const bw = barW >= 3 ? rawBw | 1 : rawBw;
+        const halfBw = (bw - 1) >> 1;
         for (let i = start; i <= end; i++) {
           const val = h.v[i];
           if (!Number.isFinite(val)) continue;
+          const yVal = Math.round(Yp(val));
           ctx.fillStyle =
             (h.mode === 'candle' ? p.candles[i].c >= p.candles[i].o : val >= 0) ? h.up : h.down;
           ctx.fillRect(
-            Math.round(X(i)) - Math.floor(bw / 2),
-            Math.min(Yp(val), base),
+            Math.round(X(i)) - halfBw,
+            Math.min(yVal, base),
             bw,
-            Math.max(1, Math.abs(base - Yp(val)))
+            Math.max(1, Math.abs(base - yVal))
           );
         }
       }
       for (const l of out.lines) strokeSeries(l.v, Yp, l.color, l.w || 1.4, l.dash);
+      ctx.restore();
+
+      // Sub-pane Right Axis Clip (chartW..W)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(chartW, y0, priceW, paneH);
+      ctx.clip();
+      ctx.fillStyle = TH.bg;
+      ctx.fillRect(chartW, y0, priceW, paneH);
+      ctx.strokeStyle = TH.axisLine;
+      ctx.beginPath();
+      ctx.moveTo(chartW, y0 + 0.5);
+      ctx.lineTo(W, y0 + 0.5);
+      ctx.stroke();
+      ctx.strokeStyle = TH.paneSep;
+      ctx.beginPath();
+      ctx.moveTo(chartW + 0.5, y0);
+      ctx.lineTo(chartW + 0.5, y0 + paneH);
+      ctx.stroke();
       ctx.fillStyle = TH.axisTxt;
       ctx.font = '10.5px ui-monospace, monospace';
       for (const val of [hi, (hi + lo) / 2, lo]) {
@@ -1186,7 +1237,7 @@ export function renderNovaChartCanvas(
     ctx.fillStyle = TH.axisTxt;
     ctx.textAlign = 'center';
     for (const tk of ticks) {
-      const tx = Math.round(X(tk.i)) + 0.5;
+      const tx = snap(X(tk.i));
       if (tx < 16 || tx > chartW - 16) continue;
       ctx.strokeStyle = TH.axisLine;
       ctx.beginPath();
@@ -1208,27 +1259,27 @@ export function renderNovaChartCanvas(
       );
       const k = p.candles[idx];
       if (k) {
-        const cx = Math.round(X(idx)) + 0.5;
-        const cy = Math.max(0, Math.min(H, p.cross.y));
+        const cx = snap(X(idx));
+        const cy = snap(Math.max(0, Math.min(H, p.cross.y)));
         ctx.strokeStyle = TH.crossLine;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
         ctx.moveTo(cx, 0);
-        ctx.lineTo(cx, H);
+        ctx.lineTo(cx, H - AXIS_H);
         ctx.moveTo(0, cy);
         ctx.lineTo(chartW, cy);
         ctx.stroke();
         ctx.setLineDash([]);
         if (cy <= chartH) {
           ctx.fillStyle = TH.tagBg;
-          ctx.fillRect(chartW + 1, cy - 11, priceW - 2, 22);
+          ctx.fillRect(chartW + 1, Math.round(cy) - 11, priceW - 2, 22);
           ctx.fillStyle = '#fff';
           ctx.font = 'bold 11px monospace';
           ctx.textAlign = 'right';
           ctx.fillText(
             fmtPrice(maxP - (cy / chartH) * (maxP - minP), pStep),
             chartW + priceW - 8,
-            cy + 4
+            Math.round(cy) + 4
           );
         }
         const tl =

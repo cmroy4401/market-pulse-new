@@ -7,30 +7,39 @@ export function computeStepTrail(candles: Candle[]) {
   if (candles.length < 5) {
     return { vals: [] as number[], baseVals: [] as number[], dir: [] as ('bull' | 'bear')[] };
   }
-  const atrPeriod = 10;
-  const mult = 1.25;
+  const atrPeriod = 14;
+  const mult = 1.8;
   const vals: number[] = [];
   const dir: ('bull' | 'bear')[] = [];
-  const baseVals = emaS(candles.map((c) => c.c), 9);
+  const baseVals = emaS(
+    candles.map((c) => c.c),
+    9
+  );
 
   let atr = 0;
-  for (let i = 1; i < Math.min(atrPeriod + 1, candles.length); i++) {
+  const initCount = Math.min(atrPeriod + 1, candles.length);
+  for (let i = 1; i < initCount; i++) {
     atr += Math.max(
       candles[i].h - candles[i].l,
       Math.abs(candles[i].h - candles[i - 1].c),
       Math.abs(candles[i].l - candles[i - 1].c)
     );
   }
-  atr = atr / atrPeriod || candles[0].c * 0.001;
+  atr = atr / Math.max(1, initCount - 1) || candles[0].c * 0.0015;
   let upper = candles[0].h + mult * atr;
   let lower = candles[0].l - mult * atr;
-  let trend: 'bull' | 'bear' = candles[candles.length > 1 ? 1 : 0].c >= candles[0].o ? 'bull' : 'bear';
+  let trend: 'bull' | 'bear' =
+    candles[candles.length > 1 ? 1 : 0].c >= candles[0].o ? 'bull' : 'bear';
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
     if (i > 0) {
-      const tr = Math.max(c.h - c.l, Math.abs(c.h - candles[i - 1].c), Math.abs(c.l - candles[i - 1].c));
-      atr = atr * 0.88 + tr * 0.12;
+      const tr = Math.max(
+        c.h - c.l,
+        Math.abs(c.h - candles[i - 1].c),
+        Math.abs(c.l - candles[i - 1].c)
+      );
+      atr = atr * (1 - 1 / atrPeriod) + tr * (1 / atrPeriod);
     }
     const nu = c.h + mult * atr;
     const nl = c.l - mult * atr;
@@ -73,6 +82,9 @@ export interface PatternTag {
   bull: boolean;
 }
 
+/**
+ * Causal SMC Structure + Candlestick Pattern Detection (no look-ahead bias)
+ */
 export function detectStructure(candles: Candle[]): {
   labels: StructureLabel[];
   patterns: PatternTag[];
@@ -82,8 +94,9 @@ export function detectStructure(candles: Candle[]): {
   if (candles.length < 12) return { labels, patterns };
 
   const w = 2;
-  const swingH: { i: number; p: number }[] = [];
-  const swingL: { i: number; p: number }[] = [];
+  const swingH: { i: number; confirmedAt: number; p: number }[] = [];
+  const swingL: { i: number; confirmedAt: number; p: number }[] = [];
+
   for (let i = w; i < candles.length - w; i++) {
     let isH = true;
     let isL = true;
@@ -91,14 +104,17 @@ export function detectStructure(candles: Candle[]): {
       if (candles[i].h <= candles[i - j].h || candles[i].h <= candles[i + j].h) isH = false;
       if (candles[i].l >= candles[i - j].l || candles[i].l >= candles[i + j].l) isL = false;
     }
-    if (isH) swingH.push({ i, p: candles[i].h });
-    if (isL) swingL.push({ i, p: candles[i].l });
+    if (isH) swingH.push({ i, confirmedAt: i + w, p: candles[i].h });
+    if (isL) swingL.push({ i, confirmedAt: i + w, p: candles[i].l });
   }
 
   const avg =
     candles.slice(-30).reduce((a, c) => a + (c.h - c.l), 0) / Math.min(30, candles.length) || 1;
-  const clean = (arr: { i: number; p: number }[], isHigh: boolean) => {
-    const out: { i: number; p: number }[] = [];
+  const clean = (
+    arr: { i: number; confirmedAt: number; p: number }[],
+    isHigh: boolean
+  ) => {
+    const out: { i: number; confirmedAt: number; p: number }[] = [];
     for (const s of arr) {
       const prev = out[out.length - 1];
       if (!prev || s.i - prev.i >= 4) out.push(s);
@@ -112,29 +128,36 @@ export function detectStructure(candles: Candle[]): {
   for (let s = 1; s < highs.length; s++) {
     const bull = highs[s].p > highs[s - 1].p;
     labels.push({ idx: highs[s].i, kind: bull ? 'HH' : 'LH', price: highs[s].p, bull });
-    if (Math.abs(highs[s].p - highs[s - 1].p) <= avg * 0.3 && highs[s].i - highs[s - 1].i >= 5) {
+    if (
+      Math.abs(highs[s].p - highs[s - 1].p) <= avg * 0.3 &&
+      highs[s].i - highs[s - 1].i >= 5
+    ) {
       patterns.push({ idx: highs[s].i, label: 'DBL TOP', price: highs[s].p, bull: false });
     }
   }
   for (let s = 1; s < lows.length; s++) {
     const bull = lows[s].p > lows[s - 1].p;
     labels.push({ idx: lows[s].i, kind: bull ? 'HL' : 'LL', price: lows[s].p, bull });
-    if (Math.abs(lows[s].p - lows[s - 1].p) <= avg * 0.3 && lows[s].i - lows[s - 1].i >= 5) {
+    if (
+      Math.abs(lows[s].p - lows[s - 1].p) <= avg * 0.3 &&
+      lows[s].i - lows[s - 1].i >= 5
+    ) {
       patterns.push({ idx: lows[s].i, label: 'DBL BOT', price: lows[s].p, bull: true });
     }
   }
 
-  let lastHigh: { i: number; p: number } | undefined;
-  let lastLow: { i: number; p: number } | undefined;
+  // Causal BOS / CHoCH confirmation (only triggers AFTER swing pivot is confirmed)
+  let lastHigh: { i: number; confirmedAt: number; p: number } | undefined;
+  let lastLow: { i: number; confirmedAt: number; p: number } | undefined;
   let bias: 'bull' | 'bear' | null = null;
   let hPtr = 0;
   let lPtr = 0;
 
   for (let i = 4; i < candles.length; i++) {
-    while (hPtr < highs.length && highs[hPtr].i + w <= i) {
+    while (hPtr < highs.length && highs[hPtr].confirmedAt <= i) {
       lastHigh = highs[hPtr++];
     }
-    while (lPtr < lows.length && lows[lPtr].i + w <= i) {
+    while (lPtr < lows.length && lows[lPtr].confirmedAt <= i) {
       lastLow = lows[lPtr++];
     }
 
@@ -164,7 +187,43 @@ export function detectStructure(candles: Candle[]): {
     }
   }
 
-  return { labels: labels.slice(-34), patterns: patterns.slice(-4) };
+  // High-conviction Candlestick Patterns (last 40 bars)
+  const patStart = Math.max(2, candles.length - 40);
+  for (let i = patStart; i < candles.length; i++) {
+    const c = candles[i];
+    const p = candles[i - 1];
+    const rng = Math.max(c.h - c.l, 1e-6);
+    const body = Math.abs(c.c - c.o);
+    const upperWick = c.h - Math.max(c.o, c.c);
+    const lowerWick = Math.min(c.o, c.c) - c.l;
+
+    const bullEng =
+      c.c > c.o &&
+      p.c < p.o &&
+      c.c >= p.o &&
+      c.o <= p.c &&
+      body >= 0.55 * rng &&
+      rng >= avg * 0.7;
+    const bearEng =
+      c.c < c.o &&
+      p.c > p.o &&
+      c.c <= p.o &&
+      c.o >= p.c &&
+      body >= 0.55 * rng &&
+      rng >= avg * 0.7;
+
+    if (bullEng) {
+      patterns.push({ idx: i, label: 'ENGULF ↑', price: c.l, bull: true });
+    } else if (bearEng) {
+      patterns.push({ idx: i, label: 'ENGULF ↓', price: c.h, bull: false });
+    } else if (lowerWick >= 2.2 * body && upperWick <= 0.22 * rng && rng >= avg * 0.75) {
+      patterns.push({ idx: i, label: 'HAMMER', price: c.l, bull: true });
+    } else if (upperWick >= 2.2 * body && lowerWick <= 0.22 * rng && rng >= avg * 0.75) {
+      patterns.push({ idx: i, label: 'STAR ↓', price: c.h, bull: false });
+    }
+  }
+
+  return { labels: labels.slice(-34), patterns: patterns.slice(-8) };
 }
 
 export function detectOBFVG(candles: Candle[]) {
@@ -177,9 +236,16 @@ export function detectOBFVG(candles: Candle[]) {
   const ranges = candles.map((c) => c.h - c.l).filter((r) => r > 0);
   const avg = ranges.reduce((a, b) => a + b, 0) / (ranges.length || 1) || candles[0].c * 0.001;
 
-  const capEnd = (startIdx: number, maxSpan: number, top: number, bot: number, bull: boolean): number => {
+  const capEnd = (
+    startIdx: number,
+    maxSpan: number,
+    top: number,
+    bot: number,
+    bull: boolean
+  ): number => {
     const limit = Math.min(n - 1, startIdx + maxSpan);
     for (let k = startIdx + 3; k <= limit; k++) {
+      // Mitigated when candle closes decisively beyond the opposite edge
       if (bull && candles[k].c < bot - avg * 0.15) return k;
       if (!bull && candles[k].c > top + avg * 0.15) return k;
     }
@@ -190,42 +256,42 @@ export function detectOBFVG(candles: Candle[]) {
     const b = candles[i];
     const c = candles[i + 1];
     const bodyC = Math.abs(c.c - c.o);
-    if (b.c < b.o && c.c > c.o && c.c >= b.h - avg * 0.12 && bodyC > avg * 0.16) {
+    if (b.c < b.o && c.c > c.o && c.c >= b.h && bodyC > avg * 0.4) {
       const top = Math.max(b.o, b.c);
       const bot = Math.min(b.l, b.o, b.c);
-      obs.push({ top, bot, start: i, end: capEnd(i, 15, top, bot, true), kind: 'OB', bull: true });
+      obs.push({ top, bot, start: i, end: capEnd(i, 16, top, bot, true), kind: 'OB', bull: true });
       pois.push({ idx: i, price: (top + bot) / 2, bull: true });
     }
-    if (b.c > b.o && c.c < c.o && c.c <= b.l + avg * 0.12 && bodyC > avg * 0.16) {
+    if (b.c > b.o && c.c < c.o && c.c <= b.l && bodyC > avg * 0.4) {
       const top = Math.max(b.h, b.o, b.c);
       const bot = Math.min(b.o, b.c);
-      obs.push({ top, bot, start: i, end: capEnd(i, 15, top, bot, false), kind: 'OB', bull: false });
+      obs.push({ top, bot, start: i, end: capEnd(i, 16, top, bot, false), kind: 'OB', bull: false });
       pois.push({ idx: i, price: (top + bot) / 2, bull: false });
     }
   }
   for (let i = 1; i < n - 1; i++) {
     const left = candles[i - 1];
     const right = candles[i + 1];
-    if (left.h < right.l && right.l - left.h >= avg * 0.06) {
+    if (left.h < right.l && right.l - left.h >= avg * 0.12) {
       const top = right.l;
       const bot = left.h;
       fvgs.push({
         top,
         bot,
         start: i - 1,
-        end: capEnd(i, 14, top, bot, true),
+        end: capEnd(i, 15, top, bot, true),
         kind: 'FVG',
         bull: true,
       });
     }
-    if (left.l > right.h && left.l - right.h >= avg * 0.06) {
+    if (left.l > right.h && left.l - right.h >= avg * 0.12) {
       const top = left.l;
       const bot = right.h;
       fvgs.push({
         top,
         bot,
         start: i - 1,
-        end: capEnd(i, 14, top, bot, false),
+        end: capEnd(i, 15, top, bot, false),
         kind: 'FVG',
         bull: false,
       });
@@ -346,9 +412,10 @@ export function detectTradeSignals(
     sessionStartFor[i] = intraday ? curDayStart : 0;
   }
 
+  // Causal swing confirmation (3 left + 3 right closed bars)
   const w = 3;
-  const swingHighs: Array<{ idx: number; price: number }> = [];
-  const swingLows: Array<{ idx: number; price: number }> = [];
+  const swingHighs: Array<{ idx: number; confirmedAt: number; price: number }> = [];
+  const swingLows: Array<{ idx: number; confirmedAt: number; price: number }> = [];
   for (let i = w; i < n - w; i++) {
     let isH = true;
     let isL = true;
@@ -356,8 +423,8 @@ export function detectTradeSignals(
       if (candles[i].h <= candles[i - j].h || candles[i].h < candles[i + j].h) isH = false;
       if (candles[i].l >= candles[i - j].l || candles[i].l > candles[i + j].l) isL = false;
     }
-    if (isH) swingHighs.push({ idx: i, price: candles[i].h });
-    if (isL) swingLows.push({ idx: i, price: candles[i].l });
+    if (isH) swingHighs.push({ idx: i, confirmedAt: i + w, price: candles[i].h });
+    if (isL) swingLows.push({ idx: i, confirmedAt: i + w, price: candles[i].l });
   }
 
   type RawCandidate = {
@@ -375,6 +442,7 @@ export function detectTradeSignals(
 
   const candidates: RawCandidate[] = [];
 
+  // 1. Auto-Picked Best Strategy Signals (from 39/23 Strategy Engine)
   if (stratOverlay && stratOverlay.trades.length > 0) {
     for (const t of stratOverlay.trades) {
       const localEntryIdx = t.entryIdx - sliceOffset;
@@ -389,7 +457,9 @@ export function detectTradeSignals(
         kind: isBuy ? '★ BUY' : '★ SELL',
         bull: isBuy,
         grade: stratOverlay.passed ? 'A+' : 'STD',
-        reason: `${stratOverlay.strategyName} (${stratOverlay.strategyVersion})`,
+        reason: `${stratOverlay.strategyName} (${stratOverlay.strategyVersion})${
+          t.isReEntry ? ' · RE-ENTRY' : ''
+        }`,
         priority: 2,
         presetEntry: t.entryPrice,
         presetSl: t.stopPrice,
@@ -397,17 +467,17 @@ export function detectTradeSignals(
     }
   }
 
-  const chochByIdx = new Map<number, StructureLabel>();
+  // 2. Trend-Aligned & Causal SMC/ICT Signals (no blind counter-trend traps!)
+  const structByIdx = new Map<number, StructureLabel>();
   for (const s of structs) {
     if (s.kind === 'CHoCH' || s.kind === 'BOS') {
-      chochByIdx.set(s.idx, s);
+      structByIdx.set(s.idx, s);
     }
   }
 
   for (let i = 6; i < n; i++) {
     const c = candles[i];
     const prev = candles[i - 1];
-    const prev2 = candles[Math.max(0, i - 2)];
     const barRange = Math.max(c.h - c.l, 1e-6);
     const body = Math.abs(c.c - c.o);
     const curAtr = Number.isFinite(atr[i]) && atr[i] > 0 ? atr[i] : barRange;
@@ -415,68 +485,56 @@ export function detectTradeSignals(
     const e21 = Number.isFinite(ema21[i]) ? ema21[i] : c.c;
     const upperWick = c.h - Math.max(c.o, c.c);
     const lowerWick = Math.min(c.o, c.c) - c.l;
-
-    const sessStart = sessionStartFor[i];
-    const barsInSession = i - sessStart + 1;
-
-    let high25 = -Infinity;
-    let low25 = Infinity;
-    for (let m = Math.max(0, i - 25); m <= i; m++) {
-      if (candles[m].h > high25) high25 = candles[m].h;
-      if (candles[m].l < low25) low25 = candles[m].l;
-    }
+    const barsInSession = i - sessionStartFor[i] + 1;
 
     const maxH2 = Math.max(c.h, prev.h);
     const minL2 = Math.min(c.l, prev.l);
+    const structBreak = structByIdx.get(i);
 
-    const notOpeningDriveFade = !intraday || barsInSession >= 4 || e9 < e21;
-    if (notOpeningDriveFade) {
-      const atMajorTop = maxH2 >= high25 - curAtr * 0.12;
-      const stretchedAboveEma21 = maxH2 - e21 >= curAtr * 1.1;
-      const firstTopRejectionBar =
-        atMajorTop &&
-        stretchedAboveEma21 &&
-        ((c.c < c.o &&
-          body >= barRange * 0.35 &&
-          body >= curAtr * 0.24 &&
-          (c.c < prev.l || c.c < (prev.o + prev.c) / 2)) ||
-          (upperWick >= barRange * 0.44 && upperWick >= curAtr * 0.32 && c.c <= c.l + barRange * 0.48));
+    // ---- BEARISH SETUP (SELL / BUY PE) ----
+    // Must either have Bearish EMA alignment OR confirmed Bearish CHoCH, AND not already over-extended < -3.2 ATR
+    const bearTrendAligned = c.c < e9 && e9 <= e21 * 1.0008;
+    const bearChoch = Boolean(structBreak && !structBreak.bull && structBreak.kind === 'CHoCH');
+    const bearNotStretched = e21 - c.c <= curAtr * 3.2;
 
+    if ((bearTrendAligned || bearChoch) && bearNotStretched && (!intraday || barsInSession >= 3)) {
       let sweptOldHigh = false;
       for (let k = swingHighs.length - 1; k >= 0; k--) {
         const sh = swingHighs[k];
-        if (i - sh.idx < 7) continue;
+        if (sh.confirmedAt > i) continue;
         if (i - sh.idx > 75) break;
-        if (Math.abs(maxH2 - sh.price) <= curAtr * 0.35 && c.c < sh.price && c.c < c.o && body >= barRange * 0.36) {
+        if (
+          Math.abs(maxH2 - sh.price) <= curAtr * 0.35 &&
+          c.c < sh.price &&
+          c.c < c.o &&
+          body >= barRange * 0.42
+        ) {
           sweptOldHigh = true;
           break;
         }
       }
 
-      const structBreak = chochByIdx.get(i);
-      const bearChoch =
-        structBreak &&
-        !structBreak.bull &&
-        structBreak.kind === 'CHoCH' &&
-        c.c < e9 &&
-        e9 <= e21 &&
-        body >= curAtr * 0.35;
+      const inBearZone = zonesList.some(
+        (z) => !z.bull && i > z.start && i <= z.end && maxH2 >= z.bot && c.c <= z.top
+      );
+      const obBearReject =
+        inBearZone &&
+        c.c < c.o &&
+        body >= barRange * 0.45 &&
+        (c.c < prev.l || upperWick >= barRange * 0.35);
 
-      if (firstTopRejectionBar || sweptOldHigh || bearChoch) {
-        const inBearZone = zonesList.some(
-          (z) => !z.bull && i > z.start && i <= z.end && maxH2 >= z.bot && c.c <= z.top
-        );
+      if (sweptOldHigh || obBearReject || (bearChoch && body >= curAtr * 0.45 && c.c < e9)) {
         candidates.push({
           idx: i,
-          price: Math.max(c.h, prev.h, prev2.h),
+          price: Math.max(c.h, prev.h),
           side: 'SELL',
           kind: '★ SELL',
           bull: false,
-          grade: atMajorTop || inBearZone ? 'A+' : 'STD',
-          reason: firstTopRejectionBar
-            ? 'Top Liquidity Sweep Rejection'
-            : sweptOldHigh
-              ? 'Double Top BSL Sweep'
+          grade: inBearZone || sweptOldHigh ? 'A+' : 'STD',
+          reason: sweptOldHigh
+            ? 'BSL Sweep + Trend Reject'
+            : obBearReject
+              ? 'Bearish OB/FVG Rejection'
               : 'Bearish CHoCH Breakdown',
           priority: 1,
         });
@@ -484,67 +542,55 @@ export function detectTradeSignals(
       }
     }
 
-    const atMajorBot = minL2 <= low25 + curAtr * 0.12;
-    const deepPanicFlush = e21 - minL2 >= curAtr * 1.5;
-    const climaxBotReversal =
-      atMajorBot &&
-      deepPanicFlush &&
-      ((lowerWick >= barRange * 0.44 && barRange >= curAtr * 1.1 && c.c >= c.l + barRange * 0.55) ||
-        (c.c > c.o && body >= curAtr * 0.7 && c.c > prev.h && prev.l <= low25 + curAtr * 0.08));
+    // ---- BULLISH SETUP (BUY / BUY CE) ----
+    // Must either have Bullish EMA alignment OR confirmed Bullish CHoCH, AND not already over-extended > +3.2 ATR
+    const bullTrendAligned = c.c > e9 && e9 >= e21 * 0.9992;
+    const bullChoch = Boolean(structBreak && structBreak.bull && structBreak.kind === 'CHoCH');
+    const bullNotStretched = c.c - e21 <= curAtr * 3.2;
 
-    let sweptOldLow = false;
-    for (let k = swingLows.length - 1; k >= 0; k--) {
-      const sl = swingLows[k];
-      if (i - sl.idx < 8) continue;
-      if (i - sl.idx > 75) break;
-      let crashedBelow = false;
-      for (let m = sl.idx + 1; m < i - 1; m++) {
-        if (candles[m].c < sl.price - curAtr * 0.4) {
-          crashedBelow = true;
+    if ((bullTrendAligned || bullChoch) && bullNotStretched && (!intraday || barsInSession >= 3)) {
+      let sweptOldLow = false;
+      for (let k = swingLows.length - 1; k >= 0; k--) {
+        const sl = swingLows[k];
+        if (sl.confirmedAt > i) continue;
+        if (i - sl.idx > 75) break;
+        if (
+          minL2 <= sl.price + curAtr * 0.3 &&
+          c.c > sl.price &&
+          c.c > c.o &&
+          c.c > prev.h &&
+          body >= barRange * 0.42
+        ) {
+          sweptOldLow = true;
           break;
         }
       }
-      if (crashedBelow) continue;
-      if (
-        minL2 <= sl.price + curAtr * 0.25 &&
-        c.c > sl.price &&
-        c.c > c.o &&
-        c.c > prev.h &&
-        body >= barRange * 0.38 &&
-        c.c >= e9
-      ) {
-        sweptOldLow = true;
-        break;
-      }
-    }
 
-    const structBreak = chochByIdx.get(i);
-    const bullChoch =
-      structBreak &&
-      structBreak.bull &&
-      structBreak.kind === 'CHoCH' &&
-      c.c > e9 &&
-      e9 >= e21 &&
-      body >= curAtr * 0.35;
-
-    if (climaxBotReversal || sweptOldLow || bullChoch) {
       const inBullZone = zonesList.some(
         (z) => z.bull && i > z.start && i <= z.end && minL2 <= z.top && c.c >= z.bot
       );
-      candidates.push({
-        idx: i,
-        price: Math.min(c.l, prev.l, prev2.l),
-        side: 'BUY',
-        kind: '★ BUY',
-        bull: true,
-        grade: sweptOldLow || inBullZone ? 'A+' : 'STD',
-        reason: sweptOldLow
-          ? 'Double Bottom SSL Sweep'
-          : climaxBotReversal
-            ? 'Climax Liquidity Flush Reversal'
-            : 'Bullish CHoCH Reclaim',
-        priority: 1,
-      });
+      const obBullReclaim =
+        inBullZone &&
+        c.c > c.o &&
+        body >= barRange * 0.45 &&
+        (c.c > prev.h || lowerWick >= barRange * 0.35);
+
+      if (sweptOldLow || obBullReclaim || (bullChoch && body >= curAtr * 0.45 && c.c > e9)) {
+        candidates.push({
+          idx: i,
+          price: Math.min(c.l, prev.l),
+          side: 'BUY',
+          kind: '★ BUY',
+          bull: true,
+          grade: inBullZone || sweptOldLow ? 'A+' : 'STD',
+          reason: sweptOldLow
+            ? 'SSL Sweep + Trend Reclaim'
+            : obBullReclaim
+              ? 'Bullish OB/FVG Reclaim'
+              : 'Bullish CHoCH Reclaim',
+          priority: 1,
+        });
+      }
     }
   }
 
@@ -555,7 +601,7 @@ export function detectTradeSignals(
     const prev = cleaned[cleaned.length - 1];
     if (prev && dayKeys[cand.idx] === dayKeys[prev.idx]) {
       const gap = cand.idx - prev.idx;
-      const minGap = prev.side === cand.side ? 16 : 12;
+      const minGap = prev.side === cand.side ? 14 : 10;
       if (gap < minGap) {
         if (cand.priority > prev.priority) {
           cleaned[cleaned.length - 1] = cand;
@@ -573,16 +619,17 @@ export function detectTradeSignals(
     const curAtr = Number.isFinite(atr[idx]) && atr[idx] > 0 ? atr[idx] : c.c * 0.002;
 
     const entry = s.presetEntry && s.presetEntry > 0 ? s.presetEntry : c.c;
-    const minDist = Math.max(curAtr * 0.65, entry * 0.0012);
-    const maxDist = Math.max(curAtr * 2.4, entry * 0.0055);
+    // ATR × 1.8 protective floor so 1-candle liquidity wicks don't stop out good trades
+    const minDist = Math.max(curAtr * 1.4, entry * 0.002);
+    const maxDist = Math.max(curAtr * 2.8, entry * 0.008);
 
     const rawDist =
       s.presetSl && s.presetSl > 0
         ? Math.abs(entry - s.presetSl)
-        : Math.abs(entry - s.price) + curAtr * 0.15;
+        : Math.max(Math.abs(entry - s.price) + curAtr * 0.25, curAtr * 1.8);
     const dist = Math.max(minDist, Math.min(maxDist, rawDist));
 
-    const sl = entry - dirSign * dist;
+    const initialSl = entry - dirSign * dist;
     const t1 = entry + dirSign * dist * 1.2;
     const t2 = entry + dirSign * dist * 2.2;
     const t3 = entry + dirSign * dist * 3.2;
@@ -606,40 +653,68 @@ export function detectTradeSignals(
     let status: TradeSignalMark['status'] = isStillRunningLive ? 'LIVE' : 'WIN';
     let exitPx = candles[endIdx]?.c ?? entry;
 
+    let curSl = initialSl;
+    let peakPx = entry;
+    let t1Hit = false;
+    let t2Hit = false;
+
     for (let k = idx + 1; k <= maxBar; k++) {
       const bar = candles[k];
+      const barAtr = Number.isFinite(atr[k]) && atr[k] > 0 ? atr[k] : curAtr;
+
       if (s.side === 'BUY') {
-        if (bar.l <= sl) {
+        if (bar.l <= curSl) {
           endIdx = k;
-          status = 'SL';
-          exitPx = sl;
+          exitPx = curSl;
+          status = t1Hit ? 'WIN' : 'SL';
           break;
         }
         if (bar.h >= t3) {
           endIdx = k;
-          status = 'WIN';
           exitPx = t3;
+          status = 'WIN';
           break;
         }
+        peakPx = Math.max(peakPx, bar.h);
+        if (peakPx >= t2) {
+          t2Hit = true;
+          t1Hit = true;
+          curSl = Math.max(curSl, t1, peakPx - 1.8 * barAtr);
+        } else if (peakPx >= t1) {
+          t1Hit = true;
+          curSl = Math.max(curSl, entry, peakPx - 1.8 * barAtr);
+        }
       } else {
-        if (bar.h >= sl) {
+        if (bar.h >= curSl) {
           endIdx = k;
-          status = 'SL';
-          exitPx = sl;
+          exitPx = curSl;
+          status = t1Hit ? 'WIN' : 'SL';
           break;
         }
         if (bar.l <= t3) {
           endIdx = k;
-          status = 'WIN';
           exitPx = t3;
+          status = 'WIN';
           break;
+        }
+        peakPx = Math.min(peakPx, bar.l);
+        if (peakPx <= t2) {
+          t2Hit = true;
+          t1Hit = true;
+          curSl = Math.min(curSl, t1, peakPx + 1.8 * barAtr);
+        } else if (peakPx <= t1) {
+          t1Hit = true;
+          curSl = Math.min(curSl, entry, peakPx + 1.8 * barAtr);
         }
       }
     }
 
     const rawR = ((exitPx - entry) * dirSign) / Math.max(dist, 1e-6);
-    const netR = status === 'SL' ? -1.0 : Number(rawR.toFixed(2));
-    if (status === 'WIN' && netR < 0) {
+    const netR =
+      status === 'SL' && !t1Hit
+        ? -1.0
+        : Number((t2Hit && rawR < 1.2 ? 1.2 : rawR).toFixed(2));
+    if (status === 'WIN' && netR < 0 && !t1Hit) {
       status = 'SL';
     }
 
@@ -653,7 +728,7 @@ export function detectTradeSignals(
       grade: s.grade,
       reason: s.reason,
       entry,
-      sl,
+      sl: curSl,
       t1,
       t2,
       t3,

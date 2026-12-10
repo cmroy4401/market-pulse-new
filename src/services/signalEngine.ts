@@ -33,6 +33,10 @@ import {
   evaluateVWAP,
   evaluateORB,
 } from '../strategies/ruleEvaluators';
+import {
+  detectLatestCandlePattern,
+  type CandlePatternHit,
+} from '../strategies/candlePatterns';
 
 export type {
   SignalAction,
@@ -46,7 +50,19 @@ export { getStoredJournal, saveJournalRecord, clearStoredJournal };
 
 const STORAGE_KEY_PREFIX = 'intraday_signal_time_';
 const ORB_STORAGE_KEY_PREFIX = 'intraday_orb_range_';
-const SEED_INDEX_SYMBOLS = ['NIFTY', 'BANKNIFTY', 'SENSEX'] as const;
+const SEED_INDEX_SYMBOLS = [
+  'NIFTY',
+  'BANKNIFTY',
+  'SENSEX',
+  'FINNIFTY',
+  'MIDCPNIFTY',
+] as const;
+const INDEX_EXPRESS_SET = new Set<string>(SEED_INDEX_SYMBOLS);
+
+const MAX_SEED_WORKERS = 5;
+const WORKER_SPACING_MS = 100;
+const SEED_FRESH_MS = 15 * 60_000;
+const SEED_COOLDOWN_MS = 60_000;
 
 const INSTRUMENT_KEY_BY_SYMBOL = new Map<string, string>();
 for (const item of [...TRACKED_INDICES, ...TRACKED_STOCKS]) {
@@ -56,8 +72,8 @@ for (const item of [...TRACKED_INDICES, ...TRACKED_STOCKS]) {
 const getTodayDateStr = () => marketParts(Date.now()).dateKey;
 const getTodayKey = () => `${STORAGE_KEY_PREFIX}${getTodayDateStr()}`;
 const getTodayOrbKey = () => `${ORB_STORAGE_KEY_PREFIX}${getTodayDateStr()}`;
-
 const istYmd = (ms: number) => marketParts(ms).dateKey;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 class SignalEngineService {
   private confirmedTimestamps: Map<string, string> = new Map();
@@ -66,10 +82,18 @@ class SignalEngineService {
   private orbRanges: Map<string, OrbRange> = new Map();
   private liveQuotesCache: Record<string, Quote> = {};
   private seededAt: Map<string, number> = new Map();
-  private seedInFlight: Set<string> = new Set();
-  private seedQueueRunning = false;
-  private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private cumVolume: Map<string, number> = new Map();
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Dual-lane 5-worker seed queue: Express Lane (Indices + user focus) & Normal Lane (F&O movers)
+  private priorityQueue: string[] = [];
+  private normalQueue: string[] = [];
+  private seedPending: Map<
+    string,
+    { promise: Promise<void>; resolve: () => void }
+  > = new Map();
+  private activeWorkers = 0;
+  private lastBgEnqueueAt = 0;
 
   constructor() {
     cleanupOldDailyKeys(getTodayDateStr());
@@ -78,11 +102,11 @@ class SignalEngineService {
     upstoxFeed.onQuotes((batch) => {
       for (const [sym, q] of Object.entries(batch)) {
         if (q && q.ltp > 0) {
-          this.liveQuotesCache[sym] = q;
+          this.liveQuotesCache[sym.toUpperCase()] = q;
           this.processQuote(q);
         }
       }
-      void this.runBackgroundSeed();
+      this.enqueueBackgroundSeeds();
     });
   }
 
@@ -119,28 +143,115 @@ class SignalEngineService {
         });
       }
     } catch {
-      // ignore
+      // ignore storage errors
     }
   }
 
   /**
-   * Seeds 15 days of 5-minute historical candles + today's live intraday candles
-   * so Intraday Booster, AI Agents Desk, and NovaQuantChart share the exact same
-   * multi-day 5m dataset (eliminating "0% Win · +0R" and strategy mismatches).
+   * Enqueues a symbol into the dual-lane 5-worker seed queue.
+   * Indices & priority=true symbols enter the Express Lane (< 1s load).
    */
-  public async seedSymbol(symbol: string): Promise<void> {
+  public seedSymbol(symbol: string, priority = false): Promise<void> {
     const clean = symbol.toUpperCase().trim();
+    if (!INSTRUMENT_KEY_BY_SYMBOL.has(clean)) return Promise.resolve();
+
+    const now = Date.now();
+    const existing = this.candleBuffers.get(clean) || [];
+    const lastSeed = this.seededAt.get(clean) || 0;
+
+    if (existing.length >= 60 && now - lastSeed < SEED_FRESH_MS) {
+      return Promise.resolve();
+    }
+    if (lastSeed > 0 && now - lastSeed < SEED_COOLDOWN_MS && existing.length >= 15) {
+      return Promise.resolve();
+    }
+
+    const isExpress = priority || INDEX_EXPRESS_SET.has(clean);
+
+    const inflight = this.seedPending.get(clean);
+    if (inflight) {
+      if (isExpress) {
+        const nIdx = this.normalQueue.indexOf(clean);
+        if (nIdx >= 0) {
+          this.normalQueue.splice(nIdx, 1);
+          this.priorityQueue.push(clean);
+        } else if (priority) {
+          const pIdx = this.priorityQueue.indexOf(clean);
+          if (pIdx > 0) {
+            this.priorityQueue.splice(pIdx, 1);
+            this.priorityQueue.unshift(clean);
+          }
+        }
+      }
+      return inflight.promise;
+    }
+
+    let resolveFn!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveFn = resolve;
+    });
+    this.seedPending.set(clean, { promise, resolve: resolveFn });
+
+    if (priority) {
+      this.priorityQueue.unshift(clean);
+    } else if (isExpress) {
+      this.priorityQueue.push(clean);
+    } else {
+      this.normalQueue.push(clean);
+    }
+
+    this.pumpSeedWorkers();
+    return promise;
+  }
+
+  public async seedBatch(symbols: string[], priority = false): Promise<void> {
+    const unique = Array.from(
+      new Set(symbols.map((s) => s.toUpperCase().trim()).filter(Boolean))
+    );
+    await Promise.all(unique.map((s) => this.seedSymbol(s, priority)));
+  }
+
+  private pumpSeedWorkers() {
+    while (
+      this.activeWorkers < MAX_SEED_WORKERS &&
+      (this.priorityQueue.length > 0 || this.normalQueue.length > 0)
+    ) {
+      this.activeWorkers += 1;
+      void this.runSeedWorker();
+    }
+  }
+
+  private async runSeedWorker() {
+    try {
+      while (this.priorityQueue.length > 0 || this.normalQueue.length > 0) {
+        const sym = this.priorityQueue.shift() ?? this.normalQueue.shift();
+        if (!sym) break;
+        try {
+          await this.executeSeedFetch(sym);
+        } finally {
+          const entry = this.seedPending.get(sym);
+          if (entry) {
+            this.seedPending.delete(sym);
+            entry.resolve();
+          }
+        }
+        if (this.priorityQueue.length > 0 || this.normalQueue.length > 0) {
+          await sleep(WORKER_SPACING_MS);
+        }
+      }
+    } finally {
+      this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+      if (this.priorityQueue.length > 0 || this.normalQueue.length > 0) {
+        this.pumpSeedWorkers();
+      }
+    }
+  }
+
+  private async executeSeedFetch(clean: string): Promise<void> {
     const key = INSTRUMENT_KEY_BY_SYMBOL.get(clean);
     if (!key) return;
 
     const now = Date.now();
-    const lastSeed = this.seededAt.get(clean) || 0;
-    const existing = this.candleBuffers.get(clean) || [];
-    if (this.seedInFlight.has(clean)) return;
-    if (existing.length >= 60 && now - lastSeed < 5 * 60_000) return;
-    if (lastSeed > 0 && now - lastSeed < 30_000) return;
-
-    this.seedInFlight.add(clean);
     this.seededAt.set(clean, now);
 
     try {
@@ -150,11 +261,11 @@ class SignalEngineService {
       const [histRes, intraRes] = await Promise.all([
         fetchHistoryCandles(key, '1minute', toDate, fromDate).catch(() => ({
           ok: false,
-          candles: [],
+          candles: [] as any[],
         })),
         fetchIntradayCandles(key, '1minute').catch(() => ({
           ok: false,
-          candles: [],
+          candles: [] as any[],
         })),
       ]);
 
@@ -171,7 +282,6 @@ class SignalEngineService {
       let orbLow = Infinity;
       let hasOrbCandles = false;
 
-      // Sort oldest -> newest before aggregating into 5m buckets
       const parsedRows: Array<{ ms: number; o: number; h: number; l: number; c: number; v: number }> = [];
       for (const row of combinedRaw) {
         if (!Array.isArray(row) || row.length < 5) continue;
@@ -237,6 +347,7 @@ class SignalEngineService {
             seeded.high = Math.max(seeded.high, live.high);
             seeded.low = Math.min(seeded.low, live.low);
             seeded.close = live.close;
+            seeded.volume = Math.max(seeded.volume, live.volume);
           } else {
             buckets.set(live.time, live);
           }
@@ -247,42 +358,43 @@ class SignalEngineService {
         this.candleBuffers.set(clean, merged);
       }
     } catch {
-      // ignore seed fetch failure
-    } finally {
-      this.seedInFlight.delete(clean);
+      // keep existing buffer intact on transient error
     }
   }
 
-  private async runBackgroundSeed() {
-    if (this.seedQueueRunning) return;
-    this.seedQueueRunning = true;
-    try {
-      const allLive = Object.values(this.liveQuotesCache).filter(
-        (q) => q && q.ltp > 0 && INSTRUMENT_KEY_BY_SYMBOL.has(q.symbol.toUpperCase())
-      );
-      const topGainers = [...allLive]
-        .filter((q) => (q.changePct ?? 0) >= 0)
-        .sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))
-        .slice(0, 12)
-        .map((q) => q.symbol.toUpperCase());
-      const topLosers = [...allLive]
-        .filter((q) => (q.changePct ?? 0) < 0)
-        .sort((a, b) => (a.changePct ?? 0) - (b.changePct ?? 0))
-        .slice(0, 12)
-        .map((q) => q.symbol.toUpperCase());
+  private enqueueBackgroundSeeds() {
+    const now = Date.now();
+    if (now - this.lastBgEnqueueAt < 20_000) return;
+    this.lastBgEnqueueAt = now;
 
-      const targets = Array.from(new Set([...SEED_INDEX_SYMBOLS, ...topGainers, ...topLosers]));
-      for (const sym of targets) {
-        const existing = this.candleBuffers.get(sym) || [];
-        const lastSeed = this.seededAt.get(sym) || 0;
-        if (existing.length >= 60 && Date.now() - lastSeed < 5 * 60_000) continue;
-        if (lastSeed > 0 && Date.now() - lastSeed < 30_000) continue;
-        await this.seedSymbol(sym);
-        await new Promise((r) => setTimeout(r, 180));
-      }
-    } finally {
-      this.seedQueueRunning = false;
+    const allLive = Object.values(this.liveQuotesCache).filter(
+      (q) => q && q.ltp > 0 && INSTRUMENT_KEY_BY_SYMBOL.has(q.symbol.toUpperCase())
+    );
+    const topGainers = [...allLive]
+      .filter((q) => (q.changePct ?? 0) >= 0)
+      .sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))
+      .slice(0, 12)
+      .map((q) => q.symbol.toUpperCase());
+    const topLosers = [...allLive]
+      .filter((q) => (q.changePct ?? 0) < 0)
+      .sort((a, b) => (a.changePct ?? 0) - (b.changePct ?? 0))
+      .slice(0, 12)
+      .map((q) => q.symbol.toUpperCase());
+
+    const targets = Array.from(new Set([...SEED_INDEX_SYMBOLS, ...topGainers, ...topLosers]));
+    for (const sym of targets) {
+      void this.seedSymbol(sym, false);
     }
+  }
+
+  public hasReadyCandles(symbol: string, minBars = 15): boolean {
+    return this.getCandles(symbol).length >= minBars;
+  }
+
+  public getLatestPattern(symbol: string): CandlePatternHit | null {
+    const candles = this.getCandles(symbol);
+    if (candles.length < 3) return null;
+    return detectLatestCandlePattern(candles);
   }
 
   public getConfirmedTime(symbol: string): string | undefined {
@@ -320,21 +432,22 @@ class SignalEngineService {
   }
 
   public updateCandleBuffer(symbol: string, quote: Quote, externalCandles?: SignalCandle[]) {
+    const clean = symbol.toUpperCase().trim();
     if (externalCandles && externalCandles.length > 0) {
-      this.candleBuffers.set(symbol, [...externalCandles]);
+      this.candleBuffers.set(clean, [...externalCandles]);
       return;
     }
 
     if (!quote || quote.ltp <= 0) return;
 
-    const buffer = this.candleBuffers.get(symbol) || [];
+    const buffer = this.candleBuffers.get(clean) || [];
     const nowSec = Math.floor(Date.now() / 1000);
     const candleTime = Math.floor(nowSec / 300) * 300; // 5-min bucket
 
     const cum = quote.volume || 0;
-    const prevCum = this.cumVolume.get(symbol);
+    const prevCum = this.cumVolume.get(clean);
     const volDelta = prevCum !== undefined && cum >= prevCum ? cum - prevCum : 0;
-    if (cum > 0) this.cumVolume.set(symbol, cum);
+    if (cum > 0) this.cumVolume.set(clean, cum);
 
     const lastCandle = buffer[buffer.length - 1];
     if (lastCandle && lastCandle.time === candleTime) {
@@ -353,7 +466,7 @@ class SignalEngineService {
       });
       if (buffer.length > 320) buffer.shift();
     }
-    this.candleBuffers.set(symbol, buffer);
+    this.candleBuffers.set(clean, buffer);
   }
 
   public getCandles(symbol: string): SignalCandle[] {
@@ -362,7 +475,8 @@ class SignalEngineService {
 
   private updateFormingOrb(symbol: string, quote: Quote, istMinutes: number) {
     if (istMinutes < 555 || istMinutes >= 570) return;
-    const existing = this.orbRanges.get(symbol);
+    const clean = symbol.toUpperCase().trim();
+    const existing = this.orbRanges.get(clean);
     if (existing?.locked) return;
     const curHigh = existing
       ? Math.max(existing.high, quote.high || quote.ltp)
@@ -370,7 +484,7 @@ class SignalEngineService {
     const curLow = existing
       ? Math.min(existing.low, quote.low || quote.ltp)
       : quote.low || quote.ltp;
-    this.orbRanges.set(symbol, { high: curHigh, low: curLow, locked: false });
+    this.orbRanges.set(clean, { high: curHigh, low: curLow, locked: false });
   }
 
   private persistOrbRanges() {
@@ -401,12 +515,13 @@ class SignalEngineService {
 
   public processQuote(quote: Quote) {
     if (!quote || quote.ltp <= 0) return;
+    const clean = quote.symbol.toUpperCase().trim();
     const mins = this.getIstMinutes();
-    if ((quote.oi ?? 0) > 0 && !this.baselineOi.has(quote.symbol)) {
-      this.baselineOi.set(quote.symbol, quote.oi!);
+    if ((quote.oi ?? 0) > 0 && !this.baselineOi.has(clean)) {
+      this.baselineOi.set(clean, quote.oi!);
     }
-    this.updateCandleBuffer(quote.symbol, quote);
-    this.updateFormingOrb(quote.symbol, quote, mins);
+    this.updateCandleBuffer(clean, quote);
+    this.updateFormingOrb(clean, quote, mins);
     if (mins >= 570) {
       this.lockOpenOrbsIfNeeded();
     }
@@ -421,6 +536,7 @@ class SignalEngineService {
         overallStatus: 'WAIT',
         buildup: 'Neutral',
         volumeSurgeRatio: 1.0,
+        candlePattern: null,
         rules: [
           { id: 'SMC', title: 'SMC', subtitle: 'Smart Money Concepts', status: 'WAIT', description: 'Awaiting quote feed' },
           { id: 'ICT', title: 'ICT', subtitle: 'Liquidity Sweep + FVG', status: 'WAIT', description: 'Awaiting quote feed' },
@@ -433,20 +549,22 @@ class SignalEngineService {
       };
     }
 
+    const clean = quote.symbol.toUpperCase().trim();
     const istMins = this.getIstMinutes();
-    const candles = this.getCandles(quote.symbol);
-    if (updateBaseline && (quote.oi ?? 0) > 0 && !this.baselineOi.has(quote.symbol)) {
-      this.baselineOi.set(quote.symbol, quote.oi!);
+    const candles = this.getCandles(clean);
+    if (updateBaseline && (quote.oi ?? 0) > 0 && !this.baselineOi.has(clean)) {
+      this.baselineOi.set(clean, quote.oi!);
     }
-    const baseOi = this.baselineOi.get(quote.symbol) ?? 0;
+    const baseOi = this.baselineOi.get(clean) ?? 0;
 
     const smc = evaluateSMC(quote, candles);
     const ict = evaluateICT(quote, candles);
-    const vol = evaluateVolume(quote.symbol, quote, istMins);
+    const vol = evaluateVolume(clean, quote, istMins);
     const smartMoney = evaluateSmartMoney(quote, vol.ratio, baseOi);
     const ema = evaluateEMA(quote, candles);
     const vwap = evaluateVWAP(quote, candles);
-    const orb = evaluateORB(quote, istMins, this.orbRanges.get(quote.symbol));
+    const orb = evaluateORB(quote, istMins, this.orbRanges.get(clean));
+    const latestPat = detectLatestCandlePattern(candles);
 
     const nearestStrike = Math.round(quote.ltp);
     const strikeStr = `Strike ~${nearestStrike} · Spot ${quote.ltp.toFixed(1)}`;
@@ -470,21 +588,22 @@ class SignalEngineService {
       else if (hasStructurePE && hasVolumeSurge && isBearishOi) overall = 'BUY PE';
     }
 
-    if (overall !== 'WAIT' && !this.getConfirmedTime(quote.symbol)) {
+    if (overall !== 'WAIT' && !this.getConfirmedTime(clean)) {
       const parts = marketParts(Date.now());
       const ampm = parts.hour >= 12 ? 'PM' : 'AM';
       const h12 = parts.hour % 12 || 12;
       const timeLabel = `@ ${String(h12).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')} ${ampm}`;
-      this.setConfirmedTime(quote.symbol, timeLabel);
+      this.setConfirmedTime(clean, timeLabel);
     }
 
     return {
-      symbol: quote.symbol,
+      symbol: clean,
       ltp: quote.ltp,
-      confirmedAt: this.getConfirmedTime(quote.symbol),
+      confirmedAt: this.getConfirmedTime(clean),
       overallStatus: overall,
       buildup: smartMoney.buildup,
       volumeSurgeRatio: vol.ratio,
+      candlePattern: latestPat ? latestPat.label : null,
       rules: [
         { id: 'SMC', title: 'SMC', subtitle: 'Smart Money Concepts', status: smc.status, description: smc.description },
         { id: 'ICT', title: 'ICT', subtitle: 'Liquidity Sweep + FVG', status: ict.status, description: ict.description },

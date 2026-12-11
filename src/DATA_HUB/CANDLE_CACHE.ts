@@ -1,10 +1,12 @@
 // src/DATA_HUB/CANDLE_CACHE.ts
 
+import { isTabVisible } from './API_CONFIG';
 import {
   fetchHistoryCandles,
   fetchIntradayCandles,
   type RawCandleTuple,
 } from './CANDLES_API';
+import { resolveIndexSymbol } from './MASTER_INDICES';
 import type { Quote } from './MARKET_TYPES';
 
 /**
@@ -12,7 +14,7 @@ import type { Quote } from './MARKET_TYPES';
  * CENTRAL SHARED CANDLE CACHE & DUAL-LANE SEED ENGINE
  * Single Responsibility: 1m/5m Shared Candle Buffers, Real-Time Tick Resampler,
  * Dual-Lane Priority Seed Queue, and 09:15–09:30 IST ORB Range Lock.
- * 100% Spot Candles Only. Zero UI, Zero Fake Candles.
+ * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
  */
 
@@ -32,16 +34,25 @@ export interface OrbRange {
   dateKey: string;
 }
 
+export interface CandleCacheStats {
+  symbols1m: number;
+  symbols5m: number;
+  queuedExpress: number;
+  queuedNormal: number;
+  activeWorkers: number;
+  orbLockedCount: number;
+}
+
 type CandleUpdateListener = (symbol: string) => void;
 
 const IST_OFFSET_MS = 330 * 60_000;
 const DAY_MS = 86_400_000;
-const MARKET_OPEN_MIN = 9 * 60 + 15;       // 09:15 IST (555)
-const ORB_LOCK_MIN = 9 * 60 + 30;          // 09:30 IST (570)
-const MARKET_CLOSE_MIN = 15 * 60 + 40;     // 15:40 IST (CAS close)
+const MARKET_OPEN_MIN = 9 * 60 + 15;       // 09:15 IST
+const ORB_LOCK_MIN = 9 * 60 + 30;          // 09:30 IST
+const MARKET_CLOSE_MIN = 15 * 60 + 40;     // 15:40 IST (CAS derivatives close)
 
-const MAX_1M_BARS = 1_500; // ~4 trading days of 1m bars
-const MAX_5M_BARS = 400;   // ~5+ trading days of 5m bars
+const MAX_1M_BARS = 1_500;
+const MAX_5M_BARS = 400;
 
 const MAX_WORKERS = 4;
 const WORKER_SPACING_MS = 120;
@@ -58,6 +69,11 @@ const EXPRESS_INDICES = new Set([
   'FINNIFTY',
   'MIDCPNIFTY',
 ]);
+
+function canonicalizeSymbol(symbol: string): string {
+  const clean = symbol.toUpperCase().trim();
+  return resolveIndexSymbol(clean) ?? clean;
+}
 
 function getIstParts(epochMs: number): { dateKey: string; minuteOfDay: number } {
   const ist = new Date(epochMs + IST_OFFSET_MS);
@@ -78,7 +94,8 @@ function normalizeTimestampMs(rawTs: string | number): number {
   return Number.isFinite(parsed) ? parsed : NaN;
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => globalThis.setTimeout(resolve, ms));
 
 class SharedCandleCacheEngine {
   private buffers1m = new Map<string, CachedCandle[]>();
@@ -88,11 +105,15 @@ class SharedCandleCacheEngine {
 
   private seededAt = new Map<string, number>();
   private cumVolumeBySymbol = new Map<string, { dateKey: string; vol: number }>();
+  private retried429 = new Set<string>();
 
   // Dual-Lane Worker Queue (Express Lane for Indices + Focus, Normal Lane for Movers)
   private expressQueue: string[] = [];
   private normalQueue: string[] = [];
-  private inFlightSeeds = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+  private inFlightSeeds = new Map<
+    string,
+    { promise: Promise<void>; resolve: () => void }
+  >();
   private activeWorkers = 0;
   private rateLimitUntilMs = 0;
 
@@ -106,11 +127,13 @@ class SharedCandleCacheEngine {
   }
 
   /**
-   * Registers symbol -> Upstox instrumentKey mapping (called once from MASTER_INDICES & MASTER_STOCKS).
+   * Registers symbol -> Upstox instrumentKey mapping from MASTER_INDICES & MASTER_STOCKS.
    */
-  public registerInstrumentKeys(entries: ReadonlyArray<{ symbol: string; instrumentKey: string }>): void {
+  public registerInstrumentKeys(
+    entries: ReadonlyArray<{ symbol: string; instrumentKey: string }>
+  ): void {
     for (let i = 0; i < entries.length; i++) {
-      const sym = entries[i].symbol.toUpperCase().trim();
+      const sym = canonicalizeSymbol(entries[i].symbol);
       const key = entries[i].instrumentKey.trim();
       if (sym && key) {
         this.instrumentKeyMap.set(sym, key);
@@ -119,7 +142,7 @@ class SharedCandleCacheEngine {
   }
 
   public getInstrumentKey(symbol: string): string | null {
-    return this.instrumentKeyMap.get(symbol.toUpperCase().trim()) ?? null;
+    return this.instrumentKeyMap.get(canonicalizeSymbol(symbol)) ?? null;
   }
 
   public subscribe(listener: CandleUpdateListener): () => void {
@@ -145,6 +168,8 @@ class SharedCandleCacheEngine {
       this.todayDateKey = currentKey;
       this.orbRanges.clear();
       this.cumVolumeBySymbol.clear();
+      this.seededAt.clear();
+      this.retried429.clear();
       this.cleanupOldOrbStorage();
     }
   }
@@ -185,7 +210,7 @@ class SharedCandleCacheEngine {
           r.high > 0 &&
           r.low > 0
         ) {
-          this.orbRanges.set(sym.toUpperCase(), r);
+          this.orbRanges.set(canonicalizeSymbol(sym), r);
         }
       }
     } catch {
@@ -195,7 +220,7 @@ class SharedCandleCacheEngine {
 
   private scheduleOrbPersist(): void {
     if (typeof window === 'undefined' || this.orbPersistTimer !== null) return;
-    this.orbPersistTimer = setTimeout(() => {
+    this.orbPersistTimer = globalThis.setTimeout(() => {
       this.orbPersistTimer = null;
       try {
         const payload: Record<string, OrbRange> = {};
@@ -222,7 +247,7 @@ class SharedCandleCacheEngine {
     explicitKey?: string,
     priority = false
   ): Promise<void> {
-    const clean = symbol.toUpperCase().trim();
+    const clean = canonicalizeSymbol(symbol);
     if (explicitKey) {
       this.instrumentKeyMap.set(clean, explicitKey.trim());
     }
@@ -237,7 +262,11 @@ class SharedCandleCacheEngine {
     if (existing5m.length >= 60 && now - lastSeed < SEED_FRESH_MS) {
       return Promise.resolve();
     }
-    if (lastSeed > 0 && now - lastSeed < SEED_COOLDOWN_MS && existing5m.length >= 15) {
+    if (
+      lastSeed > 0 &&
+      now - lastSeed < SEED_COOLDOWN_MS &&
+      existing5m.length >= 15
+    ) {
       return Promise.resolve();
     }
 
@@ -280,11 +309,11 @@ class SharedCandleCacheEngine {
   }
 
   public async seedBatch(
-    symbols: string[],
+    symbols: readonly string[],
     priority = false
   ): Promise<void> {
     const unique = Array.from(
-      new Set(symbols.map((s) => s.toUpperCase().trim()).filter(Boolean))
+      new Set(symbols.map((s) => canonicalizeSymbol(s)).filter(Boolean))
     );
     await Promise.all(unique.map((s) => this.seedSymbol(s, undefined, priority)));
   }
@@ -310,13 +339,24 @@ class SharedCandleCacheEngine {
         const sym = this.expressQueue.shift() ?? this.normalQueue.shift();
         if (!sym) break;
 
+        let requeuedForRetry = false;
         try {
-          await this.fetchAndPopulateDualBuffers(sym);
+          const outcome = await this.fetchAndPopulateDualBuffers(sym);
+          if (outcome === 'retry-429') {
+            requeuedForRetry = true;
+            if (EXPRESS_INDICES.has(sym)) {
+              this.expressQueue.push(sym);
+            } else {
+              this.normalQueue.push(sym);
+            }
+          }
         } finally {
-          const pending = this.inFlightSeeds.get(sym);
-          if (pending) {
-            this.inFlightSeeds.delete(sym);
-            pending.resolve();
+          if (!requeuedForRetry) {
+            const pending = this.inFlightSeeds.get(sym);
+            if (pending) {
+              this.inFlightSeeds.delete(sym);
+              pending.resolve();
+            }
           }
         }
 
@@ -332,9 +372,16 @@ class SharedCandleCacheEngine {
     }
   }
 
-  private async fetchAndPopulateDualBuffers(symbol: string): Promise<void> {
+  private async fetchAndPopulateDualBuffers(
+    symbol: string
+  ): Promise<'ok' | 'retry-429'> {
     const key = this.instrumentKeyMap.get(symbol);
-    if (!key) return;
+    if (!key) return 'ok';
+
+    // Pause background non-express fetches if tab is hidden
+    if (!isTabVisible() && !EXPRESS_INDICES.has(symbol)) {
+      return 'ok';
+    }
 
     this.checkDayRollover();
     const now = Date.now();
@@ -356,41 +403,36 @@ class SharedCandleCacheEngine {
       })),
     ]);
 
-    // Adaptive 429 rate-limit backoff across all workers
     if (histRes.status === 429 || intraRes.status === 429) {
       this.rateLimitUntilMs = Date.now() + RATE_LIMIT_PAUSE_MS;
       this.seededAt.delete(symbol);
-      return;
+      if (!this.retried429.has(symbol)) {
+        this.retried429.add(symbol);
+        return 'retry-429';
+      }
+      return 'ok';
     }
+
+    this.retried429.delete(symbol);
 
     const combined: RawCandleTuple[] = [];
     if (histRes.ok && histRes.candles.length > 0) {
-      for (let i = 0; i < histRes.candles.length; i++) combined.push(histRes.candles[i]);
+      for (let i = 0; i < histRes.candles.length; i++) {
+        combined.push(histRes.candles[i]);
+      }
     }
     if (intraRes.ok && intraRes.candles.length > 0) {
-      for (let i = 0; i < intraRes.candles.length; i++) combined.push(intraRes.candles[i]);
+      for (let i = 0; i < intraRes.candles.length; i++) {
+        combined.push(intraRes.candles[i]);
+      }
     }
 
-    if (combined.length === 0) return;
+    if (combined.length === 0) return 'ok';
 
     const map1m = new Map<number, CachedCandle>();
-    const map5m = new Map<number, CachedCandle>();
-
     let orbHigh = -Infinity;
     let orbLow = Infinity;
     let hasOrbData = false;
-
-    // Parse and sort raw 1m rows chronologically
-    const cleanRows: Array<{
-      sec: number;
-      open: number;
-      high: number;
-      low: number;
-      close: number;
-      volume: number;
-      dateKey: string;
-      minuteOfDay: number;
-    }> = [];
 
     for (let i = 0; i < combined.length; i++) {
       const row = combined[i];
@@ -403,119 +445,107 @@ class SharedCandleCacheEngine {
       const close = Number(row[4]);
       const volume = Number(row[5] ?? 0);
 
-      if (!Number.isFinite(ms) || !(open > 0) || !(close > 0) || !(high >= low)) continue;
-
-      const parts = getIstParts(ms);
-      if (parts.minuteOfDay < MARKET_OPEN_MIN || parts.minuteOfDay > MARKET_CLOSE_MIN) {
+      if (
+        !Number.isFinite(ms) ||
+        !(open > 0) ||
+        !(close > 0) ||
+        !(high >= low)
+      ) {
         continue;
       }
 
-      cleanRows.push({
-        sec: Math.floor(ms / 1000),
-        open,
-        high,
-        low,
-        close,
-        volume: Number.isFinite(volume) && volume > 0 ? volume : 0,
-        dateKey: parts.dateKey,
-        minuteOfDay: parts.minuteOfDay,
-      });
-    }
-
-    cleanRows.sort((a, b) => a.sec - b.sec);
-
-    for (let i = 0; i < cleanRows.length; i++) {
-      const r = cleanRows[i];
+      const parts = getIstParts(ms);
+      if (
+        parts.minuteOfDay < MARKET_OPEN_MIN ||
+        parts.minuteOfDay > MARKET_CLOSE_MIN
+      ) {
+        continue;
+      }
 
       // Capture Today's 09:15–09:30 IST Opening Range (ORB)
       if (
-        r.dateKey === this.todayDateKey &&
-        r.minuteOfDay >= MARKET_OPEN_MIN &&
-        r.minuteOfDay < ORB_LOCK_MIN
+        parts.dateKey === this.todayDateKey &&
+        parts.minuteOfDay >= MARKET_OPEN_MIN &&
+        parts.minuteOfDay < ORB_LOCK_MIN
       ) {
-        if (r.high > orbHigh) orbHigh = r.high;
-        if (r.low < orbLow) orbLow = r.low;
+        if (high > orbHigh) orbHigh = high;
+        if (low < orbLow) orbLow = low;
         hasOrbData = true;
       }
 
-      // 1-minute bucket
-      const bucket1m = Math.floor(r.sec / 60) * 60;
+      const safeVol = Number.isFinite(volume) && volume > 0 ? volume : 0;
+      const bucket1m = Math.floor(Math.floor(ms / 1000) / 60) * 60;
       const prev1m = map1m.get(bucket1m);
       if (prev1m) {
-        prev1m.high = Math.max(prev1m.high, r.high);
-        prev1m.low = Math.min(prev1m.low, r.low);
-        prev1m.close = r.close;
-        prev1m.volume = Math.max(prev1m.volume, r.volume);
+        prev1m.high = Math.max(prev1m.high, high);
+        prev1m.low = Math.min(prev1m.low, low);
+        prev1m.close = close;
+        prev1m.volume = Math.max(prev1m.volume, safeVol);
       } else {
         map1m.set(bucket1m, {
           time: bucket1m,
-          open: r.open,
-          high: r.high,
-          low: r.low,
-          close: r.close,
-          volume: r.volume,
-        });
-      }
-
-      // 5-minute aggregated bucket
-      const bucket5m = Math.floor(r.sec / 300) * 300;
-      const prev5m = map5m.get(bucket5m);
-      if (prev5m) {
-        prev5m.high = Math.max(prev5m.high, r.high);
-        prev5m.low = Math.min(prev5m.low, r.low);
-        prev5m.close = r.close;
-        prev5m.volume += r.volume;
-      } else {
-        map5m.set(bucket5m, {
-          time: bucket5m,
-          open: r.open,
-          high: r.high,
-          low: r.low,
-          close: r.close,
-          volume: r.volume,
+          open,
+          high,
+          low,
+          close,
+          volume: safeVol,
         });
       }
     }
 
-    // Merge any newer live tick bars already in memory so live ticks are never overwritten
-    const mergeLiveTail = (
-      map: Map<number, CachedCandle>,
-      liveExisting: CachedCandle[] | undefined,
-      maxBars: number
-    ): CachedCandle[] => {
-      if (liveExisting && liveExisting.length > 0) {
-        for (let i = 0; i < liveExisting.length; i++) {
-          const live = liveExisting[i];
-          const seeded = map.get(live.time);
-          if (seeded) {
-            seeded.high = Math.max(seeded.high, live.high);
-            seeded.low = Math.min(seeded.low, live.low);
-            seeded.close = live.close;
-            seeded.volume = Math.max(seeded.volume, live.volume);
-          } else {
-            map.set(live.time, live);
-          }
+    // Merge newer live 1m ticks already captured in memory
+    const liveExisting1m = this.buffers1m.get(symbol);
+    if (liveExisting1m && liveExisting1m.length > 0) {
+      for (let i = 0; i < liveExisting1m.length; i++) {
+        const live = liveExisting1m[i];
+        const seeded = map1m.get(live.time);
+        if (seeded) {
+          seeded.high = Math.max(seeded.high, live.high);
+          seeded.low = Math.min(seeded.low, live.low);
+          seeded.close = live.close;
+          seeded.volume = Math.max(seeded.volume, live.volume);
+        } else {
+          map1m.set(live.time, { ...live });
         }
       }
-      return Array.from(map.values())
+    }
+
+    const sorted1m = Array.from(map1m.values())
+      .sort((a, b) => a.time - b.time)
+      .slice(-MAX_1M_BARS);
+
+    if (sorted1m.length > 0) {
+      this.buffers1m.set(symbol, sorted1m);
+
+      // Build 5m bars strictly from deduplicated sorted1m (zero double-volume bug)
+      const map5m = new Map<number, CachedCandle>();
+      for (let i = 0; i < sorted1m.length; i++) {
+        const b1 = sorted1m[i];
+        const bucket5m = Math.floor(b1.time / 300) * 300;
+        const prev5m = map5m.get(bucket5m);
+        if (prev5m) {
+          prev5m.high = Math.max(prev5m.high, b1.high);
+          prev5m.low = Math.min(prev5m.low, b1.low);
+          prev5m.close = b1.close;
+          prev5m.volume += b1.volume;
+        } else {
+          map5m.set(bucket5m, {
+            time: bucket5m,
+            open: b1.open,
+            high: b1.high,
+            low: b1.low,
+            close: b1.close,
+            volume: b1.volume,
+          });
+        }
+      }
+
+      const sorted5m = Array.from(map5m.values())
         .sort((a, b) => a.time - b.time)
-        .slice(-maxBars);
-    };
-
-    if (map1m.size > 0) {
-      this.buffers1m.set(
-        symbol,
-        mergeLiveTail(map1m, this.buffers1m.get(symbol), MAX_1M_BARS)
-      );
-    }
-    if (map5m.size > 0) {
-      this.buffers5m.set(
-        symbol,
-        mergeLiveTail(map5m, this.buffers5m.get(symbol), MAX_5M_BARS)
-      );
+        .slice(-MAX_5M_BARS);
+      this.buffers5m.set(symbol, sorted5m);
     }
 
-    // Lock ORB if 09:30 IST has passed
     if (hasOrbData && orbHigh > 0 && orbLow < Infinity) {
       const existingOrb = this.orbRanges.get(symbol);
       if (!existingOrb?.locked) {
@@ -532,30 +562,36 @@ class SharedCandleCacheEngine {
     }
 
     this.notify(symbol);
+    return 'ok';
   }
 
   /**
-   * Real-time O(1) Tick-to-Candle Aggregator for both 1m and 5m forming bars + live ORB update.
+   * Real-time O(1) Tick-to-Candle Aggregator for 1m & 5m forming bars + live ORB.
    */
   public ingestQuote(quote: Quote): void {
-    if (!quote || !(quote.ltp > 0)) return;
+    if (!quote || !Number.isFinite(quote.ltp) || !(quote.ltp > 0)) return;
     this.checkDayRollover();
 
-    const sym = quote.symbol.toUpperCase().trim();
+    const sym = canonicalizeSymbol(quote.symbol);
     const nowMs = Date.now();
     const parts = getIstParts(nowMs);
 
-    // Ignore ticks outside trading session window for candle formation
-    if (parts.minuteOfDay < MARKET_OPEN_MIN || parts.minuteOfDay > MARKET_CLOSE_MIN) {
+    if (
+      parts.minuteOfDay < MARKET_OPEN_MIN ||
+      parts.minuteOfDay > MARKET_CLOSE_MIN
+    ) {
       return;
     }
 
-    // Compute accurate per-tick volume delta from cumulative day volume
     let volDelta = 0;
     const cumVol = quote.volume || 0;
     if (cumVol > 0) {
       const prevRec = this.cumVolumeBySymbol.get(sym);
-      if (prevRec && prevRec.dateKey === parts.dateKey && cumVol >= prevRec.vol) {
+      if (
+        prevRec &&
+        prevRec.dateKey === parts.dateKey &&
+        cumVol >= prevRec.vol
+      ) {
         volDelta = cumVol - prevRec.vol;
       }
       this.cumVolumeBySymbol.set(sym, { dateKey: parts.dateKey, vol: cumVol });
@@ -596,12 +632,22 @@ class SharedCandleCacheEngine {
     updateBucket(this.buffers1m, 60, MAX_1M_BARS);
     updateBucket(this.buffers5m, 300, MAX_5M_BARS);
 
-    // Live ORB tracking during 09:15–09:30 IST
     const existingOrb = this.orbRanges.get(sym);
-    if (parts.minuteOfDay >= MARKET_OPEN_MIN && parts.minuteOfDay < ORB_LOCK_MIN) {
+    if (
+      parts.minuteOfDay >= MARKET_OPEN_MIN &&
+      parts.minuteOfDay < ORB_LOCK_MIN
+    ) {
       if (!existingOrb?.locked) {
-        const hi = Math.max(existingOrb?.high ?? -Infinity, quote.high || quote.ltp, quote.ltp);
-        const lo = Math.min(existingOrb?.low ?? Infinity, quote.low || quote.ltp, quote.ltp);
+        const hi = Math.max(
+          existingOrb?.high ?? -Infinity,
+          quote.high || quote.ltp,
+          quote.ltp
+        );
+        const lo = Math.min(
+          existingOrb?.low ?? Infinity,
+          quote.low || quote.ltp,
+          quote.ltp
+        );
         this.orbRanges.set(sym, {
           high: hi,
           low: lo,
@@ -609,7 +655,11 @@ class SharedCandleCacheEngine {
           dateKey: parts.dateKey,
         });
       }
-    } else if (parts.minuteOfDay >= ORB_LOCK_MIN && existingOrb && !existingOrb.locked) {
+    } else if (
+      parts.minuteOfDay >= ORB_LOCK_MIN &&
+      existingOrb &&
+      !existingOrb.locked
+    ) {
       this.orbRanges.set(sym, { ...existingOrb, locked: true });
       this.scheduleOrbPersist();
     }
@@ -623,27 +673,51 @@ class SharedCandleCacheEngine {
   }
 
   public getCandles1m(symbol: string): CachedCandle[] {
-    return this.buffers1m.get(symbol.toUpperCase().trim()) ?? [];
+    return this.buffers1m.get(canonicalizeSymbol(symbol)) ?? [];
   }
 
   public getCandles5m(symbol: string): CachedCandle[] {
-    return this.buffers5m.get(symbol.toUpperCase().trim()) ?? [];
+    return this.buffers5m.get(canonicalizeSymbol(symbol)) ?? [];
   }
 
   public getOrbRange(symbol: string): OrbRange | null {
-    return this.orbRanges.get(symbol.toUpperCase().trim()) ?? null;
+    return this.orbRanges.get(canonicalizeSymbol(symbol)) ?? null;
   }
 
   public hasReadyCandles(symbol: string, minBars5m = 15): boolean {
     return this.getCandles5m(symbol).length >= minBars5m;
   }
 
+  public getStats(): CandleCacheStats {
+    let orbLockedCount = 0;
+    this.orbRanges.forEach((v) => {
+      if (v.locked) orbLockedCount += 1;
+    });
+
+    return {
+      symbols1m: this.buffers1m.size,
+      symbols5m: this.buffers5m.size,
+      queuedExpress: this.expressQueue.length,
+      queuedNormal: this.normalQueue.length,
+      activeWorkers: this.activeWorkers,
+      orbLockedCount,
+    };
+  }
+
   public clear(): void {
+    if (this.orbPersistTimer !== null) {
+      clearTimeout(this.orbPersistTimer);
+      this.orbPersistTimer = null;
+    }
+    this.inFlightSeeds.forEach((entry) => entry.resolve());
+    this.inFlightSeeds.clear();
+
     this.buffers1m.clear();
     this.buffers5m.clear();
     this.orbRanges.clear();
     this.seededAt.clear();
     this.cumVolumeBySymbol.clear();
+    this.retried429.clear();
     this.expressQueue = [];
     this.normalQueue = [];
   }

@@ -37,7 +37,7 @@ interface MarketStoreState {
 
   setFocus: (symbol: string) => void;
   updateQuote: (symbol: string, quote: Quote) => void;
-  updateBatchQuotes: (batch: Record<string, Quote>) => void;
+  updateBatchQuotes: (batch: Record<string, Quote>, updateTickTimer?: boolean) => void;
   setConnectionStatus: (status: ConnectionStatus, error?: string | null) => void;
   setLastTickAt: (epochMs: number) => void;
   setActiveChart: (item: ActiveChartItem | null) => void;
@@ -121,9 +121,9 @@ function canonicalSymbol(raw: string): string {
   const stripped = trimmed
     .toUpperCase()
     .replace(/^(NSE|BSE):/, '')
-    .replace(/^NSE_EQ\|/, '')
-    .replace(/^NSE_INDEX\|/, '')
-    .replace(/^BSE_INDEX\|/, '')
+    .replace(/^NSE_EQ[|:]/, '')
+    .replace(/^NSE_INDEX[|:]/, '')
+    .replace(/^BSE_INDEX[|:]/, '')
     .trim();
   return resolveIndexSymbol(stripped) ?? stripped;
 }
@@ -187,7 +187,7 @@ export const useMarketStore = create<MarketStoreState>()(
         }));
       },
 
-      updateBatchQuotes: (batch: Record<string, Quote>) => {
+      updateBatchQuotes: (batch: Record<string, Quote>, updateTickTimer = true) => {
         if (!batch) return;
         const entries = Object.entries(batch);
         if (entries.length === 0) return;
@@ -224,7 +224,7 @@ export const useMarketStore = create<MarketStoreState>()(
 
           return {
             quotes: nextQuotes,
-            lastTickAt: Date.now(),
+            lastTickAt: updateTickTimer ? Date.now() : state.lastTickAt,
             liveQuoteCount: state.liveQuoteCount + addedCount,
           };
         });

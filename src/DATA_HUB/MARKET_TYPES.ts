@@ -1,7 +1,16 @@
 // src/DATA_HUB/MARKET_TYPES.ts
 
 /**
- * 4 Institutional Derivative & Spot Buildup States
+ * ============================================================================
+ * CENTRAL MARKET DOMAIN TYPE CONTRACTS
+ * Single Responsibility: Pure TypeScript interfaces & discriminated unions for
+ * Spot Quotes, Master Instruments/Sectors, Connection Telemetry & Real Options.
+ * Zero runtime logic, zero UI, zero network fetch.
+ * ============================================================================
+ */
+
+/**
+ * Institutional Price + Open Interest buildup classifications.
  */
 export type BuildupType =
   | 'Long Buildup'
@@ -11,7 +20,7 @@ export type BuildupType =
   | 'Neutral';
 
 /**
- * Core Live Quote Snapshot (100% Spot Price & Real Option Chain metrics)
+ * Normalized Live Spot Quote Snapshot (100% Spot Price & Real Market Data).
  */
 export interface Quote {
   symbol: string;
@@ -33,7 +42,7 @@ export interface Quote {
 }
 
 /**
- * Real-time SSE / WebSocket Connection States
+ * Live SSE / Backend feed lifecycle states.
  */
 export type ConnectionStatus =
   | 'connected'
@@ -42,10 +51,13 @@ export type ConnectionStatus =
   | 'error'
   | 'no-token';
 
-export type MarketSource = 'real' | 'disconnected';
+/**
+ * Canonical store source mode (synced across MARKET_STORE & Header badges).
+ */
+export type MarketSource = 'live' | 'disconnected';
 
 /**
- * Parameters for launching the Chart Page popup or inline view
+ * Parameters for opening a Chart popup or focused symbol view.
  */
 export interface ActiveChartItem {
   name: string;
@@ -55,26 +67,22 @@ export interface ActiveChartItem {
   isIndex?: boolean;
 }
 
-export interface IndexModalItem {
-  name: string;
-  symbol: string;
-  url: string;
-}
+export type OptionSide = 'CE' | 'PE';
+export type OptionSelectionMode = 'ITM1' | 'ATM';
+export type OptionLegSource = 'chain+live' | 'chain' | 'live-atm' | 'unavailable';
 
 /**
- * Live ATM / 1-ITM Option Leg Payload from /api/options/atm
+ * Single Canonical Live ATM & 1-Step ITM Option Record from /api/options/atm.
+ * Replaces duplicate AtmOptionPremium / LiveAtmExtended definitions across DATA_HUB.
  */
-export interface AtmOptionPremium {
+export interface AtmOptionRecord {
+  symbol: string;
   strike: number;
   expiry: number;
   ceKey: string;
   peKey: string;
   ceLtp: number;
   peLtp: number;
-  updatedAt: number;
-}
-
-export interface LiveAtmExtended extends AtmOptionPremium {
   ceBid?: number;
   ceAsk?: number;
   peBid?: number;
@@ -87,18 +95,19 @@ export interface LiveAtmExtended extends AtmOptionPremium {
   itmPeLtp?: number;
   itmPeBid?: number;
   itmPeAsk?: number;
+  updatedAt: number;
 }
 
 /**
- * Verified Real Option Contract Snapshot (Zero Guessed Premiums).
- * - Index: 1-Step ITM (strict protection + volume)
- * - Stock: ATM (nearest strike)
+ * Verified Real Option Leg Snapshot (Zero Guessed Premiums, Zero Fake Deltas).
+ * - Index: 1-Step ITM (ITM1)
+ * - Stock: Exact ATM (ATM)
  */
 export interface OptionLegSnapshot {
   symbol: string;
-  side: 'CE' | 'PE';
+  side: OptionSide;
   isIndex: boolean;
-  selectionMode: 'ITM1' | 'ATM';
+  selectionMode: OptionSelectionMode;
   strike: number;
   expiry: string | null;
   ltp: number;
@@ -114,25 +123,36 @@ export interface OptionLegSnapshot {
   liquid: boolean;
   liquidityWarning: string | null;
   hasLiveData: boolean;
-  source: 'chain+live' | 'chain' | 'live-atm' | 'unavailable';
+  source: OptionLegSource;
 }
 
 /**
- * Static Instrument Definition (Indices & F&O Stocks)
+ * Base static instrument identity (Indices & F&O Stocks).
  */
 export interface InstrumentInfo {
-  symbol: string;
-  name: string;
-  instrumentKey: string;
-  isIndex?: boolean;
+  readonly symbol: string;
+  readonly name: string;
+  readonly instrumentKey: string;
+  readonly isIndex?: boolean;
 }
 
 /**
- * Full Catalogue & Runtime Instrument
+ * Full Master Catalogue Instrument with verified F&O lot size and sector link.
  */
 export interface MasterInstrument extends InstrumentInfo {
-  lot: number;
-  sectorId?: string;
-  sectorName?: string;
-  baskets?: string[];
+  readonly lot: number;
+  readonly sectorId?: string;
+  readonly sectorName?: string;
+  readonly baskets?: readonly string[];
+}
+
+/**
+ * Canonical NSE Sector Definition linking official Sectoral Index to F&O constituent stocks.
+ */
+export interface MasterSector {
+  readonly id: string;
+  readonly name: string;
+  readonly fullName: string;
+  readonly indexSymbol?: string;
+  readonly stockSymbols: readonly string[];
 }

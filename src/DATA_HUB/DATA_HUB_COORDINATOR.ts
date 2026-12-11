@@ -124,7 +124,7 @@ class DataHubCoordinator {
       );
       if (!this.running || this.bootGeneration !== gen) return;
       if (Object.keys(snapshot).length > 0) {
-        useMarketStore.getState().updateBatchQuotes(snapshot);
+        useMarketStore.getState().updateBatchQuotes(snapshot, true);
         candleCache.ingestQuoteBatch(snapshot);
       }
     } catch {
@@ -137,6 +137,8 @@ class DataHubCoordinator {
     const status = useMarketStore.getState().connectionStatus;
     if (status === 'disconnected' || status === 'error') {
       void this.recoverMissedQuotesSnapshot(this.bootGeneration);
+      void optionsAtmApi.fetchAtmQuotes(true);
+      void optionChainService.refreshMarket(true);
       void sseStream.connect();
     }
   };
@@ -144,7 +146,7 @@ class DataHubCoordinator {
   private attachBindings(gen: number): void {
     const unsubQuotes = sseStream.onQuotes((batch) => {
       if (!this.running || this.bootGeneration !== gen) return;
-      useMarketStore.getState().updateBatchQuotes(batch);
+      useMarketStore.getState().updateBatchQuotes(batch, true);
       candleCache.ingestQuoteBatch(batch);
       this.scheduleTopMoverCandleSeeds(useMarketStore.getState().quotes);
     });
@@ -161,7 +163,10 @@ class DataHubCoordinator {
           this.hasConnectedOnce &&
           (previous === 'disconnected' || previous === 'error')
         ) {
+          // Reconnect hook: refresh Spot, Options ATM & Option Chain immediately
           void this.recoverMissedQuotesSnapshot(gen);
+          void optionsAtmApi.fetchAtmQuotes(true);
+          void optionChainService.refreshMarket(true);
         }
         this.hasConnectedOnce = true;
       }
@@ -265,7 +270,8 @@ class DataHubCoordinator {
       if (!this.running || this.bootGeneration !== gen || signal.aborted) return;
 
       if (Object.keys(initialQuotes).length > 0) {
-        useMarketStore.getState().updateBatchQuotes(initialQuotes);
+        // updateTickTimer = false here so we don't fake a 0s latency tick on boot
+        useMarketStore.getState().updateBatchQuotes(initialQuotes, false);
         candleCache.ingestQuoteBatch(initialQuotes);
         this.scheduleTopMoverCandleSeeds(initialQuotes);
       }
@@ -288,6 +294,7 @@ class DataHubCoordinator {
       if (err instanceof Error && err.name === 'AbortError') return;
       if (!this.running || this.bootGeneration !== gen) return;
 
+      // If REST snapshot fails, still attempt to start streams
       sseStream.start();
       optionsAtmApi.startAtmPolling();
       optionChainService.startPolling();

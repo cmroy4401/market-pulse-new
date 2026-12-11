@@ -1,12 +1,18 @@
 // src/DATA_HUB/OPTION_CHAIN_SERVICE.ts
 
-import { buildApiUrl, isTabVisible } from './API_CONFIG';
+import {
+  API_ENDPOINTS,
+  API_TIMEOUTS,
+  buildApiUrl,
+  isTabVisible,
+} from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
 import type { OptionLegSnapshot } from './MARKET_TYPES';
 import { isIndexSymbol, resolveIndexSymbol } from './MASTER_INDICES';
 import { optionsAtmApi, type AtmOptionRecord } from './OPTIONS_ATM_API';
 import type {
   ContractSide,
+  OptionChainDiagnostics,
   OptionChainWalls,
   ParsedContractQuote,
   ParsedContractSeries,
@@ -16,10 +22,13 @@ import type {
 import { computeSpreadPct, parseMarketFile } from './OPTION_CHAIN_PARSER';
 import {
   buildStrikeMatrix,
+  findLiquidAtmStrike,
+  findLiquidStepItmStrike,
   findNearestAtmStrike,
-  findStepItmStrike,
   getStrikePair,
 } from './STRIKE_MATRIX_INDEXER';
+
+export type { OptionChainDiagnostics };
 
 /**
  * ============================================================================
@@ -30,13 +39,11 @@ import {
  * ============================================================================
  */
 
-export interface OptionChainDiagnostics {
-  isPolling: boolean;
-  loaded: boolean;
-  marketDate: string | null;
-  seriesCount: number;
-  lastUpdatedAt: number;
-  lastError: string | null;
+interface MemoizedSeriesWalls {
+  anchorAtmStrike: number;
+  maxPainStrike: number | null;
+  pcr: number | null;
+  walls: OptionChainWalls;
 }
 
 const CHAIN_CACHE_TTL_LIVE_MS = 35_000;
@@ -60,7 +67,7 @@ class OptionChainService {
   private inFlightPromise: Promise<ParsedMarketFile | null> | null = null;
 
   private nearSeriesIndex = new Map<string, ParsedContractSeries>();
-  private wallsCache = new WeakMap<ParsedContractSeries, OptionChainWalls>();
+  private wallsCache = new WeakMap<ParsedContractSeries, MemoizedSeriesWalls>();
 
   private listeners = new Set<() => void>();
   private pollerTimer: ReturnType<typeof setTimeout> | null = null;
@@ -99,6 +106,7 @@ class OptionChainService {
       marketDate: this.cachedMarket?.date ?? null,
       seriesCount: this.cachedMarket?.series.length ?? 0,
       lastUpdatedAt: this.cachedAt,
+      lastFetchedAt: this.cachedAt,
       lastError: this.lastError,
     };
   }
@@ -137,7 +145,11 @@ class OptionChainService {
     if (!force && this.cachedMarket && now - this.cachedAt < ttl) {
       return this.cachedMarket;
     }
-    if (!force && !this.cachedMarket && now - this.lastAttemptAt < ERROR_RETRY_COOLDOWN_MS) {
+    if (
+      !force &&
+      !this.cachedMarket &&
+      now - this.lastAttemptAt < ERROR_RETRY_COOLDOWN_MS
+    ) {
       return null;
     }
     if (this.inFlightPromise) {
@@ -145,18 +157,23 @@ class OptionChainService {
     }
 
     this.lastAttemptAt = now;
-    const url = buildApiUrl('/api/market');
+    const url = buildApiUrl(API_ENDPOINTS.MARKET);
 
     this.inFlightPromise = (async () => {
       try {
         const res = await sharedFetchJson<RawMarketFilePayload>(
           url,
           { cache: 'no-store' },
-          { ttlMs: force ? 0 : 15_000, timeoutMs: 20_000 }
+          {
+            ttlMs: force ? 0 : 15_000,
+            timeoutMs: API_TIMEOUTS.MARKET,
+            bypassCache: force,
+          }
         );
 
         if (!res.ok || !res.data) {
-          this.lastError = res.error || `HTTP ${res.status} fetching /api/market`;
+          this.lastError =
+            res.error || `HTTP ${res.status} fetching /api/market`;
           return this.cachedMarket;
         }
 
@@ -168,7 +185,11 @@ class OptionChainService {
 
         for (let i = 0; i < parsed.series.length; i++) {
           const s = parsed.series[i];
-          const matrixResult = buildStrikeMatrix(s.quotes, s.idleQuotes);
+          const matrixResult = buildStrikeMatrix(
+            s.quotes,
+            s.idleQuotes,
+            s.listedStrikes ?? []
+          );
           s.strikeMap = matrixResult.matrix;
           s.strikes = matrixResult.strikes;
         }
@@ -182,7 +203,9 @@ class OptionChainService {
         return this.cachedMarket;
       } catch (err: unknown) {
         this.lastError =
-          err instanceof Error ? err.message : 'Network error fetching option chain';
+          err instanceof Error
+            ? err.message
+            : 'Network error fetching option chain';
         return this.cachedMarket;
       } finally {
         this.inFlightPromise = null;
@@ -195,16 +218,21 @@ class OptionChainService {
   /**
    * Computes Open Interest Walls (Call Wall, Put Wall, Max Pain & PCR)
    * and memoizes per series instance via WeakMap for O(1) render reads.
+   * Max Pain & PCR are computed at most ONCE per series (never re-run on live spot ticks).
    */
   public findOiWalls(
     series: ParsedContractSeries,
     spot: number
   ): OptionChainWalls {
+    const effectiveSpot = spot > 0 ? spot : series.spot;
+    const anchorAtm = findNearestAtmStrike(series.strikes, effectiveSpot);
     const cached = this.wallsCache.get(series);
-    if (cached && Math.abs(spot - series.spot) < 0.01) {
-      return cached;
+
+    if (cached && cached.anchorAtmStrike === anchorAtm) {
+      return cached.walls;
     }
 
+    const allQuotes = series.quotes;
     let putOiSum = 0;
     let callOiSum = 0;
     let maxPutOi = -1;
@@ -212,51 +240,56 @@ class OptionChainService {
     let putWallStrike: number | null = null;
     let callWallStrike: number | null = null;
 
-    const allQuotes = series.quotes;
     for (let i = 0; i < allQuotes.length; i++) {
       const q = allQuotes[i];
       if (q.oi <= 0) continue;
 
       if (q.side === 'PE') {
         putOiSum += q.oi;
-        if (q.strike <= spot && q.oi > maxPutOi) {
+        if (q.strike <= effectiveSpot && q.oi > maxPutOi) {
           maxPutOi = q.oi;
           putWallStrike = q.strike;
         }
       } else {
         callOiSum += q.oi;
-        if (q.strike >= spot && q.oi > maxCallOi) {
+        if (q.strike >= effectiveSpot && q.oi > maxCallOi) {
           maxCallOi = q.oi;
           callWallStrike = q.strike;
         }
       }
     }
 
-    let minTotalPain = Infinity;
-    let maxPainStrike: number | null = null;
-    const strikes = series.strikes;
+    let maxPainStrike: number | null = cached ? cached.maxPainStrike : null;
+    let pcr: number | null = cached
+      ? cached.pcr
+      : callOiSum > 0
+        ? Number((putOiSum / callOiSum).toFixed(2))
+        : null;
 
-    for (let sIdx = 0; sIdx < strikes.length; sIdx++) {
-      const testStrike = strikes[sIdx];
-      let pain = 0;
+    if (!cached) {
+      let minTotalPain = Infinity;
+      const strikes = series.strikes;
 
-      for (let qIdx = 0; qIdx < allQuotes.length; qIdx++) {
-        const q = allQuotes[qIdx];
-        if (q.oi <= 0) continue;
-        if (q.side === 'CE' && testStrike > q.strike) {
-          pain += (testStrike - q.strike) * q.oi;
-        } else if (q.side === 'PE' && testStrike < q.strike) {
-          pain += (q.strike - testStrike) * q.oi;
+      for (let sIdx = 0; sIdx < strikes.length; sIdx++) {
+        const testStrike = strikes[sIdx];
+        let pain = 0;
+
+        for (let qIdx = 0; qIdx < allQuotes.length; qIdx++) {
+          const q = allQuotes[qIdx];
+          if (q.oi <= 0) continue;
+          if (q.side === 'CE' && testStrike > q.strike) {
+            pain += (testStrike - q.strike) * q.oi;
+          } else if (q.side === 'PE' && testStrike < q.strike) {
+            pain += (q.strike - testStrike) * q.oi;
+          }
+        }
+
+        if (pain < minTotalPain) {
+          minTotalPain = pain;
+          maxPainStrike = testStrike;
         }
       }
-
-      if (pain < minTotalPain) {
-        minTotalPain = pain;
-        maxPainStrike = testStrike;
-      }
     }
-
-    const pcr = callOiSum > 0 ? Number((putOiSum / callOiSum).toFixed(2)) : null;
 
     const result: OptionChainWalls = {
       putWallStrike,
@@ -265,18 +298,21 @@ class OptionChainService {
       pcr,
     };
 
-    if (Math.abs(spot - series.spot) < 0.01) {
-      this.wallsCache.set(series, result);
-    }
+    this.wallsCache.set(series, {
+      anchorAtmStrike: anchorAtm,
+      maxPainStrike,
+      pcr,
+      walls: result,
+    });
 
     return result;
   }
 
   /**
    * Synchronous O(1) Option Leg Snapshot Selector:
-   * - Indices: 1-Step ITM (CE = highest strike < spot, PE = lowest strike > spot)
-   * - Stocks: Exact ATM (nearest listed strike)
-   * - Synchronizes live LTP/Bid/Ask from fast OPTIONS_ATM_API when strike matches.
+   * - Indices: 1-Step ITM (CE = highest liquid strike < spot, PE = lowest liquid strike > spot)
+   * - Stocks: Exact ATM (nearest liquid listed strike)
+   * - Synchronizes live LTP/Bid/Ask/OI from fast OPTIONS_ATM_API when strike matches.
    * - Zero fake prices or guessed deltas: returns null delta & 'unavailable' when missing.
    */
   public getOptionLegSnapshot(
@@ -311,10 +347,21 @@ class OptionChainService {
       if (!targetStrike) {
         if (isIndex) {
           targetStrike =
-            findStepItmStrike(series.strikes, effectiveSpot, side, 1) ?? 0;
+            findLiquidStepItmStrike(
+              series.strikeMap,
+              series.strikes,
+              effectiveSpot,
+              side,
+              1
+            ) ?? 0;
         }
         if (!targetStrike) {
-          targetStrike = findNearestAtmStrike(series.strikes, effectiveSpot);
+          targetStrike = findLiquidAtmStrike(
+            series.strikeMap,
+            series.strikes,
+            effectiveSpot,
+            side
+          );
         }
       }
 
@@ -328,6 +375,7 @@ class OptionChainService {
     let liveLtp = 0;
     let liveBid = 0;
     let liveAsk = 0;
+    let liveOi = 0;
 
     if (liveAtm) {
       if (isIndex) {
@@ -342,6 +390,8 @@ class OptionChainService {
             side === 'CE' ? liveAtm.itmCeBid ?? 0 : liveAtm.itmPeBid ?? 0;
           liveAsk =
             side === 'CE' ? liveAtm.itmCeAsk ?? 0 : liveAtm.itmPeAsk ?? 0;
+          liveOi =
+            side === 'CE' ? liveAtm.itmCeOi ?? 0 : liveAtm.itmPeOi ?? 0;
         }
       } else {
         const atmL = side === 'CE' ? liveAtm.ceLtp : liveAtm.peLtp;
@@ -350,6 +400,7 @@ class OptionChainService {
           liveLtp = atmL;
           liveBid = side === 'CE' ? liveAtm.ceBid ?? 0 : liveAtm.peBid ?? 0;
           liveAsk = side === 'CE' ? liveAtm.ceAsk ?? 0 : liveAtm.peAsk ?? 0;
+          liveOi = side === 'CE' ? liveAtm.ceOi ?? 0 : liveAtm.peOi ?? 0;
         }
       }
     }
@@ -373,7 +424,8 @@ class OptionChainService {
     const spreadPct = computeSpreadPct(bid, ask);
     const delta = chainQuote?.delta ?? null;
     const iv = chainQuote?.iv ?? null;
-    const oi = chainQuote?.oi ?? 0;
+    const oi =
+      sameStrikeLive && liveOi > 0 ? liveOi : chainQuote?.oi ?? 0;
 
     let liquidityWarning: string | null = null;
     let liquid = ltp > 0;

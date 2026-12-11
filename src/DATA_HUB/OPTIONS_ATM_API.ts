@@ -1,23 +1,26 @@
 // src/DATA_HUB/OPTIONS_ATM_API.ts
 
-import { buildApiUrl, isTabVisible } from './API_CONFIG';
+import {
+  API_ENDPOINTS,
+  API_TIMEOUTS,
+  buildApiUrl,
+  isTabVisible,
+} from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
-import type { LiveAtmExtended } from './MARKET_TYPES';
+import type { AtmOptionRecord } from './MARKET_TYPES';
 import { resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
+
+export type { AtmOptionRecord };
 
 /**
  * ============================================================================
  * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
- * Single Responsibility: Fast 20s ATM/1-ITM option LTP cache, adaptive poller,
+ * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
  * and ATM strike drift detector.
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
  */
-
-export interface AtmOptionRecord extends LiveAtmExtended {
-  symbol: string;
-}
 
 export interface AtmDriftReport {
   symbol: string;
@@ -39,6 +42,7 @@ export interface AtmApiStatus {
 interface AtmApiPayload {
   success?: boolean;
   premiums?: Record<string, unknown>;
+  timestamp?: unknown;
   updatedAt?: unknown;
   error?: unknown;
 }
@@ -53,13 +57,13 @@ const INDEX_STRIKE_STEPS: Readonly<Record<string, number>> = {
   FINNIFTY: 50,
   MIDCPNIFTY: 25,
   BANKEX: 100,
+  FOCIT: 50,
   NIFTYNXT50: 100,
   SENSEX50: 100,
 };
 
 const FAST_POLL_INTERVAL_MS = 20_000;
 const SLOW_POLL_INTERVAL_MS = 90_000;
-const REQUEST_TIMEOUT_MS = 6_000;
 const CACHE_TTL_MS = 2_000;
 
 const IST_OFFSET_MS = 330 * 60_000;
@@ -110,7 +114,8 @@ class OptionsAtmApiService {
   private lastError: string | null = null;
   private isPollingActive = false;
   private pollTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  private inFlightPromise: Promise<Record<string, AtmOptionRecord> | null> | null = null;
+  private inFlightPromise: Promise<Record<string, AtmOptionRecord> | null> | null =
+    null;
 
   private batchListeners = new Set<AtmBatchListener>();
   private symbolListeners = new Map<string, Set<SymbolAtmListener>>();
@@ -213,7 +218,7 @@ class OptionsAtmApiService {
       return this.inFlightPromise;
     }
 
-    const endpoint = buildApiUrl('/api/options/atm');
+    const endpoint = buildApiUrl(API_ENDPOINTS.OPTIONS_ATM);
 
     const run = (async () => {
       try {
@@ -226,12 +231,14 @@ class OptionsAtmApiService {
           },
           {
             ttlMs: force ? 0 : CACHE_TTL_MS,
-            timeoutMs: REQUEST_TIMEOUT_MS,
+            timeoutMs: API_TIMEOUTS.OPTIONS_ATM,
+            bypassCache: force,
           }
         );
 
         if (!res.ok) {
-          this.lastError = res.error || `HTTP ${res.status}: Failed to fetch ATM options`;
+          this.lastError =
+            res.error || `HTTP ${res.status}: Failed to fetch ATM options`;
           return null;
         }
 
@@ -250,22 +257,23 @@ class OptionsAtmApiService {
           return null;
         }
 
-        const serverTs = readFinite(data.updatedAt) ?? Date.now();
+        const serverTs =
+          readFinite(data.updatedAt) ??
+          readFinite(data.timestamp) ??
+          Date.now();
 
-        if (!force && this.lastServerTimestamp === serverTs && this.cache.size > 0) {
-          this.lastFetchTime = Date.now();
-          this.lastError = null;
-          return this.getAllAtmQuotes();
-        }
-
-        this.lastServerTimestamp = serverTs;
         this.lastFetchTime = Date.now();
         this.lastError = null;
 
         const updatedBatch: Record<string, AtmOptionRecord> = {};
+        let newestRecordTs = 0;
 
         for (const [rawSym, rawRecord] of Object.entries(data.premiums)) {
-          if (!rawRecord || typeof rawRecord !== 'object' || Array.isArray(rawRecord)) {
+          if (
+            !rawRecord ||
+            typeof rawRecord !== 'object' ||
+            Array.isArray(rawRecord)
+          ) {
             continue;
           }
           const rec = rawRecord as Record<string, unknown>;
@@ -283,6 +291,11 @@ class OptionsAtmApiService {
           // Zero Fake Data guard: skip dead/unquoted contracts with no positive LTP
           if (ceLtp <= 0 && peLtp <= 0 && !itmCeLtp && !itmPeLtp) continue;
 
+          const recUpdatedAt = readFinite(rec.updatedAt) ?? serverTs;
+          if (recUpdatedAt > newestRecordTs) {
+            newestRecordTs = recUpdatedAt;
+          }
+
           const normalized: AtmOptionRecord = {
             symbol: sym,
             strike,
@@ -293,17 +306,29 @@ class OptionsAtmApiService {
             peLtp: peLtp > 0 ? peLtp : 0,
             ceBid: readPositive(rec.ceBid),
             ceAsk: readPositive(rec.ceAsk),
+            ceOi: readPositive(rec.ceOi),
             peBid: readPositive(rec.peBid),
             peAsk: readPositive(rec.peAsk),
+            peOi: readPositive(rec.peOi),
             itmCeStrike: readPositive(rec.itmCeStrike),
+            itmCeKey:
+              typeof rec.itmCeKey === 'string' && rec.itmCeKey
+                ? rec.itmCeKey
+                : undefined,
             itmCeLtp,
             itmCeBid: readPositive(rec.itmCeBid),
             itmCeAsk: readPositive(rec.itmCeAsk),
+            itmCeOi: readPositive(rec.itmCeOi),
             itmPeStrike: readPositive(rec.itmPeStrike),
+            itmPeKey:
+              typeof rec.itmPeKey === 'string' && rec.itmPeKey
+                ? rec.itmPeKey
+                : undefined,
             itmPeLtp,
             itmPeBid: readPositive(rec.itmPeBid),
             itmPeAsk: readPositive(rec.itmPeAsk),
-            updatedAt: readFinite(rec.updatedAt) ?? serverTs,
+            itmPeOi: readPositive(rec.itmPeOi),
+            updatedAt: recUpdatedAt,
           };
 
           this.cache.set(sym, normalized);
@@ -321,6 +346,9 @@ class OptionsAtmApiService {
           }
         }
 
+        this.lastServerTimestamp =
+          newestRecordTs > 0 ? newestRecordTs : serverTs;
+
         if (Object.keys(updatedBatch).length > 0) {
           this.batchListeners.forEach((fn) => {
             try {
@@ -334,7 +362,9 @@ class OptionsAtmApiService {
         return updatedBatch;
       } catch (err: unknown) {
         this.lastError =
-          err instanceof Error ? err.message : 'Network error fetching ATM options';
+          err instanceof Error
+            ? err.message
+            : 'Network error fetching ATM options';
         return null;
       } finally {
         if (this.inFlightPromise === run) {
@@ -431,7 +461,10 @@ class OptionsAtmApiService {
     };
   }
 
-  public subscribeSymbolAtm(symbol: string, fn: SymbolAtmListener): () => void {
+  public subscribeSymbolAtm(
+    symbol: string,
+    fn: SymbolAtmListener
+  ): () => void {
     const clean = canonicalizeSymbol(symbol);
     if (!this.symbolListeners.has(clean)) {
       this.symbolListeners.set(clean, new Set());
@@ -459,10 +492,13 @@ class OptionsAtmApiService {
 
 export const optionsAtmApi = new OptionsAtmApiService();
 
-export const getAtmPremium = (symbol: string) => optionsAtmApi.getAtmPremium(symbol);
-export const getAtmQuote = (symbol: string) => optionsAtmApi.getAtmQuote(symbol);
+export const getAtmPremium = (symbol: string) =>
+  optionsAtmApi.getAtmPremium(symbol);
+export const getAtmQuote = (symbol: string) =>
+  optionsAtmApi.getAtmQuote(symbol);
 export const getAllAtmQuotes = () => optionsAtmApi.getAllAtmQuotes();
-export const fetchAtmQuotes = (force?: boolean) => optionsAtmApi.fetchAtmQuotes(force);
+export const fetchAtmQuotes = (force?: boolean) =>
+  optionsAtmApi.fetchAtmQuotes(force);
 export const detectAtmDrift = (symbol: string, spotLtp: number) =>
   optionsAtmApi.detectAtmDrift(symbol, spotLtp);
 export const startAtmPolling = () => optionsAtmApi.startAtmPolling();

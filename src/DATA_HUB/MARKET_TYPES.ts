@@ -73,7 +73,7 @@ export type OptionLegSource = 'chain+live' | 'chain' | 'live-atm' | 'unavailable
 
 /**
  * Single Canonical Live ATM & 1-Step ITM Option Record from /api/options/atm.
- * Replaces duplicate AtmOptionPremium / LiveAtmExtended definitions across DATA_HUB.
+ * Synced 1:1 with server/providers/upstox.mjs refreshAtmOptionPremiums().
  */
 export interface AtmOptionRecord {
   symbol: string;
@@ -85,18 +85,27 @@ export interface AtmOptionRecord {
   peLtp: number;
   ceBid?: number;
   ceAsk?: number;
+  ceOi?: number;
   peBid?: number;
   peAsk?: number;
+  peOi?: number;
   itmCeStrike?: number;
+  itmCeKey?: string;
   itmCeLtp?: number;
   itmCeBid?: number;
   itmCeAsk?: number;
+  itmCeOi?: number;
   itmPeStrike?: number;
+  itmPeKey?: string;
   itmPeLtp?: number;
   itmPeBid?: number;
   itmPeAsk?: number;
+  itmPeOi?: number;
   updatedAt: number;
 }
+
+export type LiveAtmExtended = AtmOptionRecord;
+export type AtmOptionPremium = AtmOptionRecord;
 
 /**
  * Verified Real Option Leg Snapshot (Zero Guessed Premiums, Zero Fake Deltas).

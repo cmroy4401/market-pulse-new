@@ -1,13 +1,13 @@
 // src/DATA_HUB/CANDLES_API.ts
 
-import { getApiBaseUrl } from './API_CONFIG';
-import { sharedFetch } from './REQUEST_CACHE';
+import { buildApiUrl } from './API_CONFIG';
+import { sharedFetchJson } from './REQUEST_CACHE';
 
 /**
  * ============================================================================
  * CANDLES REST API FETCHER
- * Single Responsibility: /api/candles/history & /api/candles/intraday network fetchers.
- * Pure network boundary. Zero state storage, zero UI, zero buffer manipulation.
+ * Single Responsibility: /api/candles/history & /api/candles/intraday fetchers.
+ * Pure network boundary. Zero state storage, zero UI, zero fake candles.
  * ============================================================================
  */
 
@@ -19,7 +19,7 @@ export type CandleInterval =
   | 'month';
 
 /**
- * Raw Tuple Format returned by Backend/Upstox:
+ * Raw Candle Tuple Format (Upstox v2/v3 via Backend Proxy):
  * [0] timestamp: string (ISO) or number (epoch ms/s)
  * [1] open: number
  * [2] high: number
@@ -45,9 +45,17 @@ export interface CandleFetchResult {
   error?: string;
 }
 
-/**
- * Formats user-friendly error messages based on HTTP status codes.
- */
+interface BackendCandleResponse {
+  success?: boolean;
+  candles?: unknown[];
+  error?: string;
+}
+
+const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+const HISTORY_CACHE_TTL_MS = 60_000;
+const INTRADAY_CACHE_TTL_MS = 5_000;
+const CANDLE_TIMEOUT_MS = 25_000;
+
 function getErrorMessage(status: number, serverMsg?: string): string {
   if (serverMsg && serverMsg.trim().length > 0) return serverMsg;
   switch (status) {
@@ -65,43 +73,31 @@ function getErrorMessage(status: number, serverMsg?: string): string {
   }
 }
 
-/**
- * Generic internal requester using sharedFetch (eliminates duplicate calls across tabs).
- */
 async function fetchCandleEndpoint(
   path: string,
   params: Record<string, string>,
   cacheTtlMs: number,
   signal?: AbortSignal
 ): Promise<CandleFetchResult> {
-  const baseUrl = getApiBaseUrl();
-  const qs = new URLSearchParams(params).toString();
-  const url = `${baseUrl}${path}?${qs}`;
+  const url = buildApiUrl(path, params);
 
   try {
-    const res = await sharedFetch(
+    const res = await sharedFetchJson<BackendCandleResponse>(
       url,
-      { cache: 'no-store' },
-      { ttlMs: cacheTtlMs, timeoutMs: 25_000, ignoreParams: ['_', 't'] }
+      { cache: 'no-store', signal },
+      { ttlMs: cacheTtlMs, timeoutMs: CANDLE_TIMEOUT_MS, ignoreParams: ['_', 't'] }
     );
 
-    if (signal?.aborted) {
-      throw new DOMException('Aborted', 'AbortError');
-    }
-
-    const json = await res.json().catch(() => null);
-
-    if (!res.ok || !json?.success) {
-      const errMsg = getErrorMessage(res.status, json?.error);
+    if (!res.ok || !res.data?.success) {
       return {
         ok: false,
         status: res.status,
         candles: [],
-        error: errMsg,
+        error: getErrorMessage(res.status, res.data?.error || res.error),
       };
     }
 
-    const rawCandles = Array.isArray(json.candles) ? json.candles : [];
+    const rawCandles = Array.isArray(res.data.candles) ? res.data.candles : [];
     return {
       ok: true,
       status: res.status,
@@ -111,19 +107,18 @@ async function fetchCandleEndpoint(
     if (err instanceof Error && err.name === 'AbortError') {
       throw err;
     }
-    const message = err instanceof Error ? err.message : 'Backend unreachable';
     return {
       ok: false,
       status: 0,
       candles: [],
-      error: message,
+      error: err instanceof Error ? err.message : 'Backend unreachable',
     };
   }
 }
 
 /**
- * Fetches Historical Candles across dates (e.g. past 15–90 days).
- * Cached with 60s shared TTL because historical bars do not change.
+ * Fetches Historical Candles across dates (e.g. past 15–360 days).
+ * Cached with 60s shared TTL; aborts cleanly when caller signal aborts.
  */
 export async function fetchHistoryCandles(
   instrumentKey: string,
@@ -134,23 +129,32 @@ export async function fetchHistoryCandles(
 ): Promise<CandleFetchResult> {
   const cleanKey = instrumentKey.trim();
   const cleanInterval = interval.trim();
+  const cleanTo = toDate.trim();
+  const cleanFrom = fromDate.trim();
+
+  if (!cleanKey || !cleanInterval) {
+    return { ok: false, status: 400, candles: [], error: 'Missing instrumentKey or interval' };
+  }
+  if (!YMD_RE.test(cleanTo) || !YMD_RE.test(cleanFrom)) {
+    return { ok: false, status: 400, candles: [], error: 'Invalid YYYY-MM-DD date range' };
+  }
 
   return fetchCandleEndpoint(
     '/api/candles/history',
     {
       instrumentKey: cleanKey,
       interval: cleanInterval,
-      toDate: toDate.trim(),
-      fromDate: fromDate.trim(),
+      toDate: cleanTo,
+      fromDate: cleanFrom,
     },
-    60_000, // 60s shared cache TTL
+    HISTORY_CACHE_TTL_MS,
     signal
   );
 }
 
 /**
- * Fetches Intraday Today's Candles (from market open to current minute).
- * Cached with 5s shared TTL to eliminate redundant in-flight burst calls while keeping data live.
+ * Fetches Intraday Today's Candles (from market open to current bar).
+ * Cached with 5s shared micro-TTL to deduplicate concurrent tab/strategy calls.
  */
 export async function fetchIntradayCandles(
   instrumentKey: string,
@@ -160,13 +164,17 @@ export async function fetchIntradayCandles(
   const cleanKey = instrumentKey.trim();
   const cleanInterval = interval.trim();
 
+  if (!cleanKey || !cleanInterval) {
+    return { ok: false, status: 400, candles: [], error: 'Missing instrumentKey or interval' };
+  }
+
   return fetchCandleEndpoint(
     '/api/candles/intraday',
     {
       instrumentKey: cleanKey,
       interval: cleanInterval,
     },
-    5_000, // 5s shared micro-cache TTL
+    INTRADAY_CACHE_TTL_MS,
     signal
   );
 }

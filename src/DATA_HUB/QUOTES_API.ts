@@ -1,9 +1,19 @@
 // src/DATA_HUB/QUOTES_API.ts
+
+import { buildApiUrl } from './API_CONFIG';
+import { sharedFetchJson } from './REQUEST_CACHE';
 import type { Quote, BuildupType, ConnectionStatus } from './MARKET_TYPES';
-import { getBackendUrl } from './API_CONFIG';
-import { sharedFetch } from './REQUEST_CACHE';
-import { INDEX_BY_SYMBOL, INDEX_BY_KEY } from './MASTER_INDICES';
-import { STOCK_BY_SYMBOL, STOCK_BY_KEY } from './MASTER_STOCKS';
+import { INDEX_BY_SYMBOL, INDEX_BY_KEY, resolveIndexSymbol } from './MASTER_INDICES';
+import { STOCK_BY_SYMBOL, STOCK_BY_KEY, resolveStockSymbol } from './MASTER_STOCKS';
+
+/**
+ * ============================================================================
+ * LIVE QUOTES & BACKEND HEALTH REST API
+ * Single Responsibility: /api/quotes & /api/status fetchers + Upstox v2/v3
+ * Quote Sanitizer + Canonical Symbol Resolution.
+ * 100% Spot & Real OI only. Zero UI, Zero Fake Data, Zero Synthetic Buildup.
+ * ============================================================================
+ */
 
 export interface BackendStatusResult {
   ok: boolean;
@@ -15,47 +25,103 @@ export interface BackendStatusResult {
   message: string | null;
 }
 
-export interface QuotesApiResponse {
-  success: boolean;
+export interface QuotesFetchResult {
+  ok: boolean;
   quotes: Record<string, Quote>;
-  count?: number;
-  timestamp?: number;
-  error?: string;
+  count: number;
+  timestamp: number;
+  error: string | null;
+}
+
+interface QuotesApiPayload {
+  success?: boolean;
+  quotes?: Record<string, unknown>;
+  count?: unknown;
+  timestamp?: unknown;
+  error?: unknown;
+}
+
+interface StatusApiPayload {
+  hasToken?: unknown;
+  token?: unknown;
+  status?: unknown;
+  ready?: unknown;
+  stream?: unknown;
+  connected?: unknown;
+  timestamp?: unknown;
+  lastError?: { message?: unknown } | null;
+  error?: unknown;
+}
+
+function readFinite(val: unknown): number | undefined {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : undefined;
+  }
+  if (typeof val === 'string' && val.trim().length > 0) {
+    const parsed = Number(val);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function readRecord(val: unknown): Record<string, unknown> | null {
+  return val !== null && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
 }
 
 /**
- * Resolves broker-specific prefixes ('NSE_EQ|...', 'NSE_INDEX|...', 'NSE:...')
- * to standard application symbol keys (e.g. 'NIFTY', 'RELIANCE').
+ * Resolves broker-specific prefixes ('NSE_EQ|...', 'NSE_INDEX:Nifty 50', 'NSE:...')
+ * and demerger/display aliases ('TATAMOTORS' -> 'TMPV', 'ZOMATO' -> 'ETERNAL',
+ * 'NIFTY 50' -> 'NIFTY') into a single canonical symbol in O(1).
  */
 export function resolveStandardSymbol(rawKeyOrSym: string): string {
   if (!rawKeyOrSym) return '';
   const trimmed = rawKeyOrSym.trim();
   const upper = trimmed.toUpperCase();
 
-  // 1. Direct master index lookup
-  const idx = INDEX_BY_SYMBOL.get(upper) || INDEX_BY_KEY.get(trimmed);
-  if (idx) return idx.symbol;
+  // Upstox Market Quote v2/v3 keys sometimes replace '|' with ':' (e.g. 'NSE_INDEX:Nifty 50')
+  const pipeVariant = trimmed.includes(':') && !trimmed.includes('|')
+    ? trimmed.replace(':', '|')
+    : trimmed;
 
-  // 2. Direct master stock lookup
-  const stock = STOCK_BY_SYMBOL.get(upper) || STOCK_BY_KEY.get(trimmed);
-  if (stock) return stock.symbol;
+  // 1. Canonical Master Index lookup & alias resolution
+  const byIdx =
+    INDEX_BY_SYMBOL.get(upper) ||
+    INDEX_BY_KEY.get(trimmed) ||
+    INDEX_BY_KEY.get(pipeVariant);
+  if (byIdx) return byIdx.symbol;
 
-  // 3. Clean common broker prefixes
+  const resolvedIdx = resolveIndexSymbol(trimmed) || resolveIndexSymbol(pipeVariant);
+  if (resolvedIdx) return resolvedIdx;
+
+  // 2. Canonical Master Stock lookup & demerger alias resolution
+  const byStock =
+    STOCK_BY_SYMBOL.get(upper) ||
+    STOCK_BY_KEY.get(trimmed) ||
+    STOCK_BY_KEY.get(pipeVariant);
+  if (byStock) return byStock.symbol;
+
+  const resolvedStock = resolveStockSymbol(trimmed) || resolveStockSymbol(pipeVariant);
+  if (resolvedStock) return resolvedStock;
+
+  // 3. Clean common broker prefixes as final fallback
   return upper
     .replace(/^(NSE|BSE):/, '')
-    .replace(/^NSE_EQ\|/, '')
-    .replace(/^NSE_INDEX\|/, '')
-    .replace(/^BSE_INDEX\|/, '')
+    .replace(/^NSE_EQ[|:]/, '')
+    .replace(/^NSE_INDEX[|:]/, '')
+    .replace(/^BSE_INDEX[|:]/, '')
     .trim();
 }
 
 /**
- * Institutional Smart Money Buildup Classifier (Price + OI Delta)
+ * Institutional Smart Money Buildup Classifier (Price + Real OI Delta only).
+ * Zero Fake Data Rule: When real OI delta is zero or unavailable (e.g. Spot-only
+ * equities/indices), honestly returns 'Neutral' instead of fabricating a buildup.
  */
 export function classifyBuildup(
   priceDelta: number,
-  oiDelta: number,
-  isGreen: boolean
+  oiDelta: number
 ): BuildupType {
   const pUp = priceDelta > 0.0001;
   const pDn = priceDelta < -0.0001;
@@ -66,85 +132,113 @@ export function classifyBuildup(
   if (pDn && oiUp) return 'Short Buildup';
   if (pUp && oiDn) return 'Short Covering';
   if (pDn && oiDn) return 'Long Unwinding';
-
-  // Fallback to intraday candle flow if price is moving on flat OI
-  if (pUp && isGreen) return 'Long Buildup';
-  if (pDn && !isGreen) return 'Short Buildup';
   return 'Neutral';
 }
 
-/**
- * OpenAlgo-style Quote Preservation & Sanitizer:
- * Never drops open/high/low to zero; computes missing changePct or prevClose accurately.
- */
-export function sanitizeQuote(raw: any, fallbackSymbol = ''): Quote | null {
-  if (!raw || typeof raw !== 'object') return null;
+const VALID_BUILDUP_SET = new Set<BuildupType>([
+  'Long Buildup',
+  'Short Buildup',
+  'Short Covering',
+  'Long Unwinding',
+  'Neutral',
+]);
 
-  const rawSym = String(raw.symbol || fallbackSymbol || '');
+/**
+ * Normalizes backend REST/SSE quote objects AND raw Upstox v2/v3 Full Market
+ * Quote payloads (`last_price`, `prev_close_price`, `previous_oi`, `average_price`,
+ * `ohlc`, `last_trade_time`) without fabricating missing fields.
+ */
+export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | null {
+  const raw = readRecord(rawInput);
+  if (!raw) return null;
+
+  const rawSym = String(raw.symbol ?? raw.instrument_token ?? fallbackSymbol ?? '').trim();
   const standardSymbol = resolveStandardSymbol(rawSym);
   if (!standardSymbol) return null;
 
-  const rawLtp = Number(raw.ltp);
-  const ltp = Number.isFinite(rawLtp) && rawLtp > 0 ? rawLtp : 0;
-  if (ltp <= 0) return null;
+  const ltp = readFinite(raw.ltp) ?? readFinite(raw.last_price) ?? 0;
+  if (!(ltp > 0)) return null;
 
-  let rawPrevClose = Number(raw.prevClose);
-  let prevClose = Number.isFinite(rawPrevClose) && rawPrevClose > 0 ? rawPrevClose : 0;
+  const ohlc = readRecord(raw.ohlc);
 
-  let rawChangePct = Number(raw.changePct);
-  let changePct = Number.isFinite(rawChangePct) ? rawChangePct : 0;
+  const rawOpen = readFinite(raw.open) ?? readFinite(ohlc?.open);
+  const open = rawOpen !== undefined && rawOpen > 0 ? rawOpen : 0;
 
-  // Cross-derive missing prevClose or changePct
-  if (prevClose > 0 && !Number.isFinite(rawChangePct)) {
+  const rawHigh = readFinite(raw.high) ?? readFinite(ohlc?.high);
+  const high = rawHigh !== undefined && rawHigh > 0 ? Math.max(rawHigh, ltp) : 0;
+
+  const rawLow = readFinite(raw.low) ?? readFinite(ohlc?.low);
+  const low = rawLow !== undefined && rawLow > 0 ? Math.min(rawLow, ltp) : 0;
+
+  // Previous Close: prefer explicit prevClose / Upstox v3 `prev_close_price`;
+  // never fabricate prevClose = ltp when unavailable.
+  const netChange = readFinite(raw.net_change);
+  let prevClose =
+    readFinite(raw.prevClose) ??
+    readFinite(raw.prev_close_price) ??
+    0;
+  if (!(prevClose > 0)) prevClose = 0;
+
+  const rawChangePct = readFinite(raw.changePct);
+  let changePct = rawChangePct ?? 0;
+
+  if (prevClose > 0 && rawChangePct === undefined) {
     changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
-  } else if (prevClose <= 0 && Number.isFinite(rawChangePct) && changePct !== 0) {
-    prevClose = Number((ltp / (1 + changePct / 100)).toFixed(2));
-  } else if (prevClose <= 0) {
-    prevClose = ltp;
+  } else if (prevClose === 0 && netChange !== undefined && ltp - netChange > 0) {
+    prevClose = Number((ltp - netChange).toFixed(2));
+    if (rawChangePct === undefined && prevClose > 0) {
+      changePct = Number(((netChange / prevClose) * 100).toFixed(2));
+    }
+  } else if (prevClose === 0 && rawChangePct !== undefined && rawChangePct !== 0 && 1 + rawChangePct / 100 > 0) {
+    prevClose = Number((ltp / (1 + rawChangePct / 100)).toFixed(2));
   }
 
-  const rawOpen = Number(raw.open);
-  const open = Number.isFinite(rawOpen) && rawOpen > 0 ? rawOpen : ltp;
+  const rawVol = readFinite(raw.volume) ?? readFinite(ohlc?.volume);
+  const volume = rawVol !== undefined && rawVol >= 0 ? rawVol : 0;
 
-  const rawHigh = Number(raw.high);
-  const high = Number.isFinite(rawHigh) && rawHigh > 0 ? Math.max(rawHigh, ltp) : ltp;
+  const rawVwap = readFinite(raw.vwap) ?? readFinite(raw.average_price);
+  const vwap = rawVwap !== undefined && rawVwap > 0 ? rawVwap : undefined;
 
-  const rawLow = Number(raw.low);
-  const low = Number.isFinite(rawLow) && rawLow > 0 ? Math.min(rawLow, ltp) : ltp;
+  const rawOi = readFinite(raw.oi);
+  const oi = rawOi !== undefined && rawOi >= 0 ? rawOi : undefined;
 
-  const rawVol = Number(raw.volume);
-  const volume = Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 0;
+  const rawPrevOi = readFinite(raw.prevOi) ?? readFinite(raw.previous_oi);
+  const prevOi = rawPrevOi !== undefined && rawPrevOi >= 0 ? rawPrevOi : undefined;
 
-  const rawVwap = Number(raw.vwap);
-  const vwap = Number.isFinite(rawVwap) && rawVwap > 0 ? rawVwap : undefined;
-
-  const rawOi = Number(raw.oi);
-  const oi = Number.isFinite(rawOi) && rawOi >= 0 ? rawOi : undefined;
-
-  const rawPrevOi = Number(raw.prevOi);
-  const prevOi = Number.isFinite(rawPrevOi) && rawPrevOi >= 0 ? rawPrevOi : undefined;
-
+  const rawOiChangePct = readFinite(raw.oiChangePct);
   let oiChangePct: number | undefined;
-  if (typeof raw.oiChangePct === 'number' && Number.isFinite(raw.oiChangePct)) {
-    oiChangePct = Number(raw.oiChangePct.toFixed(2));
+  if (rawOiChangePct !== undefined) {
+    oiChangePct = Number(rawOiChangePct.toFixed(2));
   } else if (oi !== undefined && prevOi !== undefined && prevOi > 0) {
     oiChangePct = Number((((oi - prevOi) / prevOi) * 100).toFixed(2));
   }
 
   const priceDelta = prevClose > 0 ? ltp - prevClose : changePct;
-  const oiDelta = oiChangePct ?? (oi !== undefined && prevOi !== undefined ? oi - prevOi : 0);
-  const isGreen = ltp >= open;
+  const oiDelta =
+    oiChangePct ?? (oi !== undefined && prevOi !== undefined ? oi - prevOi : 0);
 
+  const rawBuildup = typeof raw.buildup === 'string' ? (raw.buildup as BuildupType) : undefined;
   const buildup: BuildupType =
-    raw.buildup && typeof raw.buildup === 'string'
-      ? (raw.buildup as BuildupType)
-      : classifyBuildup(priceDelta, oiDelta, isGreen);
+    rawBuildup && VALID_BUILDUP_SET.has(rawBuildup)
+      ? rawBuildup
+      : classifyBuildup(priceDelta, oiDelta);
 
-  const rawAvgVol = Number(raw.avgVolume);
-  const avgVolume = Number.isFinite(rawAvgVol) && rawAvgVol > 0 ? rawAvgVol : undefined;
+  const rawAvgVol = readFinite(raw.avgVolume);
+  const avgVolume = rawAvgVol !== undefined && rawAvgVol > 0 ? rawAvgVol : undefined;
 
-  const rawSurge = Number(raw.volumeSurgeRatio);
-  const volumeSurgeRatio = Number.isFinite(rawSurge) && rawSurge > 0 ? rawSurge : undefined;
+  const rawSurge = readFinite(raw.volumeSurgeRatio);
+  const volumeSurgeRatio = rawSurge !== undefined && rawSurge > 0 ? rawSurge : undefined;
+
+  const rawLastTrade =
+    readFinite(raw.lastTradeAt) ??
+    readFinite(raw.last_trade_time) ??
+    readFinite(ohlc?.ts);
+  const lastTradeAt =
+    rawLastTrade !== undefined && rawLastTrade > 0
+      ? rawLastTrade > 1e12
+        ? rawLastTrade
+        : rawLastTrade * 1000
+      : undefined;
 
   return {
     symbol: standardSymbol,
@@ -155,68 +249,109 @@ export function sanitizeQuote(raw: any, fallbackSymbol = ''): Quote | null {
     prevClose,
     changePct,
     volume,
-    vwap,
-    oi,
-    prevOi,
-    oiChangePct,
-    avgVolume,
-    volumeSurgeRatio,
+    ...(vwap !== undefined ? { vwap } : {}),
+    ...(oi !== undefined ? { oi } : {}),
+    ...(prevOi !== undefined ? { prevOi } : {}),
+    ...(oiChangePct !== undefined ? { oiChangePct } : {}),
+    ...(avgVolume !== undefined ? { avgVolume } : {}),
+    ...(volumeSurgeRatio !== undefined ? { volumeSurgeRatio } : {}),
     buildup,
+    ...(lastTradeAt !== undefined ? { lastTradeAt } : {}),
   };
 }
 
 /**
- * Fetches whole-market live quotes via REST (/api/quotes)
- * Deduplicated with a 1500ms cache window so concurrent UI hooks share a single HTTP flight.
+ * Fetches whole-market live quotes via REST (/api/quotes) with error transparency.
+ * Uses single-pass sharedFetchJson (1500ms cache TTL unless force=true).
  */
-export async function fetchLiveQuotes(
+export async function fetchLiveQuotesWithMeta(
   signal?: AbortSignal,
   force = false
-): Promise<Record<string, Quote>> {
-  const backendUrl = getBackendUrl();
-  const url = `${backendUrl}/api/quotes`;
+): Promise<QuotesFetchResult> {
+  const url = buildApiUrl('/api/quotes');
 
   try {
-    const res = await sharedFetch(
+    const res = await sharedFetchJson<QuotesApiPayload>(
       url,
       { cache: 'no-store', signal },
       { ttlMs: force ? 0 : 1_500, timeoutMs: 8_000 }
     );
 
     if (!res.ok) {
-      throw new Error(`REST /api/quotes HTTP ${res.status}`);
+      return {
+        ok: false,
+        quotes: {},
+        count: 0,
+        timestamp: Date.now(),
+        error: res.error || `REST /api/quotes HTTP ${res.status}`,
+      };
     }
 
-    const body: QuotesApiResponse = await res.json();
-    if (!body || typeof body.quotes !== 'object') {
-      return {};
+    const rawMap = readRecord(res.data?.quotes);
+    if (!rawMap) {
+      return {
+        ok: false,
+        quotes: {},
+        count: 0,
+        timestamp: Date.now(),
+        error:
+          typeof res.data?.error === 'string'
+            ? res.data.error
+            : 'Invalid /api/quotes payload',
+      };
     }
 
     const normalizedMap: Record<string, Quote> = {};
-    for (const [key, raw] of Object.entries(body.quotes)) {
-      const q = sanitizeQuote(raw, key);
+    let count = 0;
+
+    for (const [key, rawQuote] of Object.entries(rawMap)) {
+      const q = sanitizeQuote(rawQuote, key);
       if (q) {
         normalizedMap[q.symbol] = q;
+        count += 1;
       }
     }
 
-    return normalizedMap;
-  } catch (err: any) {
-    if (err?.name === 'AbortError') throw err;
-    return {};
+    const serverTs = readFinite(res.data?.timestamp) ?? Date.now();
+    return {
+      ok: true,
+      quotes: normalizedMap,
+      count,
+      timestamp: serverTs,
+      error: null,
+    };
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') throw err;
+    return {
+      ok: false,
+      quotes: {},
+      count: 0,
+      timestamp: Date.now(),
+      error: err instanceof Error ? err.message : 'Backend unreachable',
+    };
   }
 }
 
 /**
- * Checks backend health, Upstox access token status, and measures network latency (/api/status)
+ * Convenience wrapper returning normalized Quote dictionary.
+ */
+export async function fetchLiveQuotes(
+  signal?: AbortSignal,
+  force = false
+): Promise<Record<string, Quote>> {
+  const res = await fetchLiveQuotesWithMeta(signal, force);
+  return res.quotes;
+}
+
+/**
+ * Checks backend health, Upstox access token status, and network latency (/api/status).
  */
 export async function fetchBackendStatus(signal?: AbortSignal): Promise<BackendStatusResult> {
-  const backendUrl = getBackendUrl();
-  const url = `${backendUrl}/api/status`;
+  const url = buildApiUrl('/api/status');
   const t0 = Date.now();
 
   try {
-    const res = await sharedFetch(
+    const res = await sharedFetchJson<StatusApiPayload>(
       url,
       { cache: 'no-store', signal },
       { ttlMs: 4_000, timeoutMs: 10_000 }
@@ -231,12 +366,14 @@ export async function fetchBackendStatus(signal?: AbortSignal): Promise<BackendS
         hasToken: false,
         streamReady: false,
         timestamp: Date.now(),
-        message: `Backend returned HTTP ${res.status}`,
+        message: res.error || `Backend returned HTTP ${res.status}`,
       };
     }
 
-    const json = await res.json().catch(() => null);
-    const hasToken = Boolean(json?.hasToken ?? json?.token ?? (json?.status !== 'no-token'));
+    const json = res.data;
+    const hasToken = Boolean(
+      json?.hasToken ?? json?.token ?? (json?.status !== 'no-token')
+    );
     const streamReady = Boolean(json?.ready ?? json?.stream ?? true);
 
     const status: ConnectionStatus = !hasToken
@@ -245,18 +382,23 @@ export async function fetchBackendStatus(signal?: AbortSignal): Promise<BackendS
         ? 'connected'
         : 'connecting';
 
+    const message =
+      (typeof json?.lastError?.message === 'string' && json.lastError.message) ||
+      (typeof json?.error === 'string' && json.error) ||
+      null;
+
     return {
       ok: true,
       status,
       latencyMs,
       hasToken,
       streamReady,
-      timestamp: Number(json?.timestamp || Date.now()),
-      message: json?.lastError?.message || json?.error || null,
+      timestamp: readFinite(json?.timestamp) ?? Date.now(),
+      message,
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     const latencyMs = Math.max(1, Date.now() - t0);
-    if (err?.name === 'AbortError') throw err;
+    if (err instanceof Error && err.name === 'AbortError') throw err;
 
     return {
       ok: false,
@@ -265,7 +407,7 @@ export async function fetchBackendStatus(signal?: AbortSignal): Promise<BackendS
       hasToken: false,
       streamReady: false,
       timestamp: Date.now(),
-      message: err?.message || 'Backend unreachable',
+      message: err instanceof Error ? err.message : 'Backend unreachable',
     };
   }
 }

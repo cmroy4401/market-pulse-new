@@ -8,9 +8,9 @@ import type {
 
 /**
  * ============================================================================
- * STRIKE MATRIX INDEXER & O(1) LOOKUP ENGINE
- * Single Responsibility: Instant O(1) Strike-indexed Call/Put Mapping & Lookups.
- * Pure Math & Memory Indexing. Zero UI, Zero Network Fetch, Zero Fake Data.
+ * STRIKE MATRIX INDEXER & O(1) / O(log K) LOOKUP ENGINE
+ * Single Responsibility: Strike-indexed Call/Put Matrix Building & Bisect Lookups.
+ * Pure Math & Memory Indexing. Zero UI, Zero Network Fetch, Zero Fake Strikes.
  * ============================================================================
  */
 
@@ -49,48 +49,70 @@ export interface ChainTotalsResult {
 }
 
 /**
- * Binary search to find the nearest number in a sorted array (O(log K) vs O(N)).
+ * First index i where arr[i] >= target (O(log K), zero allocation).
  */
-function binarySearchNearest(arr: number[], target: number): number {
-  if (arr.length === 0) return target;
-  if (arr.length === 1) return arr[0];
-
-  let left = 0;
-  let right = arr.length - 1;
-
-  if (target <= arr[left]) return arr[left];
-  if (target >= arr[right]) return arr[right];
-
-  while (left <= right) {
-    const mid = (left + right) >> 1;
-    if (arr[mid] === target) return arr[mid];
-
-    if (target < arr[mid]) {
-      if (mid > 0 && target > arr[mid - 1]) {
-        return target - arr[mid - 1] >= arr[mid] - target ? arr[mid] : arr[mid - 1];
-      }
-      right = mid - 1;
-    } else {
-      if (mid < arr.length - 1 && target < arr[mid + 1]) {
-        return target - arr[mid] >= arr[mid + 1] - target ? arr[mid + 1] : arr[mid];
-      }
-      left = mid + 1;
-    }
+function lowerBoundIndex(arr: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < target) lo = mid + 1;
+    else hi = mid;
   }
-
-  return arr[left] ?? target;
+  return lo;
 }
 
 /**
- * Builds an O(1) lookup Map pairing CE and PE contracts at every unique listed strike.
- * Prioritizes active traded quotes over idle zero-volume quotes.
+ * First index i where arr[i] > target (O(log K), zero allocation).
+ */
+function upperBoundIndex(arr: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] <= target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * Index of the nearest value to target in an ascending array (O(log K)).
+ * Returns -1 if arr is empty.
+ */
+function binarySearchNearestIndex(arr: readonly number[], target: number): number {
+  const n = arr.length;
+  if (n === 0) return -1;
+  if (n === 1 || target <= arr[0]) return 0;
+  if (target >= arr[n - 1]) return n - 1;
+
+  const idx = lowerBoundIndex(arr, target);
+  if (idx === 0) return 0;
+  if (idx >= n) return n - 1;
+
+  const distPrev = Math.abs(target - arr[idx - 1]);
+  const distCurr = Math.abs(arr[idx] - target);
+  return distCurr <= distPrev ? idx : idx - 1;
+}
+
+/**
+ * Builds an O(1) lookup Map pairing CE and PE contracts at every listed strike.
+ * Prioritizes active traded quotes over idle/zero-LTP quotes.
  */
 export function buildStrikeMatrix(
-  quotes: ParsedContractQuote[],
-  idleQuotes: ParsedContractQuote[] = []
+  quotes: readonly ParsedContractQuote[],
+  idleQuotes: readonly ParsedContractQuote[] = [],
+  listedStrikes: readonly number[] = []
 ): IndexedStrikeMatrix {
   const matrix = new Map<number, StrikeMatrixEntry>();
   const strikeSet = new Set<number>();
+
+  for (let i = 0; i < listedStrikes.length; i++) {
+    const k = listedStrikes[i];
+    if (Number.isFinite(k) && k > 0) {
+      strikeSet.add(k);
+    }
+  }
 
   const processQuote = (q: ParsedContractQuote) => {
     strikeSet.add(q.strike);
@@ -101,11 +123,19 @@ export function buildStrikeMatrix(
     }
 
     if (q.side === 'CE') {
-      if (!entry.ce || (q.isTradeable && !entry.ce.isTradeable)) {
+      if (
+        !entry.ce ||
+        (q.isTradeable && !entry.ce.isTradeable) ||
+        (q.ltp > 0 && entry.ce.ltp <= 0)
+      ) {
         entry.ce = q;
       }
     } else {
-      if (!entry.pe || (q.isTradeable && !entry.pe.isTradeable)) {
+      if (
+        !entry.pe ||
+        (q.isTradeable && !entry.pe.isTradeable) ||
+        (q.ltp > 0 && entry.pe.ltp <= 0)
+      ) {
         entry.pe = q;
       }
     }
@@ -121,7 +151,8 @@ export function buildStrikeMatrix(
 
   const sortedStrikes = Array.from(strikeSet).sort((a, b) => a - b);
   const minStrike = sortedStrikes.length > 0 ? sortedStrikes[0] : 0;
-  const maxStrike = sortedStrikes.length > 0 ? sortedStrikes[sortedStrikes.length - 1] : 0;
+  const maxStrike =
+    sortedStrikes.length > 0 ? sortedStrikes[sortedStrikes.length - 1] : 0;
 
   return {
     matrix,
@@ -132,10 +163,10 @@ export function buildStrikeMatrix(
 }
 
 /**
- * O(1) Instant Strike Pair Lookup with combined Straddle math.
+ * O(1) Instant Strike Pair Lookup with combined Straddle premium.
  */
 export function getStrikePair(
-  matrix: Map<number, StrikeMatrixEntry>,
+  matrix: ReadonlyMap<number, StrikeMatrixEntry>,
   strike: number
 ): StrikePairResult | null {
   const entry = matrix.get(strike);
@@ -166,41 +197,47 @@ export function getStrikePair(
 }
 
 /**
- * Fast O(log K) ATM strike finder using binary search on pre-sorted strikes.
+ * Fast O(log K) ATM strike finder.
+ * Returns 0 when strike ladder is empty or spot is invalid (never fabricates a strike).
  */
-export function findNearestAtmStrike(strikes: number[], spot: number): number {
-  if (strikes.length === 0 || spot <= 0) return Math.round(spot);
-  return binarySearchNearest(strikes, spot);
+export function findNearestAtmStrike(
+  strikes: readonly number[],
+  spot: number
+): number {
+  if (strikes.length === 0 || !(spot > 0)) return 0;
+  const idx = binarySearchNearestIndex(strikes, spot);
+  return idx >= 0 ? strikes[idx] : 0;
 }
 
 /**
- * O(log K) Step-ITM Strike Finder (e.g. 1-Step ITM for Indices):
- * - CE: Highest listed strike strictly less than spot.
- * - PE: Lowest listed strike strictly greater than spot.
+ * True O(log K) zero-allocation Step-ITM Strike Finder:
+ * - CE: K-th strike strictly less than spot (highest < spot for steps=1).
+ * - PE: K-th strike strictly greater than spot (lowest > spot for steps=1).
  */
 export function findStepItmStrike(
-  strikes: number[],
+  strikes: readonly number[],
   spot: number,
   side: ContractSide,
   steps = 1
 ): number | null {
-  if (strikes.length === 0 || spot <= 0 || steps < 1) return null;
+  const n = strikes.length;
+  if (n === 0 || !(spot > 0) || steps < 1) return null;
 
   if (side === 'CE') {
-    const below = strikes.filter((s) => s < spot);
-    if (below.length === 0) return null;
-    const targetIdx = below.length - steps;
-    return targetIdx >= 0 ? below[targetIdx] : below[0];
-  } else {
-    const above = strikes.filter((s) => s > spot);
-    if (above.length === 0) return null;
-    const targetIdx = steps - 1;
-    return targetIdx < above.length ? above[targetIdx] : above[above.length - 1];
+    const lb = lowerBoundIndex(strikes, spot);
+    if (lb <= 0) return null;
+    const targetIdx = Math.max(0, lb - steps);
+    return strikes[targetIdx];
   }
+
+  const ub = upperBoundIndex(strikes, spot);
+  if (ub >= n) return null;
+  const targetIdx = Math.min(n - 1, ub + steps - 1);
+  return strikes[targetIdx];
 }
 
 /**
- * High-performance Combined ATM and 1-ITM Selection for AI Agents & Option Desks.
+ * Combined O(log K) ATM and 1-Step ITM Selection for AI Agents & Option Desks.
  */
 export function resolveAtmAndItmSelection(
   matrixData: IndexedStrikeMatrix,
@@ -210,9 +247,11 @@ export function resolveAtmAndItmSelection(
   const itmCeStrike = findStepItmStrike(matrixData.strikes, spot, 'CE', 1);
   const itmPeStrike = findStepItmStrike(matrixData.strikes, spot, 'PE', 1);
 
-  const atmPair = getStrikePair(matrixData.matrix, atmStrike);
-  const itmCePair = itmCeStrike !== null ? getStrikePair(matrixData.matrix, itmCeStrike) : null;
-  const itmPePair = itmPeStrike !== null ? getStrikePair(matrixData.matrix, itmPeStrike) : null;
+  const atmPair = atmStrike > 0 ? getStrikePair(matrixData.matrix, atmStrike) : null;
+  const itmCePair =
+    itmCeStrike !== null ? getStrikePair(matrixData.matrix, itmCeStrike) : null;
+  const itmPePair =
+    itmPeStrike !== null ? getStrikePair(matrixData.matrix, itmPeStrike) : null;
 
   return {
     atmStrike,
@@ -225,21 +264,21 @@ export function resolveAtmAndItmSelection(
 }
 
 /**
- * Safe Multi-Strike Slicer (Returns ATM +/- N strikes for Option Chains, Heatmaps & Grids).
+ * O(log K + C) Multi-Strike Slicer (ATM +/- countEachSide strikes).
  */
 export function getStrikesAroundSpot(
   matrixData: IndexedStrikeMatrix,
   spot: number,
   countEachSide = 5
 ): StrikePairResult[] {
-  if (matrixData.strikes.length === 0) return [];
+  const n = matrixData.strikes.length;
+  if (n === 0 || !(spot > 0)) return [];
 
-  const atm = findNearestAtmStrike(matrixData.strikes, spot);
-  const atmIdx = matrixData.strikes.indexOf(atm);
-  if (atmIdx === -1) return [];
+  const atmIdx = binarySearchNearestIndex(matrixData.strikes, spot);
+  if (atmIdx < 0) return [];
 
   const startIdx = Math.max(0, atmIdx - countEachSide);
-  const endIdx = Math.min(matrixData.strikes.length - 1, atmIdx + countEachSide);
+  const endIdx = Math.min(n - 1, atmIdx + countEachSide);
 
   const results: StrikePairResult[] = [];
   for (let i = startIdx; i <= endIdx; i++) {
@@ -251,7 +290,7 @@ export function getStrikesAroundSpot(
 }
 
 /**
- * Single-pass Aggregator: Computes total chain OI, Volume and Put-Call Ratios (PCR).
+ * Single-pass Chain Aggregator: Computes total OI, Volume and Put-Call Ratios (PCR).
  */
 export function calculateTotalChainMetrics(
   matrixData: IndexedStrikeMatrix
@@ -261,7 +300,7 @@ export function calculateTotalChainMetrics(
   let totalCeVolume = 0;
   let totalPeVolume = 0;
 
-  for (const entry of matrixData.matrix.values()) {
+  matrixData.matrix.forEach((entry) => {
     if (entry.ce) {
       totalCeOi += entry.ce.oi;
       totalCeVolume += entry.ce.volume;
@@ -270,10 +309,11 @@ export function calculateTotalChainMetrics(
       totalPeOi += entry.pe.oi;
       totalPeVolume += entry.pe.volume;
     }
-  }
+  });
 
   const pcrOi = totalCeOi > 0 ? Number((totalPeOi / totalCeOi).toFixed(2)) : null;
-  const pcrVolume = totalCeVolume > 0 ? Number((totalPeVolume / totalCeVolume).toFixed(2)) : null;
+  const pcrVolume =
+    totalCeVolume > 0 ? Number((totalPeVolume / totalCeVolume).toFixed(2)) : null;
 
   return {
     totalCeOi,

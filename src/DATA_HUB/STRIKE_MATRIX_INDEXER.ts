@@ -80,7 +80,10 @@ function upperBoundIndex(arr: readonly number[], target: number): number {
  * Index of the nearest value to target in an ascending array (O(log K)).
  * Returns -1 if arr is empty.
  */
-function binarySearchNearestIndex(arr: readonly number[], target: number): number {
+function binarySearchNearestIndex(
+  arr: readonly number[],
+  target: number
+): number {
   const n = arr.length;
   if (n === 0) return -1;
   if (n === 1 || target <= arr[0]) return 0;
@@ -91,7 +94,7 @@ function binarySearchNearestIndex(arr: readonly number[], target: number): numbe
   if (idx >= n) return n - 1;
 
   const distPrev = Math.abs(target - arr[idx - 1]);
-  const distCurr = Math.abs(arr[idx] - target);
+  const distCurr = Math.abs(target - arr[idx]);
   return distCurr <= distPrev ? idx : idx - 1;
 }
 
@@ -210,6 +213,54 @@ export function findNearestAtmStrike(
 }
 
 /**
+ * Liquid ATM Strike Finder:
+ * Prefers the nearest strike to spot that has a positive LTP (ltp > 0) in the matrix.
+ */
+export function findLiquidAtmStrike(
+  matrix: ReadonlyMap<number, StrikeMatrixEntry>,
+  strikes: readonly number[],
+  spot: number,
+  side?: ContractSide
+): number {
+  const n = strikes.length;
+  if (n === 0 || !(spot > 0)) return 0;
+
+  const centerIdx = binarySearchNearestIndex(strikes, spot);
+  if (centerIdx < 0) return 0;
+
+  const hasLiquidLeg = (strike: number): boolean => {
+    const entry = matrix.get(strike);
+    if (!entry) return false;
+    if (side === 'CE') return Boolean(entry.ce && entry.ce.ltp > 0);
+    if (side === 'PE') return Boolean(entry.pe && entry.pe.ltp > 0);
+    return Boolean(
+      (entry.ce && entry.ce.ltp > 0) || (entry.pe && entry.pe.ltp > 0)
+    );
+  };
+
+  if (hasLiquidLeg(strikes[centerIdx])) {
+    return strikes[centerIdx];
+  }
+
+  for (let offset = 1; offset <= 3; offset++) {
+    const loIdx = centerIdx - offset;
+    const hiIdx = centerIdx + offset;
+    const loOk = loIdx >= 0 && hasLiquidLeg(strikes[loIdx]);
+    const hiOk = hiIdx < n && hasLiquidLeg(strikes[hiIdx]);
+
+    if (loOk && hiOk) {
+      return Math.abs(spot - strikes[loIdx]) <= Math.abs(spot - strikes[hiIdx])
+        ? strikes[loIdx]
+        : strikes[hiIdx];
+    }
+    if (loOk) return strikes[loIdx];
+    if (hiOk) return strikes[hiIdx];
+  }
+
+  return strikes[centerIdx];
+}
+
+/**
  * True O(log K) zero-allocation Step-ITM Strike Finder:
  * - CE: K-th strike strictly less than spot (highest < spot for steps=1).
  * - PE: K-th strike strictly greater than spot (lowest > spot for steps=1).
@@ -237,21 +288,83 @@ export function findStepItmStrike(
 }
 
 /**
+ * Liquid Step-ITM Strike Finder:
+ * Skips unquoted/zero-LTP intermediate strikes in the ladder (up to 3 ITM steps)
+ * so 1-Step ITM selection always lands on an actively quoted contract.
+ */
+export function findLiquidStepItmStrike(
+  matrix: ReadonlyMap<number, StrikeMatrixEntry>,
+  strikes: readonly number[],
+  spot: number,
+  side: ContractSide,
+  steps = 1
+): number | null {
+  const n = strikes.length;
+  if (n === 0 || !(spot > 0) || steps < 1) return null;
+
+  const hasLiquidSide = (strike: number): boolean => {
+    const entry = matrix.get(strike);
+    if (!entry) return false;
+    const q = side === 'CE' ? entry.ce : entry.pe;
+    return Boolean(q && q.ltp > 0);
+  };
+
+  if (side === 'CE') {
+    const lb = lowerBoundIndex(strikes, spot);
+    if (lb <= 0) return null;
+    const startIdx = Math.max(0, lb - steps);
+    for (let idx = startIdx; idx >= Math.max(0, startIdx - 3); idx--) {
+      if (hasLiquidSide(strikes[idx])) return strikes[idx];
+    }
+    return strikes[startIdx];
+  }
+
+  const ub = upperBoundIndex(strikes, spot);
+  if (ub >= n) return null;
+  const startIdx = Math.min(n - 1, ub + steps - 1);
+  for (let idx = startIdx; idx <= Math.min(n - 1, startIdx + 3); idx++) {
+    if (hasLiquidSide(strikes[idx])) return strikes[idx];
+  }
+  return strikes[startIdx];
+}
+
+/**
  * Combined O(log K) ATM and 1-Step ITM Selection for AI Agents & Option Desks.
  */
 export function resolveAtmAndItmSelection(
   matrixData: IndexedStrikeMatrix,
   spot: number
 ): AtmSelectionResult {
-  const atmStrike = findNearestAtmStrike(matrixData.strikes, spot);
-  const itmCeStrike = findStepItmStrike(matrixData.strikes, spot, 'CE', 1);
-  const itmPeStrike = findStepItmStrike(matrixData.strikes, spot, 'PE', 1);
+  const atmStrike = findLiquidAtmStrike(
+    matrixData.matrix,
+    matrixData.strikes,
+    spot
+  );
+  const itmCeStrike = findLiquidStepItmStrike(
+    matrixData.matrix,
+    matrixData.strikes,
+    spot,
+    'CE',
+    1
+  );
+  const itmPeStrike = findLiquidStepItmStrike(
+    matrixData.matrix,
+    matrixData.strikes,
+    spot,
+    'PE',
+    1
+  );
 
-  const atmPair = atmStrike > 0 ? getStrikePair(matrixData.matrix, atmStrike) : null;
+  const atmPair =
+    atmStrike > 0 ? getStrikePair(matrixData.matrix, atmStrike) : null;
   const itmCePair =
-    itmCeStrike !== null ? getStrikePair(matrixData.matrix, itmCeStrike) : null;
+    itmCeStrike !== null
+      ? getStrikePair(matrixData.matrix, itmCeStrike)
+      : null;
   const itmPePair =
-    itmPeStrike !== null ? getStrikePair(matrixData.matrix, itmPeStrike) : null;
+    itmPeStrike !== null
+      ? getStrikePair(matrixData.matrix, itmPeStrike)
+      : null;
 
   return {
     atmStrike,
@@ -311,9 +424,12 @@ export function calculateTotalChainMetrics(
     }
   });
 
-  const pcrOi = totalCeOi > 0 ? Number((totalPeOi / totalCeOi).toFixed(2)) : null;
+  const pcrOi =
+    totalCeOi > 0 ? Number((totalPeOi / totalCeOi).toFixed(2)) : null;
   const pcrVolume =
-    totalCeVolume > 0 ? Number((totalPeVolume / totalCeVolume).toFixed(2)) : null;
+    totalCeVolume > 0
+      ? Number((totalPeVolume / totalCeVolume).toFixed(2))
+      : null;
 
   return {
     totalCeOi,

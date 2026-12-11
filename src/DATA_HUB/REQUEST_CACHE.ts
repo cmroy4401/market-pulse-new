@@ -1,5 +1,15 @@
 // src/DATA_HUB/REQUEST_CACHE.ts
-import { createTimeoutSignal } from './API_CONFIG';
+
+import { API_TIMEOUTS, createTimeoutSignal } from './API_CONFIG';
+
+/**
+ * ============================================================================
+ * CENTRAL SHARED GET REQUEST DEDUPLICATION & BOUNDED LRU CACHE
+ * Single Responsibility: Coalescing concurrent identical GET requests,
+ * ref-counted AbortSignal cancellation, bypassCache refresh, and LRU TTL storage.
+ * Zero domain logic, zero UI, zero fake fallback data.
+ * ============================================================================
+ */
 
 interface SettledEntry {
   status: number;
@@ -11,18 +21,30 @@ interface SettledEntry {
 
 interface CacheRecord {
   promise: Promise<SettledEntry>;
+  /** 0 while in-flight; epoch ms expiry timestamp once settled with 2xx + ttlMs > 0 */
   until: number;
   abortController: AbortController;
-  activeSubscribers: number;
+  /** Counts EVERY active caller (both with and without AbortSignal) */
+  totalWaiters: number;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface SharedFetchOptions {
-  /** Reuse window (ms) after a 2xx response lands. Default: 1500ms. Use 0 for in-flight deduplication only. */
+  /** Reuse window (ms) after a 2xx response settles. Default: 1500ms. 0 = in-flight dedupe only. */
   ttlMs?: number;
-  /** Cache-buster query params to strip when building the deduplication key. */
+  /** Cache-buster query params stripped when computing the canonical dedupe key. */
   ignoreParams?: readonly string[];
-  /** Network timeout in ms. Default: 20,000ms. */
+  /** Network timeout (ms). Default: API_TIMEOUTS.DEFAULT (20,000ms). */
   timeoutMs?: number;
+  /** When true, skips settled TTL cache entries and triggers a fresh network flight. */
+  bypassCache?: boolean;
+}
+
+export interface SharedJsonResult<T> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  error?: string;
 }
 
 const DEFAULT_TTL_MS = 1_500;
@@ -40,8 +62,8 @@ function normalizeCacheKey(url: string, ignoreParams: readonly string[]): string
         ? location.origin
         : 'http://localhost';
     const parsed = new URL(url, base);
-    for (const param of ignoreParams) {
-      parsed.searchParams.delete(param);
+    for (let i = 0; i < ignoreParams.length; i++) {
+      parsed.searchParams.delete(ignoreParams[i]);
     }
     parsed.searchParams.sort();
     return parsed.toString();
@@ -50,23 +72,38 @@ function normalizeCacheKey(url: string, ignoreParams: readonly string[]): string
   }
 }
 
+function clearRecordTimer(record: CacheRecord): void {
+  if (record.expiryTimer !== null) {
+    globalThis.clearTimeout(record.expiryTimer);
+    record.expiryTimer = null;
+  }
+}
+
+function deleteCacheEntry(key: string, expected?: CacheRecord): void {
+  const cur = cacheStore.get(key);
+  if (!cur) return;
+  if (expected && cur !== expected) return;
+  clearRecordTimer(cur);
+  cacheStore.delete(key);
+}
+
 function sweepExpired(now: number): void {
   if (now < nextSweepAt && cacheStore.size <= MAX_CACHE_ENTRIES) return;
   nextSweepAt = now + 10_000;
 
   for (const [key, record] of cacheStore.entries()) {
     if (record.until > 0 && record.until <= now) {
-      cacheStore.delete(key);
+      deleteCacheEntry(key, record);
     }
   }
 
-  // Enforce strict LRU cap so large candle/chain payloads never bloat memory
+  // Enforce strict O(1) insertion-order LRU cap on settled entries
   if (cacheStore.size > MAX_CACHE_ENTRIES) {
     const overflow = cacheStore.size - MAX_CACHE_ENTRIES;
     let removed = 0;
     for (const [key, record] of cacheStore.entries()) {
       if (record.until > 0) {
-        cacheStore.delete(key);
+        deleteCacheEntry(key, record);
         removed += 1;
         if (removed >= overflow) break;
       }
@@ -82,41 +119,69 @@ function buildResponse(settled: SettledEntry): Response {
   });
 }
 
-function createAbortError(): DOMException {
+function createAbortError(signal?: AbortSignal | null): unknown {
+  if (signal?.reason !== undefined) return signal.reason;
   return new DOMException('The operation was aborted.', 'AbortError');
 }
 
-function awaitWithCallerSignal<T>(
-  promise: Promise<T>,
+/**
+ * Ref-counted observer waiter:
+ * Tracks ALL callers (both with and without AbortSignal).
+ * Underlying network fetch is aborted ONLY when every active waiter has aborted
+ * while the request is still in-flight.
+ */
+function awaitWithCallerSignal(
+  key: string,
   record: CacheRecord,
   callerSignal?: AbortSignal | null
-): Promise<T> {
-  if (!callerSignal) return promise;
-  if (callerSignal.aborted) {
-    return Promise.reject(createAbortError());
+): Promise<SettledEntry> {
+  if (callerSignal?.aborted) {
+    return Promise.reject(createAbortError(callerSignal));
   }
 
-  record.activeSubscribers += 1;
+  record.totalWaiters += 1;
 
-  return new Promise<T>((resolve, reject) => {
+  if (!callerSignal) {
+    return record.promise.finally(() => {
+      record.totalWaiters = Math.max(0, record.totalWaiters - 1);
+    });
+  }
+
+  return new Promise<SettledEntry>((resolve, reject) => {
+    let settled = false;
+
+    const releaseWaiter = () => {
+      record.totalWaiters = Math.max(0, record.totalWaiters - 1);
+    };
+
     const onAbort = () => {
-      record.activeSubscribers = Math.max(0, record.activeSubscribers - 1);
-      // Only abort the shared network request if every waiting subscriber has aborted
-      if (record.activeSubscribers === 0 && record.until === 0) {
-        record.abortController.abort();
+      if (settled) return;
+      settled = true;
+      releaseWaiter();
+
+      // Abort shared network call only if NO other caller is waiting and request is still in-flight
+      if (record.totalWaiters === 0 && record.until === 0) {
+        deleteCacheEntry(key, record);
+        record.abortController.abort(createAbortError(callerSignal));
       }
-      reject(createAbortError());
+      reject(createAbortError(callerSignal));
     };
 
     callerSignal.addEventListener('abort', onAbort, { once: true });
 
-    promise.then(
+    record.promise.then(
       (val) => {
+        if (settled) return;
+        settled = true;
         callerSignal.removeEventListener('abort', onAbort);
+        releaseWaiter();
         resolve(val);
       },
       (err) => {
+        if (settled) return;
+        settled = true;
         callerSignal.removeEventListener('abort', onAbort);
+        releaseWaiter();
         reject(err);
       }
     );
@@ -127,11 +192,12 @@ function getOrStartRequest(
   url: string,
   init: RequestInit,
   options: SharedFetchOptions
-): CacheRecord {
+): { key: string; record: CacheRecord } {
   const {
     ttlMs = DEFAULT_TTL_MS,
     ignoreParams = DEFAULT_IGNORED_PARAMS,
-    timeoutMs = 20_000,
+    timeoutMs = API_TIMEOUTS.DEFAULT,
+    bypassCache = false,
   } = options;
 
   const now = Date.now();
@@ -139,11 +205,20 @@ function getOrStartRequest(
 
   const key = normalizeCacheKey(url, ignoreParams);
   const existing = cacheStore.get(key);
-  if (existing && (existing.until === 0 || existing.until > now)) {
-    // Refresh insertion order for LRU
-    cacheStore.delete(key);
-    cacheStore.set(key, existing);
-    return existing;
+
+  if (existing) {
+    const isInFlight = existing.until === 0;
+    const isFreshCached = existing.until > now;
+
+    if (isInFlight || (isFreshCached && !bypassCache)) {
+      // O(1) LRU touch: promote to most-recently-used position
+      cacheStore.delete(key);
+      cacheStore.set(key, existing);
+      return { key, record: existing };
+    }
+
+    // Either expired or explicitly bypassed — evict cleanly before starting fresh flight
+    deleteCacheEntry(key, existing);
   }
 
   const sharedAbort = new AbortController();
@@ -157,7 +232,8 @@ function getOrStartRequest(
   const record: CacheRecord = {
     until: 0,
     abortController: sharedAbort,
-    activeSubscribers: 0,
+    totalWaiters: 0,
+    expiryTimer: null,
     promise: fetch(url, { ...restInit, signal: compositeSignal })
       .then(async (res) => {
         const body = await res.text();
@@ -171,23 +247,20 @@ function getOrStartRequest(
           body,
         };
 
+        // Cache ONLY 2xx responses when ttlMs > 0; never cache errors
         if (res.ok && ttlMs > 0) {
           record.until = Date.now() + ttlMs;
-          globalThis.setTimeout(() => {
-            if (cacheStore.get(key) === record) {
-              cacheStore.delete(key);
-            }
+          record.expiryTimer = globalThis.setTimeout(() => {
+            deleteCacheEntry(key, record);
           }, ttlMs + 50);
-        } else if (cacheStore.get(key) === record) {
-          cacheStore.delete(key);
+        } else {
+          deleteCacheEntry(key, record);
         }
 
         return settled;
       })
       .catch((err) => {
-        if (cacheStore.get(key) === record) {
-          cacheStore.delete(key);
-        }
+        deleteCacheEntry(key, record);
         throw err;
       })
       .finally(() => {
@@ -196,11 +269,11 @@ function getOrStartRequest(
   };
 
   cacheStore.set(key, record);
-  return record;
+  return { key, record };
 }
 
 /**
- * Deduplicated GET fetch that returns an independent Response clone per caller.
+ * Deduplicated GET fetch returning an independent Response clone per caller.
  */
 export async function sharedFetch(
   url: string,
@@ -213,11 +286,11 @@ export async function sharedFetch(
   }
 
   if (init.signal?.aborted) {
-    throw createAbortError();
+    throw createAbortError(init.signal);
   }
 
-  const record = getOrStartRequest(url, init, options);
-  const settled = await awaitWithCallerSignal(record.promise, record, init.signal);
+  const { key, record } = getOrStartRequest(url, init, options);
+  const settled = await awaitWithCallerSignal(key, record, init.signal);
   return buildResponse(settled);
 }
 
@@ -228,13 +301,13 @@ export async function sharedFetchJson<T = unknown>(
   url: string,
   init: RequestInit = {},
   options: SharedFetchOptions = {}
-): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+): Promise<SharedJsonResult<T>> {
   if (init.signal?.aborted) {
-    throw createAbortError();
+    throw createAbortError(init.signal);
   }
 
-  const record = getOrStartRequest(url, init, options);
-  const settled = await awaitWithCallerSignal(record.promise, record, init.signal);
+  const { key, record } = getOrStartRequest(url, init, options);
+  const settled = await awaitWithCallerSignal(key, record, init.signal);
 
   const ok = settled.status >= 200 && settled.status < 300;
   if (settled.parsedJson === undefined) {
@@ -251,13 +324,39 @@ export async function sharedFetchJson<T = unknown>(
       (errPayload && typeof errPayload.error === 'string' && errPayload.error) ||
       settled.statusText ||
       `HTTP ${settled.status}`;
-    return { ok: false, status: settled.status, data: (settled.parsedJson as T) ?? null, error: msg };
+    return {
+      ok: false,
+      status: settled.status,
+      data: (settled.parsedJson as T) ?? null,
+      error: msg,
+    };
   }
 
-  return { ok: true, status: settled.status, data: (settled.parsedJson as T) ?? null };
+  return {
+    ok: true,
+    status: settled.status,
+    data: (settled.parsedJson as T) ?? null,
+  };
 }
 
+/**
+ * Evicts a single cached URL entry cleanly (cancels its expiry timer).
+ */
+export function invalidateSharedFetch(
+  url: string,
+  ignoreParams: readonly string[] = DEFAULT_IGNORED_PARAMS
+): void {
+  const key = normalizeCacheKey(url, ignoreParams);
+  deleteCacheEntry(key);
+}
+
+/**
+ * Clears all cached responses and cancels every pending eviction timer.
+ */
 export function clearSharedFetch(): void {
+  for (const record of cacheStore.values()) {
+    clearRecordTimer(record);
+  }
   cacheStore.clear();
 }
 

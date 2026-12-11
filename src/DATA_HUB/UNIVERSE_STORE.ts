@@ -1,6 +1,6 @@
 // src/DATA_HUB/UNIVERSE_STORE.ts
 
-import { buildApiUrl } from './API_CONFIG';
+import { API_ENDPOINTS, API_TIMEOUTS, buildApiUrl } from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
 import type { MasterInstrument } from './MARKET_TYPES';
 import {
@@ -63,8 +63,18 @@ interface MarketLotPayload {
   series?: MarketSeriesLotRow[];
 }
 
+interface BackendInstrumentRow {
+  symbol?: unknown;
+  name?: unknown;
+  instrumentKey?: unknown;
+}
+
+interface BackendInstrumentsPayload {
+  success?: boolean;
+  stocks?: BackendInstrumentRow[];
+}
+
 const STORAGE_KEY = 'sp_live_universe_sync_v1';
-const CATALOGUE_PATH = '/underlyings.json';
 const IST_OFFSET_MS = 330 * 60_000;
 
 function getIstDateKey(ms = Date.now()): string {
@@ -358,10 +368,11 @@ class UniverseStore {
 
       // 1. Sync public/underlyings.json via shared deduplicated JSON cache
       try {
+        const catalogueUrl = buildApiUrl(API_ENDPOINTS.UNDERLYINGS_CATALOGUE);
         const catRes = await sharedFetchJson<CataloguePayload>(
-          CATALOGUE_PATH,
+          catalogueUrl,
           { cache: 'no-cache' },
-          { ttlMs: force ? 0 : 60_000, timeoutMs: 10_000 }
+          { ttlMs: force ? 0 : 60_000, timeoutMs: API_TIMEOUTS.CATALOGUE }
         );
 
         const list =
@@ -426,13 +437,61 @@ class UniverseStore {
         // Static catalogue optional if unavailable
       }
 
-      // 2. Cross-verify live series lot sizes from backend /api/market (shares cache with OPTION_CHAIN_SERVICE)
+      // 2. If any extraStocks lack a verified NSE_EQ|INE... key, resolve from backend /api/instruments
+      let hasMissingExtraKey = false;
+      for (const extra of this.extraStocks.values()) {
+        if (!extra.instrumentKey) {
+          hasMissingExtraKey = true;
+          break;
+        }
+      }
+
+      if (hasMissingExtraKey) {
+        try {
+          const instUrl = buildApiUrl(API_ENDPOINTS.INSTRUMENTS);
+          const instRes = await sharedFetchJson<BackendInstrumentsPayload>(
+            instUrl,
+            { cache: 'no-store' },
+            { ttlMs: 60_000, timeoutMs: API_TIMEOUTS.INSTRUMENTS }
+          );
+
+          const backendStocks =
+            instRes.ok && Array.isArray(instRes.data?.stocks)
+              ? instRes.data.stocks
+              : [];
+
+          for (let i = 0; i < backendStocks.length; i++) {
+            const row = backendStocks[i];
+            if (
+              !row ||
+              typeof row.symbol !== 'string' ||
+              typeof row.instrumentKey !== 'string' ||
+              !row.instrumentKey.startsWith('NSE_EQ|INE')
+            ) {
+              continue;
+            }
+            const sym = this.resolveCanonicalSymbol(row.symbol);
+            const existingExtra = this.extraStocks.get(sym);
+            if (existingExtra && !existingExtra.instrumentKey) {
+              this.extraStocks.set(sym, {
+                ...existingExtra,
+                instrumentKey: row.instrumentKey.trim(),
+              });
+              mutated = true;
+            }
+          }
+        } catch {
+          // Optional backend instruments enrichment
+        }
+      }
+
+      // 3. Cross-verify live series lot sizes from backend /api/market (shares cache with OPTION_CHAIN_SERVICE)
       try {
-        const marketUrl = buildApiUrl('/api/market');
+        const marketUrl = buildApiUrl(API_ENDPOINTS.MARKET);
         const mktRes = await sharedFetchJson<MarketLotPayload>(
           marketUrl,
           { cache: 'no-store' },
-          { ttlMs: force ? 0 : 15_000, timeoutMs: 12_000 }
+          { ttlMs: force ? 0 : 15_000, timeoutMs: API_TIMEOUTS.MARKET }
         );
 
         const series =

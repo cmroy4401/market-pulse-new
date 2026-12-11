@@ -51,8 +51,9 @@ const MARKET_OPEN_MIN = 9 * 60 + 15;       // 09:15 IST
 const ORB_LOCK_MIN = 9 * 60 + 30;          // 09:30 IST
 const MARKET_CLOSE_MIN = 15 * 60 + 40;     // 15:40 IST (CAS derivatives close)
 
-const MAX_1M_BARS = 1_500;
-const MAX_5M_BARS = 400;
+// Extended for 6 full trading days (to satisfy EMA-200 and Walk-Forward Backtester)
+const MAX_1M_BARS = 2250;
+const MAX_5M_BARS = 450;
 
 const MAX_WORKERS = 4;
 const WORKER_SPACING_MS = 120;
@@ -107,7 +108,7 @@ class SharedCandleCacheEngine {
   private cumVolumeBySymbol = new Map<string, { dateKey: string; vol: number }>();
   private retried429 = new Set<string>();
 
-  // Dual-Lane Worker Queue (Express Lane for Indices + Focus, Normal Lane for Movers)
+  // Dual-Lane Worker Queue
   private expressQueue: string[] = [];
   private normalQueue: string[] = [];
   private inFlightSeeds = new Map<
@@ -126,9 +127,6 @@ class SharedCandleCacheEngine {
     this.loadPersistedOrbs();
   }
 
-  /**
-   * Registers symbol -> Upstox instrumentKey mapping from MASTER_INDICES & MASTER_STOCKS.
-   */
   public registerInstrumentKeys(
     entries: ReadonlyArray<{ symbol: string; instrumentKey: string }>
   ): void {
@@ -239,9 +237,6 @@ class SharedCandleCacheEngine {
     }, 800);
   }
 
-  /**
-   * Enqueues a symbol for 1m + 5m dual-resolution seeding via the Dual-Lane Worker Pool.
-   */
   public seedSymbol(
     symbol: string,
     explicitKey?: string,
@@ -388,7 +383,7 @@ class SharedCandleCacheEngine {
     this.seededAt.set(symbol, now);
 
     const toDate = getIstParts(now).dateKey;
-    const fromDate = getIstParts(now - 10 * DAY_MS).dateKey;
+    const fromDate = getIstParts(now - 14 * DAY_MS).dateKey; // Fetches up to 2 weeks for strong historical
 
     const [histRes, intraRes] = await Promise.all([
       fetchHistoryCandles(key, '1minute', toDate, fromDate).catch(() => ({
@@ -574,7 +569,16 @@ class SharedCandleCacheEngine {
 
     const sym = canonicalizeSymbol(quote.symbol);
     const nowMs = Date.now();
-    const parts = getIstParts(nowMs);
+    let tickMs = nowMs;
+
+    // Use exchange timestamp if available and within safe delta (±5s to 5min)
+    if (quote.lastTradeAt && quote.lastTradeAt > 0) {
+      if (quote.lastTradeAt <= nowMs + 5000 && quote.lastTradeAt >= nowMs - 300000) {
+        tickMs = quote.lastTradeAt;
+      }
+    }
+    
+    const parts = getIstParts(tickMs);
 
     if (
       parts.minuteOfDay < MARKET_OPEN_MIN ||
@@ -597,13 +601,14 @@ class SharedCandleCacheEngine {
       this.cumVolumeBySymbol.set(sym, { dateKey: parts.dateKey, vol: cumVol });
     }
 
-    const nowSec = Math.floor(nowMs / 1000);
+    const tickSec = Math.floor(tickMs / 1000);
+    
     const updateBucket = (
       store: Map<string, CachedCandle[]>,
       bucketSec: number,
       maxBars: number
     ) => {
-      const bTime = Math.floor(nowSec / bucketSec) * bucketSec;
+      const bTime = Math.floor(tickSec / bucketSec) * bucketSec;
       let arr = store.get(sym);
       if (!arr) {
         arr = [];

@@ -1,12 +1,19 @@
 // src/DATA_HUB/REQUEST_CACHE.ts
 
-import { API_TIMEOUTS, createTimeoutSignal } from './API_CONFIG';
+import {
+  API_TIMEOUTS,
+  createTimeoutSignal,
+  isAbortError,
+  isRetryableHttpStatus,
+  isTransientError,
+} from './API_CONFIG';
 
 /**
  * ============================================================================
  * CENTRAL SHARED GET REQUEST DEDUPLICATION & BOUNDED LRU CACHE
  * Single Responsibility: Coalescing concurrent identical GET requests,
- * ref-counted AbortSignal cancellation, bypassCache refresh, and LRU TTL storage.
+ * ref-counted AbortSignal cancellation, single-flight transient retry,
+ * bypassCache refresh, and bounded LRU TTL storage.
  * Zero domain logic, zero UI, zero fake fallback data.
  * ============================================================================
  */
@@ -34,10 +41,12 @@ export interface SharedFetchOptions {
   ttlMs?: number;
   /** Cache-buster query params stripped when computing the canonical dedupe key. */
   ignoreParams?: readonly string[];
-  /** Network timeout (ms). Default: API_TIMEOUTS.DEFAULT (20,000ms). */
+  /** Network timeout (ms) per attempt. Default: API_TIMEOUTS.DEFAULT (20,000ms). */
   timeoutMs?: number;
   /** When true, skips settled TTL cache entries and triggers a fresh network flight. */
   bypassCache?: boolean;
+  /** Automatic retries on transient 408/429/502/503/504 or network glitches. Default: 1. */
+  retries?: number;
 }
 
 export interface SharedJsonResult<T> {
@@ -51,6 +60,7 @@ const DEFAULT_TTL_MS = 1_500;
 const DEFAULT_IGNORED_PARAMS = ['t', 'v', '_'] as const;
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 const MAX_CACHE_ENTRIES = 120;
+const MAX_RETRY_DELAY_MS = 4_000;
 
 const cacheStore = new Map<string, CacheRecord>();
 let nextSweepAt = 0;
@@ -112,16 +122,50 @@ function sweepExpired(now: number): void {
 }
 
 function buildResponse(settled: SettledEntry): Response {
-  return new Response(NULL_BODY_STATUS.has(settled.status) ? null : settled.body, {
-    status: settled.status,
-    statusText: settled.statusText,
-    headers: settled.headers,
-  });
+  return new Response(
+    NULL_BODY_STATUS.has(settled.status) ? null : settled.body,
+    {
+      status: settled.status,
+      statusText: settled.statusText,
+      headers: settled.headers,
+    }
+  );
 }
 
 function createAbortError(signal?: AbortSignal | null): unknown {
   if (signal?.reason !== undefined) return signal.reason;
   return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function computeRetryDelayMs(attempt: number, retryAfterHeader: string | null): number {
+  if (retryAfterHeader) {
+    const parsedSec = Number(retryAfterHeader);
+    if (Number.isFinite(parsedSec) && parsedSec > 0) {
+      return Math.min(MAX_RETRY_DELAY_MS, Math.round(parsedSec * 1_000));
+    }
+  }
+  const base = 350 * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 250);
+  return Math.min(MAX_RETRY_DELAY_MS, base + jitter);
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+
+    const onAbort = () => {
+      globalThis.clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
@@ -188,6 +232,68 @@ function awaitWithCallerSignal(
   });
 }
 
+async function executeFetchWithRetry(
+  url: string,
+  restInit: RequestInit,
+  timeoutMs: number,
+  maxRetries: number,
+  sharedSignal: AbortSignal
+): Promise<SettledEntry> {
+  let attempt = 0;
+
+  for (;;) {
+    const { signal: attemptSignal, cleanup } = createTimeoutSignal(
+      timeoutMs,
+      sharedSignal
+    );
+
+    try {
+      const res = await fetch(url, { ...restInit, signal: attemptSignal });
+      const body = await res.text();
+      const retryAfter = res.headers?.get?.('retry-after') ?? null;
+
+      const settled: SettledEntry = {
+        status: res.status,
+        statusText: res.statusText ?? '',
+        headers:
+          res.headers && typeof res.headers.entries === 'function'
+            ? [...res.headers.entries()]
+            : [],
+        body,
+      };
+
+      if (
+        !res.ok &&
+        attempt < maxRetries &&
+        !sharedSignal.aborted &&
+        isRetryableHttpStatus(res.status)
+      ) {
+        const waitMs = computeRetryDelayMs(attempt, retryAfter);
+        attempt += 1;
+        await sleepAbortable(waitMs, sharedSignal);
+        continue;
+      }
+
+      return settled;
+    } catch (err: unknown) {
+      if (
+        attempt < maxRetries &&
+        !sharedSignal.aborted &&
+        !isAbortError(err) &&
+        isTransientError(err)
+      ) {
+        const waitMs = computeRetryDelayMs(attempt, null);
+        attempt += 1;
+        await sleepAbortable(waitMs, sharedSignal);
+        continue;
+      }
+      throw err;
+    } finally {
+      cleanup();
+    }
+  }
+}
+
 function getOrStartRequest(
   url: string,
   init: RequestInit,
@@ -198,6 +304,7 @@ function getOrStartRequest(
     ignoreParams = DEFAULT_IGNORED_PARAMS,
     timeoutMs = API_TIMEOUTS.DEFAULT,
     bypassCache = false,
+    retries = 1,
   } = options;
 
   const now = Date.now();
@@ -222,33 +329,25 @@ function getOrStartRequest(
   }
 
   const sharedAbort = new AbortController();
-  const { signal: compositeSignal, cleanup } = createTimeoutSignal(
-    timeoutMs,
-    sharedAbort.signal
-  );
-
   const { signal: _callerSignal, ...restInit } = init;
+  const safeRetries = Math.max(0, Math.min(2, Math.floor(retries)));
 
   const record: CacheRecord = {
     until: 0,
     abortController: sharedAbort,
     totalWaiters: 0,
     expiryTimer: null,
-    promise: fetch(url, { ...restInit, signal: compositeSignal })
-      .then(async (res) => {
-        const body = await res.text();
-        const settled: SettledEntry = {
-          status: res.status,
-          statusText: res.statusText ?? '',
-          headers:
-            res.headers && typeof res.headers.entries === 'function'
-              ? [...res.headers.entries()]
-              : [],
-          body,
-        };
-
+    promise: executeFetchWithRetry(
+      url,
+      restInit,
+      timeoutMs,
+      safeRetries,
+      sharedAbort.signal
+    )
+      .then((settled) => {
+        const isOk = settled.status >= 200 && settled.status < 300;
         // Cache ONLY 2xx responses when ttlMs > 0; never cache errors
-        if (res.ok && ttlMs > 0) {
+        if (isOk && ttlMs > 0) {
           record.until = Date.now() + ttlMs;
           record.expiryTimer = globalThis.setTimeout(() => {
             deleteCacheEntry(key, record);
@@ -256,15 +355,11 @@ function getOrStartRequest(
         } else {
           deleteCacheEntry(key, record);
         }
-
         return settled;
       })
       .catch((err) => {
         deleteCacheEntry(key, record);
         throw err;
-      })
-      .finally(() => {
-        cleanup();
       }),
   };
 
@@ -312,7 +407,11 @@ export async function sharedFetchJson<T = unknown>(
   const ok = settled.status >= 200 && settled.status < 300;
   if (settled.parsedJson === undefined) {
     try {
-      settled.parsedJson = settled.body ? JSON.parse(settled.body) : null;
+      const parsed = settled.body ? (JSON.parse(settled.body) as unknown) : null;
+      if (import.meta.env.DEV && parsed !== null && typeof parsed === 'object') {
+        Object.freeze(parsed);
+      }
+      settled.parsedJson = parsed;
     } catch {
       settled.parsedJson = null;
     }

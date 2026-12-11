@@ -264,8 +264,15 @@ export const STOCK_BY_KEY: ReadonlyMap<string, MasterInstrument> = (() => {
   const map = new Map<string, MasterInstrument>();
   for (let i = 0; i < MASTER_STOCKS.length; i++) {
     const stock = MASTER_STOCKS[i];
-    map.set(stock.instrumentKey, stock);
-    map.set(stock.instrumentKey.toUpperCase(), stock);
+    const pipeKey = stock.instrumentKey;
+    const upperPipeKey = pipeKey.toUpperCase();
+    const colonKey = pipeKey.replace('|', ':');
+    const upperColonKey = colonKey.toUpperCase();
+
+    map.set(pipeKey, stock);
+    map.set(upperPipeKey, stock);
+    map.set(colonKey, stock);
+    map.set(upperColonKey, stock);
   }
   return map;
 })();
@@ -290,7 +297,7 @@ export function resolveStockSymbol(symbolOrKey: string): string | null {
   const cleaned = trimmed
     .toUpperCase()
     .replace(/^(NSE|BSE):/, '')
-    .replace(/^NSE_EQ\|/, '')
+    .replace(/^NSE_EQ[|:]/, '')
     .trim();
 
   if (STOCK_BY_SYMBOL.has(cleaned)) return cleaned;

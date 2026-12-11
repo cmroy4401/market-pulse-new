@@ -1,6 +1,11 @@
 // src/DATA_HUB/CANDLES_API.ts
 
-import { buildApiUrl } from './API_CONFIG';
+import {
+  API_ENDPOINTS,
+  API_TIMEOUTS,
+  buildApiUrl,
+  isAbortError,
+} from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
 
 /**
@@ -19,7 +24,7 @@ export type CandleInterval =
   | 'month';
 
 /**
- * Raw Candle Tuple Format (Upstox v2/v3 via Backend Proxy):
+ * Raw Candle Tuple Format (Upstox V3 via Backend Proxy):
  * [0] timestamp: string (ISO) or number (epoch ms/s)
  * [1] open: number
  * [2] high: number
@@ -54,7 +59,6 @@ interface BackendCandleResponse {
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const HISTORY_CACHE_TTL_MS = 60_000;
 const INTRADAY_CACHE_TTL_MS = 5_000;
-const CANDLE_TIMEOUT_MS = 25_000;
 
 function getErrorMessage(status: number, serverMsg?: string): string {
   if (serverMsg && serverMsg.trim().length > 0) return serverMsg;
@@ -85,7 +89,11 @@ async function fetchCandleEndpoint(
     const res = await sharedFetchJson<BackendCandleResponse>(
       url,
       { cache: 'no-store', signal },
-      { ttlMs: cacheTtlMs, timeoutMs: CANDLE_TIMEOUT_MS, ignoreParams: ['_', 't'] }
+      {
+        ttlMs: cacheTtlMs,
+        timeoutMs: API_TIMEOUTS.CANDLES,
+        ignoreParams: ['_', 't'],
+      }
     );
 
     if (!res.ok || !res.data?.success) {
@@ -104,7 +112,7 @@ async function fetchCandleEndpoint(
       candles: rawCandles as RawCandleTuple[],
     };
   } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (isAbortError(err)) {
       throw err;
     }
     return {
@@ -119,6 +127,7 @@ async function fetchCandleEndpoint(
 /**
  * Fetches Historical Candles across dates (e.g. past 15–360 days).
  * Cached with 60s shared TTL; aborts cleanly when caller signal aborts.
+ * Automatically normalizes date order if caller passes fromDate > toDate.
  */
 export async function fetchHistoryCandles(
   instrumentKey: string,
@@ -133,19 +142,32 @@ export async function fetchHistoryCandles(
   const cleanFrom = fromDate.trim();
 
   if (!cleanKey || !cleanInterval) {
-    return { ok: false, status: 400, candles: [], error: 'Missing instrumentKey or interval' };
+    return {
+      ok: false,
+      status: 400,
+      candles: [],
+      error: 'Missing instrumentKey or interval',
+    };
   }
   if (!YMD_RE.test(cleanTo) || !YMD_RE.test(cleanFrom)) {
-    return { ok: false, status: 400, candles: [], error: 'Invalid YYYY-MM-DD date range' };
+    return {
+      ok: false,
+      status: 400,
+      candles: [],
+      error: 'Invalid YYYY-MM-DD date range',
+    };
   }
 
+  const [effectiveFrom, effectiveTo] =
+    cleanFrom <= cleanTo ? [cleanFrom, cleanTo] : [cleanTo, cleanFrom];
+
   return fetchCandleEndpoint(
-    '/api/candles/history',
+    API_ENDPOINTS.CANDLES_HISTORY,
     {
       instrumentKey: cleanKey,
       interval: cleanInterval,
-      toDate: cleanTo,
-      fromDate: cleanFrom,
+      toDate: effectiveTo,
+      fromDate: effectiveFrom,
     },
     HISTORY_CACHE_TTL_MS,
     signal
@@ -165,11 +187,16 @@ export async function fetchIntradayCandles(
   const cleanInterval = interval.trim();
 
   if (!cleanKey || !cleanInterval) {
-    return { ok: false, status: 400, candles: [], error: 'Missing instrumentKey or interval' };
+    return {
+      ok: false,
+      status: 400,
+      candles: [],
+      error: 'Missing instrumentKey or interval',
+    };
   }
 
   return fetchCandleEndpoint(
-    '/api/candles/intraday',
+    API_ENDPOINTS.CANDLES_INTRADAY,
     {
       instrumentKey: cleanKey,
       interval: cleanInterval,

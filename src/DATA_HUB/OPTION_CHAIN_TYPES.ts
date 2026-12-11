@@ -159,12 +159,16 @@ export interface OptionLegFilterOptions {
 }
 
 /**
- * Read-only Option Chain Diagnostics for Alert Bell & System Doctor Agent.
+ * Canonical Read-Only Option Chain Diagnostics for Alert Bell & System Doctor Agent.
  */
-export interface OptionChainDiagnostic {
+export interface OptionChainDiagnostics {
+  isPolling: boolean;
   loaded: boolean;
   marketDate: string | null;
   seriesCount: number;
-  lastFetchedAt: number;
+  lastUpdatedAt: number;
+  lastFetchedAt?: number;
   lastError: string | null;
 }
+
+export type OptionChainDiagnostic = OptionChainDiagnostics;

@@ -1,33 +1,22 @@
 // src/DATA_HUB/OPTIONS_ATM_API.ts
 
-import { apiUrl } from './API_CONFIG';
-import { sharedFetch } from './REQUEST_CACHE';
+import { buildApiUrl, isTabVisible } from './API_CONFIG';
+import { sharedFetchJson } from './REQUEST_CACHE';
+import type { LiveAtmExtended } from './MARKET_TYPES';
+import { resolveIndexSymbol } from './MASTER_INDICES';
+import { resolveStockSymbol } from './MASTER_STOCKS';
 
 /**
- * Standardized ATM & 1-Step ITM Option Contract Record
- * Directly compatible with Index (1-ITM) and Stock (ATM) options.
+ * ============================================================================
+ * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
+ * Single Responsibility: Fast 20s ATM/1-ITM option LTP cache, adaptive poller,
+ * and ATM strike drift detector.
+ * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
+ * ============================================================================
  */
-export interface AtmOptionRecord {
+
+export interface AtmOptionRecord extends LiveAtmExtended {
   symbol: string;
-  strike: number;
-  expiry: number;
-  ceKey: string;
-  peKey: string;
-  ceLtp: number;
-  peLtp: number;
-  ceBid?: number;
-  ceAsk?: number;
-  peBid?: number;
-  peAsk?: number;
-  itmCeStrike?: number;
-  itmCeLtp?: number;
-  itmCeBid?: number;
-  itmCeAsk?: number;
-  itmPeStrike?: number;
-  itmPeLtp?: number;
-  itmPeBid?: number;
-  itmPeAsk?: number;
-  updatedAt: number;
 }
 
 export interface AtmDriftReport {
@@ -47,34 +36,71 @@ export interface AtmApiStatus {
   lastError: string | null;
 }
 
+interface AtmApiPayload {
+  success?: boolean;
+  premiums?: Record<string, unknown>;
+  updatedAt?: unknown;
+  error?: unknown;
+}
+
 type AtmBatchListener = (records: Record<string, AtmOptionRecord>) => void;
 type SymbolAtmListener = (record: AtmOptionRecord | null) => void;
 
-const INDEX_STRIKE_STEPS: Record<string, number> = {
+const INDEX_STRIKE_STEPS: Readonly<Record<string, number>> = {
   NIFTY: 50,
   BANKNIFTY: 100,
   SENSEX: 100,
   FINNIFTY: 50,
   MIDCPNIFTY: 25,
+  BANKEX: 100,
+  NIFTYNXT50: 100,
+  SENSEX50: 100,
 };
 
-const FAST_POLL_INTERVAL_MS = 20_000;  // During active market hours & visible tab
-const SLOW_POLL_INTERVAL_MS = 90_000;  // When market is closed or tab is hidden
+const FAST_POLL_INTERVAL_MS = 20_000;
+const SLOW_POLL_INTERVAL_MS = 90_000;
 const REQUEST_TIMEOUT_MS = 6_000;
-const CACHE_TTL_MS = 2_000;            // Request deduplication window
+const CACHE_TTL_MS = 2_000;
+
+const IST_OFFSET_MS = 330 * 60_000;
+const SESSION_OPEN_MIN = 9 * 60 + 15;   // 09:15 IST
+const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
 
 /**
- * Pure IST Market Hours Checker (09:15 - 15:40 IST, Mon-Fri)
- * Self-contained so this Data Hub file does not depend on uncompiled UI libs.
+ * Lightweight standalone IST session check for Step 01 independence.
+ * (Will link to SHARED_LIB/SESSION/MARKET_SESSION right after Step 02.)
  */
 function isMarketSessionActive(nowMs = Date.now()): boolean {
-  const istOffset = 330 * 60_000; // +05:30
-  const istDate = new Date(nowMs + istOffset);
-  const day = istDate.getUTCDay();
-  if (day === 0 || day === 6) return false; // Weekend
+  const ist = new Date(nowMs + IST_OFFSET_MS);
+  const day = ist.getUTCDay();
+  if (day === 0 || day === 6) return false;
+  const min = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return min >= SESSION_OPEN_MIN && min <= SESSION_CLOSE_MIN;
+}
 
-  const mins = istDate.getUTCHours() * 60 + istDate.getUTCMinutes();
-  return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 40;
+function readFinite(val: unknown): number | undefined {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : undefined;
+  }
+  if (typeof val === 'string' && val.trim().length > 0) {
+    const parsed = Number(val);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function readPositive(val: unknown): number | undefined {
+  const num = readFinite(val);
+  return num !== undefined && num > 0 ? num : undefined;
+}
+
+function canonicalizeSymbol(raw: string): string {
+  if (!raw) return '';
+  return (
+    resolveIndexSymbol(raw) ??
+    resolveStockSymbol(raw) ??
+    raw.toUpperCase().trim()
+  );
 }
 
 class OptionsAtmApiService {
@@ -83,7 +109,7 @@ class OptionsAtmApiService {
   private lastFetchTime = 0;
   private lastError: string | null = null;
   private isPollingActive = false;
-  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private inFlightPromise: Promise<Record<string, AtmOptionRecord> | null> | null = null;
 
   private batchListeners = new Set<AtmBatchListener>();
@@ -95,19 +121,24 @@ class OptionsAtmApiService {
   }
 
   // ---------------------------------------------------------------------------
-  // 1. PUBLIC GETTERS (O(1) Memory Lookups)
+  // 1. PUBLIC GETTERS (O(1) Canonical Lookups)
   // ---------------------------------------------------------------------------
 
-  public getAtmQuote(symbol: string): AtmOptionRecord | null {
+  public getAtmPremium(symbol: string): AtmOptionRecord | null {
     if (!symbol) return null;
-    return this.cache.get(symbol.toUpperCase().trim()) ?? null;
+    const sym = canonicalizeSymbol(symbol);
+    return this.cache.get(sym) ?? null;
+  }
+
+  public getAtmQuote(symbol: string): AtmOptionRecord | null {
+    return this.getAtmPremium(symbol);
   }
 
   public getAllAtmQuotes(): Record<string, AtmOptionRecord> {
     const result: Record<string, AtmOptionRecord> = {};
-    for (const [sym, quote] of this.cache.entries()) {
+    this.cache.forEach((quote, sym) => {
       result[sym] = quote;
-    }
+    });
     return result;
   }
 
@@ -122,11 +153,11 @@ class OptionsAtmApiService {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. ATM STRIKE DRIFT DETECTION (Adapted from algorithmic option chain repos)
+  // 2. ATM STRIKE DRIFT DETECTION
   // ---------------------------------------------------------------------------
 
   public getStrikeStep(symbol: string, spotLtp: number): number {
-    const clean = symbol.toUpperCase().trim();
+    const clean = canonicalizeSymbol(symbol);
     if (INDEX_STRIKE_STEPS[clean]) return INDEX_STRIKE_STEPS[clean];
 
     if (spotLtp >= 10_000) return 200;
@@ -139,18 +170,14 @@ class OptionsAtmApiService {
   }
 
   public calculateAtmStrike(symbol: string, spotLtp: number): number {
-    if (spotLtp <= 0) return 0;
+    if (!(spotLtp > 0)) return 0;
     const step = this.getStrikeStep(symbol, spotLtp);
     return Math.round(spotLtp / step) * step;
   }
 
-  /**
-   * Checks if current spot price has drifted away from the cached ATM strike
-   * past half the strike step, signaling that the trader is watching a stale strike.
-   */
   public detectAtmDrift(symbol: string, spotLtp: number): AtmDriftReport {
-    const clean = symbol.toUpperCase().trim();
-    const currentCached = this.getAtmQuote(clean);
+    const clean = canonicalizeSymbol(symbol);
+    const currentCached = this.getAtmPremium(clean);
     const cachedStrike = currentCached?.strike ?? 0;
     const targetAtmStrike = this.calculateAtmStrike(clean, spotLtp);
 
@@ -165,37 +192,37 @@ class OptionsAtmApiService {
       };
     }
 
-    const hasShifted = cachedStrike !== targetAtmStrike;
-    const shiftDeltaPts = targetAtmStrike - cachedStrike;
-
     return {
       symbol: clean,
       spotLtp,
       cachedStrike,
       targetAtmStrike,
-      hasShifted,
-      shiftDeltaPts,
+      hasShifted: cachedStrike !== targetAtmStrike,
+      shiftDeltaPts: targetAtmStrike - cachedStrike,
     };
   }
 
   // ---------------------------------------------------------------------------
-  // 3. FETCH & TIMESTAMP-BASED DEDUPLICATION GUARD
+  // 3. SINGLE-PASS DEDUPLICATED FETCH (/api/options/atm)
   // ---------------------------------------------------------------------------
 
-  public async fetchAtmQuotes(force = false): Promise<Record<string, AtmOptionRecord> | null> {
+  public async fetchAtmQuotes(
+    force = false
+  ): Promise<Record<string, AtmOptionRecord> | null> {
     if (this.inFlightPromise && !force) {
       return this.inFlightPromise;
     }
 
-    const endpoint = apiUrl('/api/options/atm');
+    const endpoint = buildApiUrl('/api/options/atm');
 
-    this.inFlightPromise = (async () => {
+    const run = (async () => {
       try {
-        const response = await sharedFetch(
+        const res = await sharedFetchJson<AtmApiPayload>(
           endpoint,
           {
             method: 'GET',
             headers: { Accept: 'application/json' },
+            cache: 'no-store',
           },
           {
             ttlMs: force ? 0 : CACHE_TTL_MS,
@@ -203,21 +230,31 @@ class OptionsAtmApiService {
           }
         );
 
-        if (!response.ok) {
-          this.lastError = `HTTP ${response.status}: Failed to fetch ATM options`;
+        if (!res.ok) {
+          this.lastError = res.error || `HTTP ${res.status}: Failed to fetch ATM options`;
           return null;
         }
 
-        const data = await response.json().catch(() => null);
-        if (!data || !data.success || !data.premiums) {
-          this.lastError = data?.error || 'Invalid /api/options/atm payload structure';
+        const data = res.data;
+        if (
+          !data ||
+          !data.success ||
+          !data.premiums ||
+          typeof data.premiums !== 'object' ||
+          Array.isArray(data.premiums)
+        ) {
+          this.lastError =
+            typeof data?.error === 'string'
+              ? data.error
+              : 'Invalid /api/options/atm payload structure';
           return null;
         }
 
-        const serverTs = typeof data.updatedAt === 'number' ? data.updatedAt : Date.now();
+        const serverTs = readFinite(data.updatedAt) ?? Date.now();
 
-        // Zero-Duplicate Optimization: If server hasn't ticked fresh rates, skip re-notifying
         if (!force && this.lastServerTimestamp === serverTs && this.cache.size > 0) {
+          this.lastFetchTime = Date.now();
+          this.lastError = null;
           return this.getAllAtmQuotes();
         }
 
@@ -228,78 +265,86 @@ class OptionsAtmApiService {
         const updatedBatch: Record<string, AtmOptionRecord> = {};
 
         for (const [rawSym, rawRecord] of Object.entries(data.premiums)) {
-          if (!rawRecord || typeof rawRecord !== 'object') continue;
-          const rec = rawRecord as Partial<AtmOptionRecord>;
-          const sym = rawSym.toUpperCase().trim();
+          if (!rawRecord || typeof rawRecord !== 'object' || Array.isArray(rawRecord)) {
+            continue;
+          }
+          const rec = rawRecord as Record<string, unknown>;
+          const sym = canonicalizeSymbol(rawSym);
+          if (!sym) continue;
 
-          // Zero-Fake-Data check: require valid strike and at least one positive LTP
-          const strike = Number(rec.strike);
-          const ceLtp = Number(rec.ceLtp ?? 0);
-          const peLtp = Number(rec.peLtp ?? 0);
+          const strike = readPositive(rec.strike);
+          if (strike === undefined) continue;
 
-          if (!Number.isFinite(strike) || strike <= 0) continue;
-          if (ceLtp <= 0 && peLtp <= 0) continue; // Skip dead/unquoted instruments
+          const ceLtp = readFinite(rec.ceLtp) ?? 0;
+          const peLtp = readFinite(rec.peLtp) ?? 0;
+          const itmCeLtp = readPositive(rec.itmCeLtp);
+          const itmPeLtp = readPositive(rec.itmPeLtp);
+
+          // Zero Fake Data guard: skip dead/unquoted contracts with no positive LTP
+          if (ceLtp <= 0 && peLtp <= 0 && !itmCeLtp && !itmPeLtp) continue;
 
           const normalized: AtmOptionRecord = {
             symbol: sym,
             strike,
-            expiry: Number(rec.expiry ?? 0),
-            ceKey: String(rec.ceKey ?? ''),
-            peKey: String(rec.peKey ?? ''),
-            ceLtp,
-            peLtp,
-            ceBid: Number.isFinite(rec.ceBid) && (rec.ceBid as number) > 0 ? rec.ceBid : undefined,
-            ceAsk: Number.isFinite(rec.ceAsk) && (rec.ceAsk as number) > 0 ? rec.ceAsk : undefined,
-            peBid: Number.isFinite(rec.peBid) && (rec.peBid as number) > 0 ? rec.peBid : undefined,
-            peAsk: Number.isFinite(rec.peAsk) && (rec.peAsk as number) > 0 ? rec.peAsk : undefined,
-            itmCeStrike: Number.isFinite(rec.itmCeStrike) && (rec.itmCeStrike as number) > 0 ? rec.itmCeStrike : undefined,
-            itmCeLtp: Number.isFinite(rec.itmCeLtp) && (rec.itmCeLtp as number) > 0 ? rec.itmCeLtp : undefined,
-            itmCeBid: Number.isFinite(rec.itmCeBid) && (rec.itmCeBid as number) > 0 ? rec.itmCeBid : undefined,
-            itmCeAsk: Number.isFinite(rec.itmCeAsk) && (rec.itmCeAsk as number) > 0 ? rec.itmCeAsk : undefined,
-            itmPeStrike: Number.isFinite(rec.itmPeStrike) && (rec.itmPeStrike as number) > 0 ? rec.itmPeStrike : undefined,
-            itmPeLtp: Number.isFinite(rec.itmPeLtp) && (rec.itmPeLtp as number) > 0 ? rec.itmPeLtp : undefined,
-            itmPeBid: Number.isFinite(rec.itmPeBid) && (rec.itmPeBid as number) > 0 ? rec.itmPeBid : undefined,
-            itmPeAsk: Number.isFinite(rec.itmPeAsk) && (rec.itmPeAsk as number) > 0 ? rec.itmPeAsk : undefined,
-            updatedAt: Number(rec.updatedAt ?? serverTs),
+            expiry: readFinite(rec.expiry) ?? 0,
+            ceKey: typeof rec.ceKey === 'string' ? rec.ceKey : '',
+            peKey: typeof rec.peKey === 'string' ? rec.peKey : '',
+            ceLtp: ceLtp > 0 ? ceLtp : 0,
+            peLtp: peLtp > 0 ? peLtp : 0,
+            ceBid: readPositive(rec.ceBid),
+            ceAsk: readPositive(rec.ceAsk),
+            peBid: readPositive(rec.peBid),
+            peAsk: readPositive(rec.peAsk),
+            itmCeStrike: readPositive(rec.itmCeStrike),
+            itmCeLtp,
+            itmCeBid: readPositive(rec.itmCeBid),
+            itmCeAsk: readPositive(rec.itmCeAsk),
+            itmPeStrike: readPositive(rec.itmPeStrike),
+            itmPeLtp,
+            itmPeBid: readPositive(rec.itmPeBid),
+            itmPeAsk: readPositive(rec.itmPeAsk),
+            updatedAt: readFinite(rec.updatedAt) ?? serverTs,
           };
 
           this.cache.set(sym, normalized);
           updatedBatch[sym] = normalized;
 
-          // Dispatch to individual symbol listeners
           const symListeners = this.symbolListeners.get(sym);
           if (symListeners && symListeners.size > 0) {
             symListeners.forEach((fn) => {
               try {
                 fn(normalized);
-              } catch (err) {
-                console.warn(`[OPTIONS_ATM_API] Error in listener for ${sym}:`, err);
+              } catch {
+                // isolate subscriber error
               }
             });
           }
         }
 
-        // Dispatch full batch to batch listeners
         if (Object.keys(updatedBatch).length > 0) {
           this.batchListeners.forEach((fn) => {
             try {
               fn(updatedBatch);
-            } catch (err) {
-              console.warn('[OPTIONS_ATM_API] Error in batch listener:', err);
+            } catch {
+              // isolate subscriber error
             }
           });
         }
 
         return updatedBatch;
-      } catch (err: any) {
-        this.lastError = err?.message || 'Network error fetching ATM options';
+      } catch (err: unknown) {
+        this.lastError =
+          err instanceof Error ? err.message : 'Network error fetching ATM options';
         return null;
       } finally {
-        this.inFlightPromise = null;
+        if (this.inFlightPromise === run) {
+          this.inFlightPromise = null;
+        }
       }
     })();
 
-    return this.inFlightPromise;
+    this.inFlightPromise = run;
+    return run;
   }
 
   // ---------------------------------------------------------------------------
@@ -309,42 +354,48 @@ class OptionsAtmApiService {
   public startAtmPolling(): void {
     if (this.isPollingActive) return;
     this.isPollingActive = true;
-    void this.scheduleNextPoll(0);
+    this.scheduleNextPoll(0);
   }
 
   public stopAtmPolling(): void {
     this.isPollingActive = false;
     if (this.pollTimer !== null) {
-      clearTimeout(this.pollTimer);
+      globalThis.clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
   }
 
-  private async scheduleNextPoll(delayMs?: number) {
+  public clearCache(): void {
+    this.cache.clear();
+    this.lastServerTimestamp = 0;
+    this.lastFetchTime = 0;
+    this.lastError = null;
+  }
+
+  private scheduleNextPoll(delayMs?: number): void {
     if (!this.isPollingActive) return;
 
     if (this.pollTimer !== null) {
-      clearTimeout(this.pollTimer);
+      globalThis.clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
 
-    const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+    const visible = isTabVisible();
     const inSession = isMarketSessionActive();
 
-    // Adaptive delay based on market status and tab visibility
     const interval =
       delayMs !== undefined
         ? delayMs
-        : !isVisible
+        : !visible
           ? SLOW_POLL_INTERVAL_MS
           : inSession
             ? FAST_POLL_INTERVAL_MS
             : SLOW_POLL_INTERVAL_MS;
 
-    this.pollTimer = setTimeout(async () => {
+    this.pollTimer = globalThis.setTimeout(async () => {
       if (!this.isPollingActive) return;
       await this.fetchAtmQuotes(false);
-      void this.scheduleNextPoll();
+      this.scheduleNextPoll();
     }, interval);
   }
 
@@ -354,10 +405,9 @@ class OptionsAtmApiService {
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && this.isPollingActive) {
-        const timeSinceLastFetch = Date.now() - this.lastFetchTime;
-        // Express wakeup if tab has been hidden for more than 15 seconds
-        if (timeSinceLastFetch > 15_000) {
-          void this.scheduleNextPoll(0);
+        const elapsed = Date.now() - this.lastFetchTime;
+        if (elapsed > 15_000) {
+          this.scheduleNextPoll(0);
         }
       }
     });
@@ -373,7 +423,7 @@ class OptionsAtmApiService {
       try {
         fn(this.getAllAtmQuotes());
       } catch {
-        // ignore subscriber sync error
+        // isolate subscriber sync error
       }
     }
     return () => {
@@ -382,19 +432,19 @@ class OptionsAtmApiService {
   }
 
   public subscribeSymbolAtm(symbol: string, fn: SymbolAtmListener): () => void {
-    const clean = symbol.toUpperCase().trim();
+    const clean = canonicalizeSymbol(symbol);
     if (!this.symbolListeners.has(clean)) {
       this.symbolListeners.set(clean, new Set());
     }
     const set = this.symbolListeners.get(clean)!;
     set.add(fn);
 
-    const current = this.getAtmQuote(clean);
+    const current = this.getAtmPremium(clean);
     if (current) {
       try {
         fn(current);
       } catch {
-        // ignore subscriber sync error
+        // isolate subscriber sync error
       }
     }
 
@@ -409,12 +459,15 @@ class OptionsAtmApiService {
 
 export const optionsAtmApi = new OptionsAtmApiService();
 
-// Functional Exports
+export const getAtmPremium = (symbol: string) => optionsAtmApi.getAtmPremium(symbol);
 export const getAtmQuote = (symbol: string) => optionsAtmApi.getAtmQuote(symbol);
 export const getAllAtmQuotes = () => optionsAtmApi.getAllAtmQuotes();
 export const fetchAtmQuotes = (force?: boolean) => optionsAtmApi.fetchAtmQuotes(force);
-export const detectAtmDrift = (symbol: string, spotLtp: number) => optionsAtmApi.detectAtmDrift(symbol, spotLtp);
+export const detectAtmDrift = (symbol: string, spotLtp: number) =>
+  optionsAtmApi.detectAtmDrift(symbol, spotLtp);
 export const startAtmPolling = () => optionsAtmApi.startAtmPolling();
 export const stopAtmPolling = () => optionsAtmApi.stopAtmPolling();
-export const subscribeAtmUpdates = (fn: AtmBatchListener) => optionsAtmApi.subscribeAtmUpdates(fn);
-export const subscribeSymbolAtm = (symbol: string, fn: SymbolAtmListener) => optionsAtmApi.subscribeSymbolAtm(symbol, fn);
+export const subscribeAtmUpdates = (fn: AtmBatchListener) =>
+  optionsAtmApi.subscribeAtmUpdates(fn);
+export const subscribeSymbolAtm = (symbol: string, fn: SymbolAtmListener) =>
+  optionsAtmApi.subscribeSymbolAtm(symbol, fn);

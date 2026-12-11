@@ -1,6 +1,6 @@
 // src/DATA_HUB/SSE_STREAM.ts
 
-import { buildApiUrl, isTabVisible } from './API_CONFIG';
+import { API_ENDPOINTS, buildApiUrl, isTabVisible } from './API_CONFIG';
 import type { Quote, ConnectionStatus } from './MARKET_TYPES';
 import { sanitizeQuote } from './QUOTES_API';
 
@@ -14,10 +14,14 @@ import { sanitizeQuote } from './QUOTES_API';
  */
 
 export type QuoteBatchHandler = (batch: Record<string, Quote>) => void;
-export type StatusChangeHandler = (status: ConnectionStatus, error: string | null) => void;
+export type StatusChangeHandler = (
+  status: ConnectionStatus,
+  error: string | null
+) => void;
 export type TickTimestampHandler = (timestamp: number) => void;
 
 const TICK_FLUSH_MS = 300;
+const BURST_FLUSH_THRESHOLD = 80;
 const STALE_AFTER_MS = 60_000;
 const WATCHDOG_POLL_MS = 15_000;
 const RECONNECT_BASE_MS = 2_000;
@@ -43,13 +47,18 @@ class SseStreamService {
   private sse: EventSource | null = null;
   private isDestroyed = true;
   private isConnecting = false;
-  private reconnectTimeout: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private reconnectTimeout: ReturnType<typeof globalThis.setTimeout> | null =
+    null;
   private reconnectAttempts = 0;
 
   private pendingTicks: Record<string, Quote> = {};
+  private pendingTickCount = 0;
   private flushTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private lastMessageAt = 0;
-  private staleWatchdogTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+  private lastQuoteTickAt = 0;
+  private staleWatchdogTimer: ReturnType<
+    typeof globalThis.setInterval
+  > | null = null;
 
   private currentStatus: ConnectionStatus = 'disconnected';
   private currentError: string | null = null;
@@ -108,9 +117,9 @@ class SseStreamService {
 
   public onTick(fn: TickTimestampHandler): () => void {
     this.tickListeners.add(fn);
-    if (this.lastMessageAt > 0) {
+    if (this.lastQuoteTickAt > 0) {
       try {
-        fn(this.lastMessageAt);
+        fn(this.lastQuoteTickAt);
       } catch {
         // isolate subscriber error
       }
@@ -120,7 +129,10 @@ class SseStreamService {
     };
   }
 
-  private setStatus(status: ConnectionStatus, error: string | null = null): void {
+  private setStatus(
+    status: ConnectionStatus,
+    error: string | null = null
+  ): void {
     if (this.currentStatus === status && this.currentError === error) return;
     this.currentStatus = status;
     this.currentError = error;
@@ -142,17 +154,23 @@ class SseStreamService {
     for (let i = 0; i < entries.length; i++) {
       const [sym, q] = entries[i];
       if (q && q.ltp > 0) {
+        if (!this.pendingTicks[sym]) {
+          this.pendingTickCount += 1;
+        }
         this.pendingTicks[sym] = q;
       }
     }
 
-    if (immediate) {
+    if (immediate || this.pendingTickCount >= BURST_FLUSH_THRESHOLD) {
       this.flushTicks();
       return;
     }
 
     if (this.flushTimer === null) {
-      this.flushTimer = globalThis.setTimeout(() => this.flushTicks(), TICK_FLUSH_MS);
+      this.flushTimer = globalThis.setTimeout(
+        () => this.flushTicks(),
+        TICK_FLUSH_MS
+      );
     }
   }
 
@@ -162,9 +180,10 @@ class SseStreamService {
       this.flushTimer = null;
     }
 
+    if (this.pendingTickCount === 0) return;
     const batch = this.pendingTicks;
-    if (Object.keys(batch).length === 0) return;
     this.pendingTicks = {};
+    this.pendingTickCount = 0;
 
     this.quoteListeners.forEach((fn) => {
       try {
@@ -176,7 +195,7 @@ class SseStreamService {
   }
 
   private notifyTick(ts: number): void {
-    this.lastMessageAt = ts;
+    this.lastQuoteTickAt = ts;
     this.tickListeners.forEach((fn) => {
       try {
         fn(ts);
@@ -222,8 +241,11 @@ class SseStreamService {
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible' || this.isDestroyed) return;
-        if (this.currentStatus === 'no-token') return;
+        if (document.visibilityState === 'hidden') {
+          this.flushTicks();
+          return;
+        }
+        if (this.isDestroyed || this.currentStatus === 'no-token') return;
 
         const now = Date.now();
         const isStale =
@@ -240,6 +262,10 @@ class SseStreamService {
     }
 
     if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => {
+        this.flushTicks();
+      });
+
       window.addEventListener('online', () => {
         if (this.isDestroyed || this.currentStatus === 'no-token') return;
         if (!this.isConnected()) {
@@ -270,7 +296,8 @@ class SseStreamService {
     const jitter = Math.floor(Math.random() * 600);
     const delay = Math.min(
       RECONNECT_MAX_MS,
-      Math.round(RECONNECT_BASE_MS * Math.pow(1.5, this.reconnectAttempts)) + jitter
+      Math.round(RECONNECT_BASE_MS * Math.pow(1.5, this.reconnectAttempts)) +
+        jitter
     );
     this.reconnectAttempts += 1;
 
@@ -307,7 +334,7 @@ class SseStreamService {
     this.setStatus('connecting', null);
 
     try {
-      const streamUrl = buildApiUrl('/api/stream');
+      const streamUrl = buildApiUrl(API_ENDPOINTS.STREAM);
       const stream = new EventSource(streamUrl);
       this.sse = stream;
 
@@ -322,11 +349,13 @@ class SseStreamService {
         if (this.isDestroyed || this.sse !== stream) return;
 
         const now = Date.now();
-        this.notifyTick(now);
+        this.lastMessageAt = now;
 
         try {
           const parsed: unknown = JSON.parse(event.data);
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return;
+          }
           const data = parsed as Record<string, unknown>;
 
           if (
@@ -349,23 +378,32 @@ class SseStreamService {
           }
 
           const batch: Record<string, Quote> = {};
+          let validQuoteCount = 0;
           const singleQuoteHint =
             typeof data.symbol === 'string' &&
-            (typeof data.ltp === 'number' || typeof data.last_price === 'number');
+            (typeof data.ltp === 'number' ||
+              typeof data.last_price === 'number');
 
           if (singleQuoteHint) {
             const q = sanitizeQuote(data, String(data.symbol));
-            if (q) batch[q.symbol] = q;
+            if (q) {
+              batch[q.symbol] = q;
+              validQuoteCount += 1;
+            }
           } else {
             for (const [key, rawQuote] of Object.entries(data)) {
               if (rawQuote && typeof rawQuote === 'object') {
                 const q = sanitizeQuote(rawQuote, key);
-                if (q) batch[q.symbol] = q;
+                if (q) {
+                  batch[q.symbol] = q;
+                  validQuoteCount += 1;
+                }
               }
             }
           }
 
-          if (Object.keys(batch).length > 0) {
+          if (validQuoteCount > 0) {
+            this.notifyTick(now);
             this.queueTicks(batch);
           }
         } catch {
@@ -385,7 +423,9 @@ class SseStreamService {
       this.closeEventSource();
       this.setStatus(
         'disconnected',
-        err instanceof Error ? err.message : 'Failed to initialize EventSource'
+        err instanceof Error
+          ? err.message
+          : 'Failed to initialize EventSource'
       );
       this.scheduleReconnect();
       return false;
@@ -415,6 +455,7 @@ class SseStreamService {
     this.stopStaleWatchdog();
     this.closeEventSource();
     this.pendingTicks = {};
+    this.pendingTickCount = 0;
     this.reconnectAttempts = 0;
     this.setStatus('disconnected', 'Stream closed by client');
   }

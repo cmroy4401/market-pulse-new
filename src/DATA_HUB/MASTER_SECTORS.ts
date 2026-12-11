@@ -418,6 +418,19 @@ export const MASTER_SECTORS: readonly MasterSector[] = [
   },
 ] as const;
 
+const STOCK_SECTOR_ALIASES: Readonly<Record<string, string>> = {
+  TATAMOTORS: 'TMPV',
+  ZOMATO: 'ETERNAL',
+  LTIM: 'LTM',
+  'MCDOWELL-N': 'UNITDSPR',
+  MOTHERSUMI: 'MOTHERSON',
+};
+
+function normalizeStockKey(symbol: string): string {
+  const clean = symbol.toUpperCase().trim();
+  return STOCK_SECTOR_ALIASES[clean] ?? clean;
+}
+
 /**
  * 2. O(1) PRECOMPUTED LOOKUP INDEXES
  */
@@ -444,6 +457,26 @@ const STOCK_TO_SECTOR_MAP: ReadonlyMap<string, MasterSector> = (() => {
       const sym = sector.stockSymbols[j].toUpperCase();
       if (!map.has(sym)) {
         map.set(sym, sector);
+      }
+    }
+  }
+  return map;
+})();
+
+const EMPTY_PEERS: readonly string[] = Object.freeze([]);
+
+const PEER_SYMBOLS_BY_STOCK: ReadonlyMap<string, readonly string[]> = (() => {
+  const map = new Map<string, readonly string[]>();
+  for (let i = 0; i < MASTER_SECTORS.length; i++) {
+    const sector = MASTER_SECTORS[i];
+    const allSyms = sector.stockSymbols;
+    for (let j = 0; j < allSyms.length; j++) {
+      const target = allSyms[j].toUpperCase();
+      if (!map.has(target)) {
+        const peers = Object.freeze(
+          allSyms.filter((s) => s.toUpperCase() !== target)
+        );
+        map.set(target, peers);
       }
     }
   }
@@ -508,7 +541,7 @@ export function getSectorByIndexSymbol(indexSymbol: string): MasterSector | unde
 
 export function getSectorForStock(symbol: string): MasterSector | undefined {
   if (!symbol) return undefined;
-  return STOCK_TO_SECTOR_MAP.get(symbol.toUpperCase().trim());
+  return STOCK_TO_SECTOR_MAP.get(normalizeStockKey(symbol));
 }
 
 export function getSectorNameForStock(symbol: string): string | undefined {
@@ -524,16 +557,14 @@ export function getSectorIndexSymbol(sectorId: string): string | undefined {
 }
 
 export function getSectorStockSymbols(sectorId: string): readonly string[] {
-  return getSectorById(sectorId)?.stockSymbols ?? [];
+  return getSectorById(sectorId)?.stockSymbols ?? EMPTY_PEERS;
 }
 
 /**
- * Returns peer stock symbols in the same canonical sector (excluding the target symbol).
+ * O(1) zero-allocation peer lookup: returns peer stock symbols in the same
+ * canonical sector (excluding the target symbol).
  */
 export function getPeerSymbols(symbol: string): readonly string[] {
-  if (!symbol) return [];
-  const clean = symbol.toUpperCase().trim();
-  const sector = STOCK_TO_SECTOR_MAP.get(clean);
-  if (!sector) return [];
-  return sector.stockSymbols.filter((s) => s.toUpperCase() !== clean);
+  if (!symbol) return EMPTY_PEERS;
+  return PEER_SYMBOLS_BY_STOCK.get(normalizeStockKey(symbol)) ?? EMPTY_PEERS;
 }

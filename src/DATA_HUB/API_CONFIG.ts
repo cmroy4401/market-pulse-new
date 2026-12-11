@@ -1,49 +1,141 @@
 // src/DATA_HUB/API_CONFIG.ts
 
 /**
- * Single centralized Backend API configuration & timeout helper.
- * Every REST and SSE call inside src/DATA_HUB/ resolves its URL from here.
+ * ============================================================================
+ * CENTRAL BACKEND API CONFIGURATION, ENDPOINT REGISTRY & TIMEOUT CONTROLLER
+ * Single Responsibility: Base URL resolution, deterministic URL building,
+ * typed endpoint/timeout registries, and leak-free AbortSignal composition.
+ * Zero state, zero UI, zero network execution.
+ * ============================================================================
  */
-export const API_BASE_URL: string = (
-  import.meta.env.VITE_API_BASE ||
-  import.meta.env.VITE_BACKEND_URL ||
-  (typeof window !== 'undefined' && window.location.hostname === 'localhost'
-    ? 'http://localhost:8787'
-    : '')
-).replace(/\/+$/, '');
 
-export function buildApiUrl(path: string, params?: Record<string, string | number | undefined>): string {
-  const cleanPath = path.startsWith('/') ? path : `/${path}`;
-  const base = `${API_BASE_URL}${cleanPath}`;
-  if (!params) return base;
+const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1']);
+const DEFAULT_LOCAL_BACKEND = 'http://localhost:8787';
+const MIN_TIMEOUT_MS = 100;
 
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== '') {
-      search.set(key, String(value));
-    }
+function resolveInitialBaseUrl(): string {
+  const envBase =
+    (import.meta.env.VITE_API_BASE as string | undefined) ||
+    (import.meta.env.VITE_BACKEND_URL as string | undefined) ||
+    '';
+
+  const trimmedEnv = envBase.trim();
+  if (trimmedEnv.length > 0) {
+    return trimmedEnv.replace(/\/+$/, '');
   }
-  const qs = search.toString();
-  return qs ? `${base}?${qs}` : base;
+
+  if (
+    typeof window !== 'undefined' &&
+    LOCAL_DEV_HOSTS.has(window.location.hostname)
+  ) {
+    return DEFAULT_LOCAL_BACKEND;
+  }
+
+  return '';
 }
 
-export function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): {
+export const API_BASE_URL: string = resolveInitialBaseUrl();
+
+export function getApiBaseUrl(): string {
+  return API_BASE_URL;
+}
+
+/**
+ * Single immutable registry for every backend API route used by src/DATA_HUB/.
+ */
+export const API_ENDPOINTS = {
+  STATUS: '/api/status',
+  QUOTES: '/api/quotes',
+  STREAM: '/api/stream',
+  OPTIONS_ATM: '/api/options/atm',
+  MARKET: '/api/market',
+  CANDLES_HISTORY: '/api/candles/history',
+  CANDLES_INTRADAY: '/api/candles/intraday',
+  UNDERLYINGS_CATALOGUE: '/underlyings.json',
+} as const;
+
+/**
+ * Centralized timeout presets (milliseconds) tuned per endpoint payload class.
+ */
+export const API_TIMEOUTS = {
+  DEFAULT: 20_000,
+  STATUS: 10_000,
+  QUOTES: 8_000,
+  OPTIONS_ATM: 6_000,
+  MARKET: 20_000,
+  CANDLES: 25_000,
+  CATALOGUE: 8_000,
+} as const;
+
+export type ApiQueryParams = Record<string, string | number | boolean | undefined | null>;
+
+/**
+ * Builds a canonical backend URL with deterministically sorted query parameters
+ * so request deduplication cache keys stay stable regardless of caller key order.
+ */
+export function buildApiUrl(path: string, params?: ApiQueryParams): string {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const isSameOriginStatic = cleanPath.endsWith('.json') && !cleanPath.startsWith('/api/');
+  const base = isSameOriginStatic ? cleanPath : `${API_BASE_URL}${cleanPath}`;
+
+  if (!params) return base;
+
+  const entries = Object.entries(params)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .sort(([a], [b]) => a.localeCompare(b));
+
+  if (entries.length === 0) return base;
+
+  const search = new URLSearchParams();
+  for (let i = 0; i < entries.length; i++) {
+    search.set(entries[i][0], String(entries[i][1]));
+  }
+  return `${base}?${search.toString()}`;
+}
+
+export interface TimeoutSignalHandle {
   signal: AbortSignal;
   cleanup: () => void;
-} {
-  const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+}
 
-  const onExternalAbort = () => controller.abort();
+/**
+ * Creates a leak-free composite AbortSignal combining an internal timeout
+ * (reason = TimeoutError) and an optional external caller AbortSignal.
+ */
+export function createTimeoutSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal | null
+): TimeoutSignalHandle {
+  const safeTimeout = Math.max(
+    MIN_TIMEOUT_MS,
+    Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : API_TIMEOUTS.DEFAULT
+  );
+
+  const controller = new AbortController();
+
+  const timer = globalThis.setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort(new DOMException(`Request timed out after ${safeTimeout}ms`, 'TimeoutError'));
+    }
+  }, safeTimeout);
+
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(
+        externalSignal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      );
+    }
+  };
+
   if (externalSignal) {
     if (externalSignal.aborted) {
-      controller.abort();
+      onExternalAbort();
     } else {
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
 
-  const cleanup = () => {
+  const cleanup = (): void => {
     globalThis.clearTimeout(timer);
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);
@@ -51,6 +143,20 @@ export function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSig
   };
 
   return { signal: controller.signal, cleanup };
+}
+
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException || err instanceof Error) &&
+    err.name === 'AbortError'
+  );
+}
+
+export function isTimeoutError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException || err instanceof Error) &&
+    err.name === 'TimeoutError'
+  );
 }
 
 export function isTabVisible(): boolean {

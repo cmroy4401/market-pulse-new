@@ -1,6 +1,6 @@
 // src/DATA_HUB/QUOTES_API.ts
 
-import { buildApiUrl } from './API_CONFIG';
+import { API_ENDPOINTS, API_TIMEOUTS, buildApiUrl } from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
 import type { Quote, BuildupType, ConnectionStatus } from './MARKET_TYPES';
 import { INDEX_BY_SYMBOL, INDEX_BY_KEY, resolveIndexSymbol } from './MASTER_INDICES';
@@ -9,7 +9,7 @@ import { STOCK_BY_SYMBOL, STOCK_BY_KEY, resolveStockSymbol } from './MASTER_STOC
 /**
  * ============================================================================
  * LIVE QUOTES & BACKEND HEALTH REST API
- * Single Responsibility: /api/quotes & /api/status fetchers + Upstox v2/v3
+ * Single Responsibility: /api/quotes & /api/status fetchers + Upstox V3
  * Quote Sanitizer + Canonical Symbol Resolution.
  * 100% Spot & Real OI only. Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
@@ -41,6 +41,15 @@ interface QuotesApiPayload {
   error?: unknown;
 }
 
+interface StatusProviderPayload {
+  id?: unknown;
+  label?: unknown;
+  connectionStatus?: unknown;
+  connectionError?: unknown;
+  lastTickAt?: unknown;
+  quotesCount?: unknown;
+}
+
 interface StatusApiPayload {
   hasToken?: unknown;
   token?: unknown;
@@ -49,6 +58,7 @@ interface StatusApiPayload {
   stream?: unknown;
   connected?: unknown;
   timestamp?: unknown;
+  provider?: StatusProviderPayload | null;
   lastError?: { message?: unknown } | null;
   error?: unknown;
 }
@@ -80,10 +90,11 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
   const trimmed = rawKeyOrSym.trim();
   const upper = trimmed.toUpperCase();
 
-  // Upstox Market Quote v2/v3 keys sometimes replace '|' with ':' (e.g. 'NSE_INDEX:Nifty 50')
-  const pipeVariant = trimmed.includes(':') && !trimmed.includes('|')
-    ? trimmed.replace(':', '|')
-    : trimmed;
+  // Upstox Market Quote V3 keys sometimes use ':' instead of '|' (e.g. 'NSE_INDEX:Nifty 50')
+  const pipeVariant =
+    trimmed.includes(':') && !trimmed.includes('|')
+      ? trimmed.replace(':', '|')
+      : trimmed;
 
   // 1. Canonical Master Index lookup & alias resolution
   const byIdx =
@@ -92,7 +103,8 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
     INDEX_BY_KEY.get(pipeVariant);
   if (byIdx) return byIdx.symbol;
 
-  const resolvedIdx = resolveIndexSymbol(trimmed) || resolveIndexSymbol(pipeVariant);
+  const resolvedIdx =
+    resolveIndexSymbol(trimmed) || resolveIndexSymbol(pipeVariant);
   if (resolvedIdx) return resolvedIdx;
 
   // 2. Canonical Master Stock lookup & demerger alias resolution
@@ -102,7 +114,8 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
     STOCK_BY_KEY.get(pipeVariant);
   if (byStock) return byStock.symbol;
 
-  const resolvedStock = resolveStockSymbol(trimmed) || resolveStockSymbol(pipeVariant);
+  const resolvedStock =
+    resolveStockSymbol(trimmed) || resolveStockSymbol(pipeVariant);
   if (resolvedStock) return resolvedStock;
 
   // 3. Clean common broker prefixes as final fallback
@@ -144,7 +157,7 @@ const VALID_BUILDUP_SET = new Set<BuildupType>([
 ]);
 
 /**
- * Normalizes backend REST/SSE quote objects AND raw Upstox v2/v3 Full Market
+ * Normalizes backend REST/SSE quote objects AND raw Upstox V3 Full Market
  * Quote payloads (`last_price`, `prev_close_price`, `previous_oi`, `average_price`,
  * `ohlc`, `last_trade_time`) without fabricating missing fields.
  */
@@ -152,7 +165,9 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
   const raw = readRecord(rawInput);
   if (!raw) return null;
 
-  const rawSym = String(raw.symbol ?? raw.instrument_token ?? fallbackSymbol ?? '').trim();
+  const rawSym = String(
+    raw.symbol ?? raw.instrument_token ?? fallbackSymbol ?? ''
+  ).trim();
   const standardSymbol = resolveStandardSymbol(rawSym);
   if (!standardSymbol) return null;
 
@@ -165,12 +180,13 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
   const open = rawOpen !== undefined && rawOpen > 0 ? rawOpen : 0;
 
   const rawHigh = readFinite(raw.high) ?? readFinite(ohlc?.high);
-  const high = rawHigh !== undefined && rawHigh > 0 ? Math.max(rawHigh, ltp) : 0;
+  const high =
+    rawHigh !== undefined && rawHigh > 0 ? Math.max(rawHigh, ltp) : 0;
 
   const rawLow = readFinite(raw.low) ?? readFinite(ohlc?.low);
   const low = rawLow !== undefined && rawLow > 0 ? Math.min(rawLow, ltp) : 0;
 
-  // Previous Close: prefer explicit prevClose / Upstox v3 `prev_close_price`;
+  // Previous Close: prefer explicit prevClose / Upstox V3 `prev_close_price`;
   // never fabricate prevClose = ltp when unavailable.
   const netChange = readFinite(raw.net_change);
   let prevClose =
@@ -184,13 +200,28 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
 
   if (prevClose > 0 && rawChangePct === undefined) {
     changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
-  } else if (prevClose === 0 && netChange !== undefined && ltp - netChange > 0) {
+  } else if (
+    prevClose === 0 &&
+    netChange !== undefined &&
+    ltp - netChange > 0
+  ) {
     prevClose = Number((ltp - netChange).toFixed(2));
     if (rawChangePct === undefined && prevClose > 0) {
       changePct = Number(((netChange / prevClose) * 100).toFixed(2));
     }
-  } else if (prevClose === 0 && rawChangePct !== undefined && rawChangePct !== 0 && 1 + rawChangePct / 100 > 0) {
+  } else if (
+    prevClose === 0 &&
+    rawChangePct !== undefined &&
+    rawChangePct !== 0 &&
+    1 + rawChangePct / 100 > 0
+  ) {
     prevClose = Number((ltp / (1 + rawChangePct / 100)).toFixed(2));
+  } else if (prevClose === 0 && rawChangePct === undefined) {
+    const ohlcClose = readFinite(ohlc?.close);
+    if (ohlcClose !== undefined && ohlcClose > 0) {
+      prevClose = ohlcClose;
+      changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
+    }
   }
 
   const rawVol = readFinite(raw.volume) ?? readFinite(ohlc?.volume);
@@ -203,7 +234,8 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
   const oi = rawOi !== undefined && rawOi >= 0 ? rawOi : undefined;
 
   const rawPrevOi = readFinite(raw.prevOi) ?? readFinite(raw.previous_oi);
-  const prevOi = rawPrevOi !== undefined && rawPrevOi >= 0 ? rawPrevOi : undefined;
+  const prevOi =
+    rawPrevOi !== undefined && rawPrevOi >= 0 ? rawPrevOi : undefined;
 
   const rawOiChangePct = readFinite(raw.oiChangePct);
   let oiChangePct: number | undefined;
@@ -217,17 +249,20 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
   const oiDelta =
     oiChangePct ?? (oi !== undefined && prevOi !== undefined ? oi - prevOi : 0);
 
-  const rawBuildup = typeof raw.buildup === 'string' ? (raw.buildup as BuildupType) : undefined;
+  const rawBuildup =
+    typeof raw.buildup === 'string' ? (raw.buildup as BuildupType) : undefined;
   const buildup: BuildupType =
     rawBuildup && VALID_BUILDUP_SET.has(rawBuildup)
       ? rawBuildup
       : classifyBuildup(priceDelta, oiDelta);
 
   const rawAvgVol = readFinite(raw.avgVolume);
-  const avgVolume = rawAvgVol !== undefined && rawAvgVol > 0 ? rawAvgVol : undefined;
+  const avgVolume =
+    rawAvgVol !== undefined && rawAvgVol > 0 ? rawAvgVol : undefined;
 
   const rawSurge = readFinite(raw.volumeSurgeRatio);
-  const volumeSurgeRatio = rawSurge !== undefined && rawSurge > 0 ? rawSurge : undefined;
+  const volumeSurgeRatio =
+    rawSurge !== undefined && rawSurge > 0 ? rawSurge : undefined;
 
   const rawLastTrade =
     readFinite(raw.lastTradeAt) ??
@@ -268,13 +303,13 @@ export async function fetchLiveQuotesWithMeta(
   signal?: AbortSignal,
   force = false
 ): Promise<QuotesFetchResult> {
-  const url = buildApiUrl('/api/quotes');
+  const url = buildApiUrl(API_ENDPOINTS.QUOTES);
 
   try {
     const res = await sharedFetchJson<QuotesApiPayload>(
       url,
       { cache: 'no-store', signal },
-      { ttlMs: force ? 0 : 1_500, timeoutMs: 8_000 }
+      { ttlMs: force ? 0 : 1_500, timeoutMs: API_TIMEOUTS.QUOTES }
     );
 
     if (!res.ok) {
@@ -346,15 +381,17 @@ export async function fetchLiveQuotes(
 /**
  * Checks backend health, Upstox access token status, and network latency (/api/status).
  */
-export async function fetchBackendStatus(signal?: AbortSignal): Promise<BackendStatusResult> {
-  const url = buildApiUrl('/api/status');
+export async function fetchBackendStatus(
+  signal?: AbortSignal
+): Promise<BackendStatusResult> {
+  const url = buildApiUrl(API_ENDPOINTS.STATUS);
   const t0 = Date.now();
 
   try {
     const res = await sharedFetchJson<StatusApiPayload>(
       url,
       { cache: 'no-store', signal },
-      { ttlMs: 4_000, timeoutMs: 10_000 }
+      { ttlMs: 4_000, timeoutMs: API_TIMEOUTS.STATUS }
     );
     const latencyMs = Math.max(1, Date.now() - t0);
 
@@ -371,19 +408,42 @@ export async function fetchBackendStatus(signal?: AbortSignal): Promise<BackendS
     }
 
     const json = res.data;
+    const providerStatus =
+      typeof json?.provider?.connectionStatus === 'string'
+        ? json.provider.connectionStatus
+        : typeof json?.status === 'string'
+          ? json.status
+          : '';
+
     const hasToken = Boolean(
-      json?.hasToken ?? json?.token ?? (json?.status !== 'no-token')
+      json?.hasToken ??
+        json?.token ??
+        (providerStatus !== 'no-token' && json?.status !== 'no-token')
     );
     const streamReady = Boolean(json?.ready ?? json?.stream ?? true);
 
-    const status: ConnectionStatus = !hasToken
-      ? 'no-token'
-      : json?.status === 'connected' || json?.connected
-        ? 'connected'
-        : 'connecting';
+    let status: ConnectionStatus;
+    if (!hasToken || providerStatus === 'no-token') {
+      status = 'no-token';
+    } else if (
+      providerStatus === 'connected' ||
+      json?.status === 'connected' ||
+      Boolean(json?.connected)
+    ) {
+      status = 'connected';
+    } else if (providerStatus === 'error') {
+      status = 'error';
+    } else if (providerStatus === 'disconnected') {
+      status = 'disconnected';
+    } else {
+      status = 'connecting';
+    }
 
     const message =
-      (typeof json?.lastError?.message === 'string' && json.lastError.message) ||
+      (typeof json?.lastError?.message === 'string' &&
+        json.lastError.message) ||
+      (typeof json?.provider?.connectionError === 'string' &&
+        json.provider.connectionError) ||
       (typeof json?.error === 'string' && json.error) ||
       null;
 

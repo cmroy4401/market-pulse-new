@@ -1,12 +1,13 @@
 // src/DATA_HUB/MARKET_STORE.ts
 
 import { create } from 'zustand';
-import { persist, createJSONStorage, type StateStorage } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
+import { resolveIndexSymbol } from './MASTER_INDICES';
 import type {
-  Quote,
+  ActiveChartItem,
   BuildupType,
   ConnectionStatus,
-  ActiveChartItem,
+  Quote,
 } from './MARKET_TYPES';
 
 export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
@@ -15,8 +16,8 @@ export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
  * ============================================================================
  * CENTRAL REACTIVE MARKET STORE (ZUSTAND v5)
  * Single Responsibility: High-frequency Live Quotes State, Connection Status,
- * Telemetry, Focus Symbol, and Active Chart Selection.
- * Zero Network Fetch, Zero Secret Storage, Zero Unnecessary Re-renders.
+ * Telemetry, Focus Symbol, and Chart Popup Launcher.
+ * Zero Network Fetch, Zero Secret Storage, Canonical Key Normalization.
  * ============================================================================
  */
 
@@ -101,7 +102,6 @@ if (typeof window !== 'undefined') {
     if (document.visibilityState === 'hidden') flushPendingWrites();
   });
 
-  // Auto-clean oversized legacy store key if it still holds stale quotes or secrets
   try {
     const legacy = localStorage.getItem(LEGACY_PERSIST_KEY);
     if (legacy && legacy.length > 4_000) {
@@ -112,8 +112,24 @@ if (typeof window !== 'undefined') {
   }
 }
 
+function canonicalSymbol(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const directIdx = resolveIndexSymbol(trimmed);
+  if (directIdx) return directIdx;
+
+  const stripped = trimmed
+    .toUpperCase()
+    .replace(/^(NSE|BSE):/, '')
+    .replace(/^NSE_EQ\|/, '')
+    .replace(/^NSE_INDEX\|/, '')
+    .replace(/^BSE_INDEX\|/, '')
+    .trim();
+  return resolveIndexSymbol(stripped) ?? stripped;
+}
+
 /**
- * Shallow equality check on Quote fields to prevent wasted React re-renders.
+ * Shallow equality check across all reactive Quote fields to eliminate wasted React re-renders.
  */
 function isQuoteUnchanged(prev: Quote | undefined, next: Quote): boolean {
   if (!prev) return false;
@@ -124,7 +140,11 @@ function isQuoteUnchanged(prev: Quote | undefined, next: Quote): boolean {
     prev.high === next.high &&
     prev.low === next.low &&
     prev.oi === next.oi &&
-    prev.buildup === next.buildup
+    prev.oiChangePct === next.oiChangePct &&
+    prev.vwap === next.vwap &&
+    prev.volumeSurgeRatio === next.volumeSurgeRatio &&
+    prev.buildup === next.buildup &&
+    prev.lastTradeAt === next.lastTradeAt
   );
 }
 
@@ -145,25 +165,26 @@ export const useMarketStore = create<MarketStoreState>()(
       activeChart: null,
 
       setFocus: (symbol: string) => {
-        const clean = symbol.toUpperCase().trim();
+        const clean = canonicalSymbol(symbol);
         if (!clean || get().focus === clean) return;
         set({ focus: clean });
       },
 
       updateQuote: (symbol: string, quote: Quote) => {
-        if (!quote || !(quote.ltp > 0)) return;
-        const key = symbol.toUpperCase().trim();
-        const prev = get().quotes[key];
-        if (isQuoteUnchanged(prev, quote)) return;
+        if (!quote || !Number.isFinite(quote.ltp) || !(quote.ltp > 0)) return;
+        const key = canonicalSymbol(symbol || quote.symbol);
+        if (!key) return;
 
-        set((state) => {
-          const nextQuotes = { ...state.quotes, [key]: quote };
-          return {
-            quotes: nextQuotes,
-            lastTickAt: Date.now(),
-            liveQuoteCount: prev ? state.liveQuoteCount : state.liveQuoteCount + 1,
-          };
-        });
+        const normalized: Quote =
+          quote.symbol === key ? quote : { ...quote, symbol: key };
+        const prev = get().quotes[key];
+        if (isQuoteUnchanged(prev, normalized)) return;
+
+        set((state) => ({
+          quotes: { ...state.quotes, [key]: normalized },
+          lastTickAt: Date.now(),
+          liveQuoteCount: prev ? state.liveQuoteCount : state.liveQuoteCount + 1,
+        }));
       },
 
       updateBatchQuotes: (batch: Record<string, Quote>) => {
@@ -179,18 +200,24 @@ export const useMarketStore = create<MarketStoreState>()(
           for (let i = 0; i < entries.length; i++) {
             const rawKey = entries[i][0];
             const incoming = entries[i][1];
-            if (!incoming || !(incoming.ltp > 0)) continue;
+            if (!incoming || !Number.isFinite(incoming.ltp) || !(incoming.ltp > 0)) {
+              continue;
+            }
 
-            const key = rawKey.toUpperCase().trim();
-            const existing = state.quotes[key];
-            if (isQuoteUnchanged(existing, incoming)) continue;
+            const key = canonicalSymbol(rawKey || incoming.symbol);
+            if (!key) continue;
+
+            const normalized: Quote =
+              incoming.symbol === key ? incoming : { ...incoming, symbol: key };
+            const existing = nextQuotes[key];
+            if (isQuoteUnchanged(existing, normalized)) continue;
 
             if (!mutated) {
               nextQuotes = { ...state.quotes };
               mutated = true;
             }
             if (!existing) addedCount += 1;
-            nextQuotes[key] = incoming;
+            nextQuotes[key] = normalized;
           }
 
           if (!mutated) return state;
@@ -203,7 +230,10 @@ export const useMarketStore = create<MarketStoreState>()(
         });
       },
 
-      setConnectionStatus: (status: ConnectionStatus, error: string | null = null) => {
+      setConnectionStatus: (
+        status: ConnectionStatus,
+        error: string | null = null
+      ) => {
         const cur = get();
         if (cur.connectionStatus === status && cur.connectionError === error) {
           return;
@@ -215,9 +245,14 @@ export const useMarketStore = create<MarketStoreState>()(
         });
       },
 
-      setLastTickAt: (epochMs: number) => set({ lastTickAt: epochMs }),
+      setLastTickAt: (epochMs: number) => {
+        if (Number.isFinite(epochMs) && epochMs > 0) {
+          set({ lastTickAt: epochMs });
+        }
+      },
 
-      setActiveChart: (item: ActiveChartItem | null) => set({ activeChart: item }),
+      setActiveChart: (item: ActiveChartItem | null) =>
+        set({ activeChart: item }),
 
       openChartTab: (item: ActiveChartItem) => {
         if (typeof window === 'undefined') return;
@@ -225,20 +260,19 @@ export const useMarketStore = create<MarketStoreState>()(
         if (now - lastChartPopupAt < 400) return;
         lastChartPopupAt = now;
 
-        const raw = (item.symbol || '').toUpperCase().trim();
-        const clean = raw
-          .replace(/^(NSE|BSE):/, '')
-          .replace(/^NSE_EQ\|/, '')
-          .replace(/^NSE_INDEX\|/, '')
-          .replace(/^BSE_INDEX\|/, '')
-          .trim();
-
+        const clean = canonicalSymbol(item.symbol || '');
         const sym = encodeURIComponent(clean || item.symbol);
         const nm = encodeURIComponent(item.name || clean || item.symbol);
-        const q = get().quotes[clean] ?? get().quotes[raw];
-        const ltpParam = q && q.ltp > 0 ? `&ltp=${encodeURIComponent(String(q.ltp))}` : '';
+        const q =
+          get().quotes[clean] ??
+          get().quotes[(item.symbol || '').toUpperCase().trim()];
+
+        const ltpParam =
+          q && q.ltp > 0 ? `&ltp=${encodeURIComponent(String(q.ltp))}` : '';
         const pcParam =
-          q && q.prevClose > 0 ? `&prevClose=${encodeURIComponent(String(q.prevClose))}` : '';
+          q && q.prevClose > 0
+            ? `&prevClose=${encodeURIComponent(String(q.prevClose))}`
+            : '';
         const chgParam =
           q && Number.isFinite(q.changePct)
             ? `&chg=${encodeURIComponent(String(q.changePct))}`
@@ -263,15 +297,18 @@ export const useMarketStore = create<MarketStoreState>()(
     {
       name: PERSIST_KEY,
       storage: createJSONStorage(() => debouncedSafeStorage),
-      // Persist ONLY tiny UI focus preference — never quotes, never tokens/secrets
       partialize: (state) => ({
         focus: state.focus,
       }),
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<MarketStoreState>;
+        const restoredFocus =
+          typeof p.focus === 'string' && p.focus.trim()
+            ? canonicalSymbol(p.focus)
+            : '';
         return {
           ...current,
-          focus: typeof p.focus === 'string' && p.focus.trim() ? p.focus.toUpperCase() : current.focus,
+          focus: restoredFocus || current.focus,
           quotes: {},
           liveQuoteCount: 0,
           lastTickAt: null,
@@ -283,19 +320,31 @@ export const useMarketStore = create<MarketStoreState>()(
 
 /**
  * Granular Atomic Selectors:
- * Ensures only the specific card/component subscribed to a symbol re-renders on tick.
+ * Ensures only the specific card/badge subscribed to a symbol re-renders on tick.
  */
-export const useQuote = (symbol: string): Quote | undefined =>
-  useMarketStore((state) => state.quotes[symbol.toUpperCase()]);
+export const useQuote = (symbol: string): Quote | undefined => {
+  const key = canonicalSymbol(symbol);
+  return useMarketStore((state) => state.quotes[key]);
+};
 
-export const useQuoteLtp = (symbol: string): number =>
-  useMarketStore((state) => state.quotes[symbol.toUpperCase()]?.ltp ?? 0);
+export const useQuoteLtp = (symbol: string): number => {
+  const key = canonicalSymbol(symbol);
+  return useMarketStore((state) => state.quotes[key]?.ltp ?? 0);
+};
 
-export const useQuoteChangePct = (symbol: string): number =>
-  useMarketStore((state) => state.quotes[symbol.toUpperCase()]?.changePct ?? 0);
+export const useQuoteChangePct = (symbol: string): number => {
+  const key = canonicalSymbol(symbol);
+  return useMarketStore((state) => state.quotes[key]?.changePct ?? 0);
+};
+
+export const useFocusSymbol = (): string =>
+  useMarketStore((state) => state.focus);
 
 export const useConnectionStatus = (): ConnectionStatus =>
   useMarketStore((state) => state.connectionStatus);
+
+export const useConnectionError = (): string | null =>
+  useMarketStore((state) => state.connectionError);
 
 export const useLastTickAt = (): number | null =>
   useMarketStore((state) => state.lastTickAt);

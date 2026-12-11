@@ -289,6 +289,15 @@ export const EXTENDED_INDICES: readonly MasterInstrument[] = [
     sectorName: 'INDEX',
   },
   {
+    symbol: 'FOCIT',
+    name: 'FOCIT',
+    instrumentKey: 'BSE_INDEX|FOCIT',
+    isIndex: true,
+    lot: 45,
+    sectorId: 'index',
+    sectorName: 'INDEX',
+  },
+  {
     symbol: 'NIFTYNXT50',
     name: 'Nifty Next 50',
     instrumentKey: 'NSE_INDEX|Nifty Next 50',
@@ -327,7 +336,9 @@ const ALL_KNOWN_INDICES: readonly MasterInstrument[] = [
   ...EXTENDED_INDICES,
 ];
 
-const CORE_INDEX_SYMBOL_SET = new Set(CORE_INDICES.map((idx) => idx.symbol.toUpperCase()));
+const CORE_INDEX_SYMBOL_SET = new Set(
+  CORE_INDICES.map((idx) => idx.symbol.toUpperCase())
+);
 
 /**
  * 4. O(1) LOOKUP MAPS (Priority-First: CORE_INDICES always win over sectoral aliases)
@@ -346,15 +357,17 @@ export const INDEX_BY_KEY: ReadonlyMap<string, MasterInstrument> = (() => {
   const map = new Map<string, MasterInstrument>();
   for (let i = 0; i < ALL_KNOWN_INDICES.length; i++) {
     const item = ALL_KNOWN_INDICES[i];
-    // First-write-wins protects FINNIFTY ('NSE_INDEX|Nifty Fin Service', lot 60)
-    // from being overwritten by NIFTY_FIN_SERVICE (lot 1).
-    if (!map.has(item.instrumentKey)) {
-      map.set(item.instrumentKey, item);
-    }
-    const upperKey = item.instrumentKey.toUpperCase();
-    if (!map.has(upperKey)) {
-      map.set(upperKey, item);
-    }
+    const pipeKey = item.instrumentKey;
+    const upperPipeKey = pipeKey.toUpperCase();
+    const colonKey = pipeKey.replace('|', ':');
+    const upperColonKey = colonKey.toUpperCase();
+
+    // First-write-wins protects core F&O indices (e.g. FINNIFTY lot 60)
+    // from being overwritten by sectoral aliases sharing the same key.
+    if (!map.has(pipeKey)) map.set(pipeKey, item);
+    if (!map.has(upperPipeKey)) map.set(upperPipeKey, item);
+    if (!map.has(colonKey)) map.set(colonKey, item);
+    if (!map.has(upperColonKey)) map.set(upperColonKey, item);
   }
   return map;
 })();
@@ -367,16 +380,19 @@ const ALIAS_TO_SYMBOL_MAP: Readonly<Record<string, string>> = {
   NIFTY50: 'NIFTY',
   'NSE:NIFTY50': 'NIFTY',
   'NSE_INDEX|NIFTY 50': 'NIFTY',
+  'NSE_INDEX:NIFTY 50': 'NIFTY',
 
   'BANK NIFTY': 'BANKNIFTY',
   'NIFTY BANK': 'BANKNIFTY',
   'NSE:BANKNIFTY': 'BANKNIFTY',
   'NSE_INDEX|NIFTY BANK': 'BANKNIFTY',
+  'NSE_INDEX:NIFTY BANK': 'BANKNIFTY',
 
   'FIN NIFTY': 'FINNIFTY',
   'NIFTY FIN SERVICE': 'FINNIFTY',
   'NSE:FINNIFTY': 'FINNIFTY',
   'NSE_INDEX|NIFTY FIN SERVICE': 'FINNIFTY',
+  'NSE_INDEX:NIFTY FIN SERVICE': 'FINNIFTY',
 
   'MIDCAP NIFTY': 'MIDCPNIFTY',
   'NIFTY MID SELECT': 'MIDCPNIFTY',
@@ -384,21 +400,32 @@ const ALIAS_TO_SYMBOL_MAP: Readonly<Record<string, string>> = {
   MIDCAPNIFTY: 'MIDCPNIFTY',
   'NSE:MIDCPNIFTY': 'MIDCPNIFTY',
   'NSE_INDEX|NIFTY MID SELECT': 'MIDCPNIFTY',
+  'NSE_INDEX:NIFTY MID SELECT': 'MIDCPNIFTY',
 
   'BSE:SENSEX': 'SENSEX',
   'BSE_INDEX|SENSEX': 'SENSEX',
+  'BSE_INDEX:SENSEX': 'SENSEX',
 
   'INDIA VIX': 'INDIAVIX',
   VIX: 'INDIAVIX',
   'NSE:INDIAVIX': 'INDIAVIX',
   'NSE_INDEX|INDIA VIX': 'INDIAVIX',
+  'NSE_INDEX:INDIA VIX': 'INDIAVIX',
 
   'BSE:BANKEX': 'BANKEX',
   'BSE_INDEX|BANKEX': 'BANKEX',
+  'BSE_INDEX:BANKEX': 'BANKEX',
+  'BSE:FOCIT': 'FOCIT',
+  'BSE_INDEX|FOCIT': 'FOCIT',
+  'BSE_INDEX:FOCIT': 'FOCIT',
   'NSE:NIFTYNXT50': 'NIFTYNXT50',
   'NIFTY NEXT 50': 'NIFTYNXT50',
+  'NSE_INDEX|NIFTY NEXT 50': 'NIFTYNXT50',
+  'NSE_INDEX:NIFTY NEXT 50': 'NIFTYNXT50',
   'BSE:SENSEX50': 'SENSEX50',
   'SENSEX 50': 'SENSEX50',
+  'BSE_INDEX|SENSEX50': 'SENSEX50',
+  'BSE_INDEX:SENSEX50': 'SENSEX50',
 };
 
 /**
@@ -421,7 +448,8 @@ export function resolveIndexSymbol(query: string): string | null {
 export function getIndexInstrument(symbolOrKey: string): MasterInstrument | undefined {
   const sym = resolveIndexSymbol(symbolOrKey);
   if (sym) return INDEX_BY_SYMBOL.get(sym);
-  return INDEX_BY_KEY.get(symbolOrKey.trim()) ?? INDEX_BY_KEY.get(symbolOrKey.trim().toUpperCase());
+  const trimmed = symbolOrKey.trim();
+  return INDEX_BY_KEY.get(trimmed) ?? INDEX_BY_KEY.get(trimmed.toUpperCase());
 }
 
 export function getIndexInstrumentKey(symbolOrKey: string): string | null {

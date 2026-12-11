@@ -1,99 +1,46 @@
 // src/DATA_HUB/OPTION_CHAIN_PARSER.ts
 
-/**
- * PURE OPTION CHAIN SCHEMA-1 PARSER & STRIKE MATRIX GENERATOR
- * Single Responsibility: Raw Backend JSON -> Sanitized, Strongly-Typed, O(1) Indexed Model.
- * Zero UI, Zero Network Calls, Zero Fake Data.
- */
-
-export type ContractSide = 'CE' | 'PE';
-
-/**
- * Sanitized Contract Quote representing a single listed strike & side.
- */
-export interface ParsedContractQuote {
-  strike: number;
-  side: ContractSide;
-  ltp: number;
-  prevClose: number | null;
-  oi: number;
-  prevOi: number | null;
-  volume: number;
-  prevVolumeLots: number | null;
-  avgPrice: number;
-  iv: number | null;
-  bid: number;
-  ask: number;
-  bidQty: number;
-  askQty: number;
-  spreadPct: number | null;
-  dayHigh: number | null;
-  dayLow: number | null;
-  lastTradeAt: number | null;
-  delta: number | null;
-  isTradeable: boolean;
-}
+import type {
+  ContractSide,
+  RawContractTuple,
+  RawMarketFilePayload,
+  RawMarketSeriesPayload,
+  ParsedContractQuote,
+  ParsedContractSeries,
+  ParsedMarketFile,
+} from './OPTION_CHAIN_TYPES';
 
 /**
- * O(1) Strike Matrix Map Node: Instant lookup for both CE and PE at any strike.
+ * ============================================================================
+ * OPTION CHAIN SCHEMA-1 PURE PARSER & TUPLE DECOMPRESSOR
+ * Single Responsibility: Raw Backend JSON -> Clean Sanitized Model.
+ * Zero UI, Zero Network Calls, Zero Fake Fallbacks.
+ * ============================================================================
  */
-export interface StrikeMatrixEntry {
-  strike: number;
-  ce: ParsedContractQuote | null;
-  pe: ParsedContractQuote | null;
-}
-
-/**
- * Parsed Option Series for a single expiry & underlying.
- */
-export interface ParsedContractSeries {
-  symbol: string;
-  kind: 'index' | 'stock';
-  expiry: string;
-  lot: number;
-  lotSource: 'catalogue' | 'api';
-  at: number;
-  spot: number;
-  spotPrevClose: number | null;
-  atm: number | null;
-  isLive: boolean;
-  quotes: ParsedContractQuote[];
-  idleQuotes: ParsedContractQuote[];
-  strikeMap: Map<number, StrikeMatrixEntry>;
-  strikes: number[];
-  tapeTime: number | null;
-}
-
-/**
- * Parsed Market File Schema-1 Root.
- */
-export interface ParsedMarketFile {
-  at: number;
-  date: string;
-  series: ParsedContractSeries[];
-  minutes: Array<[string, number]>;
-  ladders?: Record<string, string[]>;
-}
-
-// ---------------------------------------------------------------------------
-// 1. HELPERS & VALIDATION GUARDS
-// ---------------------------------------------------------------------------
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-const EXPIRY_CUTOFF_MINUTES = 15 * 60 + 30; // 15:30 IST
-
-const isFiniteNum = (val: unknown): val is number =>
-  typeof val === 'number' && Number.isFinite(val);
-
-const toNumOrNull = (val: unknown): number | null =>
-  isFiniteNum(val) ? val : null;
+const EXPIRY_CUTOFF_MINUTES_IST = 15 * 60 + 30; // 15:30 IST Market Close
 
 /**
- * Pure IST time parts helper.
+ * Robust numeric parser that handles both direct numbers and vendor string numbers ("150.5").
  */
-function getIstMinutesOfDay(ms: number): number {
-  const istOffset = 330 * 60_000;
-  const istDate = new Date(ms + istOffset);
+function parseFiniteNumber(val: unknown): number | null {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : null;
+  }
+  if (typeof val === 'string' && val.trim().length > 0) {
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+/**
+ * Calculates current minute of day in Indian Standard Time (UTC+05:30).
+ */
+export function getIstMinuteOfDay(epochMs: number): number {
+  const istOffsetMs = 330 * 60_000;
+  const istDate = new Date(epochMs + istOffsetMs);
   return istDate.getUTCHours() * 60 + istDate.getUTCMinutes();
 }
 
@@ -103,243 +50,241 @@ function getIstMinutesOfDay(ms: number): number {
 export function isLiveExpiry(marketDate: string, expiry: string, atMs: number): boolean {
   if (expiry < marketDate) return false;
   if (expiry > marketDate) return true;
-  return getIstMinutesOfDay(atMs) < EXPIRY_CUTOFF_MINUTES;
+  return getIstMinuteOfDay(atMs) < EXPIRY_CUTOFF_MINUTES_IST;
 }
 
 /**
- * Calculates bid-ask spread percentage. Discards inverted books (ask < bid).
+ * Bid-Ask Spread Sanitizer:
+ * Discards inverted books (ask < bid) and avoids division by zero.
  */
-function computeSpreadPct(bid: number, ask: number): number | null {
-  if (!(bid > 0) || !(ask > 0) || ask < bid) return null;
+export function computeSpreadPct(bid: number, ask: number): number | null {
+  if (bid <= 0 || ask <= 0 || ask < bid) {
+    return null;
+  }
   const mid = (bid + ask) / 2;
   return mid > 0 ? Number((((ask - bid) / mid) * 100).toFixed(2)) : null;
 }
 
-// ---------------------------------------------------------------------------
-// 2. SCHEMA-1 TUPLE DECOMPRESSOR (Handles 17 & 18 Element Arrays Safely)
-// ---------------------------------------------------------------------------
-
 /**
- * Tuple Definition:
+ * Schema-1 Raw Tuple Decompressor:
+ * Handles 17-element or 18-element compact arrays:
  * [0] strike, [1] side (0=CE, 1=PE), [2] ltp, [3] prevClose, [4] oi, [5] prevOi,
  * [6] volume, [7] prevVolumeLots, [8] avgPrice, [9] iv, [10] bid, [11] ask,
  * [12] bidQty, [13] askQty, [14] dayHigh, [15] dayLow, [16] lastTradeAt, [17] delta (optional)
  */
 export function parseContractTuple(row: unknown): ParsedContractQuote | null {
-  if (!Array.isArray(row) || row.length < 17) return null;
+  if (!Array.isArray(row) || row.length < 17) {
+    return null;
+  }
 
-  const strike = row[0];
-  const sideFlag = row[1];
-  const ltp = row[2];
-  const prevClose = row[3];
-  const oi = row[4];
-  const prevOi = row[5];
-  const volume = row[6];
-  const prevVolumeLots = row[7];
-  const avgPrice = row[8];
-  const iv = row[9];
-  const bid = row[10];
-  const ask = row[11];
-  const bidQty = row[12];
-  const askQty = row[13];
-  const dayHigh = row[14];
-  const dayLow = row[15];
-  const lastTradeAt = row[16];
-  const delta = row.length > 17 ? row[17] : null;
+  const strike = parseFiniteNumber(row[0]);
+  const sideFlag = parseFiniteNumber(row[1]);
+  const ltp = parseFiniteNumber(row[2]);
+  const oi = parseFiniteNumber(row[4]);
+  const volume = parseFiniteNumber(row[6]);
 
-  // Strict Numerical Guards
-  if (!isFiniteNum(strike) || strike <= 0) return null;
+  // Essential fields must be valid numbers (Zero fake assumptions)
+  if (strike === null || strike <= 0) return null;
   if (sideFlag !== 0 && sideFlag !== 1) return null;
-  if (!isFiniteNum(ltp) || !isFiniteNum(oi) || !isFiniteNum(volume)) return null;
+  if (ltp === null || oi === null || volume === null) return null;
 
-  const validBid = isFiniteNum(bid) && bid >= 0 ? bid : 0;
-  const validAsk = isFiniteNum(ask) && ask >= 0 ? ask : 0;
-  const validBidQty = isFiniteNum(bidQty) && bidQty >= 0 ? bidQty : 0;
-  const validAskQty = isFiniteNum(askQty) && askQty >= 0 ? askQty : 0;
+  const prevClose = parseFiniteNumber(row[3]);
+  const prevOi = parseFiniteNumber(row[5]);
+  const prevVolumeLots = parseFiniteNumber(row[7]);
+  const avgPrice = parseFiniteNumber(row[8]) ?? 0;
+  const iv = parseFiniteNumber(row[9]);
 
+  const rawBid = parseFiniteNumber(row[10]) ?? 0;
+  const rawAsk = parseFiniteNumber(row[11]) ?? 0;
+  const validBid = rawBid >= 0 ? rawBid : 0;
+  const validAsk = rawAsk >= 0 ? rawAsk : 0;
+
+  const validBidQty = Math.max(0, parseFiniteNumber(row[12]) ?? 0);
+  const validAskQty = Math.max(0, parseFiniteNumber(row[13]) ?? 0);
+
+  const dayHigh = parseFiniteNumber(row[14]);
+  const dayLow = parseFiniteNumber(row[15]);
+  const lastTradeAt = parseFiniteNumber(row[16]);
+  const rawDelta = row.length > 17 ? parseFiniteNumber(row[17]) : null;
+
+  const side: ContractSide = sideFlag === 0 ? 'CE' : 'PE';
+
+  // Normalize Delta to positive magnitude (0.0 to 1.05)
   const realDelta =
-    isFiniteNum(delta) && Math.abs(delta) <= 1.05
-      ? Number(Math.abs(delta).toFixed(3))
+    rawDelta !== null && Math.abs(rawDelta) <= 1.05
+      ? Number(Math.abs(rawDelta).toFixed(3))
       : null;
 
-  const realIv =
-    isFiniteNum(iv) && iv > 0
-      ? Number(iv.toFixed(2))
-      : null;
+  // Real Implied Volatility
+  const realIv = iv !== null && iv > 0 ? Number(iv.toFixed(2)) : null;
 
   return {
     strike,
-    side: sideFlag === 0 ? 'CE' : 'PE',
+    side,
     ltp: Math.max(0, ltp),
-    prevClose: toNumOrNull(prevClose),
+    prevClose: prevClose !== null && prevClose > 0 ? prevClose : null,
     oi: Math.max(0, oi),
-    prevOi: toNumOrNull(prevOi),
+    prevOi: prevOi !== null && prevOi >= 0 ? prevOi : null,
     volume: Math.max(0, volume),
-    prevVolumeLots: toNumOrNull(prevVolumeLots),
-    avgPrice: isFiniteNum(avgPrice) && avgPrice >= 0 ? avgPrice : 0,
+    prevVolumeLots: prevVolumeLots !== null && prevVolumeLots >= 0 ? prevVolumeLots : null,
+    avgPrice: Math.max(0, avgPrice),
     iv: realIv,
     bid: validBid,
     ask: validAsk,
     bidQty: validBidQty,
     askQty: validAskQty,
     spreadPct: computeSpreadPct(validBid, validAsk),
-    dayHigh: toNumOrNull(dayHigh),
-    dayLow: toNumOrNull(dayLow),
-    lastTradeAt: toNumOrNull(lastTradeAt),
+    dayHigh: dayHigh !== null && dayHigh > 0 ? dayHigh : null,
+    dayLow: dayLow !== null && dayLow > 0 ? dayLow : null,
+    lastTradeAt: lastTradeAt !== null && lastTradeAt > 0 ? lastTradeAt : null,
     delta: realDelta,
     isTradeable: volume > 0 && ltp > 0,
   };
 }
 
-// ---------------------------------------------------------------------------
-// 3. ZERO-ALLOCATION STRIKE MATRIX INDEXER (O(1) Map Generator)
-// ---------------------------------------------------------------------------
+/**
+ * Parses a single contract series payload for one underlying and expiry date.
+ */
+export function parseContractSeries(
+  seriesPayload: RawMarketSeriesPayload,
+  marketDate: string
+): ParsedContractSeries | null {
+  if (!seriesPayload || typeof seriesPayload !== 'object') return null;
 
-export function generateStrikeMatrix(
-  quotes: ParsedContractQuote[],
-  idleQuotes: ParsedContractQuote[] = []
-): { matrix: Map<number, StrikeMatrixEntry>; strikes: number[] } {
-  const matrix = new Map<number, StrikeMatrixEntry>();
+  const symbol = String(seriesPayload.s || '').toUpperCase().trim();
+  const kind = seriesPayload.k;
+  const expiry = String(seriesPayload.e || '').trim();
+
+  if (!symbol || (kind !== 'index' && kind !== 'stock')) return null;
+  if (!DATE_REGEX.test(expiry)) return null;
+
+  const lot = parseFiniteNumber(seriesPayload.lot);
+  const at = parseFiniteNumber(seriesPayload.t);
+  const spot = parseFiniteNumber(seriesPayload.sp);
+
+  if (lot === null || at === null || spot === null || spot <= 0) return null;
+  if (!Array.isArray(seriesPayload.r)) return null;
+
+  const activeQuotes: ParsedContractQuote[] = [];
   const strikeSet = new Set<number>();
 
-  const processQuote = (q: ParsedContractQuote) => {
-    strikeSet.add(q.strike);
-    let entry = matrix.get(q.strike);
-    if (!entry) {
-      entry = { strike: q.strike, ce: null, pe: null };
-      matrix.set(q.strike, entry);
+  for (let i = 0; i < seriesPayload.r.length; i++) {
+    const quote = parseContractTuple(seriesPayload.r[i]);
+    if (quote) {
+      activeQuotes.push(quote);
+      strikeSet.add(quote.strike);
     }
-    if (q.side === 'CE') {
-      if (!entry.ce || (q.volume > 0 && entry.ce.volume === 0)) {
-        entry.ce = q;
-      }
-    } else {
-      if (!entry.pe || (q.volume > 0 && entry.pe.volume === 0)) {
-        entry.pe = q;
-      }
-    }
-  };
-
-  // Active quotes take precedence
-  for (let i = 0; i < quotes.length; i++) {
-    processQuote(quotes[i]);
   }
-  // Fill remaining gaps with idle (zero-volume/zero-oi) quotes if any
-  for (let i = 0; i < idleQuotes.length; i++) {
-    processQuote(idleQuotes[i]);
+
+  const idleQuotes: ParsedContractQuote[] = [];
+  if (Array.isArray(seriesPayload.z)) {
+    for (let i = 0; i < seriesPayload.z.length; i++) {
+      const quote = parseContractTuple(seriesPayload.z[i]);
+      if (quote) {
+        idleQuotes.push(quote);
+        strikeSet.add(quote.strike);
+      }
+    }
   }
 
   const sortedStrikes = Array.from(strikeSet).sort((a, b) => a - b);
-  return { matrix, strikes: sortedStrikes };
+  const isLive = isLiveExpiry(marketDate, expiry, at);
+  const prevClose = parseFiniteNumber(seriesPayload.pc);
+  const atm = parseFiniteNumber(seriesPayload.atm);
+  const tapeTime = parseFiniteNumber(seriesPayload.tp);
+
+  return {
+    symbol,
+    kind,
+    expiry,
+    lot: Math.max(1, Math.round(lot)),
+    lotSource: seriesPayload.ls === 'api' ? 'api' : 'catalogue',
+    at,
+    spot,
+    spotPrevClose: prevClose !== null && prevClose > 0 ? prevClose : null,
+    atm: atm !== null && atm > 0 ? atm : null,
+    isLive,
+    quotes: activeQuotes,
+    idleQuotes,
+    strikeMap: new Map(), // Handled strictly in STRIKE_MATRIX_INDEXER (File 12)
+    strikes: sortedStrikes,
+    tapeTime: tapeTime !== null && tapeTime > 0 ? tapeTime : null,
+  };
 }
 
-// ---------------------------------------------------------------------------
-// 4. MAIN OPTION CHAIN MARKET PARSER
-// ---------------------------------------------------------------------------
+/**
+ * Main Root Parser: Parses full `/api/market` response into clean memory model.
+ */
+export function parseMarketFile(rawBody: unknown): ParsedMarketFile | null {
+  if (!rawBody || typeof rawBody !== 'object') return null;
+  const payload = rawBody as RawMarketFilePayload;
 
-export function parseOptionChainMarket(body: unknown): ParsedMarketFile | null {
-  if (!body || typeof body !== 'object') return null;
-  const raw = body as Record<string, unknown>;
-
-  // Schema & Root Time Validation
-  if (raw.schema !== 1 || !isFiniteNum(raw.t) || typeof raw.date !== 'string') return null;
-  if (!DATE_REGEX.test(raw.date) || !Array.isArray(raw.series)) return null;
+  const at = parseFiniteNumber(payload.t);
+  if (payload.schema !== 1 || at === null || typeof payload.date !== 'string') {
+    return null;
+  }
+  if (!DATE_REGEX.test(payload.date) || !Array.isArray(payload.series)) {
+    return null;
+  }
 
   const parsedSeriesList: ParsedContractSeries[] = [];
-
-  for (const item of raw.series) {
-    if (!item || typeof item !== 'object') continue;
-    const s = item as Record<string, unknown>;
-
-    if (typeof s.s !== 'string' || (s.k !== 'index' && s.k !== 'stock')) continue;
-    if (typeof s.e !== 'string' || !DATE_REGEX.test(s.e)) continue;
-    if (!isFiniteNum(s.lot) || !isFiniteNum(s.t) || !isFiniteNum(s.sp) || s.sp <= 0) continue;
-    if (!Array.isArray(s.r)) continue;
-
-    const activeQuotes: ParsedContractQuote[] = [];
-    for (let i = 0; i < s.r.length; i++) {
-      const q = parseContractTuple(s.r[i]);
-      if (q) activeQuotes.push(q);
+  for (let i = 0; i < payload.series.length; i++) {
+    const series = parseContractSeries(payload.series[i], payload.date);
+    if (series) {
+      parsedSeriesList.push(series);
     }
-
-    const idleQuotes: ParsedContractQuote[] = [];
-    if (Array.isArray(s.z)) {
-      for (let i = 0; i < s.z.length; i++) {
-        const q = parseContractTuple(s.z[i]);
-        if (q) idleQuotes.push(q);
-      }
-    }
-
-    const { matrix, strikes } = generateStrikeMatrix(activeQuotes, idleQuotes);
-    const isLive = isLiveExpiry(raw.date, s.e, raw.t);
-
-    parsedSeriesList.push({
-      symbol: s.s.toUpperCase().trim(),
-      kind: s.k,
-      expiry: s.e,
-      lot: Math.max(1, Math.round(s.lot)),
-      lotSource: s.ls === 'api' ? 'api' : 'catalogue',
-      at: s.t,
-      spot: s.sp,
-      spotPrevClose: isFiniteNum(s.pc) && s.pc > 0 ? s.pc : null,
-      atm: isFiniteNum(s.atm) && s.atm > 0 ? s.atm : null,
-      isLive,
-      quotes: activeQuotes,
-      idleQuotes,
-      strikeMap: matrix,
-      strikes,
-      tapeTime: isFiniteNum(s.tp) && s.tp > 0 ? s.tp : null,
-    });
   }
 
-  // Parse Historical Minutes Snapshots for Baseline Windows (5m, 15m, 30m, 1h)
-  const minutes: Array<[string, number]> = [];
-  if (Array.isArray(raw.minutes)) {
-    for (const entry of raw.minutes) {
-      if (Array.isArray(entry) && typeof entry[0] === 'string' && isFiniteNum(entry[1])) {
-        minutes.push([entry[0], entry[1]]);
+  // Parse baseline snapshot timestamps (5m, 15m, 30m, 1h lookbacks)
+  const minutesList: Array<[string, number]> = [];
+  if (Array.isArray(payload.minutes)) {
+    for (let i = 0; i < payload.minutes.length; i++) {
+      const entry = payload.minutes[i];
+      if (Array.isArray(entry) && typeof entry[0] === 'string') {
+        const timeMs = parseFiniteNumber(entry[1]);
+        if (timeMs !== null) {
+          minutesList.push([entry[0], timeMs]);
+        }
       }
     }
-    minutes.sort((a, b) => a[1] - b[1]);
+    minutesList.sort((a, b) => a[1] - b[1]);
   }
 
-  // Parse Expiry Ladders
+  // Parse Symbol Expiry Ladders
   const ladders: Record<string, string[]> = {};
-  if (raw.ladders && typeof raw.ladders === 'object' && !Array.isArray(raw.ladders)) {
-    for (const [sym, dates] of Object.entries(raw.ladders as Record<string, unknown>)) {
+  if (payload.ladders && typeof payload.ladders === 'object') {
+    for (const [sym, dates] of Object.entries(payload.ladders)) {
       if (Array.isArray(dates) && dates.length > 0) {
-        ladders[sym.toUpperCase().trim()] = dates.filter(
-          (d) => typeof d === 'string' && DATE_REGEX.test(d)
-        ).sort();
+        ladders[sym.toUpperCase().trim()] = dates
+          .filter((d) => typeof d === 'string' && DATE_REGEX.test(d))
+          .sort();
       }
     }
   }
 
   return {
-    at: raw.t,
-    date: raw.date,
+    at,
+    date: payload.date,
     series: parsedSeriesList,
-    minutes,
+    minutes: minutesList,
     ...(Object.keys(ladders).length > 0 ? { ladders } : {}),
   };
 }
 
-// ---------------------------------------------------------------------------
-// 5. BASELINE TIME SELECTOR
-// ---------------------------------------------------------------------------
-
 /**
- * Finds the nearest stored minute timestamp from `targetMinutesAgo` within safety tolerance.
+ * Baseline Time Matcher:
+ * Finds the closest snapshot within safety tolerance for lookback comparisons.
  */
 export function pickBaselineMinute(
   market: ParsedMarketFile,
-  targetMinutesAgo: number,
-  toleranceMs = 120_000
+  minutesAgo: number,
+  toleranceMs = 150_000
 ): { minute: string; at: number } | null {
-  const targetMs = market.at - targetMinutesAgo * 60_000;
+  const targetMs = market.at - minutesAgo * 60_000;
   let best: [string, number] | null = null;
 
-  for (const entry of market.minutes) {
+  for (let i = 0; i < market.minutes.length; i++) {
+    const entry = market.minutes[i];
     if (entry[1] >= market.at) continue;
     if (!best || Math.abs(entry[1] - targetMs) < Math.abs(best[1] - targetMs)) {
       best = entry;

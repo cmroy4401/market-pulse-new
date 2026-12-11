@@ -58,7 +58,11 @@ export function getIstMinuteOfDay(epochMs: number): number {
  * CAS-Aware Expiry Settlement Guard:
  * Matches NSE's 15:40 IST derivatives close from 2026-08-03 onward (15:30 prior).
  */
-export function isLiveExpiry(marketDate: string, expiry: string, atMs: number): boolean {
+export function isLiveExpiry(
+  marketDate: string,
+  expiry: string,
+  atMs: number
+): boolean {
   if (expiry < marketDate) return false;
   if (expiry > marketDate) return true;
   const closeMinutes =
@@ -97,7 +101,14 @@ export function parseContractTuple(row: unknown): ParsedContractQuote | null {
 
   if (strike === null || !(strike > 0)) return null;
   if (sideFlag !== 0 && sideFlag !== 1) return null;
-  if (ltp === null || ltp < 0 || oi === null || oi < 0 || volume === null || volume < 0) {
+  if (
+    ltp === null ||
+    ltp < 0 ||
+    oi === null ||
+    oi < 0 ||
+    volume === null ||
+    volume < 0
+  ) {
     return null;
   }
 
@@ -144,7 +155,8 @@ export function parseContractTuple(row: unknown): ParsedContractQuote | null {
     oi,
     prevOi: prevOi !== null && prevOi >= 0 ? prevOi : null,
     volume,
-    prevVolumeLots: prevVolumeLots !== null && prevVolumeLots >= 0 ? prevVolumeLots : null,
+    prevVolumeLots:
+      prevVolumeLots !== null && prevVolumeLots >= 0 ? prevVolumeLots : null,
     avgPrice: Math.max(0, avgPrice),
     iv: realIv,
     bid: validBid,
@@ -193,6 +205,7 @@ export function parseContractSeries(
       strikeSet.add(quote.strike);
     }
   }
+  activeQuotes.sort((a, b) => a.strike - b.strike);
 
   const idleQuotes: ParsedContractQuote[] = [];
   if (Array.isArray(seriesPayload.z)) {
@@ -203,6 +216,7 @@ export function parseContractSeries(
         strikeSet.add(quote.strike);
       }
     }
+    idleQuotes.sort((a, b) => a.strike - b.strike);
   }
 
   let listedStrikes: number[] | undefined;
@@ -256,7 +270,9 @@ export function parseContractSeries(
  * Main Root Parser: Parses full `/api/market` Schema-1 payload into clean memory model.
  */
 export function parseMarketFile(rawBody: unknown): ParsedMarketFile | null {
-  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) return null;
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return null;
+  }
   const payload = rawBody as Partial<RawMarketFilePayload>;
 
   const at = parseFiniteNumber(payload.t);
@@ -290,13 +306,21 @@ export function parseMarketFile(rawBody: unknown): ParsedMarketFile | null {
   }
 
   const ladders: Record<string, string[]> = {};
-  if (payload.ladders && typeof payload.ladders === 'object' && !Array.isArray(payload.ladders)) {
+  if (
+    payload.ladders &&
+    typeof payload.ladders === 'object' &&
+    !Array.isArray(payload.ladders)
+  ) {
     for (const [rawSym, dates] of Object.entries(payload.ladders)) {
       const sym = canonicalizeSymbol(rawSym);
       if (sym && Array.isArray(dates) && dates.length > 0) {
-        const validDates = dates
-          .filter((d): d is string => typeof d === 'string' && DATE_REGEX.test(d))
-          .sort();
+        const validDates = Array.from(
+          new Set(
+            dates.filter(
+              (d): d is string => typeof d === 'string' && DATE_REGEX.test(d)
+            )
+          )
+        ).sort();
         if (validDates.length > 0) {
           ladders[sym] = validDates;
         }

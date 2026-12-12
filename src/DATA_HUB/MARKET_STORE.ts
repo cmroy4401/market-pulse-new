@@ -144,19 +144,24 @@ function canonicalSymbol(raw: string): string {
 }
 
 /**
- * Shallow equality check across all reactive Quote fields to eliminate wasted React re-renders.
+ * Full shallow equality check across all reactive Quote fields to eliminate
+ * wasted React re-renders while never dropping partial open/prevClose updates.
  */
 function isQuoteUnchanged(prev: Quote | undefined, next: Quote): boolean {
   if (!prev) return false;
   return (
     prev.ltp === next.ltp &&
-    prev.changePct === next.changePct &&
-    prev.volume === next.volume &&
+    prev.open === next.open &&
     prev.high === next.high &&
     prev.low === next.low &&
+    prev.prevClose === next.prevClose &&
+    prev.changePct === next.changePct &&
+    prev.volume === next.volume &&
     prev.oi === next.oi &&
+    prev.prevOi === next.prevOi &&
     prev.oiChangePct === next.oiChangePct &&
     prev.vwap === next.vwap &&
+    prev.avgVolume === next.avgVolume &&
     prev.volumeSurgeRatio === next.volumeSurgeRatio &&
     prev.buildup === next.buildup &&
     prev.lastTradeAt === next.lastTradeAt
@@ -335,7 +340,7 @@ export const useMarketStore = create<MarketStoreState>()(
 
 /**
  * Granular Atomic Selectors:
- * Ensures only the specific card/badge subscribed to a symbol re-renders on tick.
+ * Ensures only the specific card/badge subscribed to a symbol or metric re-renders.
  */
 export const useQuote = (symbol: string): Quote | undefined => {
   const key = canonicalSymbol(symbol);
@@ -363,3 +368,12 @@ export const useConnectionError = (): string | null =>
 
 export const useLastTickAt = (): number | null =>
   useMarketStore((state) => state.lastTickAt);
+
+export const useLiveQuoteCount = (): number =>
+  useMarketStore((state) => state.liveQuoteCount);
+
+export const useMarketSource = (): MarketSourceMode =>
+  useMarketStore((state) => state.source);
+
+export const useActiveChart = (): ActiveChartItem | null =>
+  useMarketStore((state) => state.activeChart);

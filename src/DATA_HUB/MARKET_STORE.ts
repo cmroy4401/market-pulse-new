@@ -24,7 +24,7 @@ export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
  * Single Responsibility: High-frequency Live Quotes State, Connection Status,
  * Telemetry, Focus Symbol, and Chart Popup Launcher.
  * Zero Network Fetch, Zero Secret Storage, Canonical Key Normalization,
- * and Atomic + Shallow-Diff Selectors.
+ * and Atomic + Shallow-Diff Selectors (including `useQuoteChangePts`).
  * ============================================================================
  */
 
@@ -157,7 +157,7 @@ export function canonicalSymbol(raw: string): string {
 
 /**
  * Full shallow equality check across all reactive Quote fields to eliminate
- * wasted React re-renders while never dropping partial open/prevClose updates.
+ * wasted React re-renders while never dropping partial updates or points changes.
  */
 function isQuoteUnchanged(prev: Quote | undefined, next: Quote): boolean {
   if (!prev) return false;
@@ -168,6 +168,7 @@ function isQuoteUnchanged(prev: Quote | undefined, next: Quote): boolean {
     prev.low === next.low &&
     prev.prevClose === next.prevClose &&
     prev.changePct === next.changePct &&
+    prev.changePts === next.changePts &&
     prev.volume === next.volume &&
     prev.oi === next.oi &&
     prev.prevOi === next.prevOi &&
@@ -441,6 +442,17 @@ export const useQuoteLtp = (symbol: string): number => {
 export const useQuoteChangePct = (symbol: string): number => {
   const key = canonicalSymbol(symbol);
   return useMarketStore((state) => state.quotes[key]?.changePct ?? 0);
+};
+
+export const useQuoteChangePts = (symbol: string): number => {
+  const key = canonicalSymbol(symbol);
+  const q = useMarketStore((state) => state.quotes[key]);
+  if (!q) return 0;
+  return q.changePts !== undefined
+    ? q.changePts
+    : q.prevClose > 0
+      ? Number((q.ltp - q.prevClose).toFixed(2))
+      : 0;
 };
 
 /**

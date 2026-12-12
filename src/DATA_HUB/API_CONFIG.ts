@@ -44,7 +44,7 @@ export function getApiBaseUrl(): string {
 }
 
 /**
- * Single immutable registry for every backend API route used by src/DATA_HUB/.
+ * Single immutable registry for every backend API route used across the platform.
  */
 export const API_ENDPOINTS = {
   STATUS: '/api/status',
@@ -53,6 +53,7 @@ export const API_ENDPOINTS = {
   OPTIONS_ATM: '/api/options/atm',
   MARKET: '/api/market',
   INSTRUMENTS: '/api/instruments',
+  NEWS: '/api/news',
   CANDLES_HISTORY: '/api/candles/history',
   CANDLES_INTRADAY: '/api/candles/intraday',
   UNDERLYINGS_CATALOGUE: '/underlyings.json',
@@ -68,6 +69,7 @@ export const API_TIMEOUTS = {
   OPTIONS_ATM: 6_000,
   MARKET: 20_000,
   INSTRUMENTS: 10_000,
+  NEWS: 8_000,
   CANDLES: 25_000,
   CATALOGUE: 8_000,
 } as const;

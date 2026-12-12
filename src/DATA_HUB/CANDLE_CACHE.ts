@@ -14,10 +14,13 @@ import type { Quote } from './MARKET_TYPES';
  * ============================================================================
  * CENTRAL SHARED CANDLE CACHE & DUAL-LANE SEED ENGINE
  * Single Responsibility: 1m/5m Shared Candle Buffers (O(1) Ring Buffers),
+ * IST Session-Anchored Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m),
  * Real-Time Tick Resampler, Dual-Lane Priority Seed Queue, and ORB Range Lock.
  * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
  */
+
+export type ResampleTimeframeMin = 1 | 3 | 5 | 15 | 30 | 60;
 
 export interface CachedCandle {
   time: number; // Unix timestamp in seconds (bucket start)
@@ -46,7 +49,8 @@ export interface CandleCacheStats {
 
 type CandleUpdateListener = (symbol: string) => void;
 
-const IST_OFFSET_MS = 330 * 60_000;
+const IST_OFFSET_SEC = 330 * 60;
+const IST_OFFSET_MS = IST_OFFSET_SEC * 1_000;
 const DAY_MS = 86_400_000;
 const MARKET_OPEN_MIN = 9 * 60 + 15;       // 09:15 IST
 const ORB_LOCK_MIN = 9 * 60 + 30;          // 09:30 IST
@@ -149,6 +153,21 @@ function normalizeTimestampMs(rawTs: string | number): number {
   }
   const parsed = Date.parse(String(rawTs));
   return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+/**
+ * Anchors intraday candle buckets strictly to NSE's 09:15 IST market open
+ * (critical for 30m -> 09:15/09:45 and 60m -> 09:15/10:15 bar alignment).
+ */
+function sessionBucketStartSec(timeSec: number, tfMinutes: ResampleTimeframeMin): number {
+  if (tfMinutes === 1) return Math.floor(timeSec / 60) * 60;
+  const stepSec = tfMinutes * 60;
+  const istSec = timeSec + IST_OFFSET_SEC;
+  const istDayStart = Math.floor(istSec / 86_400) * 86_400;
+  const sessionOpenIst = istDayStart + MARKET_OPEN_MIN * 60;
+  const offset = istSec - sessionOpenIst;
+  if (offset <= 0) return sessionOpenIst - IST_OFFSET_SEC;
+  return sessionOpenIst + Math.floor(offset / stepSec) * stepSec - IST_OFFSET_SEC;
 }
 
 const sleep = (ms: number) =>
@@ -754,6 +773,46 @@ class SharedCandleCacheEngine {
   public getCandles5m(symbol: string): CachedCandle[] {
     const ring = this.buffers5m.get(canonicalizeSymbol(symbol));
     return ring ? ring.toArray() : [];
+  }
+
+  /**
+   * Single-pass IST 09:15 session-anchored resampler from the shared 1m buffer.
+   * Ensures 1m/3m/5m/15m/30m/60m candles are identical across Chart, Strategies, and AI Agents.
+   */
+  public getResampledCandles(
+    symbol: string,
+    tfMinutes: ResampleTimeframeMin
+  ): CachedCandle[] {
+    if (tfMinutes === 1) return this.getCandles1m(symbol);
+    if (tfMinutes === 5) return this.getCandles5m(symbol);
+
+    const base1m = this.getCandles1m(symbol);
+    if (base1m.length === 0) return [];
+
+    const out: CachedCandle[] = [];
+    for (let i = 0; i < base1m.length; i++) {
+      const bar = base1m[i];
+      const bucketTime = sessionBucketStartSec(bar.time, tfMinutes);
+      const last = out[out.length - 1];
+
+      if (last && last.time === bucketTime) {
+        last.high = Math.max(last.high, bar.high);
+        last.low = Math.min(last.low, bar.low);
+        last.close = bar.close;
+        last.volume += bar.volume;
+      } else {
+        out.push({
+          time: bucketTime,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          volume: bar.volume,
+        });
+      }
+    }
+
+    return out;
   }
 
   public getOrbRange(symbol: string): OrbRange | null {

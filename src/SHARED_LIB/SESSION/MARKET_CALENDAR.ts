@@ -5,7 +5,7 @@
  * NSE MARKET CALENDAR & HOLIDAY ENGINE
  * Single Responsibility: NSE Trading Holidays, Weekend Checks, and Fast O(1)
  * Trading Day Resolution.
- * Zero DOM, Zero String-Allocation in hot paths, Pure Math based.
+ * Zero DOM, Zero String-Allocation in hot paths, Pure Epoch Arithmetic.
  * ============================================================================
  */
 
@@ -27,7 +27,7 @@ const NSE_HOLIDAYS_RAW = [
   '2025-05-01', // Maharashtra Day
   '2025-08-15', // Independence Day
   '2025-08-27', // Ganesh Chaturthi
-  '2025-10-02', // Gandhi Jayanti/Dussehra
+  '2025-10-02', // Gandhi Jayanti / Dussehra
   '2025-10-21', // Diwali Laxmi Pujan
   '2025-10-22', // Diwali Balipratipada
   '2025-11-05', // Guru Nanak Jayanti
@@ -51,7 +51,7 @@ const NSE_HOLIDAYS_RAW = [
   '2026-11-24', // Guru Nanak Jayanti
   '2026-12-25', // Christmas
 
-  // 2027 Holidays (Provisional/Projected)
+  // 2027 Holidays (Provisional / Projected)
   '2027-01-26', // Republic Day
   '2027-03-08', // Maha Shivaratri
   '2027-03-22', // Holi
@@ -64,25 +64,32 @@ const NSE_HOLIDAYS_RAW = [
   '2027-10-18', // Dussehra
   '2027-10-29', // Diwali
   '2027-12-25', // Christmas
-];
+] as const;
 
 /**
- * Precomputed O(1) Integer Hash Set for Holidays (e.g. 20260815)
+ * Precomputed O(1) Integer Hash Set for Holidays (e.g. 20261002).
  * Eliminates string allocation and parsing on every high-frequency tick.
  */
 const HOLIDAY_SET = new Set<number>(
-  NSE_HOLIDAYS_RAW.map((dateStr) => {
-    const clean = dateStr.replace(/-/g, '');
-    return parseInt(clean, 10);
-  })
+  NSE_HOLIDAYS_RAW.map((dateStr) => parseInt(dateStr.replace(/-/g, ''), 10))
 );
+
+const MAX_MAPPED_HOLIDAY_YEAR = 2027;
+const warnedUnmappedYears = new Set<number>();
+
+function assertFiniteEpoch(epochMs: number): number {
+  if (!Number.isFinite(epochMs)) {
+    throw new RangeError('Invalid time value');
+  }
+  return epochMs;
+}
 
 /**
  * Fast Integer Date Generator (YYYYMMDD) aligned to IST.
- * Avoids creating heavy string objects.
  */
-export function getIstDateInt(epochMs = Date.now()): number {
-  const ist = new Date(epochMs + IST_OFFSET_MS);
+export function getIstDateInt(epochMs: number = Date.now()): number {
+  const safeMs = assertFiniteEpoch(epochMs);
+  const ist = new Date(safeMs + IST_OFFSET_MS);
   return (
     ist.getUTCFullYear() * 10000 +
     (ist.getUTCMonth() + 1) * 100 +
@@ -92,87 +99,109 @@ export function getIstDateInt(epochMs = Date.now()): number {
 
 /**
  * Zero-Allocation Weekday Math.
- * 1970-01-01 was a Thursday (index 4). By doing strict math, we avoid `new Date()` entirely.
- * Returns 0 (Sun) to 6 (Sat).
+ * 1970-01-01 was a Thursday (index 4).
+ * Returns 0 (Sun) to 6 (Sat) in IST.
  */
-export function getIstWeekday(epochMs = Date.now()): number {
-  const daysSinceEpoch = Math.floor((epochMs + IST_OFFSET_MS) / DAY_MS);
-  return ((daysSinceEpoch + 4) % 7 + 7) % 7;
+export function getIstWeekday(epochMs: number = Date.now()): number {
+  const safeMs = assertFiniteEpoch(epochMs);
+  const daysSinceEpoch = Math.floor((safeMs + IST_OFFSET_MS) / DAY_MS);
+  return (((daysSinceEpoch + 4) % 7) + 7) % 7;
 }
 
 /**
- * Strict check if a specific epoch Ms falls on an NSE Trading Day (IST).
+ * Returns true if the given IST timestamp falls on a declared NSE holiday.
  */
-export function isTradingDay(epochMs = Date.now()): boolean {
-  const weekday = getIstWeekday(epochMs);
-  if (weekday === 0 || weekday === 6) return false;
-
+export function isMarketHoliday(epochMs: number = Date.now()): boolean {
   const dateInt = getIstDateInt(epochMs);
-  
-  // Dev Warning: Flag unmapped future years safely without breaking execution
+
   if (import.meta.env.DEV) {
     const year = Math.floor(dateInt / 10000);
-    if (year > 2027) {
-      console.warn(`[MARKET_CALENDAR] NSE holidays are unmapped for ${year}. Update NSE_HOLIDAYS_RAW.`);
+    if (year > MAX_MAPPED_HOLIDAY_YEAR && !warnedUnmappedYears.has(year)) {
+      warnedUnmappedYears.add(year);
+      console.warn(
+        `[MARKET_CALENDAR] NSE holidays are unmapped for ${year}. Update NSE_HOLIDAYS_RAW.`
+      );
     }
   }
 
-  return !HOLIDAY_SET.has(dateInt);
+  return HOLIDAY_SET.has(dateInt);
 }
 
 /**
- * In-memory LRU cache to prevent re-calculating the same lookback date repeatedly.
+ * Strict check if a specific epoch ms falls on an NSE Trading Day (IST).
+ */
+export function isTradingDay(epochMs: number = Date.now()): boolean {
+  const weekday = getIstWeekday(epochMs);
+  if (weekday === 0 || weekday === 6) return false;
+  return !isMarketHoliday(epochMs);
+}
+
+/**
+ * Bounded LRU cache storing exact integer `calendarDaysBack` per (dateInt, daysBack)
+ * so any intraday time-of-day query returns the exact prior trading session without
+ * ever dropping a day due to timestamp ordering.
  */
 const prevTradingDayCache = new Map<string, number>();
-const MAX_CACHE_SIZE = 50;
+const MAX_CACHE_SIZE = 64;
 
 /**
  * Returns the epoch timestamp of the exact same time `daysBack` trading days ago.
- * O(1) mostly due to internal caching. Skips weekends and official NSE holidays.
+ * Skips weekends and official NSE holidays while preserving exact time-of-day.
  */
-export function getPreviousTradingDay(daysBack: number, fromMs = Date.now()): number {
-  if (daysBack === 0) return fromMs;
+export function getPreviousTradingDay(
+  daysBack: number,
+  fromMs: number = Date.now()
+): number {
+  const safeMs = assertFiniteEpoch(fromMs);
+  const safeDaysBack = Number.isFinite(daysBack)
+    ? Math.max(0, Math.floor(daysBack))
+    : 0;
+  if (safeDaysBack === 0) return safeMs;
 
-  const dateInt = getIstDateInt(fromMs);
-  const cacheKey = `${dateInt}_${daysBack}`;
-  const cached = prevTradingDayCache.get(cacheKey);
-  if (cached !== undefined) {
-    // Preserve the original intra-day time component by applying exact day delta
-    const dayDeltaMs = Math.floor((fromMs - cached) / DAY_MS) * DAY_MS;
-    return fromMs - dayDeltaMs;
+  const dateInt = getIstDateInt(safeMs);
+  const cacheKey = `${dateInt}_${safeDaysBack}`;
+  const cachedCalendarDays = prevTradingDayCache.get(cacheKey);
+
+  if (cachedCalendarDays !== undefined) {
+    // True LRU promotion on hit
+    prevTradingDayCache.delete(cacheKey);
+    prevTradingDayCache.set(cacheKey, cachedCalendarDays);
+    return safeMs - cachedCalendarDays * DAY_MS;
   }
 
-  let currentMs = fromMs;
-  let daysCounted = 0;
-  let iterations = 0;
+  let calendarDaysBack = 0;
+  let tradingDaysCounted = 0;
+  const maxCalendarWalk = Math.max(100, safeDaysBack * 3 + 30);
 
-  // Safe fallback to prevent infinite loops (max 100 days lookup)
-  while (daysCounted < daysBack && iterations < 100) {
-    currentMs -= DAY_MS;
-    if (isTradingDay(currentMs)) {
-      daysCounted++;
+  while (tradingDaysCounted < safeDaysBack && calendarDaysBack < maxCalendarWalk) {
+    calendarDaysBack += 1;
+    if (isTradingDay(safeMs - calendarDaysBack * DAY_MS)) {
+      tradingDaysCounted += 1;
     }
-    iterations++;
   }
 
-  // Manage Cache Size
-  if (prevTradingDayCache.size > MAX_CACHE_SIZE) {
-    const firstKey = prevTradingDayCache.keys().next().value;
-    if (firstKey) prevTradingDayCache.delete(firstKey);
+  if (prevTradingDayCache.size >= MAX_CACHE_SIZE) {
+    const oldestKey = prevTradingDayCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      prevTradingDayCache.delete(oldestKey);
+    }
   }
-  
-  prevTradingDayCache.set(cacheKey, currentMs);
-  return currentMs;
+
+  prevTradingDayCache.set(cacheKey, calendarDaysBack);
+  return safeMs - calendarDaysBack * DAY_MS;
 }
 
 /**
- * Returns canonical string date YYYY-MM-DD safely shifted by trading days.
+ * Returns canonical IST string date YYYY-MM-DD safely shifted back by `daysBack` trading days.
  */
-export function getShiftedTradingDateStr(daysBack: number, fromMs = Date.now()): string {
+export function getShiftedTradingDateStr(
+  daysBack: number,
+  fromMs: number = Date.now()
+): string {
   const targetMs = getPreviousTradingDay(daysBack, fromMs);
-  const ist = new Date(targetMs + IST_OFFSET_MS);
-  const y = ist.getUTCFullYear();
-  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(ist.getUTCDate()).padStart(2, '0');
+  const dateInt = getIstDateInt(targetMs);
+  const y = Math.floor(dateInt / 10000);
+  const m = String(Math.floor((dateInt % 10000) / 100)).padStart(2, '0');
+  const d = String(dateInt % 100).padStart(2, '0');
   return `${y}-${m}-${d}`;
 }

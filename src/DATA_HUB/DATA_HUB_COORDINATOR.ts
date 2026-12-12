@@ -5,7 +5,10 @@ import {
   getRequestCacheStats,
   type RequestCacheStats,
 } from './REQUEST_CACHE';
-import { ALL_MASTER_INDICES } from './MASTER_INDICES';
+import {
+  ALL_MASTER_INDICES,
+  CORE_EXPRESS_INDEX_SYMBOLS,
+} from './MASTER_INDICES';
 import { MASTER_STOCKS } from './MASTER_STOCKS';
 import { universeStore } from './UNIVERSE_STORE';
 import { fetchBackendStatus, fetchLiveQuotes } from './QUOTES_API';
@@ -52,15 +55,7 @@ export interface DataHubHealthSnapshot {
 type HealthListener = (snapshot: DataHubHealthSnapshot) => void;
 export type SessionActivePredicate = (nowMs: number) => boolean;
 
-const CORE_EXPRESS_INDICES = [
-  'NIFTY',
-  'BANKNIFTY',
-  'SENSEX',
-  'FINNIFTY',
-  'MIDCPNIFTY',
-] as const;
-
-const CORE_EXPRESS_SET = new Set<string>(CORE_EXPRESS_INDICES);
+const CORE_EXPRESS_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
 
 const IST_OFFSET_MS = 330 * 60_000;
 const PRE_OPEN_START_MIN = 9 * 60; // 09:00 IST
@@ -174,7 +169,7 @@ class DataHubCoordinator {
       .map((q) => q.symbol);
 
     const targets = Array.from(
-      new Set([...CORE_EXPRESS_INDICES, ...topGainers, ...topLosers])
+      new Set([...CORE_EXPRESS_INDEX_SYMBOLS, ...topGainers, ...topLosers])
     );
     void candleCache.seedBatch(targets, false);
   }
@@ -390,7 +385,7 @@ class DataHubCoordinator {
       if (statusRes.ok) {
         const focusSym = useMarketStore.getState().focus;
         const expressTargets = Array.from(
-          new Set([...CORE_EXPRESS_INDICES, ...(focusSym ? [focusSym] : [])])
+          new Set([...CORE_EXPRESS_INDEX_SYMBOLS, ...(focusSym ? [focusSym] : [])])
         );
         void candleCache.seedBatch(expressTargets, true);
       }

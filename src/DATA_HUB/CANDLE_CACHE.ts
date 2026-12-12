@@ -1,12 +1,15 @@
 // src/DATA_HUB/CANDLE_CACHE.ts
 
-import { isAbortError, isTabVisible } from './API_CONFIG';
+import { isAbortError } from './API_CONFIG';
 import {
   fetchHistoryCandles,
   fetchIntradayCandles,
   type RawCandleTuple,
 } from './CANDLES_API';
-import { resolveIndexSymbol } from './MASTER_INDICES';
+import {
+  CORE_EXPRESS_INDEX_SYMBOLS,
+  resolveIndexSymbol,
+} from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
 import type { Quote } from './MARKET_TYPES';
 
@@ -69,13 +72,7 @@ const SEED_COOLDOWN_MS = 60_000;
 
 const ORB_STORAGE_PREFIX = 'sp_orb_range_v2_';
 
-const EXPRESS_INDICES = new Set<string>([
-  'NIFTY',
-  'BANKNIFTY',
-  'SENSEX',
-  'FINNIFTY',
-  'MIDCPNIFTY',
-]);
+const EXPRESS_INDICES_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
 
 const NSE_HOLIDAY_INTS = new Set<number>([
   20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
@@ -402,7 +399,7 @@ class SharedCandleCacheEngine {
       this.seedAbortController = new AbortController();
     }
 
-    const isExpress = priority || EXPRESS_INDICES.has(clean);
+    const isExpress = priority || EXPRESS_INDICES_SET.has(clean);
     const existingPending = this.inFlightSeeds.get(clean);
 
     if (existingPending) {
@@ -501,7 +498,7 @@ class SharedCandleCacheEngine {
           );
           if (outcome === 'retry-429' && !currentSignal.aborted) {
             requeuedForRetry = true;
-            if (EXPRESS_INDICES.has(sym)) {
+            if (EXPRESS_INDICES_SET.has(sym)) {
               this.expressQueue.push(sym);
             } else {
               this.normalQueue.push(sym);
@@ -535,6 +532,10 @@ class SharedCandleCacheEngine {
     }
   }
 
+  /**
+   * Institutional background-safe seed fetcher:
+   * Continues cleanly in background tabs without premature silent drops.
+   */
   private async fetchAndPopulateDualBuffers(
     symbol: string,
     signal: AbortSignal
@@ -542,10 +543,6 @@ class SharedCandleCacheEngine {
     if (signal.aborted) return 'ok';
     const key = this.instrumentKeyMap.get(symbol);
     if (!key) return 'ok';
-
-    if (!isTabVisible() && !EXPRESS_INDICES.has(symbol)) {
-      return 'ok';
-    }
 
     this.checkDayRollover();
     const now = Date.now();

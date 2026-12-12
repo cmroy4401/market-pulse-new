@@ -9,6 +9,7 @@ import {
 import { sharedFetchJson } from './REQUEST_CACHE';
 import type { OptionLegSnapshot } from './MARKET_TYPES';
 import { isIndexSymbol, resolveIndexSymbol } from './MASTER_INDICES';
+import { resolveStockSymbol } from './MASTER_STOCKS';
 import { optionsAtmApi, type AtmOptionRecord } from './OPTIONS_ATM_API';
 import type {
   ContractSide,
@@ -34,7 +35,7 @@ export type { OptionChainDiagnostics };
  * ============================================================================
  * OPTION CHAIN CENTRAL SERVICE & LEG SELECTOR
  * Single Responsibility: Central Option Chain Cache, Adaptive Poller,
- * O(1) OI Walls Cache, Structural Sharing (Zero-Lag), and Verified Leg Selector.
+ * O(1) OI Walls Cache, Expiry-Keyed Structural Sharing, and Verified Leg Selector.
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================
  */
@@ -59,59 +60,96 @@ function isMarketSessionActive(nowMs = Date.now()): boolean {
   return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 40;
 }
 
+function canonicalizeSymbol(raw: string): string {
+  const clean = (raw || '').toUpperCase().trim();
+  if (!clean) return '';
+  return resolveIndexSymbol(clean) ?? resolveStockSymbol(clean) ?? clean;
+}
+
 /**
- * Structural Sharing: Reuses identical object memory references across updates
- * to completely eliminate wasted React re-renders for unchanged option strikes.
+ * Structural Sharing for individual contract quotes:
+ * Reuses identical memory references when price, OI, depth, and Greeks haven't changed.
  */
-function shareQuote(prev: ParsedContractQuote, next: ParsedContractQuote): ParsedContractQuote {
+function shareQuote(
+  prev: ParsedContractQuote,
+  next: ParsedContractQuote
+): ParsedContractQuote {
   if (
     prev.ltp === next.ltp &&
     prev.oi === next.oi &&
+    prev.prevOi === next.prevOi &&
     prev.volume === next.volume &&
     prev.bid === next.bid &&
     prev.ask === next.ask &&
     prev.iv === next.iv &&
     prev.delta === next.delta
   ) {
-    return prev; // Identical memory reference
+    return prev;
   }
   return next;
 }
 
-function shareSeries(prev: ParsedContractSeries | undefined, next: ParsedContractSeries): ParsedContractSeries {
-  if (!prev) return next;
+function shareQuoteList(
+  prevList: readonly ParsedContractQuote[],
+  nextList: ParsedContractQuote[]
+): { list: ParsedContractQuote[]; changed: boolean } {
+  let changed = prevList.length !== nextList.length;
 
-  let hasChanges = false;
   const prevMap = new Map<string, ParsedContractQuote>();
-  for (let i = 0; i < prev.quotes.length; i++) {
-    const q = prev.quotes[i];
+  for (let i = 0; i < prevList.length; i++) {
+    const q = prevList[i];
     prevMap.set(`${q.strike}-${q.side}`, q);
   }
 
-  const sharedQuotes: ParsedContractQuote[] = new Array(next.quotes.length);
-  for (let i = 0; i < next.quotes.length; i++) {
-    const nq = next.quotes[i];
+  const shared: ParsedContractQuote[] = new Array(nextList.length);
+  for (let i = 0; i < nextList.length; i++) {
+    const nq = nextList[i];
     const pq = prevMap.get(`${nq.strike}-${nq.side}`);
     if (pq) {
       const sq = shareQuote(pq, nq);
-      sharedQuotes[i] = sq;
-      if (sq !== pq) hasChanges = true;
+      shared[i] = sq;
+      if (sq !== pq) changed = true;
     } else {
-      sharedQuotes[i] = nq;
-      hasChanges = true;
+      shared[i] = nq;
+      changed = true;
     }
   }
 
+  return { list: shared, changed };
+}
+
+/**
+ * Expiry-safe Structural Sharing for a ParsedContractSeries.
+ * Strictly requires identical symbol, expiry, live flag, and lot size before reusing `prev`.
+ */
+function shareSeries(
+  prev: ParsedContractSeries | undefined,
+  next: ParsedContractSeries
+): ParsedContractSeries {
   if (
-    !hasChanges &&
-    prev.quotes.length === next.quotes.length &&
+    !prev ||
+    prev.symbol !== next.symbol ||
+    prev.expiry !== next.expiry ||
+    prev.isLive !== next.isLive ||
+    prev.lot !== next.lot
+  ) {
+    return next;
+  }
+
+  const activeRes = shareQuoteList(prev.quotes, next.quotes);
+  const idleRes = shareQuoteList(prev.idleQuotes, next.idleQuotes);
+
+  if (
+    !activeRes.changed &&
+    !idleRes.changed &&
     prev.spot === next.spot &&
     prev.atm === next.atm
   ) {
-    return prev; // Entire series object reference is retained (0 UI lag)
+    return prev;
   }
 
-  next.quotes = sharedQuotes;
+  next.quotes = activeRes.list;
+  next.idleQuotes = idleRes.list;
   return next;
 }
 
@@ -123,10 +161,11 @@ class OptionChainService {
   private inFlightPromise: Promise<ParsedMarketFile | null> | null = null;
 
   private nearSeriesIndex = new Map<string, ParsedContractSeries>();
+  private seriesByExpiryIndex = new Map<string, ParsedContractSeries>();
   private wallsCache = new WeakMap<ParsedContractSeries, MemoizedSeriesWalls>();
 
   private listeners = new Set<() => void>();
-  private pollerTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollerTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private isPollingActive = false;
   private visibilityAttached = false;
 
@@ -172,27 +211,46 @@ class OptionChainService {
    */
   public getNearSeries(symbol: string): ParsedContractSeries | null {
     if (!symbol) return null;
-    const raw = symbol.toUpperCase().trim();
-    const canonical = resolveIndexSymbol(raw) ?? raw;
-    return this.nearSeriesIndex.get(canonical) ?? null;
+    const canonical = canonicalizeSymbol(symbol);
+    return canonical ? this.nearSeriesIndex.get(canonical) ?? null : null;
   }
 
-  private rebuildNearSeriesIndex(market: ParsedMarketFile): void {
-    const nextIndex = new Map<string, ParsedContractSeries>();
+  /**
+   * O(1) lookup for a specific symbol + expiry Option Chain series.
+   */
+  public getSeriesByExpiry(
+    symbol: string,
+    expiry: string
+  ): ParsedContractSeries | null {
+    if (!symbol || !expiry) return null;
+    const canonical = canonicalizeSymbol(symbol);
+    return canonical
+      ? this.seriesByExpiryIndex.get(`${canonical}|${expiry.trim()}`) ?? null
+      : null;
+  }
+
+  private rebuildSeriesIndexes(market: ParsedMarketFile): void {
+    const nextNear = new Map<string, ParsedContractSeries>();
+    const nextByExpiry = new Map<string, ParsedContractSeries>();
+
     for (let i = 0; i < market.series.length; i++) {
       const s = market.series[i];
+      nextByExpiry.set(`${s.symbol}|${s.expiry}`, s);
+
       if (!s.isLive) continue;
-      const existing = nextIndex.get(s.symbol);
+      const existing = nextNear.get(s.symbol);
       if (!existing || s.expiry < existing.expiry) {
-        nextIndex.set(s.symbol, s);
+        nextNear.set(s.symbol, s);
       }
     }
-    this.nearSeriesIndex = nextIndex;
+
+    this.nearSeriesIndex = nextNear;
+    this.seriesByExpiryIndex = nextByExpiry;
   }
 
   /**
    * Fetches and caches /api/market with single-flight JSON deduplication
-   * and deep Structural Sharing to completely eliminate UI lag.
+   * and expiry-keyed Structural Sharing.
    */
   public async refreshMarket(force = false): Promise<ParsedMarketFile | null> {
     const now = Date.now();
@@ -240,28 +298,30 @@ class OptionChainService {
           return this.cachedMarket;
         }
 
-        // Apply Structural Sharing & Rebuild Matrices
+        // Apply Expiry-Keyed Structural Sharing & Rebuild Matrices only when modified
         for (let i = 0; i < parsed.series.length; i++) {
-          let s = parsed.series[i];
-          const prevSeries = this.nearSeriesIndex.get(s.symbol);
-          
-          // Structural share prevents React lag on unchanged options
-          s = shareSeries(prevSeries, s);
-          parsed.series[i] = s;
-
-          const matrixResult = buildStrikeMatrix(
-            s.quotes,
-            s.idleQuotes,
-            s.listedStrikes ?? []
+          const incoming = parsed.series[i];
+          const prevSeries = this.seriesByExpiryIndex.get(
+            `${incoming.symbol}|${incoming.expiry}`
           );
-          s.strikeMap = matrixResult.matrix;
-          s.strikes = matrixResult.strikes;
+          const shared = shareSeries(prevSeries, incoming);
+          parsed.series[i] = shared;
+
+          if (shared !== prevSeries) {
+            const matrixResult = buildStrikeMatrix(
+              shared.quotes,
+              shared.idleQuotes,
+              shared.listedStrikes ?? []
+            );
+            shared.strikeMap = matrixResult.matrix;
+            shared.strikes = matrixResult.strikes;
+          }
         }
 
         this.cachedMarket = parsed;
         this.cachedAt = Date.now();
         this.lastError = null;
-        this.rebuildNearSeriesIndex(parsed);
+        this.rebuildSeriesIndexes(parsed);
         this.notify();
 
         return this.cachedMarket;
@@ -282,7 +342,6 @@ class OptionChainService {
   /**
    * Computes Open Interest Walls (Call Wall, Put Wall, Max Pain & PCR)
    * and memoizes per series instance via WeakMap for O(1) render reads.
-   * Max Pain & PCR are computed at most ONCE per series (never re-run on live spot ticks).
    */
   public findOiWalls(
     series: ParsedContractSeries,
@@ -324,7 +383,7 @@ class OptionChainService {
     }
 
     let maxPainStrike: number | null = cached ? cached.maxPainStrike : null;
-    let pcr: number | null = cached
+    const pcr: number | null = cached
       ? cached.pcr
       : callOiSum > 0
         ? Number((putOiSum / callOiSum).toFixed(2))
@@ -385,8 +444,7 @@ class OptionChainService {
     side: ContractSide,
     preferredStrike?: number
   ): OptionLegSnapshot {
-    const rawSym = symbol.toUpperCase().trim();
-    const sym = resolveIndexSymbol(rawSym) ?? rawSym;
+    const sym = canonicalizeSymbol(symbol);
     const isIndex = isIndexSymbol(sym);
     const selectionMode: 'ITM1' | 'ATM' = isIndex ? 'ITM1' : 'ATM';
     const maxAllowedSpread = isIndex ? 3.5 : 4.5;
@@ -544,7 +602,7 @@ class OptionChainService {
   public stopPolling(): void {
     this.isPollingActive = false;
     if (this.pollerTimer !== null) {
-      clearTimeout(this.pollerTimer);
+      globalThis.clearTimeout(this.pollerTimer);
       this.pollerTimer = null;
     }
   }
@@ -553,7 +611,7 @@ class OptionChainService {
     if (!this.isPollingActive) return;
 
     if (this.pollerTimer !== null) {
-      clearTimeout(this.pollerTimer);
+      globalThis.clearTimeout(this.pollerTimer);
       this.pollerTimer = null;
     }
 
@@ -566,7 +624,7 @@ class OptionChainService {
             ? CHAIN_CACHE_TTL_LIVE_MS
             : CHAIN_CACHE_TTL_IDLE_MS;
 
-    this.pollerTimer = setTimeout(async () => {
+    this.pollerTimer = globalThis.setTimeout(async () => {
       if (!this.isPollingActive) return;
       if (isTabVisible()) {
         await this.refreshMarket(false);

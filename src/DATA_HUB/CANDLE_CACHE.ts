@@ -12,8 +12,8 @@ import type { Quote } from './MARKET_TYPES';
 /**
  * ============================================================================
  * CENTRAL SHARED CANDLE CACHE & DUAL-LANE SEED ENGINE
- * Single Responsibility: 1m/5m Shared Candle Buffers, Real-Time Tick Resampler,
- * Dual-Lane Priority Seed Queue, and 09:15–09:30 IST ORB Range Lock.
+ * Single Responsibility: 1m/5m Shared Candle Buffers (O(1) Ring Buffers),
+ * Real-Time Tick Resampler, Dual-Lane Priority Seed Queue, and ORB Range Lock.
  * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
  */
@@ -71,6 +71,57 @@ const EXPRESS_INDICES = new Set([
   'MIDCPNIFTY',
 ]);
 
+/**
+ * High-Performance O(1) Circular Ring Buffer
+ * Avoids O(N) array reallocation and GC spikes on high-frequency SSE tick flushes.
+ */
+class CandleRingBuffer {
+  private buffer: CachedCandle[];
+  private head = 0;
+  private tail = 0;
+  private isFull = false;
+
+  constructor(private capacity: number) {
+    this.buffer = new Array<CachedCandle>(capacity);
+  }
+
+  public push(item: CachedCandle): void {
+    this.buffer[this.head] = item;
+    this.head = (this.head + 1) % this.capacity;
+    if (this.isFull) {
+      this.tail = this.head;
+    } else if (this.head === 0) {
+      this.isFull = true;
+    }
+  }
+
+  public updateLast(item: CachedCandle): void {
+    if (this.length() === 0) {
+      this.push(item);
+      return;
+    }
+    const lastIdx = this.head === 0 ? this.capacity - 1 : this.head - 1;
+    this.buffer[lastIdx] = item;
+  }
+
+  public getLast(): CachedCandle | undefined {
+    if (this.length() === 0) return undefined;
+    const lastIdx = this.head === 0 ? this.capacity - 1 : this.head - 1;
+    return this.buffer[lastIdx];
+  }
+
+  public length(): number {
+    return this.isFull ? this.capacity : this.head;
+  }
+
+  public toArray(): CachedCandle[] {
+    if (!this.isFull) {
+      return this.buffer.slice(0, this.head);
+    }
+    return this.buffer.slice(this.tail).concat(this.buffer.slice(0, this.tail));
+  }
+}
+
 function canonicalizeSymbol(symbol: string): string {
   const clean = symbol.toUpperCase().trim();
   return resolveIndexSymbol(clean) ?? clean;
@@ -99,8 +150,8 @@ const sleep = (ms: number) =>
   new Promise<void>((resolve) => globalThis.setTimeout(resolve, ms));
 
 class SharedCandleCacheEngine {
-  private buffers1m = new Map<string, CachedCandle[]>();
-  private buffers5m = new Map<string, CachedCandle[]>();
+  private buffers1m = new Map<string, CandleRingBuffer>();
+  private buffers5m = new Map<string, CandleRingBuffer>();
   private orbRanges = new Map<string, OrbRange>();
   private instrumentKeyMap = new Map<string, string>();
 
@@ -251,16 +302,17 @@ class SharedCandleCacheEngine {
     }
 
     const now = Date.now();
-    const existing5m = this.buffers5m.get(clean) ?? [];
+    const existing5m = this.buffers5m.get(clean);
+    const existingCount = existing5m ? existing5m.length() : 0;
     const lastSeed = this.seededAt.get(clean) ?? 0;
 
-    if (existing5m.length >= 60 && now - lastSeed < SEED_FRESH_MS) {
+    if (existingCount >= 60 && now - lastSeed < SEED_FRESH_MS) {
       return Promise.resolve();
     }
     if (
       lastSeed > 0 &&
       now - lastSeed < SEED_COOLDOWN_MS &&
-      existing5m.length >= 15
+      existingCount >= 15
     ) {
       return Promise.resolve();
     }
@@ -373,7 +425,6 @@ class SharedCandleCacheEngine {
     const key = this.instrumentKeyMap.get(symbol);
     if (!key) return 'ok';
 
-    // Pause background non-express fetches if tab is hidden
     if (!isTabVisible() && !EXPRESS_INDICES.has(symbol)) {
       return 'ok';
     }
@@ -383,7 +434,7 @@ class SharedCandleCacheEngine {
     this.seededAt.set(symbol, now);
 
     const toDate = getIstParts(now).dateKey;
-    const fromDate = getIstParts(now - 14 * DAY_MS).dateKey; // Fetches up to 2 weeks for strong historical
+    const fromDate = getIstParts(now - 14 * DAY_MS).dateKey; // Up to 2 weeks
 
     const [histRes, intraRes] = await Promise.all([
       fetchHistoryCandles(key, '1minute', toDate, fromDate).catch(() => ({
@@ -457,7 +508,6 @@ class SharedCandleCacheEngine {
         continue;
       }
 
-      // Capture Today's 09:15–09:30 IST Opening Range (ORB)
       if (
         parts.dateKey === this.todayDateKey &&
         parts.minuteOfDay >= MARKET_OPEN_MIN &&
@@ -489,8 +539,9 @@ class SharedCandleCacheEngine {
     }
 
     // Merge newer live 1m ticks already captured in memory
-    const liveExisting1m = this.buffers1m.get(symbol);
-    if (liveExisting1m && liveExisting1m.length > 0) {
+    const liveRing1m = this.buffers1m.get(symbol);
+    if (liveRing1m && liveRing1m.length() > 0) {
+      const liveExisting1m = liveRing1m.toArray();
       for (let i = 0; i < liveExisting1m.length; i++) {
         const live = liveExisting1m[i];
         const seeded = map1m.get(live.time);
@@ -510,9 +561,13 @@ class SharedCandleCacheEngine {
       .slice(-MAX_1M_BARS);
 
     if (sorted1m.length > 0) {
-      this.buffers1m.set(symbol, sorted1m);
+      const ring1m = new CandleRingBuffer(MAX_1M_BARS);
+      for (let i = 0; i < sorted1m.length; i++) {
+        ring1m.push(sorted1m[i]);
+      }
+      this.buffers1m.set(symbol, ring1m);
 
-      // Build 5m bars strictly from deduplicated sorted1m (zero double-volume bug)
+      // Build 5m bars strictly from deduplicated sorted1m
       const map5m = new Map<number, CachedCandle>();
       for (let i = 0; i < sorted1m.length; i++) {
         const b1 = sorted1m[i];
@@ -538,7 +593,12 @@ class SharedCandleCacheEngine {
       const sorted5m = Array.from(map5m.values())
         .sort((a, b) => a.time - b.time)
         .slice(-MAX_5M_BARS);
-      this.buffers5m.set(symbol, sorted5m);
+
+      const ring5m = new CandleRingBuffer(MAX_5M_BARS);
+      for (let i = 0; i < sorted5m.length; i++) {
+        ring5m.push(sorted5m[i]);
+      }
+      this.buffers5m.set(symbol, ring5m);
     }
 
     if (hasOrbData && orbHigh > 0 && orbLow < Infinity) {
@@ -604,25 +664,31 @@ class SharedCandleCacheEngine {
     const tickSec = Math.floor(tickMs / 1000);
     
     const updateBucket = (
-      store: Map<string, CachedCandle[]>,
+      store: Map<string, CandleRingBuffer>,
       bucketSec: number,
       maxBars: number
     ) => {
       const bTime = Math.floor(tickSec / bucketSec) * bucketSec;
-      let arr = store.get(sym);
-      if (!arr) {
-        arr = [];
-        store.set(sym, arr);
+      let ring = store.get(sym);
+      if (!ring) {
+        ring = new CandleRingBuffer(maxBars);
+        store.set(sym, ring);
       }
 
-      const last = arr[arr.length - 1];
+      const last = ring.getLast();
       if (last && last.time === bTime) {
-        last.high = Math.max(last.high, quote.ltp);
-        last.low = Math.min(last.low, quote.ltp);
-        last.close = quote.ltp;
-        last.volume += volDelta;
+        // Form current candle in O(1) without reallocation
+        ring.updateLast({
+          time: bTime,
+          open: last.open,
+          high: Math.max(last.high, quote.ltp),
+          low: Math.min(last.low, quote.ltp),
+          close: quote.ltp,
+          volume: last.volume + volDelta,
+        });
       } else if (!last || bTime > last.time) {
-        arr.push({
+        // Roll over to new candle in O(1)
+        ring.push({
           time: bTime,
           open: quote.ltp,
           high: quote.ltp,
@@ -630,7 +696,6 @@ class SharedCandleCacheEngine {
           close: quote.ltp,
           volume: volDelta,
         });
-        if (arr.length > maxBars) arr.shift();
       }
     };
 
@@ -678,11 +743,13 @@ class SharedCandleCacheEngine {
   }
 
   public getCandles1m(symbol: string): CachedCandle[] {
-    return this.buffers1m.get(canonicalizeSymbol(symbol)) ?? [];
+    const ring = this.buffers1m.get(canonicalizeSymbol(symbol));
+    return ring ? ring.toArray() : [];
   }
 
   public getCandles5m(symbol: string): CachedCandle[] {
-    return this.buffers5m.get(canonicalizeSymbol(symbol)) ?? [];
+    const ring = this.buffers5m.get(canonicalizeSymbol(symbol));
+    return ring ? ring.toArray() : [];
   }
 
   public getOrbRange(symbol: string): OrbRange | null {
@@ -690,7 +757,8 @@ class SharedCandleCacheEngine {
   }
 
   public hasReadyCandles(symbol: string, minBars5m = 15): boolean {
-    return this.getCandles5m(symbol).length >= minBars5m;
+    const ring = this.buffers5m.get(canonicalizeSymbol(symbol));
+    return (ring?.length() ?? 0) >= minBars5m;
   }
 
   public getStats(): CandleCacheStats {

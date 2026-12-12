@@ -5,37 +5,58 @@ import {
   API_TIMEOUTS,
   buildApiUrl,
   isAbortError,
+  isRetryableHttpStatus,
 } from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
 import type { Quote, BuildupType, ConnectionStatus } from './MARKET_TYPES';
-import { INDEX_BY_SYMBOL, INDEX_BY_KEY, resolveIndexSymbol } from './MASTER_INDICES';
-import { STOCK_BY_SYMBOL, STOCK_BY_KEY, resolveStockSymbol } from './MASTER_STOCKS';
+import {
+  INDEX_BY_SYMBOL,
+  INDEX_BY_KEY,
+  resolveIndexSymbol,
+} from './MASTER_INDICES';
+import {
+  STOCK_BY_SYMBOL,
+  STOCK_BY_KEY,
+  resolveStockSymbol,
+} from './MASTER_STOCKS';
 
 /**
  * ============================================================================
  * LIVE QUOTES & BACKEND HEALTH REST API
- * Single Responsibility: /api/quotes & /api/status fetchers + Upstox v2/v3
- * Quote Sanitizer + Canonical Symbol Resolution.
+ * Single Responsibility: /api/quotes, /api/quotes/:symbol & /api/status
+ * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution.
  * 100% Spot & Real OI only. Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
  */
 
 export interface BackendStatusResult {
-  ok: boolean;
-  status: ConnectionStatus;
-  latencyMs: number;
-  hasToken: boolean;
-  streamReady: boolean;
-  timestamp: number;
-  message: string | null;
+  readonly ok: boolean;
+  readonly httpStatus: number;
+  readonly retryable: boolean;
+  readonly status: ConnectionStatus;
+  readonly latencyMs: number;
+  readonly hasToken: boolean;
+  readonly streamReady: boolean;
+  readonly timestamp: number;
+  readonly message: string | null;
 }
 
 export interface QuotesFetchResult {
-  ok: boolean;
-  quotes: Record<string, Quote>;
-  count: number;
-  timestamp: number;
-  error: string | null;
+  readonly ok: boolean;
+  readonly httpStatus: number;
+  readonly retryable: boolean;
+  readonly quotes: Record<string, Quote>;
+  readonly count: number;
+  readonly timestamp: number;
+  readonly error: string | null;
+}
+
+export interface SingleQuoteFetchResult {
+  readonly ok: boolean;
+  readonly httpStatus: number;
+  readonly retryable: boolean;
+  readonly quote: Quote | null;
+  readonly error: string | null;
 }
 
 interface QuotesApiPayload {
@@ -43,6 +64,12 @@ interface QuotesApiPayload {
   quotes?: Record<string, unknown>;
   count?: unknown;
   timestamp?: unknown;
+  error?: unknown;
+}
+
+interface SingleQuoteApiPayload {
+  success?: boolean;
+  quote?: unknown;
   error?: unknown;
 }
 
@@ -64,13 +91,14 @@ function readRecord(val: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Resolves broker-specific prefixes ('NSE_EQ|...', 'NSE_INDEX:Nifty 50', 'NSE:...')
- * and demerger/display aliases ('TATAMOTORS' -> 'TMPV', 'ZOMATO' -> 'ETERNAL',
- * 'NIFTY 50' -> 'NIFTY') into a single canonical symbol in O(1).
+ * Resolves broker-specific prefixes ('NSE_EQ|...', 'NSE_INDEX:Nifty 50', 'NSE:...'),
+ * exchange suffixes ('.NS', '-EQ'), and demerger/display aliases ('TATAMOTORS' -> 'TMPV',
+ * 'ZOMATO' -> 'ETERNAL', 'NIFTY 50' -> 'NIFTY') into a single canonical symbol in O(1).
  */
 export function resolveStandardSymbol(rawKeyOrSym: string): string {
   if (!rawKeyOrSym) return '';
   const trimmed = rawKeyOrSym.trim();
+  if (!trimmed) return '';
   const upper = trimmed.toUpperCase();
 
   // Upstox Market Quote v3 keys sometimes use ':' instead of '|' (e.g. 'NSE_INDEX:Nifty 50')
@@ -90,7 +118,7 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
     resolveIndexSymbol(trimmed) || resolveIndexSymbol(pipeVariant);
   if (resolvedIdx) return resolvedIdx;
 
-  // 2. Canonical Master Stock lookup & demerger alias resolution
+  // 2. Canonical Master Stock lookup & demerger/ISIN alias resolution
   const byStock =
     STOCK_BY_SYMBOL.get(upper) ||
     STOCK_BY_KEY.get(trimmed) ||
@@ -101,12 +129,12 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
     resolveStockSymbol(trimmed) || resolveStockSymbol(pipeVariant);
   if (resolvedStock) return resolvedStock;
 
-  // 3. Clean common broker prefixes as final fallback
+  // 3. Clean common broker prefixes/suffixes as final fallback
   return upper
     .replace(/^(NSE|BSE):/, '')
-    .replace(/^NSE_EQ[|:]/, '')
-    .replace(/^NSE_INDEX[|:]/, '')
-    .replace(/^BSE_INDEX[|:]/, '')
+    .replace(/^(NSE_EQ|BSE_EQ|NSE_INDEX|BSE_INDEX)[|:]/, '')
+    .replace(/\.(NS|BO)$/, '')
+    .replace(/-(EQ|BE|BL|SM)$/, '')
     .trim();
 }
 
@@ -144,7 +172,10 @@ const VALID_BUILDUP_SET = new Set<BuildupType>([
  * Quote / LTP payloads (`last_price`, `prev_close_price`, `cp`, `previous_oi`,
  * `average_price`, `ohlc`, `last_trade_time`) without fabricating missing fields.
  */
-export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | null {
+export function sanitizeQuote(
+  rawInput: unknown,
+  fallbackSymbol = ''
+): Quote | null {
   const raw = readRecord(rawInput);
   if (!raw) return null;
 
@@ -169,9 +200,16 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
   const rawLow = readFinite(raw.low) ?? readFinite(ohlc?.low);
   const low = rawLow !== undefined && rawLow > 0 ? Math.min(rawLow, ltp) : 0;
 
-  // Previous Close: prefer explicit prevClose / Upstox v2 `prev_close_price` / Upstox v3 `cp`;
-  // never fabricate prevClose = ltp when unavailable.
+  // Previous Close resolution:
+  // 1. Explicit prevClose / Upstox v2 `prev_close_price` / Upstox v3 `cp`
+  // 2. Derived from `ltp - net_change`
+  // 3. Derived from `ohlc.close` (works even when raw.changePct === 0)
+  // 4. Derived from non-zero `rawChangePct`
+  // Never fabricates prevClose = ltp when unavailable.
   const netChange = readFinite(raw.net_change);
+  const ohlcClose = readFinite(ohlc?.close);
+  const rawChangePct = readFinite(raw.changePct);
+
   let prevClose =
     readFinite(raw.prevClose) ??
     readFinite(raw.prev_close_price) ??
@@ -179,33 +217,35 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
     0;
   if (!(prevClose > 0)) prevClose = 0;
 
-  const rawChangePct = readFinite(raw.changePct);
-  let changePct = rawChangePct ?? 0;
-
-  if (prevClose > 0 && rawChangePct === undefined) {
-    changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
-  } else if (
+  if (
     prevClose === 0 &&
     netChange !== undefined &&
+    netChange !== 0 &&
     ltp - netChange > 0
   ) {
     prevClose = Number((ltp - netChange).toFixed(2));
-    if (rawChangePct === undefined && prevClose > 0) {
-      changePct = Number(((netChange / prevClose) * 100).toFixed(2));
-    }
-  } else if (
+  }
+
+  if (prevClose === 0 && ohlcClose !== undefined && ohlcClose > 0) {
+    prevClose = ohlcClose;
+  }
+
+  if (
     prevClose === 0 &&
     rawChangePct !== undefined &&
     rawChangePct !== 0 &&
     1 + rawChangePct / 100 > 0
   ) {
     prevClose = Number((ltp / (1 + rawChangePct / 100)).toFixed(2));
-  } else if (prevClose === 0 && rawChangePct === undefined) {
-    const ohlcClose = readFinite(ohlc?.close);
-    if (ohlcClose !== undefined && ohlcClose > 0) {
-      prevClose = ohlcClose;
-      changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
-    }
+  }
+
+  let changePct = rawChangePct ?? 0;
+  if (
+    prevClose > 0 &&
+    (rawChangePct === undefined ||
+      (rawChangePct === 0 && Math.abs(ltp - prevClose) > 1e-4))
+  ) {
+    changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
   }
 
   const rawVol = readFinite(raw.volume) ?? readFinite(ohlc?.volume);
@@ -231,16 +271,22 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
 
   const priceDelta = prevClose > 0 ? ltp - prevClose : changePct;
   const oiDelta =
-    oiChangePct ?? (oi !== undefined && prevOi !== undefined ? oi - prevOi : 0);
+    oiChangePct ??
+    (oi !== undefined && prevOi !== undefined ? oi - prevOi : 0);
 
   const rawBuildup =
-    typeof raw.buildup === 'string' ? (raw.buildup as BuildupType) : undefined;
+    typeof raw.buildup === 'string'
+      ? (raw.buildup as BuildupType)
+      : undefined;
   const buildup: BuildupType =
     rawBuildup && VALID_BUILDUP_SET.has(rawBuildup)
       ? rawBuildup
       : classifyBuildup(priceDelta, oiDelta);
 
-  const rawAvgVol = readFinite(raw.avgVolume);
+  const rawAvgVol =
+    readFinite(raw.avgVolume) ??
+    readFinite(raw.average_volume) ??
+    readFinite(raw.avg_volume);
   const avgVolume =
     rawAvgVol !== undefined && rawAvgVol > 0 ? rawAvgVol : undefined;
 
@@ -303,6 +349,8 @@ export async function fetchLiveQuotesWithMeta(
     if (!res.ok) {
       return {
         ok: false,
+        httpStatus: res.status,
+        retryable: isRetryableHttpStatus(res.status),
         quotes: {},
         count: 0,
         timestamp: Date.now(),
@@ -314,6 +362,8 @@ export async function fetchLiveQuotesWithMeta(
     if (!rawMap) {
       return {
         ok: false,
+        httpStatus: res.status,
+        retryable: false,
         quotes: {},
         count: 0,
         timestamp: Date.now(),
@@ -335,9 +385,33 @@ export async function fetchLiveQuotesWithMeta(
       }
     }
 
+    // FINNIFTY and NIFTY_FIN_SERVICE share the exact same Upstox key (NSE_INDEX|Nifty Fin Service).
+    // Mirror across both canonical keys when only one is present so neither Header nor Sectoral views go blank.
+    if (
+      normalizedMap['NIFTY_FIN_SERVICE'] &&
+      !normalizedMap['FINNIFTY']
+    ) {
+      normalizedMap['FINNIFTY'] = {
+        ...normalizedMap['NIFTY_FIN_SERVICE'],
+        symbol: 'FINNIFTY',
+      };
+      count += 1;
+    } else if (
+      normalizedMap['FINNIFTY'] &&
+      !normalizedMap['NIFTY_FIN_SERVICE']
+    ) {
+      normalizedMap['NIFTY_FIN_SERVICE'] = {
+        ...normalizedMap['FINNIFTY'],
+        symbol: 'NIFTY_FIN_SERVICE',
+      };
+      count += 1;
+    }
+
     const serverTs = readFinite(res.data?.timestamp) ?? Date.now();
     return {
       ok: true,
+      httpStatus: res.status,
+      retryable: false,
       quotes: normalizedMap,
       count,
       timestamp: serverTs,
@@ -347,6 +421,8 @@ export async function fetchLiveQuotesWithMeta(
     if (isAbortError(err)) throw err;
     return {
       ok: false,
+      httpStatus: 0,
+      retryable: true,
       quotes: {},
       count: 0,
       timestamp: Date.now(),
@@ -364,6 +440,73 @@ export async function fetchLiveQuotes(
 ): Promise<Record<string, Quote>> {
   const res = await fetchLiveQuotesWithMeta(signal, force);
   return res.quotes;
+}
+
+/**
+ * Fetches a single instrument's live quote via REST (`GET /api/quotes/:symbol`).
+ */
+export async function fetchQuoteBySymbol(
+  symbol: string,
+  signal?: AbortSignal,
+  force = false
+): Promise<SingleQuoteFetchResult> {
+  const cleanSym = resolveStandardSymbol(symbol);
+  if (!cleanSym) {
+    return {
+      ok: false,
+      httpStatus: 400,
+      retryable: false,
+      quote: null,
+      error: 'Invalid symbol',
+    };
+  }
+
+  const url = buildApiUrl(
+    `${API_ENDPOINTS.QUOTES}/${encodeURIComponent(cleanSym)}`
+  );
+
+  try {
+    const res = await sharedFetchJson<SingleQuoteApiPayload>(
+      url,
+      { cache: 'no-store', signal },
+      {
+        ttlMs: force ? 0 : 1_500,
+        timeoutMs: API_TIMEOUTS.QUOTES,
+        bypassCache: force,
+      }
+    );
+
+    if (!res.ok || !res.data?.success) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        retryable: isRetryableHttpStatus(res.status),
+        quote: null,
+        error:
+          (typeof res.data?.error === 'string' && res.data.error) ||
+          res.error ||
+          `HTTP ${res.status}`,
+      };
+    }
+
+    const q = sanitizeQuote(res.data.quote, cleanSym);
+    return {
+      ok: q !== null,
+      httpStatus: res.status,
+      retryable: false,
+      quote: q,
+      error: q ? null : 'Empty quote payload',
+    };
+  } catch (err: unknown) {
+    if (isAbortError(err)) throw err;
+    return {
+      ok: false,
+      httpStatus: 0,
+      retryable: true,
+      quote: null,
+      error: err instanceof Error ? err.message : 'Backend unreachable',
+    };
+  }
 }
 
 /**
@@ -392,6 +535,8 @@ export async function fetchBackendStatus(
     if (!res.ok) {
       return {
         ok: false,
+        httpStatus: res.status,
+        retryable: isRetryableHttpStatus(res.status),
         status: 'error',
         latencyMs,
         hasToken: false,
@@ -401,11 +546,12 @@ export async function fetchBackendStatus(
       };
     }
 
-    // Strict JSON payload guard: prevents proxy HTML/empty 200 responses from reading as valid token
     const json = readRecord(res.data);
     if (!json) {
       return {
         ok: false,
+        httpStatus: res.status,
+        retryable: false,
         status: 'error',
         latencyMs,
         hasToken: false,
@@ -458,6 +604,8 @@ export async function fetchBackendStatus(
 
     return {
       ok: true,
+      httpStatus: res.status,
+      retryable: false,
       status,
       latencyMs,
       hasToken,
@@ -471,6 +619,8 @@ export async function fetchBackendStatus(
 
     return {
       ok: false,
+      httpStatus: 0,
+      retryable: true,
       status: 'disconnected',
       latencyMs,
       hasToken: false,

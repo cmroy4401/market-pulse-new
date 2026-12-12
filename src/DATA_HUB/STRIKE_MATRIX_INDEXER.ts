@@ -2,6 +2,7 @@
 
 import type {
   ContractSide,
+  OptionChainWalls,
   ParsedContractQuote,
   StrikeMatrixEntry,
 } from './OPTION_CHAIN_TYPES';
@@ -9,43 +10,44 @@ import type {
 /**
  * ============================================================================
  * STRIKE MATRIX INDEXER & O(1) / O(log K) LOOKUP ENGINE
- * Single Responsibility: Strike-indexed Call/Put Matrix Building & Bisect Lookups.
+ * Single Responsibility: Strike-indexed Call/Put Matrix Building, Bisect Lookups,
+ * Liquid ATM / 1-Step ITM Selection, Max Pain, and OI Wall Pure Math.
  * Pure Math & Memory Indexing. Zero UI, Zero Network Fetch, Zero Fake Strikes.
  * ============================================================================
  */
 
 export interface IndexedStrikeMatrix {
-  matrix: Map<number, StrikeMatrixEntry>;
-  strikes: number[];
-  minStrike: number;
-  maxStrike: number;
+  readonly matrix: Map<number, StrikeMatrixEntry>;
+  readonly strikes: number[];
+  readonly minStrike: number;
+  readonly maxStrike: number;
 }
 
 export interface StrikePairResult {
-  strike: number;
-  ce: ParsedContractQuote | null;
-  pe: ParsedContractQuote | null;
-  straddlePremium: number | null;
-  totalOi: number;
-  totalVolume: number;
+  readonly strike: number;
+  readonly ce: ParsedContractQuote | null;
+  readonly pe: ParsedContractQuote | null;
+  readonly straddlePremium: number | null;
+  readonly totalOi: number;
+  readonly totalVolume: number;
 }
 
 export interface AtmSelectionResult {
-  atmStrike: number;
-  itmCeStrike: number | null;
-  itmPeStrike: number | null;
-  atmPair: StrikePairResult | null;
-  itmCeQuote: ParsedContractQuote | null;
-  itmPeQuote: ParsedContractQuote | null;
+  readonly atmStrike: number;
+  readonly itmCeStrike: number | null;
+  readonly itmPeStrike: number | null;
+  readonly atmPair: StrikePairResult | null;
+  readonly itmCeQuote: ParsedContractQuote | null;
+  readonly itmPeQuote: ParsedContractQuote | null;
 }
 
 export interface ChainTotalsResult {
-  totalCeOi: number;
-  totalPeOi: number;
-  totalCeVolume: number;
-  totalPeVolume: number;
-  pcrOi: number | null;
-  pcrVolume: number | null;
+  readonly totalCeOi: number;
+  readonly totalPeOi: number;
+  readonly totalCeVolume: number;
+  readonly totalPeVolume: number;
+  readonly pcrOi: number | null;
+  readonly pcrVolume: number | null;
 }
 
 /**
@@ -117,7 +119,7 @@ export function buildStrikeMatrix(
     }
   }
 
-  const processQuote = (q: ParsedContractQuote) => {
+  const processQuote = (q: ParsedContractQuote): void => {
     strikeSet.add(q.strike);
     let entry = matrix.get(q.strike);
     if (!entry) {
@@ -438,5 +440,105 @@ export function calculateTotalChainMetrics(
     totalPeVolume,
     pcrOi,
     pcrVolume,
+  };
+}
+
+/**
+ * Pure Max Pain Calculator:
+ * Finds the strike where combined option buyers face the highest aggregate intrinsic loss at expiry.
+ */
+export function calculateMaxPainStrike(
+  strikes: readonly number[],
+  quotes: readonly ParsedContractQuote[]
+): number | null {
+  if (strikes.length === 0 || quotes.length === 0) return null;
+
+  let minTotalPain = Infinity;
+  let maxPainStrike: number | null = null;
+  let hasPositiveOi = false;
+
+  for (let sIdx = 0; sIdx < strikes.length; sIdx++) {
+    const testStrike = strikes[sIdx];
+    let pain = 0;
+
+    for (let qIdx = 0; qIdx < quotes.length; qIdx++) {
+      const q = quotes[qIdx];
+      if (q.oi <= 0) continue;
+      hasPositiveOi = true;
+
+      if (q.side === 'CE' && testStrike > q.strike) {
+        pain += (testStrike - q.strike) * q.oi;
+      } else if (q.side === 'PE' && testStrike < q.strike) {
+        pain += (q.strike - testStrike) * q.oi;
+      }
+    }
+
+    if (pain < minTotalPain) {
+      minTotalPain = pain;
+      maxPainStrike = testStrike;
+    }
+  }
+
+  return hasPositiveOi ? maxPainStrike : null;
+}
+
+/**
+ * Pure Open Interest Walls & PCR Calculator:
+ * - Put Wall: heaviest PE OI at or below `spot`
+ * - Call Wall: heaviest CE OI at or above `spot`
+ * - Supports precomputed `maxPainStrike` & `pcr` from series-level caches.
+ */
+export function computeOiWalls(
+  quotes: readonly ParsedContractQuote[],
+  strikes: readonly number[],
+  spot: number,
+  precomputed?: {
+    readonly maxPainStrike?: number | null;
+    readonly pcr?: number | null;
+  }
+): OptionChainWalls {
+  let putOiSum = 0;
+  let callOiSum = 0;
+  let maxPutOi = -1;
+  let maxCallOi = -1;
+  let putWallStrike: number | null = null;
+  let callWallStrike: number | null = null;
+
+  for (let i = 0; i < quotes.length; i++) {
+    const q = quotes[i];
+    if (q.oi <= 0) continue;
+
+    if (q.side === 'PE') {
+      putOiSum += q.oi;
+      if (q.strike <= spot && q.oi > maxPutOi) {
+        maxPutOi = q.oi;
+        putWallStrike = q.strike;
+      }
+    } else {
+      callOiSum += q.oi;
+      if (q.strike >= spot && q.oi > maxCallOi) {
+        maxCallOi = q.oi;
+        callWallStrike = q.strike;
+      }
+    }
+  }
+
+  const pcr =
+    precomputed?.pcr !== undefined
+      ? precomputed.pcr
+      : callOiSum > 0
+        ? Number((putOiSum / callOiSum).toFixed(2))
+        : null;
+
+  const maxPainStrike =
+    precomputed?.maxPainStrike !== undefined
+      ? precomputed.maxPainStrike
+      : calculateMaxPainStrike(strikes, quotes);
+
+  return {
+    putWallStrike,
+    callWallStrike,
+    maxPainStrike,
+    pcr,
   };
 }

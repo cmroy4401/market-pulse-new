@@ -12,7 +12,8 @@ import { sharedFetchJson } from './REQUEST_CACHE';
  * ============================================================================
  * CANDLES REST API FETCHER
  * Single Responsibility: /api/candles/history & /api/candles/intraday fetchers.
- * Pure network boundary, Chunked Concurrent Fetching (Timeout Guard), and Date Parsing.
+ * Pure network boundary, bounded 4-worker chunk concurrency pool, early-abort
+ * on failure, and timestamp deduplication.
  * Zero state storage, zero UI, zero fake candles.
  * ============================================================================
  */
@@ -25,7 +26,7 @@ export type CandleInterval =
   | 'month';
 
 /**
- * Raw Candle Tuple Format (Upstox V3 via Backend Proxy):
+ * Raw Candle Tuple Format (Upstox v2/v3 via Backend Proxy):
  * [0] timestamp: string (ISO) or number (epoch ms/s)
  * [1] open: number
  * [2] high: number
@@ -61,16 +62,18 @@ const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
 const HISTORY_CACHE_TTL_MS = 60_000;
 const INTRADAY_CACHE_TTL_MS = 5_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CHUNK_CONCURRENCY = 4;
 
-/** 
- * Safe chunk sizes (in days) to prevent 504 Gateway Timeouts from the exchange API.
+/**
+ * Safe chunk sizes (in days) aligned with official Upstox v2/v3 historical limits
+ * to prevent 504 Gateway Timeouts on multi-month / multi-year requests.
  */
-const MAX_DAYS_PER_CHUNK: Record<string, number> = {
+const MAX_DAYS_PER_CHUNK: Readonly<Record<string, number>> = {
   '1minute': 30,
   '30minute': 90,
-  'day': 365,
-  'week': 3650,
-  'month': 3650,
+  day: 365,
+  week: 3650,
+  month: 3650,
 };
 
 function getErrorMessage(status: number, serverMsg?: string): string {
@@ -90,9 +93,6 @@ function getErrorMessage(status: number, serverMsg?: string): string {
   }
 }
 
-/**
- * Parses timestamp to ms for robust sorting & deduping.
- */
 function getTimestampMs(ts: string | number): number {
   if (typeof ts === 'number') {
     return ts > 1e12 ? ts : ts * 1000;
@@ -100,9 +100,6 @@ function getTimestampMs(ts: string | number): number {
   return Date.parse(ts);
 }
 
-/**
- * Converts epoch ms to YYYY-MM-DD (UTC aligned for simple date math).
- */
 function toYmdString(ms: number): string {
   const d = new Date(ms);
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
@@ -156,9 +153,10 @@ async function fetchCandleEndpoint(
 }
 
 /**
- * Fetches Historical Candles across dates (e.g. past 15–360 days).
- * - Slices large date ranges into safe concurrent chunks (Chunked Fetching Pattern).
- * - Cached with 60s shared TTL; aborts cleanly when caller signal aborts.
+ * Fetches Historical Candles across dates (e.g. past 15-1830 days).
+ * - Slices large date ranges into safe chunks and runs a bounded 4-worker pool
+ *   to respect backend/exchange rate limits while still loading fast.
+ * - Cancels remaining chunks immediately if caller aborts or any chunk fails.
  * - Automatically normalizes date order if caller passes fromDate > toDate.
  */
 export async function fetchHistoryCandles(
@@ -193,10 +191,9 @@ export async function fetchHistoryCandles(
   const [effectiveFrom, effectiveTo] =
     cleanFrom <= cleanTo ? [cleanFrom, cleanTo] : [cleanTo, cleanFrom];
 
-  // Safely parse as UTC at midnight to perform strict math chunking
   const fromMs = Date.parse(`${effectiveFrom}T00:00:00Z`);
   const toMs = Date.parse(`${effectiveTo}T00:00:00Z`);
-  
+
   if (Number.isNaN(fromMs) || Number.isNaN(toMs)) {
     return { ok: false, status: 400, candles: [], error: 'Date parse failed' };
   }
@@ -204,7 +201,6 @@ export async function fetchHistoryCandles(
   const diffDays = (toMs - fromMs) / DAY_MS;
   const maxChunkDays = MAX_DAYS_PER_CHUNK[cleanInterval] || 30;
 
-  // Single standard fetch if range is within limits
   if (diffDays <= maxChunkDays) {
     return fetchCandleEndpoint(
       API_ENDPOINTS.CANDLES_HISTORY,
@@ -219,50 +215,104 @@ export async function fetchHistoryCandles(
     );
   }
 
-  // --- Chunked Concurrent Fetching (Prevents 504 Timeout on Large Datasets) ---
   const chunks: Array<{ fromStr: string; toStr: string }> = [];
   let cursorMs = fromMs;
-  
+
   while (cursorMs < toMs) {
     let chunkEndMs = cursorMs + maxChunkDays * DAY_MS;
     if (chunkEndMs > toMs) chunkEndMs = toMs;
-    
+
     chunks.push({
       fromStr: toYmdString(cursorMs),
-      toStr: toYmdString(chunkEndMs)
+      toStr: toYmdString(chunkEndMs),
     });
-    
-    // Upstox dates are inclusive, but overlap deduping handles boundary safety.
-    cursorMs = chunkEndMs; 
+    cursorMs = chunkEndMs;
   }
 
-  // Fire requests concurrently
-  const promises = chunks.map(chunk => 
-    fetchCandleEndpoint(
-      API_ENDPOINTS.CANDLES_HISTORY,
-      {
-        instrumentKey: cleanKey,
-        interval: cleanInterval,
-        toDate: chunk.toStr,
-        fromDate: chunk.fromStr,
-      },
-      HISTORY_CACHE_TTL_MS,
-      signal
-    )
-  );
+  // Bounded 4-worker concurrency pool with linked abort controller
+  const poolController = new AbortController();
+  const onCallerAbort = () => {
+    if (!poolController.signal.aborted) {
+      poolController.abort(
+        signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      );
+    }
+  };
 
-  const results = await Promise.all(promises);
-
-  // If ANY chunk aborted or failed heavily, safely bail out
-  const firstError = results.find(r => !r.ok);
-  if (firstError) {
-    return firstError; // Forward the exact HTTP error / Abort
+  if (signal) {
+    if (signal.aborted) {
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
+    signal.addEventListener('abort', onCallerAbort, { once: true });
   }
 
-  // Merge and Deduplicate by exact timestamp
+  const results: Array<CandleFetchResult | undefined> = new Array(chunks.length);
+  let nextIndex = 0;
+  let firstFailure: CandleFetchResult | null = null;
+
+  const workerCount = Math.min(MAX_CHUNK_CONCURRENCY, chunks.length);
+
+  try {
+    const runWorker = async (): Promise<void> => {
+      while (nextIndex < chunks.length && !poolController.signal.aborted && !firstFailure) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        const chunk = chunks[idx];
+
+        const res = await fetchCandleEndpoint(
+          API_ENDPOINTS.CANDLES_HISTORY,
+          {
+            instrumentKey: cleanKey,
+            interval: cleanInterval,
+            toDate: chunk.toStr,
+            fromDate: chunk.fromStr,
+          },
+          HISTORY_CACHE_TTL_MS,
+          poolController.signal
+        );
+
+        results[idx] = res;
+        if (!res.ok && !firstFailure) {
+          firstFailure = res;
+          poolController.abort(new DOMException('Chunk request failed.', 'AbortError'));
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  } catch (err: unknown) {
+    // Re-throw genuine caller aborts; suppress internal sibling aborts caused by firstFailure
+    if (signal?.aborted) {
+      throw err;
+    }
+    if (firstFailure) {
+      return firstFailure;
+    }
+    if (isAbortError(err)) {
+      throw err;
+    }
+    return {
+      ok: false,
+      status: 0,
+      candles: [],
+      error: err instanceof Error ? err.message : 'Backend unreachable',
+    };
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+
+  if (firstFailure) {
+    return firstFailure;
+  }
+
+  // Merge and deduplicate across chunk boundaries by exact epoch timestamp
   const mergedMap = new Map<number, RawCandleTuple>();
   for (let i = 0; i < results.length; i++) {
-    const rCandles = results[i].candles;
+    const r = results[i];
+    if (!r || !r.ok) continue;
+    const rCandles = r.candles;
     for (let j = 0; j < rCandles.length; j++) {
       const c = rCandles[j];
       const tMs = getTimestampMs(c[0]);
@@ -272,10 +322,9 @@ export async function fetchHistoryCandles(
     }
   }
 
-  // O(N log N) Sort ascending
-  const finalCandles = Array.from(mergedMap.values()).sort((a, b) => {
-    return getTimestampMs(a[0]) - getTimestampMs(b[0]);
-  });
+  const finalCandles = Array.from(mergedMap.values()).sort(
+    (a, b) => getTimestampMs(a[0]) - getTimestampMs(b[0])
+  );
 
   return {
     ok: true,

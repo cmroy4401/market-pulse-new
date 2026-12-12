@@ -1,6 +1,11 @@
 // src/DATA_HUB/QUOTES_API.ts
 
-import { API_ENDPOINTS, API_TIMEOUTS, buildApiUrl } from './API_CONFIG';
+import {
+  API_ENDPOINTS,
+  API_TIMEOUTS,
+  buildApiUrl,
+  isAbortError,
+} from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
 import type { Quote, BuildupType, ConnectionStatus } from './MARKET_TYPES';
 import { INDEX_BY_SYMBOL, INDEX_BY_KEY, resolveIndexSymbol } from './MASTER_INDICES';
@@ -9,7 +14,7 @@ import { STOCK_BY_SYMBOL, STOCK_BY_KEY, resolveStockSymbol } from './MASTER_STOC
 /**
  * ============================================================================
  * LIVE QUOTES & BACKEND HEALTH REST API
- * Single Responsibility: /api/quotes & /api/status fetchers + Upstox V3
+ * Single Responsibility: /api/quotes & /api/status fetchers + Upstox v2/v3
  * Quote Sanitizer + Canonical Symbol Resolution.
  * 100% Spot & Real OI only. Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
@@ -41,28 +46,6 @@ interface QuotesApiPayload {
   error?: unknown;
 }
 
-interface StatusProviderPayload {
-  id?: unknown;
-  label?: unknown;
-  connectionStatus?: unknown;
-  connectionError?: unknown;
-  lastTickAt?: unknown;
-  quotesCount?: unknown;
-}
-
-interface StatusApiPayload {
-  hasToken?: unknown;
-  token?: unknown;
-  status?: unknown;
-  ready?: unknown;
-  stream?: unknown;
-  connected?: unknown;
-  timestamp?: unknown;
-  provider?: StatusProviderPayload | null;
-  lastError?: { message?: unknown } | null;
-  error?: unknown;
-}
-
 function readFinite(val: unknown): number | undefined {
   if (typeof val === 'number') {
     return Number.isFinite(val) ? val : undefined;
@@ -90,7 +73,7 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
   const trimmed = rawKeyOrSym.trim();
   const upper = trimmed.toUpperCase();
 
-  // Upstox Market Quote V3 keys sometimes use ':' instead of '|' (e.g. 'NSE_INDEX:Nifty 50')
+  // Upstox Market Quote v3 keys sometimes use ':' instead of '|' (e.g. 'NSE_INDEX:Nifty 50')
   const pipeVariant =
     trimmed.includes(':') && !trimmed.includes('|')
       ? trimmed.replace(':', '|')
@@ -157,9 +140,9 @@ const VALID_BUILDUP_SET = new Set<BuildupType>([
 ]);
 
 /**
- * Normalizes backend REST/SSE quote objects AND raw Upstox V3 Full Market
- * Quote payloads (`last_price`, `prev_close_price`, `previous_oi`, `average_price`,
- * `ohlc`, `last_trade_time`) without fabricating missing fields.
+ * Normalizes backend REST/SSE quote objects AND raw Upstox v2/v3 Full Market
+ * Quote / LTP payloads (`last_price`, `prev_close_price`, `cp`, `previous_oi`,
+ * `average_price`, `ohlc`, `last_trade_time`) without fabricating missing fields.
  */
 export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | null {
   const raw = readRecord(rawInput);
@@ -186,12 +169,13 @@ export function sanitizeQuote(rawInput: unknown, fallbackSymbol = ''): Quote | n
   const rawLow = readFinite(raw.low) ?? readFinite(ohlc?.low);
   const low = rawLow !== undefined && rawLow > 0 ? Math.min(rawLow, ltp) : 0;
 
-  // Previous Close: prefer explicit prevClose / Upstox V3 `prev_close_price`;
+  // Previous Close: prefer explicit prevClose / Upstox v2 `prev_close_price` / Upstox v3 `cp`;
   // never fabricate prevClose = ltp when unavailable.
   const netChange = readFinite(raw.net_change);
   let prevClose =
     readFinite(raw.prevClose) ??
     readFinite(raw.prev_close_price) ??
+    readFinite(raw.cp) ??
     0;
   if (!(prevClose > 0)) prevClose = 0;
 
@@ -309,7 +293,11 @@ export async function fetchLiveQuotesWithMeta(
     const res = await sharedFetchJson<QuotesApiPayload>(
       url,
       { cache: 'no-store', signal },
-      { ttlMs: force ? 0 : 1_500, timeoutMs: API_TIMEOUTS.QUOTES }
+      {
+        ttlMs: force ? 0 : 1_500,
+        timeoutMs: API_TIMEOUTS.QUOTES,
+        bypassCache: force,
+      }
     );
 
     if (!res.ok) {
@@ -356,7 +344,7 @@ export async function fetchLiveQuotesWithMeta(
       error: null,
     };
   } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
+    if (isAbortError(err)) throw err;
     return {
       ok: false,
       quotes: {},
@@ -380,18 +368,24 @@ export async function fetchLiveQuotes(
 
 /**
  * Checks backend health, Upstox access token status, and network latency (/api/status).
+ * Set `force = true` on explicit reconnect/boot so cached 'no-token' status never blocks recovery.
  */
 export async function fetchBackendStatus(
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  force = false
 ): Promise<BackendStatusResult> {
   const url = buildApiUrl(API_ENDPOINTS.STATUS);
   const t0 = Date.now();
 
   try {
-    const res = await sharedFetchJson<StatusApiPayload>(
+    const res = await sharedFetchJson<Record<string, unknown>>(
       url,
       { cache: 'no-store', signal },
-      { ttlMs: 4_000, timeoutMs: API_TIMEOUTS.STATUS }
+      {
+        ttlMs: force ? 0 : 4_000,
+        timeoutMs: API_TIMEOUTS.STATUS,
+        bypassCache: force,
+      }
     );
     const latencyMs = Math.max(1, Date.now() - t0);
 
@@ -407,28 +401,44 @@ export async function fetchBackendStatus(
       };
     }
 
-    const json = res.data;
+    // Strict JSON payload guard: prevents proxy HTML/empty 200 responses from reading as valid token
+    const json = readRecord(res.data);
+    if (!json) {
+      return {
+        ok: false,
+        status: 'error',
+        latencyMs,
+        hasToken: false,
+        streamReady: false,
+        timestamp: Date.now(),
+        message: 'Invalid /api/status JSON payload',
+      };
+    }
+
+    const provider = readRecord(json.provider);
+    const lastError = readRecord(json.lastError);
+
     const providerStatus =
-      typeof json?.provider?.connectionStatus === 'string'
-        ? json.provider.connectionStatus
-        : typeof json?.status === 'string'
+      typeof provider?.connectionStatus === 'string'
+        ? provider.connectionStatus
+        : typeof json.status === 'string'
           ? json.status
           : '';
 
     const hasToken = Boolean(
-      json?.hasToken ??
-        json?.token ??
-        (providerStatus !== 'no-token' && json?.status !== 'no-token')
+      json.hasToken ??
+        json.token ??
+        (providerStatus !== 'no-token' && json.status !== 'no-token')
     );
-    const streamReady = Boolean(json?.ready ?? json?.stream ?? true);
+    const streamReady = Boolean(json.ready ?? json.stream ?? true);
 
     let status: ConnectionStatus;
     if (!hasToken || providerStatus === 'no-token') {
       status = 'no-token';
     } else if (
       providerStatus === 'connected' ||
-      json?.status === 'connected' ||
-      Boolean(json?.connected)
+      json.status === 'connected' ||
+      Boolean(json.connected)
     ) {
       status = 'connected';
     } else if (providerStatus === 'error') {
@@ -440,11 +450,10 @@ export async function fetchBackendStatus(
     }
 
     const message =
-      (typeof json?.lastError?.message === 'string' &&
-        json.lastError.message) ||
-      (typeof json?.provider?.connectionError === 'string' &&
-        json.provider.connectionError) ||
-      (typeof json?.error === 'string' && json.error) ||
+      (typeof lastError?.message === 'string' && lastError.message) ||
+      (typeof provider?.connectionError === 'string' &&
+        provider.connectionError) ||
+      (typeof json.error === 'string' && json.error) ||
       null;
 
     return {
@@ -453,12 +462,12 @@ export async function fetchBackendStatus(
       latencyMs,
       hasToken,
       streamReady,
-      timestamp: readFinite(json?.timestamp) ?? Date.now(),
+      timestamp: readFinite(json.timestamp) ?? Date.now(),
       message,
     };
   } catch (err: unknown) {
     const latencyMs = Math.max(1, Date.now() - t0);
-    if (err instanceof Error && err.name === 'AbortError') throw err;
+    if (isAbortError(err)) throw err;
 
     return {
       ok: false,

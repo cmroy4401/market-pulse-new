@@ -6,6 +6,7 @@
  * Single Responsibility: Base URL resolution, deterministic URL building,
  * typed endpoint/timeout registries, retryability predicates, and leak-free
  * AbortSignal composition.
+ * Benchmarked: CCXT (URL parameter serialization) + AWS SDK (Full Jitter Backoff)
  * Zero state, zero UI, zero network execution.
  * ============================================================================
  */
@@ -272,4 +273,18 @@ export function isTabVisible(): boolean {
 
 export function isBrowserOnline(): boolean {
   return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
+
+/**
+ * Full Jitter Exponential Backoff Calculation (CCXT / AWS Architecture Pattern)
+ * Spreads concurrent retry waves to avoid thundering-herd spikes on the server.
+ */
+export function calculateBackoffWithJitter(
+  attempt: number,
+  baseMs = 350,
+  maxMs = 4000
+): number {
+  const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt)));
+  // Full jitter: uniformly distributed random delay between 0 and exp
+  return Math.floor(Math.random() * exp);
 }

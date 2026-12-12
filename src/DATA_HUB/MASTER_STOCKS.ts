@@ -1,13 +1,14 @@
 // src/DATA_HUB/MASTER_STOCKS.ts
 
 import type { MasterInstrument } from './MARKET_TYPES';
-import { getSectorForStock } from './MASTER_SECTORS';
+import { getSectorForStock, resolveCanonicalSectorId } from './MASTER_SECTORS';
 
 /**
  * ============================================================================
  * CANONICAL MASTER F&O STOCKS REGISTRY (220 VALIDATED NSE F&O STOCKS)
  * Single Responsibility: Verified Upstox v2/v3 NSE_EQ|<ISIN> keys, default
- * lot sizes, single-source sector binding from MASTER_SECTORS, and O(1) lookup.
+ * lot sizes, single-source sector binding from MASTER_SECTORS, ISIN & suffix
+ * normalization, and O(1) lookup indexes.
  * Zero UI, zero network fetch, zero synthetic/guessed instrument keys.
  * ============================================================================
  */
@@ -19,7 +20,7 @@ function defineStock(
   lot: number
 ): MasterInstrument {
   const sector = getSectorForStock(symbol);
-  return {
+  return Object.freeze({
     symbol,
     name,
     instrumentKey,
@@ -27,10 +28,10 @@ function defineStock(
     lot,
     sectorId: sector?.id,
     sectorName: sector?.name,
-  };
+  });
 }
 
-export const MASTER_STOCKS: readonly MasterInstrument[] = [
+export const MASTER_STOCKS: readonly MasterInstrument[] = Object.freeze([
   defineStock('360ONE', '360 ONE WAM Limited', 'NSE_EQ|INE466L01038', 500),
   defineStock('ABB', 'ABB India Limited', 'NSE_EQ|INE117A01022', 125),
   defineStock('ABCAPITAL', 'Aditya Birla Capital Limited', 'NSE_EQ|INE674K01013', 3100),
@@ -251,10 +252,16 @@ export const MASTER_STOCKS: readonly MasterInstrument[] = [
   defineStock('WIPRO', 'Wipro Limited', 'NSE_EQ|INE075A01022', 3000),
   defineStock('YESBANK', 'Yes Bank Limited', 'NSE_EQ|INE528G01035', 31100),
   defineStock('ZYDUSLIFE', 'Zydus Lifesciences Limited', 'NSE_EQ|INE010B01027', 900),
-] as const;
+]);
+
+export const STOCK_COUNT: number = MASTER_STOCKS.length;
+
+export const ALL_STOCK_SYMBOLS: readonly string[] = Object.freeze(
+  MASTER_STOCKS.map((s) => s.symbol)
+);
 
 /**
- * 2. O(1) FAST LOOKUP INDEXES
+ * 2. O(1) FAST LOOKUP INDEXES (Symbol, Upstox Key, ISIN & Sector)
  */
 export const STOCK_BY_SYMBOL: ReadonlyMap<string, MasterInstrument> = new Map(
   MASTER_STOCKS.map((s) => [s.symbol.toUpperCase(), s])
@@ -273,17 +280,64 @@ export const STOCK_BY_KEY: ReadonlyMap<string, MasterInstrument> = (() => {
     map.set(upperPipeKey, stock);
     map.set(colonKey, stock);
     map.set(upperColonKey, stock);
+
+    const isinIdx = upperPipeKey.indexOf('|');
+    if (isinIdx >= 0) {
+      const isin = upperPipeKey.slice(isinIdx + 1);
+      if (isin) {
+        map.set(`BSE_EQ|${isin}`, stock);
+        map.set(`BSE_EQ:${isin}`, stock);
+      }
+    }
   }
   return map;
 })();
 
-const STOCK_ALIAS_MAP: Readonly<Record<string, string>> = {
+export const STOCK_BY_ISIN: ReadonlyMap<string, MasterInstrument> = (() => {
+  const map = new Map<string, MasterInstrument>();
+  for (let i = 0; i < MASTER_STOCKS.length; i++) {
+    const stock = MASTER_STOCKS[i];
+    const sep = stock.instrumentKey.indexOf('|');
+    if (sep >= 0) {
+      const isin = stock.instrumentKey.slice(sep + 1).toUpperCase().trim();
+      if (isin) {
+        map.set(isin, stock);
+      }
+    }
+  }
+  return map;
+})();
+
+const EMPTY_STOCK_LIST: readonly MasterInstrument[] = Object.freeze([]);
+
+const STOCKS_BY_SECTOR_ID: ReadonlyMap<string, readonly MasterInstrument[]> =
+  (() => {
+    const buckets = new Map<string, MasterInstrument[]>();
+    for (let i = 0; i < MASTER_STOCKS.length; i++) {
+      const stock = MASTER_STOCKS[i];
+      if (!stock.sectorId) continue;
+      let list = buckets.get(stock.sectorId);
+      if (!list) {
+        list = [];
+        buckets.set(stock.sectorId, list);
+      }
+      list.push(stock);
+    }
+
+    const frozenMap = new Map<string, readonly MasterInstrument[]>();
+    buckets.forEach((list, secId) => {
+      frozenMap.set(secId, Object.freeze(list));
+    });
+    return frozenMap;
+  })();
+
+const STOCK_ALIAS_MAP: Readonly<Record<string, string>> = Object.freeze({
   TATAMOTORS: 'TMPV',
   ZOMATO: 'ETERNAL',
   LTIM: 'LTM',
   'MCDOWELL-N': 'UNITDSPR',
   MOTHERSUMI: 'MOTHERSON',
-};
+});
 
 /**
  * 3. EXPORTED LOOKUP HELPERS (Zero Synthetic Fallback)
@@ -291,16 +345,25 @@ const STOCK_ALIAS_MAP: Readonly<Record<string, string>> = {
 export function resolveStockSymbol(symbolOrKey: string): string | null {
   if (!symbolOrKey) return null;
   const trimmed = symbolOrKey.trim();
-  const byKey = STOCK_BY_KEY.get(trimmed) ?? STOCK_BY_KEY.get(trimmed.toUpperCase());
+  if (!trimmed) return null;
+
+  const upper = trimmed.toUpperCase();
+  const byKey = STOCK_BY_KEY.get(trimmed) ?? STOCK_BY_KEY.get(upper);
   if (byKey) return byKey.symbol;
 
-  const cleaned = trimmed
-    .toUpperCase()
+  const byIsin = STOCK_BY_ISIN.get(upper);
+  if (byIsin) return byIsin.symbol;
+
+  const cleaned = upper
     .replace(/^(NSE|BSE):/, '')
-    .replace(/^NSE_EQ[|:]/, '')
+    .replace(/^(NSE_EQ|BSE_EQ)[|:]/, '')
+    .replace(/\.(NS|BO)$/, '')
+    .replace(/-(EQ|BE|BL|SM)$/, '')
     .trim();
 
   if (STOCK_BY_SYMBOL.has(cleaned)) return cleaned;
+  if (STOCK_BY_ISIN.has(cleaned)) return STOCK_BY_ISIN.get(cleaned)!.symbol;
+
   const aliased = STOCK_ALIAS_MAP[cleaned];
   if (aliased && STOCK_BY_SYMBOL.has(aliased)) return aliased;
 
@@ -312,10 +375,21 @@ export function getStockBySymbol(symbol: string): MasterInstrument | undefined {
   return canonical ? STOCK_BY_SYMBOL.get(canonical) : undefined;
 }
 
-export function getStockByKey(instrumentKey: string): MasterInstrument | undefined {
+export function getStockByKey(
+  instrumentKey: string
+): MasterInstrument | undefined {
   if (!instrumentKey) return undefined;
   const trimmed = instrumentKey.trim();
-  return STOCK_BY_KEY.get(trimmed) ?? STOCK_BY_KEY.get(trimmed.toUpperCase());
+  return (
+    STOCK_BY_KEY.get(trimmed) ??
+    STOCK_BY_KEY.get(trimmed.toUpperCase()) ??
+    STOCK_BY_ISIN.get(trimmed.toUpperCase())
+  );
+}
+
+export function getStockByIsin(isin: string): MasterInstrument | undefined {
+  if (!isin) return undefined;
+  return STOCK_BY_ISIN.get(isin.trim().toUpperCase());
 }
 
 export function isStockSymbol(symbol: string): boolean {
@@ -332,4 +406,19 @@ export function getStockLotSize(symbol: string): number {
  */
 export function getStockInstrumentKey(symbolOrKey: string): string | null {
   return getStockBySymbol(symbolOrKey)?.instrumentKey ?? null;
+}
+
+export function getAllStockSymbols(): readonly string[] {
+  return ALL_STOCK_SYMBOLS;
+}
+
+/**
+ * O(1) zero-allocation lookup returning all MasterInstrument records in a sector.
+ */
+export function getStocksBySectorId(
+  sectorOrThemeId: string
+): readonly MasterInstrument[] {
+  const canonicalId = resolveCanonicalSectorId(sectorOrThemeId);
+  if (!canonicalId) return EMPTY_STOCK_LIST;
+  return STOCKS_BY_SECTOR_ID.get(canonicalId) ?? EMPTY_STOCK_LIST;
 }

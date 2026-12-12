@@ -25,7 +25,8 @@ import {
  * LIVE QUOTES & BACKEND HEALTH REST API
  * Single Responsibility: /api/quotes, /api/quotes/:symbol & /api/status
  * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution.
- * 100% Spot & Real OI only. Zero UI, Zero Fake Data, Zero Synthetic Buildup.
+ * 100% Spot & Real OI only. Precomputed `changePts` alongside `changePct`.
+ * Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
  */
 
@@ -171,6 +172,7 @@ const VALID_BUILDUP_SET = new Set<BuildupType>([
  * Normalizes backend REST/SSE quote objects AND raw Upstox v2/v3 Full Market
  * Quote / LTP payloads (`last_price`, `prev_close_price`, `cp`, `previous_oi`,
  * `average_price`, `ohlc`, `last_trade_time`) without fabricating missing fields.
+ * Precomputes `changePts` (rupees difference) alongside `changePct`.
  */
 export function sanitizeQuote(
   rawInput: unknown,
@@ -248,6 +250,10 @@ export function sanitizeQuote(
     changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
   }
 
+  // Precompute clean rupees delta (changePts) when prevClose > 0
+  const changePts =
+    prevClose > 0 ? Number((ltp - prevClose).toFixed(2)) : undefined;
+
   const rawVol = readFinite(raw.volume) ?? readFinite(ohlc?.volume);
   const volume = rawVol !== undefined && rawVol >= 0 ? rawVol : 0;
 
@@ -269,7 +275,7 @@ export function sanitizeQuote(
     oiChangePct = Number((((oi - prevOi) / prevOi) * 100).toFixed(2));
   }
 
-  const priceDelta = prevClose > 0 ? ltp - prevClose : changePct;
+  const priceDelta = changePts !== undefined ? changePts : changePct;
   const oiDelta =
     oiChangePct ??
     (oi !== undefined && prevOi !== undefined ? oi - prevOi : 0);
@@ -313,6 +319,7 @@ export function sanitizeQuote(
     low,
     prevClose,
     changePct,
+    ...(changePts !== undefined ? { changePts } : {}),
     volume,
     ...(vwap !== undefined ? { vwap } : {}),
     ...(oi !== undefined ? { oi } : {}),

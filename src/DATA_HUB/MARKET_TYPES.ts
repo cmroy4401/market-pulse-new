@@ -5,7 +5,7 @@
  * CENTRAL MARKET DOMAIN TYPE CONTRACTS
  * Single Responsibility: Pure TypeScript interfaces & discriminated unions for
  * Spot Quotes, Master Instruments/Sectors, Connection Telemetry & Real Options.
- * Zero runtime logic, zero UI, zero network fetch.
+ * Zero runtime logic, zero UI, zero network fetch, zero `any`.
  * ============================================================================
  */
 
@@ -69,7 +69,11 @@ export interface ActiveChartItem {
 
 export type OptionSide = 'CE' | 'PE';
 export type OptionSelectionMode = 'ITM1' | 'ATM';
-export type OptionLegSource = 'chain+live' | 'chain' | 'live-atm' | 'unavailable';
+export type OptionLegSource =
+  | 'chain+live'
+  | 'chain'
+  | 'live-atm'
+  | 'unavailable';
 
 /**
  * Single Canonical Live ATM & 1-Step ITM Option Record from /api/options/atm.
@@ -126,12 +130,17 @@ export interface OptionLegSnapshot {
   delta: number | null;
   iv: number | null;
   oi: number;
+  prevOi: number | null;
+  oiChangePct: number | null;
+  volume: number;
   putWallStrike: number | null;
   callWallStrike: number | null;
+  maxPainStrike: number | null;
   pcr: number | null;
   liquid: boolean;
   liquidityWarning: string | null;
   hasLiveData: boolean;
+  updatedAt: number | null;
   source: OptionLegSource;
 }
 
@@ -146,10 +155,11 @@ export interface InstrumentInfo {
 }
 
 /**
- * Full Master Catalogue Instrument with verified F&O lot size and sector link.
+ * Full Master Catalogue Instrument with verified F&O lot size, optional strike step, and sector link.
  */
 export interface MasterInstrument extends InstrumentInfo {
   readonly lot: number;
+  readonly strikeStep?: number;
   readonly sectorId?: string;
   readonly sectorName?: string;
   readonly baskets?: readonly string[];
@@ -163,5 +173,6 @@ export interface MasterSector {
   readonly name: string;
   readonly fullName: string;
   readonly indexSymbol?: string;
+  readonly secondaryIndexSymbols?: readonly string[];
   readonly stockSymbols: readonly string[];
 }

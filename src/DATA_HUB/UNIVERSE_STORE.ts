@@ -14,32 +14,36 @@ import {
   STOCK_BY_SYMBOL,
   resolveStockSymbol,
 } from './MASTER_STOCKS';
-import { getSectorById } from './MASTER_SECTORS';
+import { getSectorById, resolveCanonicalSectorId } from './MASTER_SECTORS';
 
 /**
  * ============================================================================
  * DAILY F&O UNIVERSE & LOT-SIZE DELTA STORE
  * Single Responsibility: Daily 09:00 IST F&O lot-size overrides & catalogue
  * synchronization on top of MASTER_INDICES + MASTER_STOCKS + MASTER_SECTORS.
- * Zero UI, zero fabricated Upstox keys, single-flight sync, memoized snapshots.
+ * Zero UI, zero fabricated Upstox keys, offline-poisoning guard, single-flight
+ * sync, and frozen memoized snapshots for React 19 `useSyncExternalStore`.
  * ============================================================================
  */
 
 export interface UniverseSyncResult {
-  totalStocks: number;
-  totalIndices: number;
-  updatedLotsCount: number;
-  syncedAt: string;
+  readonly ok: boolean;
+  readonly totalStocks: number;
+  readonly totalIndices: number;
+  readonly updatedLotsCount: number;
+  readonly syncedAt: string;
+  readonly error: string | null;
 }
 
 export interface UniverseDiagnostics {
-  totalStocks: number;
-  totalIndices: number;
-  updatedLotsCount: number;
-  syncedToday: boolean;
-  lastSyncedDateKey: string;
-  lastSyncedTimeIst: string;
-  version: number;
+  readonly totalStocks: number;
+  readonly totalIndices: number;
+  readonly updatedLotsCount: number;
+  readonly syncedToday: boolean;
+  readonly lastSyncedDateKey: string;
+  readonly lastSyncedTimeIst: string;
+  readonly lastSyncError: string | null;
+  readonly version: number;
 }
 
 interface PersistedUniverseDelta {
@@ -103,11 +107,14 @@ function getIstTimeClock(ms = Date.now()): string {
   });
 }
 
+const EMPTY_INSTRUMENTS: readonly MasterInstrument[] = Object.freeze([]);
+
 class UniverseStore {
   private lotOverrides = new Map<string, number>();
   private extraStocks = new Map<string, MasterInstrument>();
   private lastSyncedDateKey = '';
   private lastSyncedTimeIst = '--';
+  private lastSyncError: string | null = null;
   private version = 0;
   private listeners = new Set<() => void>();
   private inFlightSync: Promise<UniverseSyncResult> | null = null;
@@ -115,6 +122,12 @@ class UniverseStore {
   private cachedStocksSnapshot: readonly MasterInstrument[] | null = null;
   private cachedIndicesSnapshot: readonly MasterInstrument[] | null = null;
   private cachedCoreIndicesSnapshot: readonly MasterInstrument[] | null = null;
+  private cachedAllInstrumentsSnapshot: readonly MasterInstrument[] | null =
+    null;
+  private cachedSectorStocksMap = new Map<
+    string,
+    readonly MasterInstrument[]
+  >();
 
   constructor() {
     this.loadPersistedDelta();
@@ -124,6 +137,8 @@ class UniverseStore {
     this.cachedStocksSnapshot = null;
     this.cachedIndicesSnapshot = null;
     this.cachedCoreIndicesSnapshot = null;
+    this.cachedAllInstrumentsSnapshot = null;
+    this.cachedSectorStocksMap.clear();
   }
 
   private loadPersistedDelta(): void {
@@ -159,21 +174,28 @@ class UniverseStore {
           if (item && typeof item.symbol === 'string' && item.symbol.trim()) {
             const sym = item.symbol.toUpperCase().trim();
             if (!STOCK_BY_SYMBOL.has(sym)) {
-              const sec = item.sectorId ? getSectorById(item.sectorId) : undefined;
-              this.extraStocks.set(sym, {
-                symbol: sym,
-                name: item.name || sym,
-                instrumentKey:
-                  typeof item.instrumentKey === 'string' &&
-                  item.instrumentKey.startsWith('NSE_EQ|INE')
-                    ? item.instrumentKey
-                    : '',
-                isIndex: false,
-                lot: item.lot > 0 ? Math.round(item.lot) : 1,
-                sectorId: sec?.id ?? item.sectorId,
-                sectorName: sec?.name ?? item.sectorName,
-                baskets: Array.isArray(item.baskets) ? item.baskets : undefined,
-              });
+              const sec = item.sectorId
+                ? getSectorById(item.sectorId)
+                : undefined;
+              this.extraStocks.set(
+                sym,
+                Object.freeze({
+                  symbol: sym,
+                  name: item.name || sym,
+                  instrumentKey:
+                    typeof item.instrumentKey === 'string' &&
+                    item.instrumentKey.startsWith('NSE_EQ|INE')
+                      ? item.instrumentKey
+                      : '',
+                  isIndex: false,
+                  lot: item.lot > 0 ? Math.round(item.lot) : 1,
+                  sectorId: sec?.id ?? item.sectorId,
+                  sectorName: sec?.name ?? item.sectorName,
+                  baskets: Array.isArray(item.baskets)
+                    ? Object.freeze([...item.baskets])
+                    : undefined,
+                })
+              );
             }
           }
         }
@@ -188,7 +210,7 @@ class UniverseStore {
   }
 
   private persistDelta(): void {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !this.lastSyncedDateKey) return;
     try {
       const lotObj: Record<string, number> = {};
       this.lotOverrides.forEach((lot, sym) => {
@@ -196,7 +218,7 @@ class UniverseStore {
       });
 
       const payload: PersistedUniverseDelta = {
-        dateKey: this.lastSyncedDateKey || getIstDateKey(),
+        dateKey: this.lastSyncedDateKey,
         syncedAtIst: this.lastSyncedTimeIst,
         lotOverrides: lotObj,
         extraStocks: Array.from(this.extraStocks.values()),
@@ -275,17 +297,23 @@ class UniverseStore {
 
     const stock = STOCK_BY_SYMBOL.get(canonical);
     if (stock) {
-      return stock.lot === liveLot ? stock : { ...stock, lot: liveLot };
+      return stock.lot === liveLot
+        ? stock
+        : Object.freeze({ ...stock, lot: liveLot });
     }
 
     const index = INDEX_BY_SYMBOL.get(canonical);
     if (index) {
-      return index.lot === liveLot ? index : { ...index, lot: liveLot };
+      return index.lot === liveLot
+        ? index
+        : Object.freeze({ ...index, lot: liveLot });
     }
 
     const extra = this.extraStocks.get(canonical);
     if (extra) {
-      return extra.lot === liveLot ? extra : { ...extra, lot: liveLot };
+      return extra.lot === liveLot
+        ? extra
+        : Object.freeze({ ...extra, lot: liveLot });
     }
 
     return undefined;
@@ -298,16 +326,16 @@ class UniverseStore {
     for (let i = 0; i < MASTER_STOCKS.length; i++) {
       const s = MASTER_STOCKS[i];
       const lot = this.getLotSize(s.symbol);
-      list.push(s.lot === lot ? s : { ...s, lot });
+      list.push(s.lot === lot ? s : Object.freeze({ ...s, lot }));
     }
     for (const extra of this.extraStocks.values()) {
       if (!STOCK_BY_SYMBOL.has(extra.symbol)) {
         const lot = this.getLotSize(extra.symbol);
-        list.push(extra.lot === lot ? extra : { ...extra, lot });
+        list.push(extra.lot === lot ? extra : Object.freeze({ ...extra, lot }));
       }
     }
 
-    this.cachedStocksSnapshot = list;
+    this.cachedStocksSnapshot = Object.freeze(list);
     return this.cachedStocksSnapshot;
   }
 
@@ -316,10 +344,10 @@ class UniverseStore {
 
     const list = ALL_MASTER_INDICES.map((idx) => {
       const lot = this.getLotSize(idx.symbol);
-      return idx.lot === lot ? idx : { ...idx, lot };
+      return idx.lot === lot ? idx : Object.freeze({ ...idx, lot });
     });
 
-    this.cachedIndicesSnapshot = list;
+    this.cachedIndicesSnapshot = Object.freeze(list);
     return this.cachedIndicesSnapshot;
   }
 
@@ -328,11 +356,48 @@ class UniverseStore {
 
     const list = CORE_INDICES.map((idx) => {
       const lot = this.getLotSize(idx.symbol);
-      return idx.lot === lot ? idx : { ...idx, lot };
+      return idx.lot === lot ? idx : Object.freeze({ ...idx, lot });
     });
 
-    this.cachedCoreIndicesSnapshot = list;
+    this.cachedCoreIndicesSnapshot = Object.freeze(list);
     return this.cachedCoreIndicesSnapshot;
+  }
+
+  /**
+   * Returns a frozen memoized array of all tracked Indices + F&O Stocks with live lot overrides.
+   */
+  public getAllInstruments(): readonly MasterInstrument[] {
+    if (this.cachedAllInstrumentsSnapshot) {
+      return this.cachedAllInstrumentsSnapshot;
+    }
+
+    const combined = Object.freeze([
+      ...this.getAllIndices(),
+      ...this.getAllStocks(),
+    ]);
+    this.cachedAllInstrumentsSnapshot = combined;
+    return combined;
+  }
+
+  /**
+   * Returns a frozen memoized array of F&O stocks belonging to a canonical sector,
+   * including live lot-size overrides and any newly listed `extraStocks`.
+   */
+  public getStocksBySector(
+    sectorOrThemeId: string
+  ): readonly MasterInstrument[] {
+    const canonicalId = resolveCanonicalSectorId(sectorOrThemeId);
+    if (!canonicalId) return EMPTY_INSTRUMENTS;
+
+    const cached = this.cachedSectorStocksMap.get(canonicalId);
+    if (cached) return cached;
+
+    const allStocks = this.getAllStocks();
+    const filtered = Object.freeze(
+      allStocks.filter((s) => s.sectorId === canonicalId)
+    );
+    this.cachedSectorStocksMap.set(canonicalId, filtered);
+    return filtered;
   }
 
   public applyLiveLotUpdates(
@@ -343,7 +408,13 @@ class UniverseStore {
     let changedCount = 0;
 
     for (const [rawSym, rawLot] of Object.entries(updates)) {
-      if (typeof rawLot !== 'number' || !Number.isFinite(rawLot) || rawLot <= 0) continue;
+      if (
+        typeof rawLot !== 'number' ||
+        !Number.isFinite(rawLot) ||
+        rawLot <= 0
+      ) {
+        continue;
+      }
       const lot = Math.round(rawLot);
       const canonical = this.resolveCanonicalSymbol(rawSym);
       if (!canonical) continue;
@@ -357,6 +428,7 @@ class UniverseStore {
 
     this.lastSyncedDateKey = syncDate;
     this.lastSyncedTimeIst = getIstTimeClock();
+    this.lastSyncError = null;
     this.persistDelta();
 
     if (changedCount > 0) {
@@ -367,14 +439,21 @@ class UniverseStore {
     return changedCount;
   }
 
+  /**
+   * Single-flight daily F&O catalogue & lot-size synchronization.
+   * Offline-Poisoning Guard: only stamps `lastSyncedDateKey = today` when at least
+   * one upstream source (`underlyings.json` or `/api/market`) returns valid data.
+   */
   public async syncFromCatalogue(force = false): Promise<UniverseSyncResult> {
     const today = getIstDateKey();
     if (!force && this.lastSyncedDateKey === today) {
       return {
+        ok: true,
         totalStocks: this.getAllStocks().length,
         totalIndices: ALL_MASTER_INDICES.length,
         updatedLotsCount: this.lotOverrides.size,
         syncedAt: this.lastSyncedTimeIst,
+        error: null,
       };
     }
 
@@ -382,9 +461,12 @@ class UniverseStore {
       return this.inFlightSync;
     }
 
-    this.inFlightSync = (async () => {
+    this.inFlightSync = (async (): Promise<UniverseSyncResult> => {
       let updatedCount = 0;
       let mutated = false;
+      let catalogueSuccess = false;
+      let marketSuccess = false;
+      let firstError: string | null = null;
 
       // 1. Sync public/underlyings.json via shared deduplicated JSON cache
       try {
@@ -392,13 +474,23 @@ class UniverseStore {
         const catRes = await sharedFetchJson<CataloguePayload>(
           catalogueUrl,
           { cache: 'no-cache' },
-          { ttlMs: force ? 0 : 60_000, timeoutMs: API_TIMEOUTS.CATALOGUE }
+          {
+            ttlMs: force ? 0 : 60_000,
+            timeoutMs: API_TIMEOUTS.CATALOGUE,
+            bypassCache: force,
+          }
         );
 
         const list =
           catRes.ok && Array.isArray(catRes.data?.underlyings)
             ? catRes.data.underlyings
             : [];
+
+        if (list.length > 0) {
+          catalogueSuccess = true;
+        } else if (!catRes.ok && !firstError) {
+          firstError = catRes.error || `Catalogue HTTP ${catRes.status}`;
+        }
 
         for (let i = 0; i < list.length; i++) {
           const item = list[i];
@@ -430,31 +522,40 @@ class UniverseStore {
             !INDEX_BY_SYMBOL.has(canonical) &&
             !this.extraStocks.has(canonical)
           ) {
-            const rawSector = typeof item.sector === 'string' ? item.sector : '';
+            const rawSector =
+              typeof item.sector === 'string' ? item.sector : '';
             const sector = rawSector ? getSectorById(rawSector) : undefined;
             const baskets = Array.isArray(item.baskets)
-              ? item.baskets.filter((b): b is string => typeof b === 'string')
+              ? item.baskets.filter(
+                  (b): b is string => typeof b === 'string' && b.trim() !== ''
+                )
               : undefined;
 
-            this.extraStocks.set(canonical, {
-              symbol: canonical,
-              name:
-                typeof item.name === 'string' && item.name.trim()
-                  ? item.name.trim()
-                  : canonical,
-              instrumentKey: '',
-              isIndex: false,
-              lot,
-              sectorId: sector?.id,
-              sectorName: sector?.name,
-              baskets,
-            });
+            this.extraStocks.set(
+              canonical,
+              Object.freeze({
+                symbol: canonical,
+                name:
+                  typeof item.name === 'string' && item.name.trim()
+                    ? item.name.trim()
+                    : canonical,
+                instrumentKey: '',
+                isIndex: false,
+                lot,
+                sectorId: sector?.id,
+                sectorName: sector?.name,
+                baskets: baskets ? Object.freeze(baskets) : undefined,
+              })
+            );
             updatedCount += 1;
             mutated = true;
           }
         }
-      } catch {
-        // Static catalogue optional if unavailable
+      } catch (err: unknown) {
+        if (!firstError) {
+          firstError =
+            err instanceof Error ? err.message : 'Catalogue fetch failed';
+        }
       }
 
       // 2. If any extraStocks lack a verified NSE_EQ|INE... key, resolve from backend /api/instruments
@@ -493,10 +594,13 @@ class UniverseStore {
             const sym = this.resolveCanonicalSymbol(row.symbol);
             const existingExtra = this.extraStocks.get(sym);
             if (existingExtra && !existingExtra.instrumentKey) {
-              this.extraStocks.set(sym, {
-                ...existingExtra,
-                instrumentKey: row.instrumentKey.trim(),
-              });
+              this.extraStocks.set(
+                sym,
+                Object.freeze({
+                  ...existingExtra,
+                  instrumentKey: row.instrumentKey.trim(),
+                })
+              );
               mutated = true;
             }
           }
@@ -511,11 +615,23 @@ class UniverseStore {
         const mktRes = await sharedFetchJson<MarketLotPayload>(
           marketUrl,
           { cache: 'no-store' },
-          { ttlMs: force ? 0 : 15_000, timeoutMs: API_TIMEOUTS.MARKET }
+          {
+            ttlMs: force ? 0 : 15_000,
+            timeoutMs: API_TIMEOUTS.MARKET,
+            bypassCache: force,
+          }
         );
 
         const series =
-          mktRes.ok && Array.isArray(mktRes.data?.series) ? mktRes.data.series : [];
+          mktRes.ok && Array.isArray(mktRes.data?.series)
+            ? mktRes.data.series
+            : [];
+
+        if (series.length > 0) {
+          marketSuccess = true;
+        } else if (!mktRes.ok && !firstError) {
+          firstError = mktRes.error || `Market HTTP ${mktRes.status}`;
+        }
 
         for (let i = 0; i < series.length; i++) {
           const s = series[i];
@@ -540,13 +656,24 @@ class UniverseStore {
             mutated = true;
           }
         }
-      } catch {
-        // Backend /api/market optional during cold start
+      } catch (err: unknown) {
+        if (!firstError) {
+          firstError =
+            err instanceof Error ? err.message : 'Market lot sync failed';
+        }
       }
 
-      this.lastSyncedDateKey = today;
-      this.lastSyncedTimeIst = getIstTimeClock();
-      this.persistDelta();
+      const syncSucceeded = catalogueSuccess || marketSuccess;
+      if (syncSucceeded) {
+        this.lastSyncedDateKey = today;
+        this.lastSyncedTimeIst = getIstTimeClock();
+        this.lastSyncError = null;
+        this.persistDelta();
+      } else {
+        this.lastSyncError =
+          firstError || 'Universe sync sources unreachable';
+      }
+
       if (mutated) {
         this.emit();
       } else {
@@ -554,10 +681,12 @@ class UniverseStore {
       }
 
       return {
+        ok: syncSucceeded,
         totalStocks: this.getAllStocks().length,
         totalIndices: ALL_MASTER_INDICES.length,
         updatedLotsCount: updatedCount,
         syncedAt: this.lastSyncedTimeIst,
+        error: this.lastSyncError,
       };
     })();
 
@@ -576,6 +705,7 @@ class UniverseStore {
       syncedToday: this.isSyncedToday(),
       lastSyncedDateKey: this.lastSyncedDateKey,
       lastSyncedTimeIst: this.lastSyncedTimeIst,
+      lastSyncError: this.lastSyncError,
       version: this.version,
     };
   }
@@ -588,8 +718,15 @@ class UniverseStore {
     return this.lastSyncedTimeIst;
   }
 
+  public getLastSyncError(): string | null {
+    return this.lastSyncError;
+  }
+
   public isSyncedToday(): boolean {
-    return this.lastSyncedDateKey === getIstDateKey();
+    return (
+      this.lastSyncedDateKey !== '' &&
+      this.lastSyncedDateKey === getIstDateKey()
+    );
   }
 
   public clearOverrides(): void {
@@ -597,6 +734,7 @@ class UniverseStore {
     this.extraStocks.clear();
     this.lastSyncedDateKey = '';
     this.lastSyncedTimeIst = '--';
+    this.lastSyncError = null;
     if (typeof window !== 'undefined') {
       try {
         localStorage.removeItem(STORAGE_KEY);

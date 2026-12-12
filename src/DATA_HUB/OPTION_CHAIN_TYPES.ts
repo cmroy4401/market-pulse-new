@@ -3,14 +3,46 @@
 /**
  * ============================================================================
  * OPTION CHAIN & SCHEMA-1 CONTRACT TYPE SYSTEM
- * Single Responsibility: Pure TypeScript Type Definitions & Wire Contracts only.
- * Zero UI, Zero Runtime Logic, Zero Network Fetch, Zero `any`.
+ * Single Responsibility: Pure TypeScript Type Definitions, Wire Contracts,
+ * and Schema-1 Tuple Index Constants.
+ * Zero UI, Zero Network Fetch, Zero `any`.
  * ============================================================================
  */
 
 export type ContractSide = 'CE' | 'PE';
 export type InstrumentKind = 'index' | 'stock';
 export type ExpiryMoneyness = 'all' | 'itm' | 'otm';
+export type OptionChainServiceStatus =
+  | 'idle'
+  | 'loading'
+  | 'ready'
+  | 'stale'
+  | 'error';
+
+/**
+ * Canonical Schema-1 Tuple Slot Indices (eliminates magic array indices in parsers).
+ */
+export const CONTRACT_TUPLE_INDEX = Object.freeze({
+  STRIKE: 0,
+  SIDE: 1,
+  LTP: 2,
+  PREV_CLOSE: 3,
+  OI: 4,
+  PREV_OI: 5,
+  VOLUME: 6,
+  PREV_VOLUME_LOTS: 7,
+  AVG_PRICE: 8,
+  IV: 9,
+  BID: 10,
+  ASK: 11,
+  BID_QTY: 12,
+  ASK_QTY: 13,
+  DAY_HIGH: 14,
+  DAY_LOW: 15,
+  LAST_TRADE_AT: 16,
+  DELTA: 17,
+  MIN_LENGTH: 17,
+} as const);
 
 /**
  * Schema-1 Raw Compressed Tuple coming from /api/market:
@@ -79,6 +111,8 @@ export interface ParsedContractQuote {
   prevClose: number | null;
   oi: number;
   prevOi: number | null;
+  oiChange?: number | null;
+  oiChangePct?: number | null;
   volume: number;
   prevVolumeLots: number | null;
   avgPrice: number;
@@ -92,6 +126,9 @@ export interface ParsedContractQuote {
   dayLow: number | null;
   lastTradeAt: number | null;
   delta: number | null;
+  gamma?: number | null;
+  theta?: number | null;
+  vega?: number | null;
   isTradeable: boolean;
 }
 
@@ -162,13 +199,14 @@ export interface OptionLegFilterOptions {
  * Canonical Read-Only Option Chain Diagnostics for Alert Bell & System Doctor Agent.
  */
 export interface OptionChainDiagnostics {
-  isPolling: boolean;
-  loaded: boolean;
-  marketDate: string | null;
-  seriesCount: number;
-  lastUpdatedAt: number;
-  lastFetchedAt?: number;
-  lastError: string | null;
+  readonly isPolling: boolean;
+  readonly loaded: boolean;
+  readonly status?: OptionChainServiceStatus;
+  readonly marketDate: string | null;
+  readonly seriesCount: number;
+  readonly lastUpdatedAt: number;
+  readonly lastFetchedAt?: number;
+  readonly lastError: string | null;
 }
 
 export type OptionChainDiagnostic = OptionChainDiagnostics;

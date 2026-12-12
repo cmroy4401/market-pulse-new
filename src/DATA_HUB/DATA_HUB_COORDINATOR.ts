@@ -1,6 +1,6 @@
 // src/DATA_HUB/DATA_HUB_COORDINATOR.ts
 
-import { isTabVisible } from './API_CONFIG';
+import { isAbortError, isTabVisible } from './API_CONFIG';
 import { ALL_MASTER_INDICES } from './MASTER_INDICES';
 import { MASTER_STOCKS } from './MASTER_STOCKS';
 import { universeStore } from './UNIVERSE_STORE';
@@ -66,6 +66,7 @@ class DataHubCoordinator {
   private bootGeneration = 0;
   private bootAbortController: AbortController | null = null;
   private keysRegistered = false;
+  private forceNextBoot = false;
 
   private unsubscribers: Array<() => void> = [];
   private universeTimer: ReturnType<typeof setInterval> | null = null;
@@ -77,10 +78,12 @@ class DataHubCoordinator {
   private onlineListenerAttached = false;
 
   private ensureInstrumentKeysRegistered(): void {
-    if (this.keysRegistered) return;
-    candleCache.registerInstrumentKeys(ALL_MASTER_INDICES);
-    candleCache.registerInstrumentKeys(MASTER_STOCKS);
-    this.keysRegistered = true;
+    if (!this.keysRegistered) {
+      candleCache.registerInstrumentKeys(ALL_MASTER_INDICES);
+      candleCache.registerInstrumentKeys(MASTER_STOCKS);
+      this.keysRegistered = true;
+    }
+    candleCache.registerInstrumentKeys(universeStore.getAllStocks());
   }
 
   private scheduleTopMoverCandleSeeds(quotes: Record<string, Quote>): void {
@@ -185,7 +188,19 @@ class DataHubCoordinator {
       }
     });
 
-    this.unsubscribers.push(unsubQuotes, unsubStatus, unsubTick, unsubFocus);
+    // Register any newly discovered F&O stock keys after daily universe sync
+    const unsubUniverse = universeStore.subscribe(() => {
+      if (!this.running || this.bootGeneration !== gen) return;
+      candleCache.registerInstrumentKeys(universeStore.getAllStocks());
+    });
+
+    this.unsubscribers.push(
+      unsubQuotes,
+      unsubStatus,
+      unsubTick,
+      unsubFocus,
+      unsubUniverse
+    );
 
     if (typeof window !== 'undefined' && !this.onlineListenerAttached) {
       window.addEventListener('online', this.handleBrowserOnline);
@@ -232,6 +247,9 @@ class DataHubCoordinator {
     this.hasConnectedOnce = false;
     this.prevSseStatus = 'connecting';
 
+    const forceFresh = this.forceNextBoot;
+    this.forceNextBoot = false;
+
     const gen = this.bootGeneration;
     const ac = new AbortController();
     this.bootAbortController = ac;
@@ -242,16 +260,17 @@ class DataHubCoordinator {
     this.attachBindings(gen);
     this.startUniverseSyncScheduler(gen);
 
-    void this.runOrderedBootSequence(gen, ac.signal);
+    void this.runOrderedBootSequence(gen, ac.signal, forceFresh);
   }
 
   private async runOrderedBootSequence(
     gen: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    forceFresh = false
   ): Promise<void> {
     try {
-      // Step 1: Check Backend Health & Token Status (/api/status)
-      const statusRes = await fetchBackendStatus(signal);
+      // Step 1: Always verify live Backend Health & Token Status (bypassCache = true)
+      const statusRes = await fetchBackendStatus(signal, true);
       if (!this.running || this.bootGeneration !== gen || signal.aborted) return;
 
       // No-Token Fast Guard: stop immediately instead of spamming reconnect loops
@@ -266,7 +285,7 @@ class DataHubCoordinator {
       }
 
       // Step 2: Fast REST Quotes Bootstrap (/api/quotes)
-      const initialQuotes = await fetchLiveQuotes(signal, false);
+      const initialQuotes = await fetchLiveQuotes(signal, forceFresh);
       if (!this.running || this.bootGeneration !== gen || signal.aborted) return;
 
       if (Object.keys(initialQuotes).length > 0) {
@@ -281,6 +300,11 @@ class DataHubCoordinator {
       optionsAtmApi.startAtmPolling();
       optionChainService.startPolling();
 
+      if (forceFresh) {
+        void optionsAtmApi.fetchAtmQuotes(true);
+        void optionChainService.refreshMarket(true);
+      }
+
       // Step 4: Express-Lane Candle Seed for Core Indices + Active Focus Symbol
       const focusSym = useMarketStore.getState().focus;
       const expressTargets = Array.from(
@@ -291,7 +315,7 @@ class DataHubCoordinator {
       );
       void candleCache.seedBatch(expressTargets, true);
     } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') return;
+      if (isAbortError(err)) return;
       if (!this.running || this.bootGeneration !== gen) return;
 
       // If REST snapshot fails, still attempt to start streams
@@ -343,9 +367,11 @@ class DataHubCoordinator {
 
   /**
    * Manual / Auto-Healer Hard Reconnect (used by WS Status Badge, Alert Bell & Doctor Agent).
+   * Bypasses cached status/quotes/options snapshots so recovery takes effect immediately.
    */
   public reconnect(): void {
     this.stop();
+    this.forceNextBoot = true;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
       this.start();

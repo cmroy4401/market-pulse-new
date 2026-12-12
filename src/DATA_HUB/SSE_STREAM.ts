@@ -21,6 +21,17 @@ export type StatusChangeHandler = (
 ) => void;
 export type TickTimestampHandler = (timestamp: number) => void;
 
+export interface SseConnectionStats {
+  status: ConnectionStatus;
+  lastError: string | null;
+  isConnected: boolean;
+  isPausedForBackground: boolean;
+  reconnectAttempts: number;
+  lastMessageAt: number;
+  lastQuoteTickAt: number;
+  pendingTickCount: number;
+}
+
 const TICK_FLUSH_MS = 300;
 const BURST_FLUSH_THRESHOLD = 80;
 const STALE_AFTER_MS = 60_000;
@@ -93,6 +104,19 @@ class SseStreamService {
       this.sse !== null &&
       this.sse.readyState === EventSource.OPEN
     );
+  }
+
+  public getConnectionStats(): SseConnectionStats {
+    return {
+      status: this.currentStatus,
+      lastError: this.currentError,
+      isConnected: this.isConnected(),
+      isPausedForBackground: this.isPausedForBackground,
+      reconnectAttempts: this.reconnectAttempts,
+      lastMessageAt: this.lastMessageAt,
+      lastQuoteTickAt: this.lastQuoteTickAt,
+      pendingTickCount: this.pendingTickCount,
+    };
   }
 
   public onQuotes(fn: QuoteBatchHandler): () => void {
@@ -412,6 +436,17 @@ class SseStreamService {
                 ? data.message
                 : 'Upstox access token missing on backend'
             );
+            return;
+          }
+
+          if (data.type === 'error' || typeof data.error === 'string') {
+            const errMsg =
+              typeof data.message === 'string' && data.message.trim()
+                ? data.message
+                : typeof data.error === 'string' && data.error.trim()
+                  ? data.error
+                  : 'Stream error reported by server';
+            this.setStatus('error', errMsg);
             return;
           }
 

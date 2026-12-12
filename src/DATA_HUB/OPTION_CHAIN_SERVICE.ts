@@ -207,6 +207,29 @@ class OptionChainService {
   }
 
   /**
+   * Returns sorted active expiry dates (YYYY-MM-DD) available for a symbol.
+   */
+  public getExpiries(symbol: string): string[] {
+    if (!symbol || !this.cachedMarket) return [];
+    const canonical = canonicalizeSymbol(symbol);
+    if (!canonical) return [];
+
+    const ladder = this.cachedMarket.ladders?.[canonical];
+    if (ladder && ladder.length > 0) {
+      return [...ladder];
+    }
+
+    const expiries: string[] = [];
+    for (let i = 0; i < this.cachedMarket.series.length; i++) {
+      const s = this.cachedMarket.series[i];
+      if (s.symbol === canonical && s.isLive && !expiries.includes(s.expiry)) {
+        expiries.push(s.expiry);
+      }
+    }
+    return expiries.sort();
+  }
+
+  /**
    * O(1) lookup for the active near-expiry Option Chain series of a symbol.
    */
   public getNearSeries(symbol: string): ParsedContractSeries | null {
@@ -436,6 +459,7 @@ class OptionChainService {
    * - Indices: 1-Step ITM (CE = highest liquid strike < spot, PE = lowest liquid strike > spot)
    * - Stocks: Exact ATM (nearest liquid listed strike)
    * - Synchronizes live LTP/Bid/Ask/OI from fast OPTIONS_ATM_API when strike matches.
+   * - Exposes unsigned |delta| magnitude (0..1) for option buying risk scaling.
    * - Zero fake prices or guessed deltas: returns null delta & 'unavailable' when missing.
    */
   public getOptionLegSnapshot(
@@ -544,7 +568,11 @@ class OptionChainService {
       sameStrikeLive && liveAsk > 0 ? liveAsk : chainQuote?.ask ?? 0;
 
     const spreadPct = computeSpreadPct(bid, ask);
-    const delta = chainQuote?.delta ?? null;
+    const rawDelta = chainQuote?.delta ?? null;
+    const delta =
+      rawDelta !== null && Number.isFinite(rawDelta)
+        ? Number(Math.abs(rawDelta).toFixed(3))
+        : null;
     const iv = chainQuote?.iv ?? null;
     const oi =
       sameStrikeLive && liveOi > 0 ? liveOi : chainQuote?.oi ?? 0;

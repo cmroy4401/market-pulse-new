@@ -4,7 +4,8 @@
  * ============================================================================
  * CENTRAL BACKEND API CONFIGURATION, ENDPOINT REGISTRY & TIMEOUT CONTROLLER
  * Single Responsibility: Base URL resolution, deterministic URL building,
- * typed endpoint/timeout registries, and leak-free AbortSignal composition.
+ * typed endpoint/timeout registries, retryability predicates, and leak-free
+ * AbortSignal composition.
  * Zero state, zero UI, zero network execution.
  * ============================================================================
  */
@@ -12,6 +13,8 @@
 const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1']);
 const DEFAULT_LOCAL_BACKEND = 'http://localhost:8787';
 const MIN_TIMEOUT_MS = 100;
+
+const RETRYABLE_HTTP_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
 
 function resolveInitialBaseUrl(): string {
   const envBase =
@@ -49,6 +52,7 @@ export const API_ENDPOINTS = {
   STREAM: '/api/stream',
   OPTIONS_ATM: '/api/options/atm',
   MARKET: '/api/market',
+  INSTRUMENTS: '/api/instruments',
   CANDLES_HISTORY: '/api/candles/history',
   CANDLES_INTRADAY: '/api/candles/intraday',
   UNDERLYINGS_CATALOGUE: '/underlyings.json',
@@ -63,6 +67,7 @@ export const API_TIMEOUTS = {
   QUOTES: 8_000,
   OPTIONS_ATM: 6_000,
   MARKET: 20_000,
+  INSTRUMENTS: 10_000,
   CANDLES: 25_000,
   CATALOGUE: 8_000,
 } as const;
@@ -157,6 +162,39 @@ export function isTimeoutError(err: unknown): boolean {
     (err instanceof DOMException || err instanceof Error) &&
     err.name === 'TimeoutError'
   );
+}
+
+/**
+ * Returns true for transient HTTP status codes safe for automatic GET retry.
+ */
+export function isRetryableHttpStatus(status: number): boolean {
+  return RETRYABLE_HTTP_STATUS_CODES.has(status);
+}
+
+/**
+ * Returns true for transient transport/timeout glitches (never retries AbortError).
+ */
+export function isTransientError(err: unknown): boolean {
+  if (isAbortError(err)) return false;
+  if (isTimeoutError(err)) return true;
+
+  if (err instanceof TypeError) {
+    return true;
+  }
+
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes('network') ||
+      msg.includes('failed to fetch') ||
+      msg.includes('load failed') ||
+      msg.includes('timeout') ||
+      msg.includes('econnreset') ||
+      msg.includes('etimedout')
+    );
+  }
+
+  return false;
 }
 
 export function isTabVisible(): boolean {

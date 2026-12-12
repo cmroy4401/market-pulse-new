@@ -10,7 +10,7 @@
  * ============================================================================
  */
 
-const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1']);
+const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 const DEFAULT_LOCAL_BACKEND = 'http://localhost:8787';
 const MIN_TIMEOUT_MS = 100;
 
@@ -46,7 +46,7 @@ export function getApiBaseUrl(): string {
 /**
  * Single immutable registry for every backend API route used across the platform.
  */
-export const API_ENDPOINTS = {
+export const API_ENDPOINTS = Object.freeze({
   STATUS: '/api/status',
   QUOTES: '/api/quotes',
   STREAM: '/api/stream',
@@ -57,14 +57,15 @@ export const API_ENDPOINTS = {
   CANDLES_HISTORY: '/api/candles/history',
   CANDLES_INTRADAY: '/api/candles/intraday',
   UNDERLYINGS_CATALOGUE: '/underlyings.json',
-} as const;
+} as const);
 
 /**
  * Centralized timeout presets (milliseconds) tuned per endpoint payload class.
+ * STATUS uses 25,000ms to safely absorb cloud backend cold-start wakeups.
  */
-export const API_TIMEOUTS = {
+export const API_TIMEOUTS = Object.freeze({
   DEFAULT: 20_000,
-  STATUS: 10_000,
+  STATUS: 25_000,
   QUOTES: 8_000,
   OPTIONS_ATM: 6_000,
   MARKET: 20_000,
@@ -72,78 +73,142 @@ export const API_TIMEOUTS = {
   NEWS: 8_000,
   CANDLES: 25_000,
   CATALOGUE: 8_000,
-} as const;
+} as const);
 
-export type ApiQueryParams = Record<string, string | number | boolean | undefined | null>;
+export type ApiQueryParams = Record<
+  string,
+  string | number | boolean | undefined | null
+>;
 
 /**
- * Builds a canonical backend URL with deterministically sorted query parameters
- * so request deduplication cache keys stay stable regardless of caller key order.
+ * Builds a canonical backend URL with deterministically sorted query parameters.
+ * Safely merges existing query parameters in `path` with `params` (prevents double `?`)
+ * so request deduplication cache keys stay 100% stable regardless of caller key order.
  */
 export function buildApiUrl(path: string, params?: ApiQueryParams): string {
-  const cleanPath = path.startsWith('/') ? path : `/${path}`;
-  const isSameOriginStatic = cleanPath.endsWith('.json') && !cleanPath.startsWith('/api/');
+  const trimmedPath = path.trim();
+  const qIndex = trimmedPath.indexOf('?');
+  const rawPathOnly = qIndex >= 0 ? trimmedPath.slice(0, qIndex) : trimmedPath;
+  const existingQuery = qIndex >= 0 ? trimmedPath.slice(qIndex + 1) : '';
+
+  const cleanPath = rawPathOnly.startsWith('/')
+    ? rawPathOnly
+    : `/${rawPathOnly}`;
+  const isSameOriginStatic =
+    cleanPath.endsWith('.json') && !cleanPath.startsWith('/api/');
   const base = isSameOriginStatic ? cleanPath : `${API_BASE_URL}${cleanPath}`;
 
-  if (!params) return base;
-
-  const entries = Object.entries(params)
-    .filter(([, value]) => value !== undefined && value !== null && value !== '')
-    .sort(([a], [b]) => a.localeCompare(b));
-
-  if (entries.length === 0) return base;
-
-  const search = new URLSearchParams();
-  for (let i = 0; i < entries.length; i++) {
-    search.set(entries[i][0], String(entries[i][1]));
+  if (!params && !existingQuery) {
+    return base;
   }
+
+  const merged = new Map<string, string>();
+
+  if (existingQuery) {
+    const initialSearch = new URLSearchParams(existingQuery);
+    initialSearch.forEach((val, key) => {
+      if (val !== '') {
+        merged.set(key, val);
+      }
+    });
+  }
+
+  if (params) {
+    const entries = Object.entries(params);
+    for (let i = 0; i < entries.length; i++) {
+      const [key, value] = entries[i];
+      if (value === undefined || value === null || value === '') {
+        merged.delete(key);
+      } else {
+        merged.set(key, String(value));
+      }
+    }
+  }
+
+  if (merged.size === 0) {
+    return base;
+  }
+
+  const sortedKeys = Array.from(merged.keys()).sort((a, b) =>
+    a.localeCompare(b)
+  );
+  const search = new URLSearchParams();
+  for (let i = 0; i < sortedKeys.length; i++) {
+    const k = sortedKeys[i];
+    search.set(k, merged.get(k)!);
+  }
+
   return `${base}?${search.toString()}`;
 }
 
 export interface TimeoutSignalHandle {
-  signal: AbortSignal;
-  cleanup: () => void;
+  readonly signal: AbortSignal;
+  readonly cleanup: () => void;
 }
 
 /**
  * Creates a leak-free composite AbortSignal combining an internal timeout
  * (reason = TimeoutError) and an optional external caller AbortSignal.
+ * - Pre-aborted fast path: allocates zero timers if `externalSignal` is already aborted.
+ * - Automatically clears internal timer the instant `externalSignal` aborts.
  */
 export function createTimeoutSignal(
   timeoutMs: number,
   externalSignal?: AbortSignal | null
 ): TimeoutSignalHandle {
+  const controller = new AbortController();
+
+  if (externalSignal?.aborted) {
+    controller.abort(
+      externalSignal.reason ??
+        new DOMException('The operation was aborted.', 'AbortError')
+    );
+    return {
+      signal: controller.signal,
+      cleanup: () => {},
+    };
+  }
+
   const safeTimeout = Math.max(
     MIN_TIMEOUT_MS,
     Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : API_TIMEOUTS.DEFAULT
   );
 
-  const controller = new AbortController();
+  let timer: ReturnType<typeof globalThis.setTimeout> | null =
+    globalThis.setTimeout(() => {
+      timer = null;
+      if (!controller.signal.aborted) {
+        controller.abort(
+          new DOMException(
+            `Request timed out after ${safeTimeout}ms`,
+            'TimeoutError'
+          )
+        );
+      }
+    }, safeTimeout);
 
-  const timer = globalThis.setTimeout(() => {
-    if (!controller.signal.aborted) {
-      controller.abort(new DOMException(`Request timed out after ${safeTimeout}ms`, 'TimeoutError'));
+  const onExternalAbort = (): void => {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+      timer = null;
     }
-  }, safeTimeout);
-
-  const onExternalAbort = () => {
     if (!controller.signal.aborted) {
       controller.abort(
-        externalSignal?.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+        externalSignal?.reason ??
+          new DOMException('The operation was aborted.', 'AbortError')
       );
     }
   };
 
   if (externalSignal) {
-    if (externalSignal.aborted) {
-      onExternalAbort();
-    } else {
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
   const cleanup = (): void => {
-    globalThis.clearTimeout(timer);
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+      timer = null;
+    }
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
@@ -200,5 +265,11 @@ export function isTransientError(err: unknown): boolean {
 }
 
 export function isTabVisible(): boolean {
-  return typeof document === 'undefined' || document.visibilityState === 'visible';
+  return (
+    typeof document === 'undefined' || document.visibilityState === 'visible'
+  );
+}
+
+export function isBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
 }

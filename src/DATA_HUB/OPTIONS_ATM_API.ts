@@ -8,7 +8,7 @@ import {
 } from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
 import type { AtmOptionRecord } from './MARKET_TYPES';
-import { resolveIndexSymbol } from './MASTER_INDICES';
+import { getIndexStrikeStep, resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
 
 export type { AtmOptionRecord };
@@ -17,26 +17,27 @@ export type { AtmOptionRecord };
  * ============================================================================
  * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
  * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
- * shallow-diff listener guard, and ATM strike drift detector.
+ * monotonic race-condition guard, shallow-diff listener guard, and proactive
+ * ATM strike drift detector.
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
  */
 
 export interface AtmDriftReport {
-  symbol: string;
-  spotLtp: number;
-  cachedStrike: number;
-  targetAtmStrike: number;
-  hasShifted: boolean;
-  shiftDeltaPts: number;
+  readonly symbol: string;
+  readonly spotLtp: number;
+  readonly cachedStrike: number;
+  readonly targetAtmStrike: number;
+  readonly hasShifted: boolean;
+  readonly shiftDeltaPts: number;
 }
 
 export interface AtmApiStatus {
-  isPolling: boolean;
-  lastFetchAt: number;
-  serverTimestamp: number;
-  totalCached: number;
-  lastError: string | null;
+  readonly isPolling: boolean;
+  readonly lastFetchAt: number;
+  readonly serverTimestamp: number;
+  readonly totalCached: number;
+  readonly lastError: string | null;
 }
 
 interface AtmApiPayload {
@@ -49,35 +50,37 @@ interface AtmApiPayload {
 
 type AtmBatchListener = (records: Record<string, AtmOptionRecord>) => void;
 type SymbolAtmListener = (record: AtmOptionRecord | null) => void;
-
-const INDEX_STRIKE_STEPS: Readonly<Record<string, number>> = {
-  NIFTY: 50,
-  BANKNIFTY: 100,
-  SENSEX: 100,
-  FINNIFTY: 50,
-  MIDCPNIFTY: 25,
-  BANKEX: 100,
-  FOCIT: 50,
-  NIFTYNXT50: 100,
-  SENSEX50: 100,
-};
+type SessionActivePredicate = (nowMs: number) => boolean;
 
 const FAST_POLL_INTERVAL_MS = 20_000;
 const SLOW_POLL_INTERVAL_MS = 90_000;
 const CACHE_TTL_MS = 2_000;
+const DRIFT_REFRESH_COOLDOWN_MS = 5_000;
 
 const IST_OFFSET_MS = 330 * 60_000;
-const SESSION_OPEN_MIN = 9 * 60 + 15;   // 09:15 IST
+const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
 const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
 
-/**
- * Lightweight standalone IST session check for Step 01 independence.
- * (Will link to SHARED_LIB/SESSION/MARKET_SESSION in Link Pass.)
- */
-function isMarketSessionActive(nowMs = Date.now()): boolean {
+const NSE_HOLIDAY_INTS = new Set<number>([
+  20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
+  20250815, 20250827, 20251002, 20251021, 20251022, 20251105, 20251225,
+  20260115, 20260126, 20260303, 20260326, 20260331, 20260403, 20260414,
+  20260501, 20260528, 20260626, 20260914, 20261002, 20261020, 20261110,
+  20261124, 20261225, 20270126, 20270308, 20270322, 20270414, 20270416,
+  20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
+]);
+
+function defaultIsMarketSessionActive(nowMs = Date.now()): boolean {
   const ist = new Date(nowMs + IST_OFFSET_MS);
   const day = ist.getUTCDay();
   if (day === 0 || day === 6) return false;
+
+  const dateInt =
+    ist.getUTCFullYear() * 10000 +
+    (ist.getUTCMonth() + 1) * 100 +
+    ist.getUTCDate();
+  if (NSE_HOLIDAY_INTS.has(dateInt)) return false;
+
   const min = ist.getUTCHours() * 60 + ist.getUTCMinutes();
   return min >= SESSION_OPEN_MIN && min <= SESSION_CLOSE_MIN;
 }
@@ -153,13 +156,23 @@ class OptionsAtmApiService {
   private pollTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private inFlightPromise: Promise<Record<string, AtmOptionRecord> | null> | null =
     null;
+  private fetchSeq = 0;
+  private appliedSeq = 0;
+
+  private lastDriftRefreshBySymbol = new Map<string, number>();
+  private sessionPredicate: SessionActivePredicate =
+    defaultIsMarketSessionActive;
 
   private batchListeners = new Set<AtmBatchListener>();
   private symbolListeners = new Map<string, Set<SymbolAtmListener>>();
-  private visibilityAttached = false;
+  private visibilityHandler: (() => void) | null = null;
 
   constructor() {
     this.attachVisibilityWatchdog();
+  }
+
+  public setSessionActivePredicate(predicate: SessionActivePredicate): void {
+    this.sessionPredicate = predicate;
   }
 
   // ---------------------------------------------------------------------------
@@ -195,12 +208,13 @@ class OptionsAtmApiService {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. ATM STRIKE DRIFT DETECTION
+  // 2. ATM STRIKE DRIFT DETECTION & PROACTIVE REFRESH
   // ---------------------------------------------------------------------------
 
   public getStrikeStep(symbol: string, spotLtp: number): number {
     const clean = canonicalizeSymbol(symbol);
-    if (INDEX_STRIKE_STEPS[clean]) return INDEX_STRIKE_STEPS[clean];
+    const indexStep = getIndexStrikeStep(clean);
+    if (indexStep && indexStep > 0) return indexStep;
 
     if (spotLtp >= 10_000) return 200;
     if (spotLtp >= 5_000) return 100;
@@ -244,8 +258,26 @@ class OptionsAtmApiService {
     };
   }
 
+  /**
+   * Proactively triggers a fresh `/api/options/atm` fetch when live spot price
+   * shifts the ATM strike, guarded by a 5-second per-symbol cooldown.
+   */
+  public refreshIfAtmDrifted(symbol: string, spotLtp: number): AtmDriftReport {
+    const report = this.detectAtmDrift(symbol, spotLtp);
+    if (report.hasShifted) {
+      const now = Date.now();
+      const lastTriggered =
+        this.lastDriftRefreshBySymbol.get(report.symbol) ?? 0;
+      if (now - lastTriggered >= DRIFT_REFRESH_COOLDOWN_MS) {
+        this.lastDriftRefreshBySymbol.set(report.symbol, now);
+        void this.fetchAtmQuotes(true);
+      }
+    }
+    return report;
+  }
+
   // ---------------------------------------------------------------------------
-  // 3. SINGLE-PASS DEDUPLICATED FETCH (/api/options/atm)
+  // 3. SINGLE-PASS DEDUPLICATED FETCH (/api/options/atm) WITH RACE GUARD
   // ---------------------------------------------------------------------------
 
   public async fetchAtmQuotes(
@@ -255,9 +287,10 @@ class OptionsAtmApiService {
       return this.inFlightPromise;
     }
 
+    const currentSeq = ++this.fetchSeq;
     const endpoint = buildApiUrl(API_ENDPOINTS.OPTIONS_ATM);
 
-    const run = (async () => {
+    const run = (async (): Promise<Record<string, AtmOptionRecord> | null> => {
       try {
         const res = await sharedFetchJson<AtmApiPayload>(
           endpoint,
@@ -272,6 +305,11 @@ class OptionsAtmApiService {
             bypassCache: force,
           }
         );
+
+        // Monotonic sequence guard: discard if a newer request has already applied
+        if (currentSeq < this.appliedSeq) {
+          return this.getAllAtmQuotes();
+        }
 
         if (!res.ok) {
           this.lastError =
@@ -293,6 +331,8 @@ class OptionsAtmApiService {
               : 'Invalid /api/options/atm payload structure';
           return null;
         }
+
+        this.appliedSeq = currentSeq;
 
         const serverTs =
           readFinite(data.updatedAt) ??
@@ -403,10 +443,12 @@ class OptionsAtmApiService {
 
         return updatedBatch;
       } catch (err: unknown) {
-        this.lastError =
-          err instanceof Error
-            ? err.message
-            : 'Network error fetching ATM options';
+        if (currentSeq >= this.appliedSeq) {
+          this.lastError =
+            err instanceof Error
+              ? err.message
+              : 'Network error fetching ATM options';
+        }
         return null;
       } finally {
         if (this.inFlightPromise === run) {
@@ -426,6 +468,7 @@ class OptionsAtmApiService {
   public startAtmPolling(): void {
     if (this.isPollingActive) return;
     this.isPollingActive = true;
+    this.attachVisibilityWatchdog();
     this.scheduleNextPoll(0);
   }
 
@@ -439,9 +482,20 @@ class OptionsAtmApiService {
 
   public clearCache(): void {
     this.cache.clear();
+    this.lastDriftRefreshBySymbol.clear();
     this.lastServerTimestamp = 0;
     this.lastFetchTime = 0;
     this.lastError = null;
+  }
+
+  public destroy(): void {
+    this.stopAtmPolling();
+    if (typeof document !== 'undefined' && this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+    this.batchListeners.clear();
+    this.symbolListeners.clear();
   }
 
   private scheduleNextPoll(delayMs?: number): void {
@@ -453,7 +507,7 @@ class OptionsAtmApiService {
     }
 
     const visible = isTabVisible();
-    const inSession = isMarketSessionActive();
+    const inSession = this.sessionPredicate(Date.now());
 
     const interval =
       delayMs !== undefined
@@ -472,17 +526,20 @@ class OptionsAtmApiService {
   }
 
   private attachVisibilityWatchdog(): void {
-    if (typeof document === 'undefined' || this.visibilityAttached) return;
-    this.visibilityAttached = true;
+    if (typeof document === 'undefined' || this.visibilityHandler !== null) {
+      return;
+    }
 
-    document.addEventListener('visibilitychange', () => {
+    this.visibilityHandler = () => {
       if (document.visibilityState === 'visible' && this.isPollingActive) {
         const elapsed = Date.now() - this.lastFetchTime;
         if (elapsed > 15_000) {
           this.scheduleNextPoll(0);
         }
       }
-    });
+    };
+
+    document.addEventListener('visibilitychange', this.visibilityHandler);
   }
 
   // ---------------------------------------------------------------------------
@@ -543,6 +600,8 @@ export const fetchAtmQuotes = (force?: boolean) =>
   optionsAtmApi.fetchAtmQuotes(force);
 export const detectAtmDrift = (symbol: string, spotLtp: number) =>
   optionsAtmApi.detectAtmDrift(symbol, spotLtp);
+export const refreshIfAtmDrifted = (symbol: string, spotLtp: number) =>
+  optionsAtmApi.refreshIfAtmDrifted(symbol, spotLtp);
 export const startAtmPolling = () => optionsAtmApi.startAtmPolling();
 export const stopAtmPolling = () => optionsAtmApi.stopAtmPolling();
 export const subscribeAtmUpdates = (fn: AtmBatchListener) =>

@@ -8,7 +8,7 @@ import { sanitizeQuote } from './QUOTES_API';
  * ============================================================================
  * LIVE SSE STREAM SERVICE (/api/stream)
  * Single Responsibility: EventSource connection lifecycle, 300ms tick batching,
- * 60s active-session stale watchdog, background tab pause/resume (Battery Saver),
+ * 60s active-session stale watchdog, safe 3-minute background tab pause/resume,
  * and jittered exponential backoff reconnect.
  * Zero store coupling, zero UI, zero legacy imports, zero fake data.
  * ============================================================================
@@ -27,16 +27,12 @@ const STALE_AFTER_MS = 60_000;
 const WATCHDOG_POLL_MS = 15_000;
 const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_MS = 30_000;
-const BACKGROUND_PAUSE_MS = 30_000; // Pause stream if tab is hidden for 30s
+const BACKGROUND_PAUSE_MS = 180_000; // 3 min: avoids reconnect churn on quick tab switches
 
 const IST_OFFSET_MS = 330 * 60_000;
 const SESSION_OPEN_MIN = 9 * 60 + 15;   // 09:15 IST
 const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
 
-/**
- * Lightweight standalone IST trading-window check for Step 01 independence.
- * (Will link to SHARED_LIB/SESSION/MARKET_SESSION right after Step 02.)
- */
 function isSessionActiveIst(nowMs = Date.now()): boolean {
   const ist = new Date(nowMs + IST_OFFSET_MS);
   const day = ist.getUTCDay();
@@ -55,11 +51,11 @@ class SseStreamService {
   private pendingTicks: Record<string, Quote> = {};
   private pendingTickCount = 0;
   private flushTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  
+
   private lastMessageAt = 0;
   private lastQuoteTickAt = 0;
   private staleWatchdogTimer: ReturnType<typeof globalThis.setInterval> | null = null;
-  
+
   private backgroundPauseTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private isPausedForBackground = false;
 
@@ -238,6 +234,13 @@ class SseStreamService {
     }
   }
 
+  private clearBackgroundPauseTimer(): void {
+    if (this.backgroundPauseTimer !== null) {
+      globalThis.clearTimeout(this.backgroundPauseTimer);
+      this.backgroundPauseTimer = null;
+    }
+  }
+
   private attachEnvironmentListeners(): void {
     if (this.environmentListenersAttached) return;
     this.environmentListenersAttached = true;
@@ -246,23 +249,30 @@ class SseStreamService {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
           this.flushTicks();
-          
-          // Battery/RAM Saver: Start background pause timer
-          if (this.isConnected() && !this.backgroundPauseTimer) {
+
+          if (
+            !this.isDestroyed &&
+            this.isConnected() &&
+            this.backgroundPauseTimer === null
+          ) {
             this.backgroundPauseTimer = globalThis.setTimeout(() => {
-              if (document.visibilityState === 'hidden' && this.isConnected()) {
+              this.backgroundPauseTimer = null;
+              if (
+                !this.isDestroyed &&
+                document.visibilityState === 'hidden' &&
+                this.isConnected()
+              ) {
                 this.isPausedForBackground = true;
                 this.closeEventSource();
-                this.setStatus('disconnected', 'Stream paused to save battery (Tab hidden)');
+                this.setStatus(
+                  'disconnected',
+                  'Stream paused while tab is inactive'
+                );
               }
             }, BACKGROUND_PAUSE_MS);
           }
         } else {
-          // Tab is visible again
-          if (this.backgroundPauseTimer) {
-            globalThis.clearTimeout(this.backgroundPauseTimer);
-            this.backgroundPauseTimer = null;
-          }
+          this.clearBackgroundPauseTimer();
           if (this.isDestroyed || this.currentStatus === 'no-token') return;
 
           const now = Date.now();
@@ -310,10 +320,15 @@ class SseStreamService {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimeout !== null || this.isDestroyed || this.isPausedForBackground) return;
+    if (
+      this.reconnectTimeout !== null ||
+      this.isDestroyed ||
+      this.isPausedForBackground
+    ) {
+      return;
+    }
     if (this.currentStatus === 'no-token') return;
 
-    // Jittered exponential backoff: 2s -> 3s -> 4.5s -> ... capped at 30s
     const jitter = Math.floor(Math.random() * 600);
     const delay = Math.min(
       RECONNECT_MAX_MS,
@@ -346,6 +361,7 @@ class SseStreamService {
 
     this.isConnecting = true;
     this.isPausedForBackground = false;
+    this.clearBackgroundPauseTimer();
 
     if (this.reconnectTimeout !== null) {
       globalThis.clearTimeout(this.reconnectTimeout);
@@ -460,12 +476,14 @@ class SseStreamService {
     this.isDestroyed = false;
     this.reconnectAttempts = 0;
     this.isPausedForBackground = false;
+    this.clearBackgroundPauseTimer();
     void this.connect();
   }
 
   public disconnect(): void {
     this.isDestroyed = true;
     this.isPausedForBackground = false;
+    this.clearBackgroundPauseTimer();
 
     if (this.reconnectTimeout !== null) {
       globalThis.clearTimeout(this.reconnectTimeout);
@@ -474,10 +492,6 @@ class SseStreamService {
     if (this.flushTimer !== null) {
       globalThis.clearTimeout(this.flushTimer);
       this.flushTimer = null;
-    }
-    if (this.backgroundPauseTimer !== null) {
-      globalThis.clearTimeout(this.backgroundPauseTimer);
-      this.backgroundPauseTimer = null;
     }
 
     this.stopStaleWatchdog();

@@ -25,6 +25,7 @@ import {
  * LIVE QUOTES & BACKEND HEALTH REST API
  * Single Responsibility: /api/quotes, /api/quotes/:symbol & /api/status
  * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution.
+ * Benchmarked: Sensibull / Quantsapp (Noise-floor Buildup Anti-Chop Filters)
  * 100% Spot & Real OI only. Precomputed `changePts` alongside `changePct`.
  * Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
@@ -73,6 +74,10 @@ interface SingleQuoteApiPayload {
   quote?: unknown;
   error?: unknown;
 }
+
+// Institutional noise floors: prevents a 0.001% fluctuation from flashing false buildup tags
+const MIN_PRICE_CHANGE_PCT_FLOOR = 0.25;
+const MIN_OI_CHANGE_PCT_FLOOR = 1.0;
 
 function readFinite(val: unknown): number | undefined {
   if (typeof val === 'number') {
@@ -141,23 +146,27 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
 
 /**
  * Institutional Smart Money Buildup Classifier (Price + Real OI Delta only).
- * Zero Fake Data Rule: When real OI delta is zero or unavailable (e.g. Spot-only
- * equities/indices), honestly returns 'Neutral' instead of fabricating a buildup.
+ * Benchmarked: Sensibull / Quantsapp / TradingView Pine standards.
+ * Zero Fake Data Rule: Filters out noise under 0.25% Price and 1.0% OI change floors.
  */
 export function classifyBuildup(
-  priceDelta: number,
-  oiDelta: number
+  priceDeltaPct: number,
+  oiDeltaPct: number
 ): BuildupType {
-  const pUp = priceDelta > 0.0001;
-  const pDn = priceDelta < -0.0001;
-  const oiUp = oiDelta > 0.0001;
-  const oiDn = oiDelta < -0.0001;
+  const pSignificant = Math.abs(priceDeltaPct) >= MIN_PRICE_CHANGE_PCT_FLOOR;
+  const oiSignificant = Math.abs(oiDeltaPct) >= MIN_OI_CHANGE_PCT_FLOOR;
+
+  if (!pSignificant || !oiSignificant) {
+    return 'Neutral';
+  }
+
+  const pUp = priceDeltaPct > 0;
+  const oiUp = oiDeltaPct > 0;
 
   if (pUp && oiUp) return 'Long Buildup';
-  if (pDn && oiUp) return 'Short Buildup';
-  if (pUp && oiDn) return 'Short Covering';
-  if (pDn && oiDn) return 'Long Unwinding';
-  return 'Neutral';
+  if (!pUp && oiUp) return 'Short Buildup';
+  if (pUp && !oiUp) return 'Short Covering';
+  return 'Long Unwinding';
 }
 
 const VALID_BUILDUP_SET = new Set<BuildupType>([
@@ -202,12 +211,6 @@ export function sanitizeQuote(
   const rawLow = readFinite(raw.low) ?? readFinite(ohlc?.low);
   const low = rawLow !== undefined && rawLow > 0 ? Math.min(rawLow, ltp) : 0;
 
-  // Previous Close resolution:
-  // 1. Explicit prevClose / Upstox v2 `prev_close_price` / Upstox v3 `cp`
-  // 2. Derived from `ltp - net_change`
-  // 3. Derived from `ohlc.close` (works even when raw.changePct === 0)
-  // 4. Derived from non-zero `rawChangePct`
-  // Never fabricates prevClose = ltp when unavailable.
   const netChange = readFinite(raw.net_change);
   const ohlcClose = readFinite(ohlc?.close);
   const rawChangePct = readFinite(raw.changePct);
@@ -275,11 +278,6 @@ export function sanitizeQuote(
     oiChangePct = Number((((oi - prevOi) / prevOi) * 100).toFixed(2));
   }
 
-  const priceDelta = changePts !== undefined ? changePts : changePct;
-  const oiDelta =
-    oiChangePct ??
-    (oi !== undefined && prevOi !== undefined ? oi - prevOi : 0);
-
   const rawBuildup =
     typeof raw.buildup === 'string'
       ? (raw.buildup as BuildupType)
@@ -287,7 +285,7 @@ export function sanitizeQuote(
   const buildup: BuildupType =
     rawBuildup && VALID_BUILDUP_SET.has(rawBuildup)
       ? rawBuildup
-      : classifyBuildup(priceDelta, oiDelta);
+      : classifyBuildup(changePct, oiChangePct ?? 0);
 
   const rawAvgVol =
     readFinite(raw.avgVolume) ??
@@ -392,8 +390,6 @@ export async function fetchLiveQuotesWithMeta(
       }
     }
 
-    // FINNIFTY and NIFTY_FIN_SERVICE share the exact same Upstox key (NSE_INDEX|Nifty Fin Service).
-    // Mirror across both canonical keys when only one is present so neither Header nor Sectoral views go blank.
     if (
       normalizedMap['NIFTY_FIN_SERVICE'] &&
       !normalizedMap['FINNIFTY']

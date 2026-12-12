@@ -8,6 +8,7 @@ import {
   isBrowserOnline,
   isRetryableHttpStatus,
   isTransientError,
+  retryBudget,
 } from './API_CONFIG';
 
 /**
@@ -15,9 +16,13 @@ import {
  * CENTRAL SHARED GET REQUEST DEDUPLICATION & BOUNDED LRU CACHE
  * Single Responsibility: Coalescing concurrent identical GET requests,
  * ref-counted AbortSignal cancellation, race-safe Stale-While-Revalidate (SWR)
- * background updates, HTTP-Date Retry-After parsing, prefix-based selective
- * invalidation, and single-flight retries.
- * Benchmarked: TanStack Query v5 (Offline Pause & SWR) + CCXT Request Coalescer
+ * background updates with subscriber broadcast, RFC 7231 Retry-After parsing,
+ * prefix-based selective invalidation, and token-budget retries.
+ * Benchmarked Repos:
+ *   1. TanStack Query v5 (TanStack/query): Offline pause & query cache subscriber bus.
+ *   2. Vercel SWR (vercel/swr): Stale-While-Revalidate mutation broadcast.
+ *   3. CCXT (ccxt/ccxt): URL normalization & in-flight request coalescer.
+ *   4. AWS SDK v3 (@smithy/middleware-retry): Token-bucket retry budget coordination.
  * Zero domain logic, zero UI, zero fake fallback data.
  * ============================================================================
  */
@@ -76,7 +81,16 @@ export interface RequestCacheStats {
   readonly hits: number;
   readonly swrHits: number;
   readonly misses: number;
+  readonly retryBudgetTokens: number;
 }
+
+export interface CacheUpdateEvent {
+  readonly key: string;
+  readonly status: number;
+  readonly timestamp: number;
+}
+
+type CacheUpdateListener = (event: CacheUpdateEvent) => void;
 
 const DEFAULT_TTL_MS = 1_500;
 const DEFAULT_SWR_MS = 5_000;
@@ -88,10 +102,33 @@ const MAX_RETRY_DELAY_MS = 4_000;
 const MAX_OFFLINE_WAIT_MS = 30_000;
 
 const cacheStore = new Map<string, CacheRecord>();
+const updateListeners = new Set<CacheUpdateListener>();
+
 let nextSweepAt = 0;
 let totalHits = 0;
 let totalSwrHits = 0;
 let totalMisses = 0;
+
+function notifyCacheUpdate(event: CacheUpdateEvent): void {
+  updateListeners.forEach((listener) => {
+    try {
+      listener(event);
+    } catch {
+      // Isolate subscriber error
+    }
+  });
+}
+
+/**
+ * Subscribes to SWR background cache updates (TanStack Query / SWR Pattern).
+ * Returns an unsubscription teardown function.
+ */
+export function subscribeCacheUpdate(listener: CacheUpdateListener): () => void {
+  updateListeners.add(listener);
+  return () => {
+    updateListeners.delete(listener);
+  };
+}
 
 function normalizeCacheKey(
   url: string,
@@ -183,7 +220,7 @@ function createAbortError(signal?: AbortSignal | null): unknown {
 }
 
 /**
- * Parses `Retry-After` header supporting both integer seconds ("5")
+ * Parses Retry-After header supporting both integer seconds ("5")
  * and RFC 7231 HTTP-Date timestamps ("Sat, 12 Dec 2026 21:30:00 GMT").
  */
 function computeRetryDelayMs(
@@ -248,7 +285,7 @@ function waitForOnlineRecovery(signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const timer = globalThis.setTimeout(() => {
       cleanup();
-      resolve(); // Proceed with normal fetch attempt after max wait
+      resolve();
     }, MAX_OFFLINE_WAIT_MS);
 
     const onOnline = (): void => {
@@ -421,12 +458,18 @@ async function executeFetchWithRetry(
         !res.ok &&
         attempt < maxRetries &&
         !sharedSignal.aborted &&
-        isRetryableHttpStatus(res.status)
+        isRetryableHttpStatus(res.status) &&
+        retryBudget.canRetry()
       ) {
+        retryBudget.recordRetryAttempt();
         const waitMs = computeRetryDelayMs(attempt, retryAfter);
         attempt += 1;
         await sleepAbortable(waitMs, sharedSignal);
         continue;
+      }
+
+      if (res.ok) {
+        retryBudget.recordSuccess();
       }
 
       return settled;
@@ -435,8 +478,10 @@ async function executeFetchWithRetry(
         attempt < maxRetries &&
         !sharedSignal.aborted &&
         !isAbortError(err) &&
-        isTransientError(err)
+        isTransientError(err) &&
+        retryBudget.canRetry()
       ) {
+        retryBudget.recordRetryAttempt();
         const waitMs = computeRetryDelayMs(attempt, null);
         attempt += 1;
         await sleepAbortable(waitMs, sharedSignal);
@@ -519,6 +564,13 @@ function getOrStartRequest(
                   () => deleteCacheEntry(key, existing),
                   ttlMs + swrMs + 50
                 );
+
+                // TanStack Query / Vercel SWR Pattern: Broadcast background update event
+                notifyCacheUpdate({
+                  key,
+                  status: settled.status,
+                  timestamp: settledAt,
+                });
               }
             })
             .catch(() => {
@@ -717,5 +769,6 @@ export function getRequestCacheStats(): RequestCacheStats {
     hits: totalHits,
     swrHits: totalSwrHits,
     misses: totalMisses,
+    retryBudgetTokens: retryBudget.getAvailableTokens(),
   };
 }

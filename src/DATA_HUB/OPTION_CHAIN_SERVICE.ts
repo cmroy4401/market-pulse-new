@@ -34,10 +34,18 @@ export type { OptionChainDiagnostics };
 
 /**
  * ============================================================================
- * OPTION CHAIN CENTRAL SERVICE & LEG SELECTOR
- * Single Responsibility: Central Option Chain Cache, Adaptive Poller,
+ * OPTION CHAIN CENTRAL SERVICE & MULTI-EXPIRY LEG SELECTOR
+ * Single Responsibility: Central Option Chain Cache, 35s Adaptive Poller,
  * Monotonic Race-Guard, WeakMap OI Walls Cache, Expiry-Keyed Structural Sharing,
- * and Verified 1-ITM (Index) / ATM (Stock) Leg Selector.
+ * and Verified 1-ITM (Index) / ATM (Stock) Multi-Expiry Leg Selector.
+ * 
+ * Benchmarked Repos:
+ *   1. QuantConnect Lean (QuantConnect/Lean): Multi-expiry option chain snapshot
+ *      provider and strike/leg resolution models.
+ *   2. Vercel SWR (vercel/swr): Structural sharing on nested arrays to eliminate
+ *      React component re-render cascades.
+ *   3. OpenBB (OpenBB-finance/OpenBBTerminal): Greeks and bid-ask spread liquidity gating.
+ * 
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================
  */
@@ -186,6 +194,7 @@ class OptionChainService {
 
   private nearSeriesIndex = new Map<string, ParsedContractSeries>();
   private seriesByExpiryIndex = new Map<string, ParsedContractSeries>();
+  private expiriesBySymbol = new Map<string, string[]>();
   private wallsCache = new WeakMap<ParsedContractSeries, MemoizedSeriesWalls>();
 
   private sessionPredicate: SessionActivePredicate =
@@ -216,7 +225,7 @@ class OptionChainService {
       try {
         fn();
       } catch {
-        // isolate subscriber failures
+        // Isolate subscriber failures
       }
     });
   }
@@ -253,15 +262,21 @@ class OptionChainService {
 
   /**
    * Returns sorted active expiry dates (YYYY-MM-DD) available for a symbol.
+   * QuantConnect Lean Pattern: Memoized per symbol to avoid repeated array allocations.
    */
   public getExpiries(symbol: string): string[] {
     if (!symbol || !this.cachedMarket) return [];
     const canonical = canonicalizeSymbol(symbol);
     if (!canonical) return [];
 
+    const cached = this.expiriesBySymbol.get(canonical);
+    if (cached) return cached;
+
     const ladder = this.cachedMarket.ladders?.[canonical];
     if (ladder && ladder.length > 0) {
-      return [...ladder];
+      const sorted = [...ladder].sort();
+      this.expiriesBySymbol.set(canonical, sorted);
+      return sorted;
     }
 
     const expiries: string[] = [];
@@ -271,7 +286,9 @@ class OptionChainService {
         expiries.push(s.expiry);
       }
     }
-    return expiries.sort();
+    const sorted = expiries.sort();
+    this.expiriesBySymbol.set(canonical, sorted);
+    return sorted;
   }
 
   /**
@@ -314,11 +331,12 @@ class OptionChainService {
 
     this.nearSeriesIndex = nextNear;
     this.seriesByExpiryIndex = nextByExpiry;
+    this.expiriesBySymbol.clear();
   }
 
   /**
    * Fetches and caches /api/market with single-flight JSON deduplication,
-   * monotonic race-condition guard, and expiry-keyed Structural Sharing.
+   * monotonic race-condition guard, tagged cache coordination, and structural sharing.
    */
   public async refreshMarket(force = false): Promise<ParsedMarketFile | null> {
     const now = Date.now();
@@ -352,6 +370,7 @@ class OptionChainService {
             ttlMs: force ? 0 : 15_000,
             timeoutMs: API_TIMEOUTS.MARKET,
             bypassCache: force,
+            tags: ['market', 'options', 'chain'],
           }
         );
 
@@ -433,8 +452,6 @@ class OptionChainService {
   /**
    * Computes Open Interest Walls (Call Wall, Put Wall, Max Pain & PCR) via pure
    * `STRIKE_MATRIX_INDEXER.computeOiWalls` and memoizes per series instance via WeakMap.
-   * Re-evaluates directional Put/Call walls whenever `effectiveSpot` changes while
-   * reusing `maxPainStrike` & `pcr` in O(1).
    */
   public findOiWalls(
     series: ParsedContractSeries,
@@ -479,18 +496,20 @@ class OptionChainService {
   }
 
   /**
-   * Synchronous O(1) Option Leg Snapshot Selector:
+   * QuantConnect Lean & OpenBB Multi-Expiry Option Leg Snapshot Selector:
    * - Indices: 1-Step ITM (CE = highest liquid strike < spot, PE = lowest liquid strike > spot)
    * - Stocks: Exact ATM (nearest liquid listed strike)
-   * - Synchronizes live LTP/Bid/Ask/OI from fast OPTIONS_ATM_API when strike matches.
-   * - Exposes unsigned |delta| magnitude (0..1) for option buying risk scaling.
+   * - Supports optional `targetExpiry?: string` (defaults to nearest live expiry series)
+   * - Synchronizes live LTP/Bid/Ask/OI from fast OPTIONS_ATM_API when strike & expiry match.
+   * - Exposes unsigned |delta| magnitude (0..1) for risk scaling.
    * - Zero fake prices or guessed deltas: returns null delta & 'unavailable' when missing.
    */
   public getOptionLegSnapshot(
     symbol: string,
     spotLtp: number,
     side: ContractSide,
-    preferredStrike?: number
+    preferredStrike?: number,
+    targetExpiry?: string
   ): OptionLegSnapshot {
     const sym = canonicalizeSymbol(symbol);
     const isIndex = isIndexSymbol(sym);
@@ -498,7 +517,12 @@ class OptionChainService {
     const maxAllowedSpread = isIndex ? 3.5 : 4.5;
 
     const liveAtm: AtmOptionRecord | null = optionsAtmApi.getAtmQuote(sym);
-    const series = this.getNearSeries(sym);
+
+    // QuantConnect Lean Pattern: Multi-expiry support
+    const series = targetExpiry
+      ? this.getSeriesByExpiry(sym, targetExpiry) ?? this.getNearSeries(sym)
+      : this.getNearSeries(sym);
+
     const effectiveSpot = spotLtp > 0 ? spotLtp : series?.spot ?? 0;
 
     let targetStrike =
@@ -547,7 +571,10 @@ class OptionChainService {
     let liveAsk = 0;
     let liveOi = 0;
 
-    if (liveAtm) {
+    // Overlay live ATM quotes only when evaluating near expiry
+    const isNearExpiry = !targetExpiry || (series && series.expiry === this.getNearSeries(sym)?.expiry);
+
+    if (liveAtm && isNearExpiry) {
       if (isIndex) {
         const itmS =
           side === 'CE' ? liveAtm.itmCeStrike ?? 0 : liveAtm.itmPeStrike ?? 0;

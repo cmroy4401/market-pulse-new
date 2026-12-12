@@ -5,6 +5,7 @@
  * CENTRAL MARKET DOMAIN TYPE CONTRACTS
  * Single Responsibility: Pure TypeScript interfaces & discriminated unions for
  * Spot Quotes, Master Instruments/Sectors, Connection Telemetry & Real Options.
+ * Benchmarked: OpenBB EquityQuote + QuantConnect Lean OptionContract (Full Greeks)
  * Zero runtime logic, zero UI, zero network fetch, zero `any`.
  * ============================================================================
  */
@@ -116,6 +117,7 @@ export type AtmOptionPremium = AtmOptionRecord;
 
 /**
  * Verified Real Option Leg Snapshot (Zero Guessed Premiums, Zero Fake Deltas).
+ * Benchmarked: QuantConnect Lean & OpenBB (carries Delta, Gamma, Theta, Vega).
  * - Index: 1-Step ITM (ITM1)
  * - Stock: Exact ATM (ATM)
  */
@@ -131,6 +133,9 @@ export interface OptionLegSnapshot {
   ask: number;
   spreadPct: number | null;
   delta: number | null;
+  gamma?: number | null;
+  theta?: number | null;
+  vega?: number | null;
   iv: number | null;
   oi: number;
   prevOi: number | null;

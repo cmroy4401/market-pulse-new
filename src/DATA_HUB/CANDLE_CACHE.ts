@@ -17,9 +17,19 @@ import type { Quote } from './MARKET_TYPES';
  * ============================================================================
  * CENTRAL SHARED CANDLE CACHE & DUAL-LANE SEED ENGINE
  * Single Responsibility: 1m/5m Shared Candle Buffers (O(1) Ring Buffers),
- * O(1) Memoized IST Session-Anchored Multi-Timeframe Resampler
- * (1m/3m/5m/15m/30m/60m), Real-Time Tick Aggregator, Abortable Dual-Lane
- * Priority Seed Queue, and Completeness-Verified ORB Range Lock.
+ * O(1) Direct Forming Bar Accessor, O(1) Memoized IST Session-Anchored
+ * Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m), Real-Time Tick Aggregator,
+ * Abortable Dual-Lane Priority Seed Queue, and Completeness-Verified ORB Range Lock.
+ * 
+ * Benchmarked Repos:
+ *   1. LMAX Disruptor (LMAX-Exchange/disruptor): O(1) Circular Ring Buffer avoiding
+ *      memory fragmentation and GC pauses on high-frequency streaming ticks.
+ *   2. CCXT Pro (ccxt/ccxt.pro): Real-time OHLCV bar consolidation and O(1) latest
+ *      forming bar access.
+ *   3. TradingView Pine (TradingView/pine-script): Session-anchored multi-timeframe
+ *      bar consolidation starting at 09:15 IST.
+ *   4. QuantConnect Lean (QuantConnect/Lean): Dual-lane rate-limit safe worker queue.
+ * 
  * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
  */
@@ -84,8 +94,8 @@ const NSE_HOLIDAY_INTS = new Set<number>([
 ]);
 
 /**
- * High-Performance O(1) Circular Ring Buffer
- * Avoids O(N) array reallocation and GC spikes on high-frequency SSE tick flushes.
+ * High-Performance O(1) Circular Ring Buffer (LMAX Disruptor Pattern)
+ * Avoids array reallocation, memory fragmentation, and GC spikes on streaming tick flushes.
  */
 class CandleRingBuffer {
   private buffer: CachedCandle[];
@@ -281,7 +291,7 @@ class SharedCandleCacheEngine {
       try {
         fn(symbol);
       } catch {
-        // isolate subscriber errors
+        // Isolate subscriber errors
       }
     });
   }
@@ -313,7 +323,7 @@ class SharedCandleCacheEngine {
         localStorage.removeItem(stale[i]);
       }
     } catch {
-      // ignore storage restrictions
+      // Ignore storage restrictions
     }
   }
 
@@ -340,7 +350,7 @@ class SharedCandleCacheEngine {
         }
       }
     } catch {
-      // ignore corrupt cache
+      // Ignore corrupt cache
     }
   }
 
@@ -360,7 +370,7 @@ class SharedCandleCacheEngine {
           JSON.stringify(payload)
         );
       } catch {
-        // ignore quota errors
+        // Ignore quota errors
       }
     }, 800);
   }
@@ -749,6 +759,7 @@ class SharedCandleCacheEngine {
 
   /**
    * Real-time O(1) Tick-to-Candle Aggregator for 1m & 5m forming bars + live ORB.
+   * Handles cumulative broker volume rollover/reset without negative spikes.
    */
   public ingestQuote(quote: Quote): void {
     if (!quote || !Number.isFinite(quote.ltp) || !(quote.ltp > 0)) return;
@@ -883,6 +894,32 @@ class SharedCandleCacheEngine {
   public getCandles5m(symbol: string): CachedCandle[] {
     const ring = this.buffers5m.get(canonicalizeSymbol(symbol));
     return ring ? ring.toArray() : [];
+  }
+
+  /**
+   * CCXT Pro / TradingView Pattern:
+   * High-Performance O(1) Direct Accessor for the active forming bar.
+   * Eliminates full array copies when indicators or HUD only inspect the current bar.
+   */
+  public getLatestBar(
+    symbol: string,
+    tfMinutes: ResampleTimeframeMin = 5
+  ): CachedCandle | null {
+    const clean = canonicalizeSymbol(symbol);
+    if (!clean) return null;
+
+    if (tfMinutes === 1) {
+      const ring = this.buffers1m.get(clean);
+      return ring?.getLast() ?? null;
+    }
+
+    if (tfMinutes === 5) {
+      const ring = this.buffers5m.get(clean);
+      return ring?.getLast() ?? null;
+    }
+
+    const resampled = this.getResampledCandles(clean, tfMinutes);
+    return resampled.length > 0 ? resampled[resampled.length - 1] : null;
   }
 
   /**

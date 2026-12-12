@@ -17,7 +17,7 @@ export type { AtmOptionRecord };
  * ============================================================================
  * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
  * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
- * and ATM strike drift detector.
+ * shallow-diff listener guard, and ATM strike drift detector.
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
  */
@@ -72,7 +72,7 @@ const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
 
 /**
  * Lightweight standalone IST session check for Step 01 independence.
- * (Will link to SHARED_LIB/SESSION/MARKET_SESSION right after Step 02.)
+ * (Will link to SHARED_LIB/SESSION/MARKET_SESSION in Link Pass.)
  */
 function isMarketSessionActive(nowMs = Date.now()): boolean {
   const ist = new Date(nowMs + IST_OFFSET_MS);
@@ -104,6 +104,43 @@ function canonicalizeSymbol(raw: string): string {
     resolveIndexSymbol(raw) ??
     resolveStockSymbol(raw) ??
     raw.toUpperCase().trim()
+  );
+}
+
+/**
+ * Structural equality guard across all price, depth, OI, and strike fields
+ * so unchanged 20s poll cycles preserve object references and emit zero re-renders.
+ */
+function isAtmRecordUnchanged(
+  prev: AtmOptionRecord | undefined,
+  next: AtmOptionRecord
+): boolean {
+  if (!prev) return false;
+  return (
+    prev.strike === next.strike &&
+    prev.expiry === next.expiry &&
+    prev.ceKey === next.ceKey &&
+    prev.peKey === next.peKey &&
+    prev.ceLtp === next.ceLtp &&
+    prev.peLtp === next.peLtp &&
+    prev.ceBid === next.ceBid &&
+    prev.ceAsk === next.ceAsk &&
+    prev.ceOi === next.ceOi &&
+    prev.peBid === next.peBid &&
+    prev.peAsk === next.peAsk &&
+    prev.peOi === next.peOi &&
+    prev.itmCeStrike === next.itmCeStrike &&
+    prev.itmCeKey === next.itmCeKey &&
+    prev.itmCeLtp === next.itmCeLtp &&
+    prev.itmCeBid === next.itmCeBid &&
+    prev.itmCeAsk === next.itmCeAsk &&
+    prev.itmCeOi === next.itmCeOi &&
+    prev.itmPeStrike === next.itmPeStrike &&
+    prev.itmPeKey === next.itmPeKey &&
+    prev.itmPeLtp === next.itmPeLtp &&
+    prev.itmPeBid === next.itmPeBid &&
+    prev.itmPeAsk === next.itmPeAsk &&
+    prev.itmPeOi === next.itmPeOi
   );
 }
 
@@ -330,6 +367,11 @@ class OptionsAtmApiService {
             itmPeOi: readPositive(rec.itmPeOi),
             updatedAt: recUpdatedAt,
           };
+
+          const prev = this.cache.get(sym);
+          if (isAtmRecordUnchanged(prev, normalized)) {
+            continue;
+          }
 
           this.cache.set(sym, normalized);
           updatedBatch[sym] = normalized;

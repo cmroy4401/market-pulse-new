@@ -1,15 +1,21 @@
 // src/DATA_HUB/SSE_STREAM.ts
 
-import { API_ENDPOINTS, buildApiUrl, isTabVisible } from './API_CONFIG';
+import {
+  API_ENDPOINTS,
+  buildApiUrl,
+  isBrowserOnline,
+  isTabVisible,
+} from './API_CONFIG';
 import type { Quote, ConnectionStatus } from './MARKET_TYPES';
 import { sanitizeQuote } from './QUOTES_API';
 
 /**
  * ============================================================================
  * LIVE SSE STREAM SERVICE (/api/stream)
- * Single Responsibility: EventSource connection lifecycle, 300ms tick batching,
- * 60s active-session stale watchdog, safe 3-minute background tab pause/resume,
- * and jittered exponential backoff reconnect.
+ * Single Responsibility: EventSource connection lifecycle, O(1) Map-backed
+ * 300ms tick batching, 60s active-session stale watchdog, mobile bfcache
+ * (pageshow/pagehide) recovery, 3-minute background tab pause/resume, and
+ * jittered exponential backoff reconnect.
  * Zero store coupling, zero UI, zero legacy imports, zero fake data.
  * ============================================================================
  */
@@ -20,16 +26,20 @@ export type StatusChangeHandler = (
   error: string | null
 ) => void;
 export type TickTimestampHandler = (timestamp: number) => void;
+export type SessionActivePredicate = (nowMs: number) => boolean;
 
 export interface SseConnectionStats {
-  status: ConnectionStatus;
-  lastError: string | null;
-  isConnected: boolean;
-  isPausedForBackground: boolean;
-  reconnectAttempts: number;
-  lastMessageAt: number;
-  lastQuoteTickAt: number;
-  pendingTickCount: number;
+  readonly status: ConnectionStatus;
+  readonly lastError: string | null;
+  readonly isConnected: boolean;
+  readonly isPausedForBackground: boolean;
+  readonly reconnectAttempts: number;
+  readonly totalReconnects: number;
+  readonly totalTicksReceived: number;
+  readonly connectedSince: number;
+  readonly lastMessageAt: number;
+  readonly lastQuoteTickAt: number;
+  readonly pendingTickCount: number;
 }
 
 const TICK_FLUSH_MS = 300;
@@ -41,13 +51,29 @@ const RECONNECT_MAX_MS = 30_000;
 const BACKGROUND_PAUSE_MS = 180_000; // 3 min: avoids reconnect churn on quick tab switches
 
 const IST_OFFSET_MS = 330 * 60_000;
-const SESSION_OPEN_MIN = 9 * 60 + 15;   // 09:15 IST
+const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
 const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
 
-function isSessionActiveIst(nowMs = Date.now()): boolean {
+const NSE_HOLIDAY_INTS = new Set<number>([
+  20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
+  20250815, 20250827, 20251002, 20251021, 20251022, 20251105, 20251225,
+  20260115, 20260126, 20260303, 20260326, 20260331, 20260403, 20260414,
+  20260501, 20260528, 20260626, 20260914, 20261002, 20261020, 20261110,
+  20261124, 20261225, 20270126, 20270308, 20270322, 20270414, 20270416,
+  20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
+]);
+
+function defaultIsSessionActiveIst(nowMs = Date.now()): boolean {
   const ist = new Date(nowMs + IST_OFFSET_MS);
   const day = ist.getUTCDay();
   if (day === 0 || day === 6) return false;
+
+  const dateInt =
+    ist.getUTCFullYear() * 10000 +
+    (ist.getUTCMonth() + 1) * 100 +
+    ist.getUTCDate();
+  if (NSE_HOLIDAY_INTS.has(dateInt)) return false;
+
   const min = ist.getUTCHours() * 60 + ist.getUTCMinutes();
   return min >= SESSION_OPEN_MIN && min <= SESSION_CLOSE_MIN;
 }
@@ -56,22 +82,30 @@ class SseStreamService {
   private sse: EventSource | null = null;
   private isDestroyed = true;
   private isConnecting = false;
-  private reconnectTimeout: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private reconnectTimeout: ReturnType<typeof globalThis.setTimeout> | null =
+    null;
   private reconnectAttempts = 0;
+  private totalReconnects = 0;
+  private totalTicksReceived = 0;
+  private connectedSince = 0;
 
-  private pendingTicks: Record<string, Quote> = {};
-  private pendingTickCount = 0;
+  private pendingTicksMap = new Map<string, Quote>();
   private flushTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   private lastMessageAt = 0;
   private lastQuoteTickAt = 0;
-  private staleWatchdogTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+  private staleWatchdogTimer: ReturnType<typeof globalThis.setInterval> | null =
+    null;
 
-  private backgroundPauseTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private backgroundPauseTimer: ReturnType<
+    typeof globalThis.setTimeout
+  > | null = null;
   private isPausedForBackground = false;
 
   private currentStatus: ConnectionStatus = 'disconnected';
   private currentError: string | null = null;
+
+  private sessionPredicate: SessionActivePredicate = defaultIsSessionActiveIst;
 
   private quoteListeners = new Set<QuoteBatchHandler>();
   private statusListeners = new Set<StatusChangeHandler>();
@@ -80,6 +114,14 @@ class SseStreamService {
 
   constructor() {
     this.attachEnvironmentListeners();
+  }
+
+  /**
+   * Allows linking SHARED_LIB/SESSION/MARKET_SESSION (`isMarketSessionTime`)
+   * without touching stream internals.
+   */
+  public setSessionActivePredicate(predicate: SessionActivePredicate): void {
+    this.sessionPredicate = predicate;
   }
 
   public getStatus(): ConnectionStatus {
@@ -113,9 +155,12 @@ class SseStreamService {
       isConnected: this.isConnected(),
       isPausedForBackground: this.isPausedForBackground,
       reconnectAttempts: this.reconnectAttempts,
+      totalReconnects: this.totalReconnects,
+      totalTicksReceived: this.totalTicksReceived,
+      connectedSince: this.connectedSince,
       lastMessageAt: this.lastMessageAt,
       lastQuoteTickAt: this.lastQuoteTickAt,
-      pendingTickCount: this.pendingTickCount,
+      pendingTickCount: this.pendingTicksMap.size,
     };
   }
 
@@ -177,14 +222,29 @@ class SseStreamService {
     for (let i = 0; i < entries.length; i++) {
       const [sym, q] = entries[i];
       if (q && q.ltp > 0) {
-        if (!this.pendingTicks[sym]) {
-          this.pendingTickCount += 1;
-        }
-        this.pendingTicks[sym] = q;
+        this.pendingTicksMap.set(sym, q);
       }
     }
 
-    if (immediate || this.pendingTickCount >= BURST_FLUSH_THRESHOLD) {
+    // Mirror shared Upstox key NSE_INDEX|Nifty Fin Service across FINNIFTY & NIFTY_FIN_SERVICE
+    const finService = this.pendingTicksMap.get('NIFTY_FIN_SERVICE');
+    const finNifty = this.pendingTicksMap.get('FINNIFTY');
+    if (finService && !finNifty) {
+      this.pendingTicksMap.set('FINNIFTY', {
+        ...finService,
+        symbol: 'FINNIFTY',
+      });
+    } else if (finNifty && !finService) {
+      this.pendingTicksMap.set('NIFTY_FIN_SERVICE', {
+        ...finNifty,
+        symbol: 'NIFTY_FIN_SERVICE',
+      });
+    }
+
+    if (
+      immediate ||
+      this.pendingTicksMap.size >= BURST_FLUSH_THRESHOLD
+    ) {
       this.flushTicks();
       return;
     }
@@ -203,10 +263,13 @@ class SseStreamService {
       this.flushTimer = null;
     }
 
-    if (this.pendingTickCount === 0) return;
-    const batch = this.pendingTicks;
-    this.pendingTicks = {};
-    this.pendingTickCount = 0;
+    if (this.pendingTicksMap.size === 0) return;
+
+    const batch: Record<string, Quote> = {};
+    this.pendingTicksMap.forEach((q, sym) => {
+      batch[sym] = q;
+    });
+    this.pendingTicksMap.clear();
 
     this.quoteListeners.forEach((fn) => {
       try {
@@ -217,8 +280,9 @@ class SseStreamService {
     });
   }
 
-  private notifyTick(ts: number): void {
+  private notifyTick(ts: number, count: number): void {
     this.lastQuoteTickAt = ts;
+    this.totalTicksReceived += count;
     this.tickListeners.forEach((fn) => {
       try {
         fn(ts);
@@ -237,8 +301,9 @@ class SseStreamService {
 
       const now = Date.now();
       if (
-        isSessionActiveIst(now) &&
+        this.sessionPredicate(now) &&
         isTabVisible() &&
+        isBrowserOnline() &&
         now - this.lastMessageAt > STALE_AFTER_MS
       ) {
         this.closeEventSource();
@@ -301,7 +366,7 @@ class SseStreamService {
 
           const now = Date.now();
           const isStale =
-            isSessionActiveIst(now) &&
+            this.sessionPredicate(now) &&
             this.lastMessageAt > 0 &&
             now - this.lastMessageAt > STALE_AFTER_MS;
 
@@ -316,16 +381,22 @@ class SseStreamService {
     }
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('pagehide', () => {
+      window.addEventListener('pagehide', (event: PageTransitionEvent) => {
         this.flushTicks();
+        if (!event.persisted && !this.isDestroyed) {
+          this.closeEventSource();
+        }
       });
 
-      window.addEventListener('online', () => {
-        if (this.isDestroyed || this.currentStatus === 'no-token') return;
-        if (!this.isConnected()) {
+      window.addEventListener('pageshow', (event: PageTransitionEvent) => {
+        if (
+          event.persisted &&
+          !this.isDestroyed &&
+          this.currentStatus !== 'no-token' &&
+          !this.isConnected()
+        ) {
           this.isPausedForBackground = false;
           this.reconnectAttempts = 0;
-          this.closeEventSource();
           void this.connect();
         }
       });
@@ -334,6 +405,7 @@ class SseStreamService {
 
   private closeEventSource(): void {
     this.stopStaleWatchdog();
+    this.connectedSince = 0;
     if (this.sse) {
       this.sse.onopen = null;
       this.sse.onmessage = null;
@@ -360,6 +432,7 @@ class SseStreamService {
         jitter
     );
     this.reconnectAttempts += 1;
+    this.totalReconnects += 1;
 
     this.reconnectTimeout = globalThis.setTimeout(() => {
       this.reconnectTimeout = null;
@@ -403,6 +476,7 @@ class SseStreamService {
       stream.onopen = () => {
         if (this.isDestroyed || this.sse !== stream) return;
         this.reconnectAttempts = 0;
+        this.connectedSince = Date.now();
         this.setStatus('connected', null);
         this.startStaleWatchdog();
       };
@@ -476,7 +550,7 @@ class SseStreamService {
           }
 
           if (validQuoteCount > 0) {
-            this.notifyTick(now);
+            this.notifyTick(now, validQuoteCount);
             this.queueTicks(batch);
           }
         } catch {
@@ -531,8 +605,7 @@ class SseStreamService {
 
     this.stopStaleWatchdog();
     this.closeEventSource();
-    this.pendingTicks = {};
-    this.pendingTickCount = 0;
+    this.pendingTicksMap.clear();
     this.reconnectAttempts = 0;
     this.setStatus('disconnected', 'Stream closed by client');
   }

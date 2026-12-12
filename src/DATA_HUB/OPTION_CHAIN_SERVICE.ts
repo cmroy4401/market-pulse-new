@@ -34,7 +34,7 @@ export type { OptionChainDiagnostics };
  * ============================================================================
  * OPTION CHAIN CENTRAL SERVICE & LEG SELECTOR
  * Single Responsibility: Central Option Chain Cache, Adaptive Poller,
- * O(1) OI Walls Cache, and Verified Contract Leg Selector.
+ * O(1) OI Walls Cache, Structural Sharing (Zero-Lag), and Verified Leg Selector.
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================
  */
@@ -57,6 +57,62 @@ function isMarketSessionActive(nowMs = Date.now()): boolean {
   if (day === 0 || day === 6) return false;
   const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
   return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 40;
+}
+
+/**
+ * Structural Sharing: Reuses identical object memory references across updates
+ * to completely eliminate wasted React re-renders for unchanged option strikes.
+ */
+function shareQuote(prev: ParsedContractQuote, next: ParsedContractQuote): ParsedContractQuote {
+  if (
+    prev.ltp === next.ltp &&
+    prev.oi === next.oi &&
+    prev.volume === next.volume &&
+    prev.bid === next.bid &&
+    prev.ask === next.ask &&
+    prev.iv === next.iv &&
+    prev.delta === next.delta
+  ) {
+    return prev; // Identical memory reference
+  }
+  return next;
+}
+
+function shareSeries(prev: ParsedContractSeries | undefined, next: ParsedContractSeries): ParsedContractSeries {
+  if (!prev) return next;
+
+  let hasChanges = false;
+  const prevMap = new Map<string, ParsedContractQuote>();
+  for (let i = 0; i < prev.quotes.length; i++) {
+    const q = prev.quotes[i];
+    prevMap.set(`${q.strike}-${q.side}`, q);
+  }
+
+  const sharedQuotes: ParsedContractQuote[] = new Array(next.quotes.length);
+  for (let i = 0; i < next.quotes.length; i++) {
+    const nq = next.quotes[i];
+    const pq = prevMap.get(`${nq.strike}-${nq.side}`);
+    if (pq) {
+      const sq = shareQuote(pq, nq);
+      sharedQuotes[i] = sq;
+      if (sq !== pq) hasChanges = true;
+    } else {
+      sharedQuotes[i] = nq;
+      hasChanges = true;
+    }
+  }
+
+  if (
+    !hasChanges &&
+    prev.quotes.length === next.quotes.length &&
+    prev.spot === next.spot &&
+    prev.atm === next.atm
+  ) {
+    return prev; // Entire series object reference is retained (0 UI lag)
+  }
+
+  next.quotes = sharedQuotes;
+  return next;
 }
 
 class OptionChainService {
@@ -135,7 +191,8 @@ class OptionChainService {
   }
 
   /**
-   * Fetches and caches /api/market with single-flight JSON deduplication.
+   * Fetches and caches /api/market with single-flight JSON deduplication
+   * and deep Structural Sharing to completely eliminate UI lag.
    */
   public async refreshMarket(force = false): Promise<ParsedMarketFile | null> {
     const now = Date.now();
@@ -183,8 +240,15 @@ class OptionChainService {
           return this.cachedMarket;
         }
 
+        // Apply Structural Sharing & Rebuild Matrices
         for (let i = 0; i < parsed.series.length; i++) {
-          const s = parsed.series[i];
+          let s = parsed.series[i];
+          const prevSeries = this.nearSeriesIndex.get(s.symbol);
+          
+          // Structural share prevents React lag on unchanged options
+          s = shareSeries(prevSeries, s);
+          parsed.series[i] = s;
+
           const matrixResult = buildStrikeMatrix(
             s.quotes,
             s.idleQuotes,

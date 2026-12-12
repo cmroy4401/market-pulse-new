@@ -13,17 +13,21 @@ import {
 
 /**
  * ============================================================================
- * CENTRAL SHARED GET REQUEST DEDUPLICATION & BOUNDED LRU CACHE
+ * CENTRAL SHARED GET REQUEST DEDUPLICATION, TAGGED LRU CACHE & SWR ENGINE
  * Single Responsibility: Coalescing concurrent identical GET requests,
  * ref-counted AbortSignal cancellation, race-safe Stale-While-Revalidate (SWR)
- * background updates with subscriber broadcast, RFC 7231 Retry-After parsing,
- * prefix-based selective invalidation, and token-budget retries.
+ * background updates with subscriber broadcast, tag-based surgical cache
+ * invalidation, RFC 7231 Retry-After parsing, caller data isolation, and
+ * token-budget retries.
+ * 
  * Benchmarked Repos:
  *   1. TanStack Query v5 (TanStack/query): Offline pause & query cache subscriber bus.
  *   2. Vercel SWR (vercel/swr): Stale-While-Revalidate mutation broadcast.
- *   3. CCXT (ccxt/ccxt): URL normalization & in-flight request coalescer.
- *   4. AWS SDK v3 (@smithy/middleware-retry): Token-bucket retry budget coordination.
- * Zero domain logic, zero UI, zero fake fallback data.
+ *   3. Next.js Cache (vercel/next.js): Tag-based surgical cache eviction (revalidateTag).
+ *   4. CCXT (ccxt/ccxt): URL normalization & in-flight request coalescer.
+ *   5. AWS SDK v3 (@smithy/middleware-retry): Token-bucket retry budget coordination.
+ * 
+ * Zero domain logic, zero UI, zero fake fallback data, zero external links.
  * ============================================================================
  */
 
@@ -50,6 +54,8 @@ interface CacheRecord {
   /** Counts EVERY active caller (both with and without AbortSignal) */
   totalWaiters: number;
   expiryTimer: ReturnType<typeof globalThis.setTimeout> | null;
+  /** Associated cache tags for surgical eviction (e.g. ['quotes', 'realtime']) */
+  tags: Set<string>;
 }
 
 export interface SharedFetchOptions {
@@ -65,6 +71,8 @@ export interface SharedFetchOptions {
   bypassCache?: boolean;
   /** Automatic retries on transient 408/429/500/502/503/504 or network glitches. Default: 1. */
   retries?: number;
+  /** Optional tags for surgical bulk invalidation (e.g. ['quotes'], ['candles']) */
+  tags?: readonly string[];
 }
 
 export interface SharedJsonResult<T> {
@@ -82,12 +90,14 @@ export interface RequestCacheStats {
   readonly swrHits: number;
   readonly misses: number;
   readonly retryBudgetTokens: number;
+  readonly uniqueTagsCount: number;
 }
 
 export interface CacheUpdateEvent {
   readonly key: string;
   readonly status: number;
   readonly timestamp: number;
+  readonly tags: readonly string[];
 }
 
 type CacheUpdateListener = (event: CacheUpdateEvent) => void;
@@ -309,17 +319,38 @@ function waitForOnlineRecovery(signal: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * Isolates and parses JSON safely without frozen mutations breaking caller execution.
+ */
 function parseAndCacheJson(settled: SettledEntry): void {
   if (settled.parsedJson !== undefined) return;
   try {
-    const parsed = settled.body ? (JSON.parse(settled.body) as unknown) : null;
-    if (import.meta.env.DEV && parsed !== null && typeof parsed === 'object') {
-      Object.freeze(parsed);
-    }
-    settled.parsedJson = parsed;
+    settled.parsedJson = settled.body ? (JSON.parse(settled.body) as unknown) : null;
   } catch {
     settled.parsedJson = null;
   }
+}
+
+/**
+ * Deep clones plain data where possible to guarantee caller isolation.
+ */
+function cloneDataPayload<T>(source: unknown): T | null {
+  if (source === null || source === undefined) return null;
+  if (typeof source !== 'object') return source as T;
+  
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(source) as T;
+    } catch {
+      // Fallback below if structuredClone encounters complex non-cloneable descriptors
+    }
+  }
+
+  if (Array.isArray(source)) {
+    return [...source] as unknown as T;
+  }
+
+  return { ...source } as T;
 }
 
 function formatJsonResult<T>(settled: SettledEntry): SharedJsonResult<T> {
@@ -337,7 +368,7 @@ function formatJsonResult<T>(settled: SettledEntry): SharedJsonResult<T> {
     return {
       ok: false,
       status: settled.status,
-      data: (settled.parsedJson as T) ?? null,
+      data: cloneDataPayload<T>(settled.parsedJson),
       error: msg,
     };
   }
@@ -345,7 +376,7 @@ function formatJsonResult<T>(settled: SettledEntry): SharedJsonResult<T> {
   return {
     ok: true,
     status: settled.status,
-    data: (settled.parsedJson as T) ?? null,
+    data: cloneDataPayload<T>(settled.parsedJson),
   };
 }
 
@@ -506,6 +537,7 @@ function getOrStartRequest(
     timeoutMs = API_TIMEOUTS.DEFAULT,
     bypassCache = false,
     retries = 1,
+    tags = [],
   } = options;
 
   const now = Date.now();
@@ -518,6 +550,13 @@ function getOrStartRequest(
   const { signal: _callerSignal, ...restInit } = init;
 
   if (existing) {
+    // Append any newly provided tags to the existing record
+    if (tags && tags.length > 0) {
+      for (let t = 0; t < tags.length; t++) {
+        existing.tags.add(tags[t]);
+      }
+    }
+
     const isInFlight = existing.until === 0;
     const isFresh = existing.freshUntil > now;
     const isStale = !isFresh && existing.staleUntil > now;
@@ -570,6 +609,7 @@ function getOrStartRequest(
                   key,
                   status: settled.status,
                   timestamp: settledAt,
+                  tags: Array.from(existing.tags),
                 });
               }
             })
@@ -595,6 +635,7 @@ function getOrStartRequest(
 
   totalMisses += 1;
   const sharedAbort = new AbortController();
+  const initialTags = new Set<string>(tags);
 
   const record: CacheRecord = {
     until: 0,
@@ -603,6 +644,7 @@ function getOrStartRequest(
     abortController: sharedAbort,
     totalWaiters: 0,
     expiryTimer: null,
+    tags: initialTags,
     promise: executeFetchWithRetry(
       url,
       restInit,
@@ -659,7 +701,7 @@ export async function sharedFetch(
 }
 
 /**
- * Deduplicated GET fetch that parses JSON only ONCE across all concurrent/cached callers.
+ * Deduplicated GET fetch that parses JSON safely across all concurrent/cached callers.
  * Non-GET requests bypass the shared cache automatically.
  */
 export async function sharedFetchJson<T = unknown>(
@@ -738,6 +780,34 @@ export function invalidateSharedFetchByPrefix(pathPrefix: string): number {
 }
 
 /**
+ * Next.js / TanStack Pattern:
+ * Selectively invalidates cached requests matching any of the specified cache tags
+ * (e.g. ['quotes'], ['options'], ['candles']).
+ * Returns the count of evicted entries.
+ */
+export function invalidateSharedFetchByTags(tags: readonly string[]): number {
+  if (!tags || tags.length === 0) return 0;
+  const targetTags = new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean));
+  if (targetTags.size === 0) return 0;
+
+  let count = 0;
+  for (const [key, record] of cacheStore.entries()) {
+    let matches = false;
+    for (const tag of record.tags) {
+      if (targetTags.has(tag.toLowerCase())) {
+        matches = true;
+        break;
+      }
+    }
+    if (matches) {
+      deleteCacheEntry(key, record);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
  * Clears all cached responses, cancels every pending eviction timer, and aborts active SWR flights.
  */
 export function clearSharedFetch(): void {
@@ -756,10 +826,12 @@ export function sharedFetchSize(): number {
 export function getRequestCacheStats(): RequestCacheStats {
   let inFlightCount = 0;
   let revalidatingCount = 0;
+  const allTags = new Set<string>();
 
   cacheStore.forEach((rec) => {
     if (rec.until === 0) inFlightCount += 1;
     if (rec.isRevalidating) revalidatingCount += 1;
+    rec.tags.forEach((t) => allTags.add(t));
   });
 
   return {
@@ -770,5 +842,6 @@ export function getRequestCacheStats(): RequestCacheStats {
     swrHits: totalSwrHits,
     misses: totalMisses,
     retryBudgetTokens: retryBudget.getAvailableTokens(),
+    uniqueTagsCount: allTags.size,
   };
 }

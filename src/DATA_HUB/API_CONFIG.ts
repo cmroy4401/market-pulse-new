@@ -4,10 +4,12 @@
  * ============================================================================
  * CENTRAL BACKEND API CONFIGURATION, ENDPOINT REGISTRY & TIMEOUT CONTROLLER
  * Single Responsibility: Base URL resolution, deterministic URL building,
- * typed endpoint/timeout registries, retryability predicates, and leak-free
- * AbortSignal composition.
- * Benchmarked: CCXT (URL parameter serialization) + AWS SDK (Full Jitter Backoff)
- * Zero state, zero UI, zero network execution.
+ * typed endpoint/timeout registries, retryability predicates, token-bucket
+ * retry budget, and leak-free AbortSignal composition.
+ * Benchmarked Repos:
+ *   1. CCXT (ccxt/ccxt): Deterministic URL query parameter & array serialization.
+ *   2. AWS SDK for JS v3 (aws/aws-sdk-js-v3): Full Jitter Backoff & Token-Bucket Retry Budget.
+ * Zero state side-effects, zero UI, zero network execution.
  * ============================================================================
  */
 
@@ -76,15 +78,22 @@ export const API_TIMEOUTS = Object.freeze({
   CATALOGUE: 8_000,
 } as const);
 
-export type ApiQueryParams = Record<
-  string,
-  string | number | boolean | undefined | null
->;
+export type ApiQueryParamValue =
+  | string
+  | number
+  | boolean
+  | readonly (string | number)[]
+  | undefined
+  | null;
+
+export type ApiQueryParams = Record<string, ApiQueryParamValue>;
 
 /**
  * Builds a canonical backend URL with deterministically sorted query parameters.
- * Safely merges existing query parameters in `path` with `params` (prevents double `?`)
- * so request deduplication cache keys stay 100% stable regardless of caller key order.
+ * Benchmarked with CCXT URL serialization:
+ * - Handles fully-qualified URLs (http/https) without double prepending.
+ * - Safely serializes array parameters (e.g. symbols: ['NIFTY', 'BANKNIFTY'] -> symbols=NIFTY,BANKNIFTY).
+ * - Normalizes existing query strings in path and merges parameters deterministically.
  */
 export function buildApiUrl(path: string, params?: ApiQueryParams): string {
   const trimmedPath = path.trim();
@@ -92,12 +101,14 @@ export function buildApiUrl(path: string, params?: ApiQueryParams): string {
   const rawPathOnly = qIndex >= 0 ? trimmedPath.slice(0, qIndex) : trimmedPath;
   const existingQuery = qIndex >= 0 ? trimmedPath.slice(qIndex + 1) : '';
 
-  const cleanPath = rawPathOnly.startsWith('/')
-    ? rawPathOnly
-    : `/${rawPathOnly}`;
-  const isSameOriginStatic =
-    cleanPath.endsWith('.json') && !cleanPath.startsWith('/api/');
-  const base = isSameOriginStatic ? cleanPath : `${API_BASE_URL}${cleanPath}`;
+  let base: string;
+  if (/^https?:\/\//i.test(rawPathOnly)) {
+    base = rawPathOnly;
+  } else {
+    const cleanPath = rawPathOnly.startsWith('/') ? rawPathOnly : `/${rawPathOnly}`;
+    const isSameOriginStatic = cleanPath.endsWith('.json') && !cleanPath.startsWith('/api/');
+    base = isSameOriginStatic ? cleanPath : `${API_BASE_URL}${cleanPath}`;
+  }
 
   if (!params && !existingQuery) {
     return base;
@@ -120,6 +131,15 @@ export function buildApiUrl(path: string, params?: ApiQueryParams): string {
       const [key, value] = entries[i];
       if (value === undefined || value === null || value === '') {
         merged.delete(key);
+      } else if (Array.isArray(value)) {
+        const filtered = value
+          .filter((v) => v !== undefined && v !== null && v !== '')
+          .map(String);
+        if (filtered.length > 0) {
+          merged.set(key, filtered.join(','));
+        } else {
+          merged.delete(key);
+        }
       } else {
         merged.set(key, String(value));
       }
@@ -150,8 +170,8 @@ export interface TimeoutSignalHandle {
 /**
  * Creates a leak-free composite AbortSignal combining an internal timeout
  * (reason = TimeoutError) and an optional external caller AbortSignal.
- * - Pre-aborted fast path: allocates zero timers if `externalSignal` is already aborted.
- * - Automatically clears internal timer the instant `externalSignal` aborts.
+ * - Pre-aborted fast path: allocates zero timers if externalSignal is already aborted.
+ * - Automatically clears internal timer the instant externalSignal aborts.
  */
 export function createTimeoutSignal(
   timeoutMs: number,
@@ -276,7 +296,7 @@ export function isBrowserOnline(): boolean {
 }
 
 /**
- * Full Jitter Exponential Backoff Calculation (CCXT / AWS Architecture Pattern)
+ * Full Jitter Exponential Backoff Calculation (AWS SDK v3 / CCXT Pattern)
  * Spreads concurrent retry waves to avoid thundering-herd spikes on the server.
  */
 export function calculateBackoffWithJitter(
@@ -285,6 +305,45 @@ export function calculateBackoffWithJitter(
   maxMs = 4000
 ): number {
   const exp = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt)));
-  // Full jitter: uniformly distributed random delay between 0 and exp
   return Math.floor(Math.random() * exp);
 }
+
+/**
+ * Client-Side Token-Bucket Retry Budget (AWS SDK v3 Architecture Pattern)
+ * Prevents client-side retry storms when the upstream backend is degraded.
+ * Each retry costs 10 tokens; successful responses restore tokens up to capacity (100).
+ */
+class ClientRetryBudget {
+  private tokens = 100;
+  private readonly maxTokens = 100;
+  private readonly retryCost = 10;
+  private readonly successReward = 1;
+
+  public canRetry(): boolean {
+    return this.tokens >= this.retryCost;
+  }
+
+  public recordRetryAttempt(): boolean {
+    if (this.tokens >= this.retryCost) {
+      this.tokens -= this.retryCost;
+      return true;
+    }
+    return false;
+  }
+
+  public recordSuccess(): void {
+    if (this.tokens < this.maxTokens) {
+      this.tokens = Math.min(this.maxTokens, this.tokens + this.successReward);
+    }
+  }
+
+  public getAvailableTokens(): number {
+    return this.tokens;
+  }
+
+  public reset(): void {
+    this.tokens = this.maxTokens;
+  }
+}
+
+export const retryBudget = new ClientRetryBudget();

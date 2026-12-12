@@ -12,8 +12,8 @@ import {
  * ============================================================================
  * CENTRAL SHARED GET REQUEST DEDUPLICATION & BOUNDED LRU CACHE
  * Single Responsibility: Coalescing concurrent identical GET requests,
- * ref-counted AbortSignal cancellation, single-flight transient retry,
- * bypassCache refresh, and bounded LRU TTL storage.
+ * ref-counted AbortSignal cancellation, Stale-While-Revalidate (SWR) background
+ * updates, and single-flight transient retries.
  * Zero domain logic, zero UI, zero fake fallback data.
  * ============================================================================
  */
@@ -28,8 +28,14 @@ interface SettledEntry {
 
 interface CacheRecord {
   promise: Promise<SettledEntry>;
-  /** 0 while in-flight; epoch ms expiry timestamp once settled with 2xx + ttlMs > 0 */
+  /** 0 while in-flight; epoch ms expiry timestamp once settled */
   until: number;
+  /** Timestamp till the data is considered 100% fresh */
+  freshUntil: number;
+  /** Timestamp till the data can be served stale while revalidating in background */
+  staleUntil: number;
+  settledValue?: SettledEntry;
+  isRevalidating?: boolean;
   abortController: AbortController;
   /** Counts EVERY active caller (both with and without AbortSignal) */
   totalWaiters: number;
@@ -37,8 +43,10 @@ interface CacheRecord {
 }
 
 export interface SharedFetchOptions {
-  /** Reuse window (ms) after a 2xx response settles. Default: 1500ms. 0 = in-flight dedupe only. */
+  /** Time (ms) the data remains completely fresh. Default: 1500ms. */
   ttlMs?: number;
+  /** Time (ms) to serve stale data while fetching fresh in background. Default: 5000ms. */
+  swrMs?: number;
   /** Cache-buster query params stripped when computing the canonical dedupe key. */
   ignoreParams?: readonly string[];
   /** Network timeout (ms) per attempt. Default: API_TIMEOUTS.DEFAULT (20,000ms). */
@@ -57,6 +65,7 @@ export interface SharedJsonResult<T> {
 }
 
 const DEFAULT_TTL_MS = 1_500;
+const DEFAULT_SWR_MS = 5_000;
 const DEFAULT_IGNORED_PARAMS = ['t', 'v', '_'] as const;
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 const MAX_CACHE_ENTRIES = 120;
@@ -203,8 +212,7 @@ function awaitWithCallerSignal(
       settled = true;
       releaseWaiter();
 
-      // Abort shared network call only if NO other caller is waiting and request is still in-flight
-      if (record.totalWaiters === 0 && record.until === 0) {
+      if (record.totalWaiters === 0 && record.until === 0 && !record.isRevalidating) {
         deleteCacheEntry(key, record);
         record.abortController.abort(createAbortError(callerSignal));
       }
@@ -301,6 +309,7 @@ function getOrStartRequest(
 ): { key: string; record: CacheRecord } {
   const {
     ttlMs = DEFAULT_TTL_MS,
+    swrMs = DEFAULT_SWR_MS,
     ignoreParams = DEFAULT_IGNORED_PARAMS,
     timeoutMs = API_TIMEOUTS.DEFAULT,
     bypassCache = false,
@@ -313,27 +322,66 @@ function getOrStartRequest(
   const key = normalizeCacheKey(url, ignoreParams);
   const existing = cacheStore.get(key);
 
+  const safeRetries = Math.max(0, Math.min(2, Math.floor(retries)));
+  const { signal: _callerSignal, ...restInit } = init;
+
   if (existing) {
     const isInFlight = existing.until === 0;
-    const isFreshCached = existing.until > now;
+    const isFresh = existing.freshUntil > now;
+    const isStale = !isFresh && existing.staleUntil > now;
 
-    if (isInFlight || (isFreshCached && !bypassCache)) {
-      // O(1) LRU touch: promote to most-recently-used position
-      cacheStore.delete(key);
-      cacheStore.set(key, existing);
-      return { key, record: existing };
+    if (!bypassCache) {
+      if (isInFlight || isFresh) {
+        // Fresh hit — promote in LRU and return
+        cacheStore.delete(key);
+        cacheStore.set(key, existing);
+        return { key, record: existing };
+      }
+
+      if (isStale && existing.settledValue) {
+        // Stale-While-Revalidate Hit: serve stale immediately, fetch fresh in background
+        if (!existing.isRevalidating) {
+          existing.isRevalidating = true;
+          executeFetchWithRetry(url, restInit, timeoutMs, safeRetries, new AbortController().signal)
+            .then((settled) => {
+              if (settled.status >= 200 && settled.status < 300) {
+                existing.settledValue = settled;
+                existing.promise = Promise.resolve(settled);
+                existing.freshUntil = Date.now() + ttlMs;
+                existing.staleUntil = Date.now() + ttlMs + swrMs;
+                existing.until = existing.staleUntil;
+                clearRecordTimer(existing);
+                existing.expiryTimer = globalThis.setTimeout(() => deleteCacheEntry(key, existing), ttlMs + swrMs + 50);
+              }
+            })
+            .catch(() => { /* Background errors leave it stale */ })
+            .finally(() => { existing.isRevalidating = false; });
+        }
+        
+        cacheStore.delete(key);
+        cacheStore.set(key, existing);
+        // Provide a dummy record for this specific caller resolving instantly
+        return {
+          key,
+          record: {
+            ...existing,
+            promise: Promise.resolve(existing.settledValue),
+            totalWaiters: 0,
+          } as CacheRecord,
+        };
+      }
     }
 
-    // Either expired or explicitly bypassed — evict cleanly before starting fresh flight
+    // Expired or explicitly bypassed
     deleteCacheEntry(key, existing);
   }
 
   const sharedAbort = new AbortController();
-  const { signal: _callerSignal, ...restInit } = init;
-  const safeRetries = Math.max(0, Math.min(2, Math.floor(retries)));
 
   const record: CacheRecord = {
     until: 0,
+    freshUntil: 0,
+    staleUntil: 0,
     abortController: sharedAbort,
     totalWaiters: 0,
     expiryTimer: null,
@@ -346,12 +394,14 @@ function getOrStartRequest(
     )
       .then((settled) => {
         const isOk = settled.status >= 200 && settled.status < 300;
-        // Cache ONLY 2xx responses when ttlMs > 0; never cache errors
         if (isOk && ttlMs > 0) {
-          record.until = Date.now() + ttlMs;
+          record.until = Date.now() + ttlMs + swrMs;
+          record.freshUntil = Date.now() + ttlMs;
+          record.staleUntil = Date.now() + ttlMs + swrMs;
+          record.settledValue = settled;
           record.expiryTimer = globalThis.setTimeout(() => {
             deleteCacheEntry(key, record);
-          }, ttlMs + 50);
+          }, ttlMs + swrMs + 50);
         } else {
           deleteCacheEntry(key, record);
         }

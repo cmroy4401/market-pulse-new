@@ -2,8 +2,10 @@
 
 import {
   API_TIMEOUTS,
+  calculateBackoffWithJitter,
   createTimeoutSignal,
   isAbortError,
+  isBrowserOnline,
   isRetryableHttpStatus,
   isTransientError,
 } from './API_CONFIG';
@@ -15,6 +17,7 @@ import {
  * ref-counted AbortSignal cancellation, race-safe Stale-While-Revalidate (SWR)
  * background updates, HTTP-Date Retry-After parsing, prefix-based selective
  * invalidation, and single-flight retries.
+ * Benchmarked: TanStack Query v5 (Offline Pause & SWR) + CCXT Request Coalescer
  * Zero domain logic, zero UI, zero fake fallback data.
  * ============================================================================
  */
@@ -82,6 +85,7 @@ const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 const MAX_CACHE_ENTRIES = 120;
 const MIN_RETRY_DELAY_MS = 100;
 const MAX_RETRY_DELAY_MS = 4_000;
+const MAX_OFFLINE_WAIT_MS = 30_000;
 
 const cacheStore = new Map<string, CacheRecord>();
 let nextSweepAt = 0;
@@ -208,9 +212,7 @@ function computeRetryDelayMs(
     }
   }
 
-  const base = 350 * Math.pow(2, attempt);
-  const jitter = Math.floor(Math.random() * 250);
-  return Math.min(MAX_RETRY_DELAY_MS, base + jitter);
+  return calculateBackoffWithJitter(attempt, 350, MAX_RETRY_DELAY_MS);
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -228,6 +230,44 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
       reject(createAbortError(signal));
     };
 
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * TanStack Query v5 Pattern: Pauses retry loops when offline until internet recovers.
+ */
+function waitForOnlineRecovery(signal: AbortSignal): Promise<void> {
+  if (isBrowserOnline() || typeof window === 'undefined') {
+    return Promise.resolve();
+  }
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      cleanup();
+      resolve(); // Proceed with normal fetch attempt after max wait
+    }, MAX_OFFLINE_WAIT_MS);
+
+    const onOnline = (): void => {
+      cleanup();
+      resolve();
+    };
+
+    const onAbort = (): void => {
+      cleanup();
+      reject(createAbortError(signal));
+    };
+
+    const cleanup = (): void => {
+      globalThis.clearTimeout(timer);
+      window.removeEventListener('online', onOnline);
+      signal.removeEventListener('abort', onAbort);
+    };
+
+    window.addEventListener('online', onOnline, { once: true });
     signal.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -353,6 +393,10 @@ async function executeFetchWithRetry(
   let attempt = 0;
 
   for (;;) {
+    if (!isBrowserOnline()) {
+      await waitForOnlineRecovery(sharedSignal);
+    }
+
     const { signal: attemptSignal, cleanup } = createTimeoutSignal(
       timeoutMs,
       sharedSignal

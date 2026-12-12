@@ -46,6 +46,15 @@ function canonicalizeSymbol(raw: string): string {
   );
 }
 
+function compareStrikeThenSide(
+  a: ParsedContractQuote,
+  b: ParsedContractQuote
+): number {
+  if (a.strike !== b.strike) return a.strike - b.strike;
+  if (a.side === b.side) return 0;
+  return a.side === 'CE' ? -1 : 1;
+}
+
 /**
  * Calculates minute of day in Indian Standard Time (UTC+05:30).
  */
@@ -87,6 +96,7 @@ export function computeSpreadPct(bid: number, ask: number): number | null {
 /**
  * Schema-1 Raw Tuple Decompressor:
  * Handles 17-element and 18-element compact contract arrays.
+ * Preserves signed Option Delta (+CE / -PE) for GEX & Delta-neutral analytics.
  */
 export function parseContractTuple(row: unknown): ParsedContractQuote | null {
   if (!Array.isArray(row) || row.length < 17) {
@@ -133,10 +143,11 @@ export function parseContractTuple(row: unknown): ParsedContractQuote | null {
 
   const side: ContractSide = sideFlag === 0 ? 'CE' : 'PE';
 
-  const realDelta =
-    rawDelta !== null && Math.abs(rawDelta) <= 1.05
-      ? Number(Math.abs(rawDelta).toFixed(3))
-      : null;
+  let realDelta: number | null = null;
+  if (rawDelta !== null && Math.abs(rawDelta) <= 1.05) {
+    const rounded = Number(rawDelta.toFixed(3));
+    realDelta = Object.is(rounded, -0) ? 0 : rounded;
+  }
 
   const realIv = iv !== null && iv > 0 ? Number(iv.toFixed(2)) : null;
 
@@ -205,7 +216,7 @@ export function parseContractSeries(
       strikeSet.add(quote.strike);
     }
   }
-  activeQuotes.sort((a, b) => a.strike - b.strike);
+  activeQuotes.sort(compareStrikeThenSide);
 
   const idleQuotes: ParsedContractQuote[] = [];
   if (Array.isArray(seriesPayload.z)) {
@@ -216,7 +227,7 @@ export function parseContractSeries(
         strikeSet.add(quote.strike);
       }
     }
-    idleQuotes.sort((a, b) => a.strike - b.strike);
+    idleQuotes.sort(compareStrikeThenSide);
   }
 
   let listedStrikes: number[] | undefined;

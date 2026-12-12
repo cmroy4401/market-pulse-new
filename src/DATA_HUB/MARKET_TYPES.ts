@@ -21,6 +21,8 @@ export type BuildupType =
 
 /**
  * Normalized Live Spot Quote Snapshot (100% Spot Price & Real Market Data).
+ * Benchmarked against CCXT Ticker & OpenBB EquityQuote standards:
+ * carries precomputed `changePts` (rupees delta) alongside `changePct`.
  */
 export interface Quote {
   symbol: string;
@@ -30,6 +32,7 @@ export interface Quote {
   low: number;
   prevClose: number;
   changePct: number;
+  changePts?: number;
   volume: number;
   vwap?: number;
   oi?: number;

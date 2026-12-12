@@ -8,13 +8,11 @@ import {
   CORE_INDICES,
   INDEX_BY_SYMBOL,
   resolveIndexSymbol,
-  getDefaultIndexLot,
 } from './MASTER_INDICES';
 import {
   MASTER_STOCKS,
   STOCK_BY_SYMBOL,
   resolveStockSymbol,
-  getStockLotSize,
 } from './MASTER_STOCKS';
 import { getSectorById } from './MASTER_SECTORS';
 
@@ -32,6 +30,16 @@ export interface UniverseSyncResult {
   totalIndices: number;
   updatedLotsCount: number;
   syncedAt: string;
+}
+
+export interface UniverseDiagnostics {
+  totalStocks: number;
+  totalIndices: number;
+  updatedLotsCount: number;
+  syncedToday: boolean;
+  lastSyncedDateKey: string;
+  lastSyncedTimeIst: string;
+  version: number;
 }
 
 interface PersistedUniverseDelta {
@@ -100,6 +108,7 @@ class UniverseStore {
   private extraStocks = new Map<string, MasterInstrument>();
   private lastSyncedDateKey = '';
   private lastSyncedTimeIst = '--';
+  private version = 0;
   private listeners = new Set<() => void>();
   private inFlightSync: Promise<UniverseSyncResult> | null = null;
 
@@ -198,8 +207,8 @@ class UniverseStore {
     }
   }
 
-  private emit(): void {
-    this.invalidateSnapshots();
+  private notifyListeners(): void {
+    this.version += 1;
     this.listeners.forEach((fn) => {
       try {
         fn();
@@ -207,6 +216,11 @@ class UniverseStore {
         // isolate subscriber errors
       }
     });
+  }
+
+  private emit(): void {
+    this.invalidateSnapshots();
+    this.notifyListeners();
   }
 
   private resolveCanonicalSymbol(symbolOrKey: string): string {
@@ -218,12 +232,19 @@ class UniverseStore {
     );
   }
 
-  public subscribe(fn: () => void): () => void {
+  /**
+   * Monotonic snapshot version for React 19 `useSyncExternalStore(universeStore.subscribe, universeStore.getVersion)`.
+   */
+  public getVersion = (): number => {
+    return this.version;
+  };
+
+  public subscribe = (fn: () => void): (() => void) => {
     this.listeners.add(fn);
     return () => {
       this.listeners.delete(fn);
     };
-  }
+  };
 
   public getLotSize(symbolOrKey: string): number {
     if (!symbolOrKey) return 1;
@@ -242,10 +263,7 @@ class UniverseStore {
     const extra = this.extraStocks.get(canonical);
     if (extra && extra.lot > 0) return extra.lot;
 
-    const fallbackStock = getStockLotSize(canonical);
-    if (fallbackStock > 1) return fallbackStock;
-
-    return getDefaultIndexLot(canonical);
+    return 1;
   }
 
   public getInstrument(symbolOrKey: string): MasterInstrument | undefined {
@@ -343,6 +361,8 @@ class UniverseStore {
 
     if (changedCount > 0) {
       this.emit();
+    } else {
+      this.notifyListeners();
     }
     return changedCount;
   }
@@ -530,13 +550,7 @@ class UniverseStore {
       if (mutated) {
         this.emit();
       } else {
-        this.listeners.forEach((fn) => {
-          try {
-            fn();
-          } catch {
-            // isolate subscriber errors
-          }
-        });
+        this.notifyListeners();
       }
 
       return {
@@ -552,6 +566,18 @@ class UniverseStore {
     } finally {
       this.inFlightSync = null;
     }
+  }
+
+  public getDiagnostics(): UniverseDiagnostics {
+    return {
+      totalStocks: this.getAllStocks().length,
+      totalIndices: ALL_MASTER_INDICES.length,
+      updatedLotsCount: this.lotOverrides.size,
+      syncedToday: this.isSyncedToday(),
+      lastSyncedDateKey: this.lastSyncedDateKey,
+      lastSyncedTimeIst: this.lastSyncedTimeIst,
+      version: this.version,
+    };
   }
 
   public getLastSyncedDate(): string {

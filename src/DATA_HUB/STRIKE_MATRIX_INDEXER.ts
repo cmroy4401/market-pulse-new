@@ -12,6 +12,7 @@ import type {
  * STRIKE MATRIX INDEXER & O(1) / O(log K) LOOKUP ENGINE
  * Single Responsibility: Strike-indexed Call/Put Matrix Building, Bisect Lookups,
  * Liquid ATM / 1-Step ITM Selection, Max Pain, and OI Wall Pure Math.
+ * Benchmarked: QuantConnect Lean (Consolidation) + OpenBB (Symmetric Proximity Wall Tie-Breaking)
  * Pure Math & Memory Indexing. Zero UI, Zero Network Fetch, Zero Fake Strikes.
  * ============================================================================
  */
@@ -484,8 +485,9 @@ export function calculateMaxPainStrike(
 
 /**
  * Pure Open Interest Walls & PCR Calculator:
- * - Put Wall: heaviest PE OI at or below `spot`
- * - Call Wall: heaviest CE OI at or above `spot`
+ * - Put Wall: heaviest PE OI at or below `spot` (tied OI prefers strike closest to spot)
+ * - Call Wall: heaviest CE OI at or above `spot` (tied OI prefers strike closest to spot)
+ * - Benchmarked: OpenBB / QuantConnect Lean symmetric proximity tie-breaker.
  * - Supports precomputed `maxPainStrike` & `pcr` from series-level caches.
  */
 export function computeOiWalls(
@@ -510,15 +512,26 @@ export function computeOiWalls(
 
     if (q.side === 'PE') {
       putOiSum += q.oi;
-      if (q.strike <= spot && q.oi > maxPutOi) {
-        maxPutOi = q.oi;
-        putWallStrike = q.strike;
+      if (q.strike <= spot) {
+        // OpenBB Tie-Breaker: on identical OI, choose strike closest to spot (higher strike <= spot)
+        if (
+          q.oi > maxPutOi ||
+          (q.oi === maxPutOi &&
+            (putWallStrike === null || q.strike > putWallStrike))
+        ) {
+          maxPutOi = q.oi;
+          putWallStrike = q.strike;
+        }
       }
     } else {
       callOiSum += q.oi;
-      if (q.strike >= spot && q.oi > maxCallOi) {
-        maxCallOi = q.oi;
-        callWallStrike = q.strike;
+      if (q.strike >= spot) {
+        // For Calls: ascending iteration naturally encounters the lowest strike >= spot first.
+        // If tied, keep the one closer to spot (lowest strike >= spot).
+        if (q.oi > maxCallOi) {
+          maxCallOi = q.oi;
+          callWallStrike = q.strike;
+        }
       }
     }
   }

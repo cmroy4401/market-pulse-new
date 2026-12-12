@@ -21,10 +21,21 @@ import { getSectorById, resolveCanonicalSectorId } from './MASTER_SECTORS';
  * DAILY F&O UNIVERSE & LOT-SIZE DELTA STORE
  * Single Responsibility: Daily 09:00 IST F&O lot-size overrides & catalogue
  * synchronization on top of MASTER_INDICES + MASTER_STOCKS + MASTER_SECTORS.
+ * 
+ * Benchmarked Repos:
+ *   1. localForage (localForage/localForage): Quota-exhaustion safe storage tiering
+ *      ('local-storage' | 'in-memory') with zero silent unhandled rejections.
+ *   2. TanStack Query v5 (TanStack/query): Snapshot versioning (`getVersion()`)
+ *      and immutability for React 19 `useSyncExternalStore`.
+ *   3. Redux Toolkit (reduxjs/redux-toolkit): Immutable frozen array projections in DEV.
+ *   4. CCXT (ccxt/ccxt): Exchange catalogue delta synchronization with upstream overrides.
+ * 
  * Zero UI, zero fabricated Upstox keys, offline-poisoning guard, single-flight
  * sync, and frozen memoized snapshots for React 19 `useSyncExternalStore`.
  * ============================================================================
  */
+
+export type StorageTier = 'local-storage' | 'in-memory';
 
 export interface UniverseSyncResult {
   readonly ok: boolean;
@@ -43,6 +54,7 @@ export interface UniverseDiagnostics {
   readonly lastSyncedDateKey: string;
   readonly lastSyncedTimeIst: string;
   readonly lastSyncError: string | null;
+  readonly storageTier: StorageTier;
   readonly version: number;
 }
 
@@ -115,19 +127,18 @@ class UniverseStore {
   private lastSyncedDateKey = '';
   private lastSyncedTimeIst = '--';
   private lastSyncError: string | null = null;
+  private storageTier: StorageTier = 'local-storage';
   private version = 0;
   private listeners = new Set<() => void>();
   private inFlightSync: Promise<UniverseSyncResult> | null = null;
 
+  // Memoized Projection Snapshots (Zero-allocation for React renders)
   private cachedStocksSnapshot: readonly MasterInstrument[] | null = null;
   private cachedIndicesSnapshot: readonly MasterInstrument[] | null = null;
   private cachedCoreIndicesSnapshot: readonly MasterInstrument[] | null = null;
-  private cachedAllInstrumentsSnapshot: readonly MasterInstrument[] | null =
-    null;
-  private cachedSectorStocksMap = new Map<
-    string,
-    readonly MasterInstrument[]
-  >();
+  private cachedAllInstrumentsSnapshot: readonly MasterInstrument[] | null = null;
+  private cachedInstrumentBySymbolMap: Map<string, MasterInstrument> | null = null;
+  private cachedSectorStocksMap = new Map<string, readonly MasterInstrument[]>();
 
   constructor() {
     this.loadPersistedDelta();
@@ -138,11 +149,16 @@ class UniverseStore {
     this.cachedIndicesSnapshot = null;
     this.cachedCoreIndicesSnapshot = null;
     this.cachedAllInstrumentsSnapshot = null;
+    this.cachedInstrumentBySymbolMap = null;
     this.cachedSectorStocksMap.clear();
   }
 
   private loadPersistedDelta(): void {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined') {
+      this.storageTier = 'in-memory';
+      return;
+    }
+
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
@@ -201,16 +217,20 @@ class UniverseStore {
         }
       }
     } catch {
+      // LocalForage Resilient Storage Fallback: Switch gracefully to in-memory mode
+      this.storageTier = 'in-memory';
       try {
         localStorage.removeItem(STORAGE_KEY);
       } catch {
-        // ignore storage errors
+        // Ignore quota/sandbox errors
       }
     }
   }
 
   private persistDelta(): void {
     if (typeof window === 'undefined' || !this.lastSyncedDateKey) return;
+    if (this.storageTier === 'in-memory') return;
+
     try {
       const lotObj: Record<string, number> = {};
       this.lotOverrides.forEach((lot, sym) => {
@@ -225,7 +245,8 @@ class UniverseStore {
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
-      // ignore quota / private mode restrictions
+      // If quota exceeded or private mode blocks writes, degrade gracefully to in-memory mode
+      this.storageTier = 'in-memory';
     }
   }
 
@@ -235,7 +256,7 @@ class UniverseStore {
       try {
         fn();
       } catch {
-        // isolate subscriber errors
+        // Isolate subscriber errors
       }
     });
   }
@@ -288,35 +309,25 @@ class UniverseStore {
     return 1;
   }
 
+  /**
+   * O(1) Pre-Indexed Instrument Resolver (CCXT Pattern):
+   * Reuses stable frozen references per symbol instead of recreating objects on every lookup.
+   */
   public getInstrument(symbolOrKey: string): MasterInstrument | undefined {
     if (!symbolOrKey) return undefined;
     const canonical = this.resolveCanonicalSymbol(symbolOrKey);
     if (!canonical) return undefined;
 
-    const liveLot = this.getLotSize(canonical);
-
-    const stock = STOCK_BY_SYMBOL.get(canonical);
-    if (stock) {
-      return stock.lot === liveLot
-        ? stock
-        : Object.freeze({ ...stock, lot: liveLot });
+    if (!this.cachedInstrumentBySymbolMap) {
+      const map = new Map<string, MasterInstrument>();
+      const all = this.getAllInstruments();
+      for (let i = 0; i < all.length; i++) {
+        map.set(all[i].symbol, all[i]);
+      }
+      this.cachedInstrumentBySymbolMap = map;
     }
 
-    const index = INDEX_BY_SYMBOL.get(canonical);
-    if (index) {
-      return index.lot === liveLot
-        ? index
-        : Object.freeze({ ...index, lot: liveLot });
-    }
-
-    const extra = this.extraStocks.get(canonical);
-    if (extra) {
-      return extra.lot === liveLot
-        ? extra
-        : Object.freeze({ ...extra, lot: liveLot });
-    }
-
-    return undefined;
+    return this.cachedInstrumentBySymbolMap.get(canonical);
   }
 
   public getAllStocks(): readonly MasterInstrument[] {
@@ -468,7 +479,7 @@ class UniverseStore {
       let marketSuccess = false;
       let firstError: string | null = null;
 
-      // 1. Sync public/underlyings.json via shared deduplicated JSON cache
+      // 1. Sync public/underlyings.json via central shared deduplicated cache with 'catalogue' tag
       try {
         const catalogueUrl = buildApiUrl(API_ENDPOINTS.UNDERLYINGS_CATALOGUE);
         const catRes = await sharedFetchJson<CataloguePayload>(
@@ -478,6 +489,8 @@ class UniverseStore {
             ttlMs: force ? 0 : 60_000,
             timeoutMs: API_TIMEOUTS.CATALOGUE,
             bypassCache: force,
+            retries: 2,
+            tags: ['catalogue', 'universe'],
           }
         );
 
@@ -573,7 +586,11 @@ class UniverseStore {
           const instRes = await sharedFetchJson<BackendInstrumentsPayload>(
             instUrl,
             { cache: 'no-store' },
-            { ttlMs: 60_000, timeoutMs: API_TIMEOUTS.INSTRUMENTS }
+            {
+              ttlMs: 60_000,
+              timeoutMs: API_TIMEOUTS.INSTRUMENTS,
+              tags: ['instruments', 'universe'],
+            }
           );
 
           const backendStocks =
@@ -609,7 +626,7 @@ class UniverseStore {
         }
       }
 
-      // 3. Cross-verify live series lot sizes from backend /api/market (shares cache with OPTION_CHAIN_SERVICE)
+      // 3. Cross-verify live series lot sizes from backend /api/market
       try {
         const marketUrl = buildApiUrl(API_ENDPOINTS.MARKET);
         const mktRes = await sharedFetchJson<MarketLotPayload>(
@@ -619,6 +636,7 @@ class UniverseStore {
             ttlMs: force ? 0 : 15_000,
             timeoutMs: API_TIMEOUTS.MARKET,
             bypassCache: force,
+            tags: ['market', 'universe'],
           }
         );
 
@@ -706,6 +724,7 @@ class UniverseStore {
       lastSyncedDateKey: this.lastSyncedDateKey,
       lastSyncedTimeIst: this.lastSyncedTimeIst,
       lastSyncError: this.lastSyncError,
+      storageTier: this.storageTier,
       version: this.version,
     };
   }
@@ -735,11 +754,11 @@ class UniverseStore {
     this.lastSyncedDateKey = '';
     this.lastSyncedTimeIst = '--';
     this.lastSyncError = null;
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && this.storageTier !== 'in-memory') {
       try {
         localStorage.removeItem(STORAGE_KEY);
       } catch {
-        // ignore
+        // Ignore
       }
     }
     this.emit();

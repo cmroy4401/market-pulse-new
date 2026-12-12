@@ -1,0 +1,154 @@
+// src/SHARED_LIB/LOGOS/STOCK_LOGO_BADGE.tsx
+
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  getLogoManifestVersion,
+  isLogoManifestLoaded,
+  loadUnderlyingLogos,
+  markLogoUrlFailed,
+  subscribeLogoManifest,
+  underlyingLogoUrl,
+} from './LOGO_MANIFEST';
+
+/**
+ * ============================================================================
+ * SHARED STOCK & INDEX LOGO BADGE UI
+ * Single Responsibility: Renders a crisp local brand logo from LOGO_MANIFEST
+ * with instant deterministic monogram fallback, zero broken-image flash, and
+ * zero external CDN requests.
+ * React 19 Concurrent-Safe (`useSyncExternalStore`) + Memoized for 220+ rows.
+ * ============================================================================
+ */
+
+export type StockBadgeSize = 'xs' | 'sm' | 'md' | 'lg';
+export type StockBadgeRadius = 'md' | 'full';
+
+export interface StockLogoBadgeProps {
+  readonly symbol: string;
+  readonly size?: StockBadgeSize;
+  readonly rounded?: StockBadgeRadius;
+  readonly className?: string;
+}
+
+const INDEX_MONOGRAMS: Readonly<Record<string, string>> = Object.freeze({
+  NIFTY: 'NF',
+  BANKNIFTY: 'BN',
+  FINNIFTY: 'FN',
+  MIDCPNIFTY: 'MC',
+  NIFTYNXT50: 'N5',
+  SENSEX: 'SX',
+  SENSEX50: 'S5',
+  BANKEX: 'BX',
+  FOCIT: 'IT',
+  INDIAVIX: 'VX',
+});
+
+const AUTO_PALETTES: readonly string[] = Object.freeze([
+  'bg-[#581c87]/35 text-purple-300 border-purple-500/40',
+  'bg-[#065f46]/35 text-emerald-300 border-emerald-500/40',
+  'bg-[#0e7490]/35 text-cyan-300 border-cyan-500/40',
+  'bg-[#9a3412]/35 text-orange-300 border-orange-500/40',
+  'bg-[#78350f]/35 text-amber-300 border-amber-500/40',
+  'bg-[#1e40af]/35 text-blue-300 border-blue-500/40',
+  'bg-[#701a75]/35 text-fuchsia-300 border-fuchsia-500/40',
+  'bg-[#0f766e]/35 text-teal-300 border-teal-500/40',
+  'bg-[#831843]/35 text-rose-300 border-rose-500/40',
+  'bg-[#1e3a8a]/35 text-indigo-300 border-indigo-500/40',
+]);
+
+const SIZE_CLASSES: Readonly<Record<StockBadgeSize, string>> = Object.freeze({
+  xs: 'w-4 h-4 text-[8px]',
+  sm: 'w-5 h-5 text-[9px]',
+  md: 'w-6 h-6 text-[10px]',
+  lg: 'w-8 h-8 text-xs',
+});
+
+const getServerManifestVersion = (): number => 0;
+
+function getPaletteClass(symbol: string): string {
+  if (!symbol) return AUTO_PALETTES[0];
+  let hash = 0;
+  for (let i = 0; i < symbol.length; i += 1) {
+    hash = symbol.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  return AUTO_PALETTES[Math.abs(hash) % AUTO_PALETTES.length];
+}
+
+export function getSymbolMonogram(symbol: string): string {
+  const clean = (symbol || '').trim().toUpperCase();
+  if (!clean) return '--';
+  if (INDEX_MONOGRAMS[clean]) return INDEX_MONOGRAMS[clean];
+  const alnum = clean.replace(/[^A-Z0-9]/g, '');
+  return alnum.slice(0, 2) || '--';
+}
+
+export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
+  ({ symbol, size = 'sm', rounded = 'md', className = '' }) => {
+    const clean = (symbol || '').trim().toUpperCase();
+
+    // Subscribes to global manifest load + global failed-URL updates
+    const manifestVersion = useSyncExternalStore(
+      subscribeLogoManifest,
+      getLogoManifestVersion,
+      getServerManifestVersion
+    );
+
+    const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+
+    useEffect(() => {
+      if (clean && !isLogoManifestLoaded()) {
+        void loadUnderlyingLogos();
+      }
+    }, [clean]);
+
+    // Reading manifestVersion ensures re-evaluation when manifest loads or an asset fails
+    const logoUrl = manifestVersion >= 0 && clean ? underlyingLogoUrl(clean) : null;
+    const isImageReady = Boolean(logoUrl && loadedUrl === logoUrl);
+
+    const radiusClass = rounded === 'full' ? 'rounded-full' : 'rounded-md';
+    const sizeClass = SIZE_CLASSES[size];
+    const monogram = getSymbolMonogram(clean);
+
+    return (
+      <span
+        role="img"
+        aria-label={clean || 'Instrument logo'}
+        className={`relative inline-flex items-center justify-center shrink-0 overflow-hidden select-none border ${sizeClass} ${radiusClass} ${
+          isImageReady
+            ? 'bg-white border-slate-700/40 p-0.5'
+            : `${getPaletteClass(clean)} font-extrabold leading-none`
+        }${className ? ` ${className}` : ''}`}
+      >
+        {!isImageReady && (
+          <span aria-hidden="true" className="tracking-tight">
+            {monogram}
+          </span>
+        )}
+
+        {logoUrl && (
+          <img
+            key={logoUrl}
+            src={logoUrl}
+            alt=""
+            aria-hidden="true"
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+            onLoad={() => setLoadedUrl(logoUrl)}
+            onError={() => {
+              markLogoUrlFailed(logoUrl);
+              setLoadedUrl(null);
+            }}
+            className={`absolute inset-0 w-full h-full object-contain p-0.5 transition-opacity duration-150 ${radiusClass} ${
+              isImageReady ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        )}
+      </span>
+    );
+  }
+);
+
+StockLogoBadge.displayName = 'StockLogoBadge';
+
+export default StockLogoBadge;

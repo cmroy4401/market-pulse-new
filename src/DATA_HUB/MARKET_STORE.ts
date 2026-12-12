@@ -3,6 +3,7 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import { resolveIndexSymbol } from './MASTER_INDICES';
+import { resolveStockSymbol } from './MASTER_STOCKS';
 import type {
   ActiveChartItem,
   BuildupType,
@@ -112,11 +113,20 @@ if (typeof window !== 'undefined') {
   }
 }
 
+/**
+ * Normalizes Index aliases ('NIFTY 50' -> 'NIFTY'), Stock demerger aliases
+ * ('TATAMOTORS' -> 'TMPV', 'ZOMATO' -> 'ETERNAL'), and broker key prefixes
+ * identically to QUOTES_API.ts so store reads and writes never split keys.
+ */
 function canonicalSymbol(raw: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
+
   const directIdx = resolveIndexSymbol(trimmed);
   if (directIdx) return directIdx;
+
+  const directStock = resolveStockSymbol(trimmed);
+  if (directStock) return directStock;
 
   const stripped = trimmed
     .toUpperCase()
@@ -125,7 +135,12 @@ function canonicalSymbol(raw: string): string {
     .replace(/^NSE_INDEX[|:]/, '')
     .replace(/^BSE_INDEX[|:]/, '')
     .trim();
-  return resolveIndexSymbol(stripped) ?? stripped;
+
+  return (
+    resolveIndexSymbol(stripped) ??
+    resolveStockSymbol(stripped) ??
+    stripped
+  );
 }
 
 /**

@@ -2,13 +2,14 @@
 
 import { resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
-import type {
-  ContractSide,
-  RawMarketFilePayload,
-  RawMarketSeriesPayload,
-  ParsedContractQuote,
-  ParsedContractSeries,
-  ParsedMarketFile,
+import {
+  CONTRACT_TUPLE_INDEX,
+  type ContractSide,
+  type RawMarketFilePayload,
+  type RawMarketSeriesPayload,
+  type ParsedContractQuote,
+  type ParsedContractSeries,
+  type ParsedMarketFile,
 } from './OPTION_CHAIN_TYPES';
 
 /**
@@ -23,7 +24,7 @@ const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const IST_OFFSET_MS = 330 * 60_000;
 const CAS_EFFECTIVE_DATE = '2026-08-03';
 const LEGACY_CLOSE_MINUTES_IST = 15 * 60 + 30; // 15:30 IST
-const CAS_CLOSE_MINUTES_IST = 15 * 60 + 40;    // 15:40 IST (NSE CAS derivatives close)
+const CAS_CLOSE_MINUTES_IST = 15 * 60 + 40; // 15:40 IST (NSE CAS derivatives close)
 
 function parseFiniteNumber(val: unknown): number | null {
   if (typeof val === 'number') {
@@ -34,6 +35,11 @@ function parseFiniteNumber(val: unknown): number | null {
     return Number.isFinite(num) ? num : null;
   }
   return null;
+}
+
+function normalizeEpochMs(raw: number | null): number | null {
+  if (raw === null || !(raw > 0)) return null;
+  return raw > 1e12 ? Math.round(raw) : Math.round(raw * 1000);
 }
 
 function canonicalizeSymbol(raw: string): string {
@@ -59,7 +65,8 @@ function compareStrikeThenSide(
  * Calculates minute of day in Indian Standard Time (UTC+05:30).
  */
 export function getIstMinuteOfDay(epochMs: number): number {
-  const istDate = new Date(epochMs + IST_OFFSET_MS);
+  const safeMs = epochMs > 1e12 ? epochMs : epochMs * 1000;
+  const istDate = new Date(safeMs + IST_OFFSET_MS);
   return istDate.getUTCHours() * 60 + istDate.getUTCMinutes();
 }
 
@@ -95,19 +102,22 @@ export function computeSpreadPct(bid: number, ask: number): number | null {
 
 /**
  * Schema-1 Raw Tuple Decompressor:
- * Handles 17-element and 18-element compact contract arrays.
- * Preserves signed Option Delta (+CE / -PE) for GEX & Delta-neutral analytics.
+ * Uses named `CONTRACT_TUPLE_INDEX` slots (zero magic indices),
+ * computes real OI change & %, and preserves signed Option Delta (+CE / -PE).
  */
 export function parseContractTuple(row: unknown): ParsedContractQuote | null {
-  if (!Array.isArray(row) || row.length < 17) {
+  if (
+    !Array.isArray(row) ||
+    row.length < CONTRACT_TUPLE_INDEX.MIN_LENGTH
+  ) {
     return null;
   }
 
-  const strike = parseFiniteNumber(row[0]);
-  const sideFlag = parseFiniteNumber(row[1]);
-  const ltp = parseFiniteNumber(row[2]);
-  const oi = parseFiniteNumber(row[4]);
-  const volume = parseFiniteNumber(row[6]);
+  const strike = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.STRIKE]);
+  const sideFlag = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.SIDE]);
+  const ltp = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.LTP]);
+  const oi = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.OI]);
+  const volume = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.VOLUME]);
 
   if (strike === null || !(strike > 0)) return null;
   if (sideFlag !== 0 && sideFlag !== 1) return null;
@@ -122,24 +132,44 @@ export function parseContractTuple(row: unknown): ParsedContractQuote | null {
     return null;
   }
 
-  const prevClose = parseFiniteNumber(row[3]);
-  const prevOi = parseFiniteNumber(row[5]);
-  const prevVolumeLots = parseFiniteNumber(row[7]);
-  const avgPrice = parseFiniteNumber(row[8]) ?? 0;
-  const iv = parseFiniteNumber(row[9]);
+  const prevClose = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.PREV_CLOSE]);
+  const rawPrevOi = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.PREV_OI]);
+  const prevOi = rawPrevOi !== null && rawPrevOi >= 0 ? rawPrevOi : null;
+  const oiChange = prevOi !== null ? oi - prevOi : null;
+  const oiChangePct =
+    prevOi !== null && prevOi > 0 && oiChange !== null
+      ? Number(((oiChange / prevOi) * 100).toFixed(2))
+      : null;
 
-  const rawBid = parseFiniteNumber(row[10]) ?? 0;
-  const rawAsk = parseFiniteNumber(row[11]) ?? 0;
+  const prevVolumeLots = parseFiniteNumber(
+    row[CONTRACT_TUPLE_INDEX.PREV_VOLUME_LOTS]
+  );
+  const avgPrice = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.AVG_PRICE]) ?? 0;
+  const iv = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.IV]);
+
+  const rawBid = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.BID]) ?? 0;
+  const rawAsk = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.ASK]) ?? 0;
   const validBid = rawBid >= 0 ? rawBid : 0;
   const validAsk = rawAsk >= 0 ? rawAsk : 0;
 
-  const validBidQty = Math.max(0, parseFiniteNumber(row[12]) ?? 0);
-  const validAskQty = Math.max(0, parseFiniteNumber(row[13]) ?? 0);
+  const validBidQty = Math.max(
+    0,
+    parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.BID_QTY]) ?? 0
+  );
+  const validAskQty = Math.max(
+    0,
+    parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.ASK_QTY]) ?? 0
+  );
 
-  const dayHigh = parseFiniteNumber(row[14]);
-  const dayLow = parseFiniteNumber(row[15]);
-  const rawLastTrade = parseFiniteNumber(row[16]);
-  const rawDelta = row.length > 17 ? parseFiniteNumber(row[17]) : null;
+  const dayHigh = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.DAY_HIGH]);
+  const dayLow = parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.DAY_LOW]);
+  const lastTradeAt = normalizeEpochMs(
+    parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.LAST_TRADE_AT])
+  );
+  const rawDelta =
+    row.length > CONTRACT_TUPLE_INDEX.DELTA
+      ? parseFiniteNumber(row[CONTRACT_TUPLE_INDEX.DELTA])
+      : null;
 
   const side: ContractSide = sideFlag === 0 ? 'CE' : 'PE';
 
@@ -151,20 +181,15 @@ export function parseContractTuple(row: unknown): ParsedContractQuote | null {
 
   const realIv = iv !== null && iv > 0 ? Number(iv.toFixed(2)) : null;
 
-  const lastTradeAt =
-    rawLastTrade !== null && rawLastTrade > 0
-      ? rawLastTrade > 1e12
-        ? rawLastTrade
-        : rawLastTrade * 1000
-      : null;
-
   return {
     strike,
     side,
     ltp,
     prevClose: prevClose !== null && prevClose > 0 ? prevClose : null,
     oi,
-    prevOi: prevOi !== null && prevOi >= 0 ? prevOi : null,
+    prevOi,
+    oiChange,
+    oiChangePct,
     volume,
     prevVolumeLots:
       prevVolumeLots !== null && prevVolumeLots >= 0 ? prevVolumeLots : null,
@@ -200,7 +225,7 @@ export function parseContractSeries(
   if (!DATE_REGEX.test(expiry)) return null;
 
   const lot = parseFiniteNumber(seriesPayload.lot);
-  const at = parseFiniteNumber(seriesPayload.t);
+  const at = normalizeEpochMs(parseFiniteNumber(seriesPayload.t));
   const spot = parseFiniteNumber(seriesPayload.sp);
 
   if (lot === null || at === null || spot === null || !(spot > 0)) return null;
@@ -249,13 +274,7 @@ export function parseContractSeries(
   const isLive = isLiveExpiry(marketDate, expiry, at);
   const prevClose = parseFiniteNumber(seriesPayload.pc);
   const atm = parseFiniteNumber(seriesPayload.atm);
-  const rawTape = parseFiniteNumber(seriesPayload.tp);
-  const tapeTime =
-    rawTape !== null && rawTape > 0
-      ? rawTape > 1e12
-        ? rawTape
-        : rawTape * 1000
-      : null;
+  const tapeTime = normalizeEpochMs(parseFiniteNumber(seriesPayload.tp));
 
   return {
     symbol,
@@ -286,7 +305,7 @@ export function parseMarketFile(rawBody: unknown): ParsedMarketFile | null {
   }
   const payload = rawBody as Partial<RawMarketFilePayload>;
 
-  const at = parseFiniteNumber(payload.t);
+  const at = normalizeEpochMs(parseFiniteNumber(payload.t));
   if (payload.schema !== 1 || at === null || typeof payload.date !== 'string') {
     return null;
   }
@@ -307,7 +326,7 @@ export function parseMarketFile(rawBody: unknown): ParsedMarketFile | null {
     for (let i = 0; i < payload.minutes.length; i++) {
       const entry = payload.minutes[i];
       if (Array.isArray(entry) && typeof entry[0] === 'string') {
-        const timeMs = parseFiniteNumber(entry[1]);
+        const timeMs = normalizeEpochMs(parseFiniteNumber(entry[1]));
         if (timeMs !== null) {
           minutesList.push([entry[0], timeMs]);
         }

@@ -13,7 +13,8 @@ import {
  * CENTRAL SHARED GET REQUEST DEDUPLICATION & BOUNDED LRU CACHE
  * Single Responsibility: Coalescing concurrent identical GET requests,
  * ref-counted AbortSignal cancellation, race-safe Stale-While-Revalidate (SWR)
- * background updates, HTTP-Date Retry-After parsing, and single-flight retries.
+ * background updates, HTTP-Date Retry-After parsing, prefix-based selective
+ * invalidation, and single-flight retries.
  * Zero domain logic, zero UI, zero fake fallback data.
  * ============================================================================
  */
@@ -620,6 +621,24 @@ export function invalidateSharedFetch(
 ): void {
   const key = normalizeCacheKey(url, ignoreParams);
   deleteCacheEntry(key);
+}
+
+/**
+ * Selectively invalidates cached requests matching a URL path prefix or substring
+ * (e.g. '/api/candles' or '/api/quotes') without clearing unrelated static data like '/underlyings.json'.
+ * Returns the count of evicted entries.
+ */
+export function invalidateSharedFetchByPrefix(pathPrefix: string): number {
+  if (!pathPrefix) return 0;
+  const clean = pathPrefix.trim();
+  let count = 0;
+  for (const [key, record] of cacheStore.entries()) {
+    if (key.includes(clean)) {
+      deleteCacheEntry(key, record);
+      count += 1;
+    }
+  }
+  return count;
 }
 
 /**

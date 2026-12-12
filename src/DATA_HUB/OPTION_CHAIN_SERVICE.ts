@@ -14,6 +14,7 @@ import { optionsAtmApi, type AtmOptionRecord } from './OPTIONS_ATM_API';
 import type {
   ContractSide,
   OptionChainDiagnostics,
+  OptionChainServiceStatus,
   OptionChainWalls,
   ParsedContractQuote,
   ParsedContractSeries,
@@ -23,9 +24,9 @@ import type {
 import { computeSpreadPct, parseMarketFile } from './OPTION_CHAIN_PARSER';
 import {
   buildStrikeMatrix,
+  computeOiWalls,
   findLiquidAtmStrike,
   findLiquidStepItmStrike,
-  findNearestAtmStrike,
   getStrikePair,
 } from './STRIKE_MATRIX_INDEXER';
 
@@ -35,15 +36,18 @@ export type { OptionChainDiagnostics };
  * ============================================================================
  * OPTION CHAIN CENTRAL SERVICE & LEG SELECTOR
  * Single Responsibility: Central Option Chain Cache, Adaptive Poller,
- * O(1) OI Walls Cache, Expiry-Keyed Structural Sharing, and Verified Leg Selector.
+ * Monotonic Race-Guard, WeakMap OI Walls Cache, Expiry-Keyed Structural Sharing,
+ * and Verified 1-ITM (Index) / ATM (Stock) Leg Selector.
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================
  */
 
+type SessionActivePredicate = (nowMs: number) => boolean;
+
 interface MemoizedSeriesWalls {
-  anchorAtmStrike: number;
-  maxPainStrike: number | null;
-  pcr: number | null;
+  readonly maxPainStrike: number | null;
+  readonly pcr: number | null;
+  lastSpot: number;
   walls: OptionChainWalls;
 }
 
@@ -51,13 +55,31 @@ const CHAIN_CACHE_TTL_LIVE_MS = 35_000;
 const CHAIN_CACHE_TTL_IDLE_MS = 120_000;
 const ERROR_RETRY_COOLDOWN_MS = 12_000;
 const IST_OFFSET_MS = 330 * 60_000;
+const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
+const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
 
-function isMarketSessionActive(nowMs = Date.now()): boolean {
+const NSE_HOLIDAY_INTS = new Set<number>([
+  20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
+  20250815, 20250827, 20251002, 20251021, 20251022, 20251105, 20251225,
+  20260115, 20260126, 20260303, 20260326, 20260331, 20260403, 20260414,
+  20260501, 20260528, 20260626, 20260914, 20261002, 20261020, 20261110,
+  20261124, 20261225, 20270126, 20270308, 20270322, 20270414, 20270416,
+  20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
+]);
+
+function defaultIsMarketSessionActive(nowMs = Date.now()): boolean {
   const ist = new Date(nowMs + IST_OFFSET_MS);
   const day = ist.getUTCDay();
   if (day === 0 || day === 6) return false;
+
+  const dateInt =
+    ist.getUTCFullYear() * 10000 +
+    (ist.getUTCMonth() + 1) * 100 +
+    ist.getUTCDate();
+  if (NSE_HOLIDAY_INTS.has(dateInt)) return false;
+
   const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 40;
+  return mins >= SESSION_OPEN_MIN && mins <= SESSION_CLOSE_MIN;
 }
 
 function canonicalizeSymbol(raw: string): string {
@@ -159,18 +181,27 @@ class OptionChainService {
   private lastAttemptAt = 0;
   private lastError: string | null = null;
   private inFlightPromise: Promise<ParsedMarketFile | null> | null = null;
+  private fetchSeq = 0;
+  private appliedSeq = 0;
 
   private nearSeriesIndex = new Map<string, ParsedContractSeries>();
   private seriesByExpiryIndex = new Map<string, ParsedContractSeries>();
   private wallsCache = new WeakMap<ParsedContractSeries, MemoizedSeriesWalls>();
 
+  private sessionPredicate: SessionActivePredicate =
+    defaultIsMarketSessionActive;
+
   private listeners = new Set<() => void>();
   private pollerTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private isPollingActive = false;
-  private visibilityAttached = false;
+  private visibilityHandler: (() => void) | null = null;
 
   constructor() {
     this.attachVisibilityListener();
+  }
+
+  public setSessionActivePredicate(predicate: SessionActivePredicate): void {
+    this.sessionPredicate = predicate;
   }
 
   public subscribe(fn: () => void): () => void {
@@ -195,9 +226,23 @@ class OptionChainService {
   }
 
   public getDiagnostics(): OptionChainDiagnostics {
+    let status: OptionChainServiceStatus = 'idle';
+    if (this.inFlightPromise && !this.cachedMarket) {
+      status = 'loading';
+    } else if (this.lastError && !this.cachedMarket) {
+      status = 'error';
+    } else if (this.cachedMarket) {
+      const age = Date.now() - this.cachedAt;
+      const staleThreshold = this.sessionPredicate(Date.now())
+        ? CHAIN_CACHE_TTL_LIVE_MS * 3
+        : CHAIN_CACHE_TTL_IDLE_MS * 3;
+      status = age > staleThreshold ? 'stale' : 'ready';
+    }
+
     return {
       isPolling: this.isPollingActive,
       loaded: this.cachedMarket !== null,
+      status,
       marketDate: this.cachedMarket?.date ?? null,
       seriesCount: this.cachedMarket?.series.length ?? 0,
       lastUpdatedAt: this.cachedAt,
@@ -272,12 +317,12 @@ class OptionChainService {
   }
 
   /**
-   * Fetches and caches /api/market with single-flight JSON deduplication
-   * and expiry-keyed Structural Sharing.
+   * Fetches and caches /api/market with single-flight JSON deduplication,
+   * monotonic race-condition guard, and expiry-keyed Structural Sharing.
    */
   public async refreshMarket(force = false): Promise<ParsedMarketFile | null> {
     const now = Date.now();
-    const inSession = isMarketSessionActive(now);
+    const inSession = this.sessionPredicate(now);
     const ttl = inSession ? CHAIN_CACHE_TTL_LIVE_MS : CHAIN_CACHE_TTL_IDLE_MS;
 
     if (!force && this.cachedMarket && now - this.cachedAt < ttl) {
@@ -290,14 +335,15 @@ class OptionChainService {
     ) {
       return null;
     }
-    if (this.inFlightPromise) {
+    if (this.inFlightPromise && !force) {
       return this.inFlightPromise;
     }
 
     this.lastAttemptAt = now;
+    const currentSeq = ++this.fetchSeq;
     const url = buildApiUrl(API_ENDPOINTS.MARKET);
 
-    this.inFlightPromise = (async () => {
+    const run = (async (): Promise<ParsedMarketFile | null> => {
       try {
         const res = await sharedFetchJson<RawMarketFilePayload>(
           url,
@@ -308,6 +354,11 @@ class OptionChainService {
             bypassCache: force,
           }
         );
+
+        // Monotonic sequence guard: ignore if a newer forced request has already completed
+        if (currentSeq < this.appliedSeq) {
+          return this.cachedMarket;
+        }
 
         if (!res.ok || !res.data) {
           this.lastError =
@@ -320,6 +371,18 @@ class OptionChainService {
           this.lastError = 'Invalid /api/market schema-1 payload';
           return this.cachedMarket;
         }
+
+        // Reject out-of-order older market snapshot timestamps
+        if (
+          this.cachedMarket &&
+          (parsed.date < this.cachedMarket.date ||
+            (parsed.date === this.cachedMarket.date &&
+              parsed.at < this.cachedMarket.at))
+        ) {
+          return this.cachedMarket;
+        }
+
+        this.appliedSeq = currentSeq;
 
         // Apply Expiry-Keyed Structural Sharing & Rebuild Matrices only when modified
         for (let i = 0; i < parsed.series.length; i++) {
@@ -349,109 +412,70 @@ class OptionChainService {
 
         return this.cachedMarket;
       } catch (err: unknown) {
-        this.lastError =
-          err instanceof Error
-            ? err.message
-            : 'Network error fetching option chain';
+        if (currentSeq >= this.appliedSeq) {
+          this.lastError =
+            err instanceof Error
+              ? err.message
+              : 'Network error fetching option chain';
+        }
         return this.cachedMarket;
       } finally {
-        this.inFlightPromise = null;
+        if (this.inFlightPromise === run) {
+          this.inFlightPromise = null;
+        }
       }
     })();
 
-    return this.inFlightPromise;
+    this.inFlightPromise = run;
+    return run;
   }
 
   /**
-   * Computes Open Interest Walls (Call Wall, Put Wall, Max Pain & PCR)
-   * and memoizes per series instance via WeakMap for O(1) render reads.
+   * Computes Open Interest Walls (Call Wall, Put Wall, Max Pain & PCR) via pure
+   * `STRIKE_MATRIX_INDEXER.computeOiWalls` and memoizes per series instance via WeakMap.
+   * Re-evaluates directional Put/Call walls whenever `effectiveSpot` changes while
+   * reusing `maxPainStrike` & `pcr` in O(1).
    */
   public findOiWalls(
     series: ParsedContractSeries,
     spot: number
   ): OptionChainWalls {
     const effectiveSpot = spot > 0 ? spot : series.spot;
-    const anchorAtm = findNearestAtmStrike(series.strikes, effectiveSpot);
     const cached = this.wallsCache.get(series);
 
-    if (cached && cached.anchorAtmStrike === anchorAtm) {
+    if (cached && cached.lastSpot === effectiveSpot) {
       return cached.walls;
     }
 
-    const allQuotes = series.quotes;
-    let putOiSum = 0;
-    let callOiSum = 0;
-    let maxPutOi = -1;
-    let maxCallOi = -1;
-    let putWallStrike: number | null = null;
-    let callWallStrike: number | null = null;
-
-    for (let i = 0; i < allQuotes.length; i++) {
-      const q = allQuotes[i];
-      if (q.oi <= 0) continue;
-
-      if (q.side === 'PE') {
-        putOiSum += q.oi;
-        if (q.strike <= effectiveSpot && q.oi > maxPutOi) {
-          maxPutOi = q.oi;
-          putWallStrike = q.strike;
+    if (cached) {
+      const updatedWalls = computeOiWalls(
+        series.quotes,
+        series.strikes,
+        effectiveSpot,
+        {
+          maxPainStrike: cached.maxPainStrike,
+          pcr: cached.pcr,
         }
-      } else {
-        callOiSum += q.oi;
-        if (q.strike >= effectiveSpot && q.oi > maxCallOi) {
-          maxCallOi = q.oi;
-          callWallStrike = q.strike;
-        }
-      }
+      );
+      cached.lastSpot = effectiveSpot;
+      cached.walls = updatedWalls;
+      return updatedWalls;
     }
 
-    let maxPainStrike: number | null = cached ? cached.maxPainStrike : null;
-    const pcr: number | null = cached
-      ? cached.pcr
-      : callOiSum > 0
-        ? Number((putOiSum / callOiSum).toFixed(2))
-        : null;
-
-    if (!cached) {
-      let minTotalPain = Infinity;
-      const strikes = series.strikes;
-
-      for (let sIdx = 0; sIdx < strikes.length; sIdx++) {
-        const testStrike = strikes[sIdx];
-        let pain = 0;
-
-        for (let qIdx = 0; qIdx < allQuotes.length; qIdx++) {
-          const q = allQuotes[qIdx];
-          if (q.oi <= 0) continue;
-          if (q.side === 'CE' && testStrike > q.strike) {
-            pain += (testStrike - q.strike) * q.oi;
-          } else if (q.side === 'PE' && testStrike < q.strike) {
-            pain += (q.strike - testStrike) * q.oi;
-          }
-        }
-
-        if (pain < minTotalPain) {
-          minTotalPain = pain;
-          maxPainStrike = testStrike;
-        }
-      }
-    }
-
-    const result: OptionChainWalls = {
-      putWallStrike,
-      callWallStrike,
-      maxPainStrike,
-      pcr,
-    };
+    const initialWalls = computeOiWalls(
+      series.quotes,
+      series.strikes,
+      effectiveSpot
+    );
 
     this.wallsCache.set(series, {
-      anchorAtmStrike: anchorAtm,
-      maxPainStrike,
-      pcr,
-      walls: result,
+      maxPainStrike: initialWalls.maxPainStrike,
+      pcr: initialWalls.pcr,
+      lastSpot: effectiveSpot,
+      walls: initialWalls,
     });
 
-    return result;
+    return initialWalls;
   }
 
   /**
@@ -576,6 +600,17 @@ class OptionChainService {
     const iv = chainQuote?.iv ?? null;
     const oi =
       sameStrikeLive && liveOi > 0 ? liveOi : chainQuote?.oi ?? 0;
+    const prevOi = chainQuote?.prevOi ?? null;
+    const oiChangePct =
+      prevOi !== null && prevOi > 0 && oi > 0
+        ? Number((((oi - prevOi) / prevOi) * 100).toFixed(2))
+        : chainQuote?.oiChangePct ?? null;
+    const volume = chainQuote?.volume ?? 0;
+
+    const updatedAt =
+      sameStrikeLive && liveAtm?.updatedAt
+        ? liveAtm.updatedAt
+        : chainQuote?.lastTradeAt ?? series?.at ?? null;
 
     let liquidityWarning: string | null = null;
     let liquid = ltp > 0;
@@ -611,12 +646,17 @@ class OptionChainService {
       delta,
       iv,
       oi,
+      prevOi,
+      oiChangePct,
+      volume,
       putWallStrike: walls.putWallStrike,
       callWallStrike: walls.callWallStrike,
+      maxPainStrike: walls.maxPainStrike,
       pcr: walls.pcr,
       liquid,
       liquidityWarning,
       hasLiveData: ltp > 0,
+      updatedAt,
       source,
     };
   }
@@ -624,6 +664,7 @@ class OptionChainService {
   public startPolling(): void {
     if (this.isPollingActive) return;
     this.isPollingActive = true;
+    this.attachVisibilityListener();
     void this.scheduleNextPoll(0);
   }
 
@@ -648,7 +689,7 @@ class OptionChainService {
         ? delayMs
         : !isTabVisible()
           ? CHAIN_CACHE_TTL_IDLE_MS
-          : isMarketSessionActive()
+          : this.sessionPredicate(Date.now())
             ? CHAIN_CACHE_TTL_LIVE_MS
             : CHAIN_CACHE_TTL_IDLE_MS;
 
@@ -662,21 +703,28 @@ class OptionChainService {
   }
 
   private attachVisibilityListener(): void {
-    if (typeof document === 'undefined' || this.visibilityAttached) return;
-    this.visibilityAttached = true;
+    if (typeof document === 'undefined' || this.visibilityHandler !== null) {
+      return;
+    }
 
-    document.addEventListener('visibilitychange', () => {
+    this.visibilityHandler = () => {
       if (document.visibilityState === 'visible' && this.isPollingActive) {
         const age = Date.now() - this.cachedAt;
         if (age >= CHAIN_CACHE_TTL_LIVE_MS) {
           void this.scheduleNextPoll(0);
         }
       }
-    });
+    };
+
+    document.addEventListener('visibilitychange', this.visibilityHandler);
   }
 
   public destroy(): void {
     this.stopPolling();
+    if (typeof document !== 'undefined' && this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
     this.listeners.clear();
   }
 }

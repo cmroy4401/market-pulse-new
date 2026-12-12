@@ -7,6 +7,7 @@ import {
   type RawCandleTuple,
 } from './CANDLES_API';
 import { resolveIndexSymbol } from './MASTER_INDICES';
+import { resolveStockSymbol } from './MASTER_STOCKS';
 import type { Quote } from './MARKET_TYPES';
 
 /**
@@ -51,7 +52,6 @@ const MARKET_OPEN_MIN = 9 * 60 + 15;       // 09:15 IST
 const ORB_LOCK_MIN = 9 * 60 + 30;          // 09:30 IST
 const MARKET_CLOSE_MIN = 15 * 60 + 40;     // 15:40 IST (CAS derivatives close)
 
-// Extended for 6 full trading days (to satisfy EMA-200 and Walk-Forward Backtester)
 const MAX_1M_BARS = 2250;
 const MAX_5M_BARS = 450;
 
@@ -123,8 +123,13 @@ class CandleRingBuffer {
 }
 
 function canonicalizeSymbol(symbol: string): string {
-  const clean = symbol.toUpperCase().trim();
-  return resolveIndexSymbol(clean) ?? clean;
+  const clean = (symbol || '').trim();
+  if (!clean) return '';
+  return (
+    resolveIndexSymbol(clean) ??
+    resolveStockSymbol(clean) ??
+    clean.toUpperCase()
+  );
 }
 
 function getIstParts(epochMs: number): { dateKey: string; minuteOfDay: number } {
@@ -159,7 +164,6 @@ class SharedCandleCacheEngine {
   private cumVolumeBySymbol = new Map<string, { dateKey: string; vol: number }>();
   private retried429 = new Set<string>();
 
-  // Dual-Lane Worker Queue
   private expressQueue: string[] = [];
   private normalQueue: string[] = [];
   private inFlightSeeds = new Map<
@@ -294,6 +298,7 @@ class SharedCandleCacheEngine {
     priority = false
   ): Promise<void> {
     const clean = canonicalizeSymbol(symbol);
+    if (!clean) return Promise.resolve();
     if (explicitKey) {
       this.instrumentKeyMap.set(clean, explicitKey.trim());
     }
@@ -434,7 +439,7 @@ class SharedCandleCacheEngine {
     this.seededAt.set(symbol, now);
 
     const toDate = getIstParts(now).dateKey;
-    const fromDate = getIstParts(now - 14 * DAY_MS).dateKey; // Up to 2 weeks
+    const fromDate = getIstParts(now - 14 * DAY_MS).dateKey;
 
     const [histRes, intraRes] = await Promise.all([
       fetchHistoryCandles(key, '1minute', toDate, fromDate).catch(() => ({
@@ -628,16 +633,17 @@ class SharedCandleCacheEngine {
     this.checkDayRollover();
 
     const sym = canonicalizeSymbol(quote.symbol);
+    if (!sym) return;
+
     const nowMs = Date.now();
     let tickMs = nowMs;
 
-    // Use exchange timestamp if available and within safe delta (±5s to 5min)
     if (quote.lastTradeAt && quote.lastTradeAt > 0) {
       if (quote.lastTradeAt <= nowMs + 5000 && quote.lastTradeAt >= nowMs - 300000) {
         tickMs = quote.lastTradeAt;
       }
     }
-    
+
     const parts = getIstParts(tickMs);
 
     if (
@@ -662,7 +668,7 @@ class SharedCandleCacheEngine {
     }
 
     const tickSec = Math.floor(tickMs / 1000);
-    
+
     const updateBucket = (
       store: Map<string, CandleRingBuffer>,
       bucketSec: number,
@@ -677,7 +683,6 @@ class SharedCandleCacheEngine {
 
       const last = ring.getLast();
       if (last && last.time === bTime) {
-        // Form current candle in O(1) without reallocation
         ring.updateLast({
           time: bTime,
           open: last.open,
@@ -687,7 +692,6 @@ class SharedCandleCacheEngine {
           volume: last.volume + volDelta,
         });
       } else if (!last || bTime > last.time) {
-        // Roll over to new candle in O(1)
         ring.push({
           time: bTime,
           open: quote.ltp,

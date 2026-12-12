@@ -4,6 +4,7 @@ import {
   API_ENDPOINTS,
   API_TIMEOUTS,
   buildApiUrl,
+  calculateBackoffWithJitter,
   isTabVisible,
 } from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
@@ -19,6 +20,7 @@ export type { AtmOptionRecord };
  * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
  * monotonic race-condition guard, shallow-diff listener guard, and proactive
  * ATM strike drift detector.
+ * Benchmarked: Polly.js / Axios-Retry (Error-Streak Exponential Backoff)
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
  */
@@ -152,6 +154,7 @@ class OptionsAtmApiService {
   private lastServerTimestamp = 0;
   private lastFetchTime = 0;
   private lastError: string | null = null;
+  private consecutiveErrors = 0;
   private isPollingActive = false;
   private pollTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private inFlightPromise: Promise<Record<string, AtmOptionRecord> | null> | null =
@@ -174,10 +177,6 @@ class OptionsAtmApiService {
   public setSessionActivePredicate(predicate: SessionActivePredicate): void {
     this.sessionPredicate = predicate;
   }
-
-  // ---------------------------------------------------------------------------
-  // 1. PUBLIC GETTERS (O(1) Canonical Lookups)
-  // ---------------------------------------------------------------------------
 
   public getAtmPremium(symbol: string): AtmOptionRecord | null {
     if (!symbol) return null;
@@ -206,10 +205,6 @@ class OptionsAtmApiService {
       lastError: this.lastError,
     };
   }
-
-  // ---------------------------------------------------------------------------
-  // 2. ATM STRIKE DRIFT DETECTION & PROACTIVE REFRESH
-  // ---------------------------------------------------------------------------
 
   public getStrikeStep(symbol: string, spotLtp: number): number {
     const clean = canonicalizeSymbol(symbol);
@@ -258,10 +253,6 @@ class OptionsAtmApiService {
     };
   }
 
-  /**
-   * Proactively triggers a fresh `/api/options/atm` fetch when live spot price
-   * shifts the ATM strike, guarded by a 5-second per-symbol cooldown.
-   */
   public refreshIfAtmDrifted(symbol: string, spotLtp: number): AtmDriftReport {
     const report = this.detectAtmDrift(symbol, spotLtp);
     if (report.hasShifted) {
@@ -275,10 +266,6 @@ class OptionsAtmApiService {
     }
     return report;
   }
-
-  // ---------------------------------------------------------------------------
-  // 3. SINGLE-PASS DEDUPLICATED FETCH (/api/options/atm) WITH RACE GUARD
-  // ---------------------------------------------------------------------------
 
   public async fetchAtmQuotes(
     force = false
@@ -306,12 +293,12 @@ class OptionsAtmApiService {
           }
         );
 
-        // Monotonic sequence guard: discard if a newer request has already applied
         if (currentSeq < this.appliedSeq) {
           return this.getAllAtmQuotes();
         }
 
         if (!res.ok) {
+          this.consecutiveErrors += 1;
           this.lastError =
             res.error || `HTTP ${res.status}: Failed to fetch ATM options`;
           return null;
@@ -325,6 +312,7 @@ class OptionsAtmApiService {
           typeof data.premiums !== 'object' ||
           Array.isArray(data.premiums)
         ) {
+          this.consecutiveErrors += 1;
           this.lastError =
             typeof data?.error === 'string'
               ? data.error
@@ -332,6 +320,8 @@ class OptionsAtmApiService {
           return null;
         }
 
+        // On success: reset error counter
+        this.consecutiveErrors = 0;
         this.appliedSeq = currentSeq;
 
         const serverTs =
@@ -365,7 +355,6 @@ class OptionsAtmApiService {
           const itmCeLtp = readPositive(rec.itmCeLtp);
           const itmPeLtp = readPositive(rec.itmPeLtp);
 
-          // Zero Fake Data guard: skip dead/unquoted contracts with no positive LTP
           if (ceLtp <= 0 && peLtp <= 0 && !itmCeLtp && !itmPeLtp) continue;
 
           const recUpdatedAt = readFinite(rec.updatedAt) ?? serverTs;
@@ -444,6 +433,7 @@ class OptionsAtmApiService {
         return updatedBatch;
       } catch (err: unknown) {
         if (currentSeq >= this.appliedSeq) {
+          this.consecutiveErrors += 1;
           this.lastError =
             err instanceof Error
               ? err.message
@@ -460,10 +450,6 @@ class OptionsAtmApiService {
     this.inFlightPromise = run;
     return run;
   }
-
-  // ---------------------------------------------------------------------------
-  // 4. ADAPTIVE POLLING & VISIBILITY WATCHDOG
-  // ---------------------------------------------------------------------------
 
   public startAtmPolling(): void {
     if (this.isPollingActive) return;
@@ -486,6 +472,7 @@ class OptionsAtmApiService {
     this.lastServerTimestamp = 0;
     this.lastFetchTime = 0;
     this.lastError = null;
+    this.consecutiveErrors = 0;
   }
 
   public destroy(): void {
@@ -509,14 +496,24 @@ class OptionsAtmApiService {
     const visible = isTabVisible();
     const inSession = this.sessionPredicate(Date.now());
 
-    const interval =
-      delayMs !== undefined
-        ? delayMs
-        : !visible
-          ? SLOW_POLL_INTERVAL_MS
-          : inSession
-            ? FAST_POLL_INTERVAL_MS
-            : SLOW_POLL_INTERVAL_MS;
+    let baseInterval =
+      !visible
+        ? SLOW_POLL_INTERVAL_MS
+        : inSession
+          ? FAST_POLL_INTERVAL_MS
+          : SLOW_POLL_INTERVAL_MS;
+
+    // Polly.js Error-streak backoff: adds jittered exponential delay on persistent failures
+    if (this.consecutiveErrors > 0 && delayMs === undefined) {
+      const errorBackoff = calculateBackoffWithJitter(
+        this.consecutiveErrors,
+        2_000,
+        30_000
+      );
+      baseInterval = Math.max(baseInterval, errorBackoff);
+    }
+
+    const interval = delayMs !== undefined ? delayMs : baseInterval;
 
     this.pollTimer = globalThis.setTimeout(async () => {
       if (!this.isPollingActive) return;
@@ -541,10 +538,6 @@ class OptionsAtmApiService {
 
     document.addEventListener('visibilitychange', this.visibilityHandler);
   }
-
-  // ---------------------------------------------------------------------------
-  // 5. EVENT-DRIVEN SUBSCRIPTION HOOKS
-  // ---------------------------------------------------------------------------
 
   public subscribeAtmUpdates(fn: AtmBatchListener): () => void {
     this.batchListeners.add(fn);

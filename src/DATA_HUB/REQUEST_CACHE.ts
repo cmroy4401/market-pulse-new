@@ -12,8 +12,8 @@ import {
  * ============================================================================
  * CENTRAL SHARED GET REQUEST DEDUPLICATION & BOUNDED LRU CACHE
  * Single Responsibility: Coalescing concurrent identical GET requests,
- * ref-counted AbortSignal cancellation, Stale-While-Revalidate (SWR) background
- * updates, and single-flight transient retries.
+ * ref-counted AbortSignal cancellation, race-safe Stale-While-Revalidate (SWR)
+ * background updates, and single-flight transient retries.
  * Zero domain logic, zero UI, zero fake fallback data.
  * ============================================================================
  */
@@ -36,6 +36,7 @@ interface CacheRecord {
   staleUntil: number;
   settledValue?: SettledEntry;
   isRevalidating?: boolean;
+  swrAbortController?: AbortController;
   abortController: AbortController;
   /** Counts EVERY active caller (both with and without AbortSignal) */
   totalWaiters: number;
@@ -53,7 +54,7 @@ export interface SharedFetchOptions {
   timeoutMs?: number;
   /** When true, skips settled TTL cache entries and triggers a fresh network flight. */
   bypassCache?: boolean;
-  /** Automatic retries on transient 408/429/502/503/504 or network glitches. Default: 1. */
+  /** Automatic retries on transient 408/429/500/502/503/504 or network glitches. Default: 1. */
   retries?: number;
 }
 
@@ -98,11 +99,22 @@ function clearRecordTimer(record: CacheRecord): void {
   }
 }
 
+function abortBackgroundSwr(record: CacheRecord): void {
+  if (record.swrAbortController && !record.swrAbortController.signal.aborted) {
+    record.swrAbortController.abort(
+      new DOMException('Background cache revalidation cancelled.', 'AbortError')
+    );
+  }
+  record.swrAbortController = undefined;
+  record.isRevalidating = false;
+}
+
 function deleteCacheEntry(key: string, expected?: CacheRecord): void {
   const cur = cacheStore.get(key);
   if (!cur) return;
   if (expected && cur !== expected) return;
   clearRecordTimer(cur);
+  abortBackgroundSwr(cur);
   cacheStore.delete(key);
 }
 
@@ -339,28 +351,45 @@ function getOrStartRequest(
       }
 
       if (isStale && existing.settledValue) {
-        // Stale-While-Revalidate Hit: serve stale immediately, fetch fresh in background
+        // Stale-While-Revalidate Hit: serve stale immediately, fetch fresh safely in background
         if (!existing.isRevalidating) {
           existing.isRevalidating = true;
-          executeFetchWithRetry(url, restInit, timeoutMs, safeRetries, new AbortController().signal)
+          const swrAbort = new AbortController();
+          existing.swrAbortController = swrAbort;
+
+          executeFetchWithRetry(url, restInit, timeoutMs, safeRetries, swrAbort.signal)
             .then((settled) => {
+              // Race guard: never mutate/revive if entry was invalidated, evicted, or cleared
+              if (swrAbort.signal.aborted || cacheStore.get(key) !== existing) {
+                return;
+              }
               if (settled.status >= 200 && settled.status < 300) {
                 existing.settledValue = settled;
                 existing.promise = Promise.resolve(settled);
-                existing.freshUntil = Date.now() + ttlMs;
-                existing.staleUntil = Date.now() + ttlMs + swrMs;
+                const settledAt = Date.now();
+                existing.freshUntil = settledAt + ttlMs;
+                existing.staleUntil = settledAt + ttlMs + swrMs;
                 existing.until = existing.staleUntil;
                 clearRecordTimer(existing);
-                existing.expiryTimer = globalThis.setTimeout(() => deleteCacheEntry(key, existing), ttlMs + swrMs + 50);
+                existing.expiryTimer = globalThis.setTimeout(
+                  () => deleteCacheEntry(key, existing),
+                  ttlMs + swrMs + 50
+                );
               }
             })
-            .catch(() => { /* Background errors leave it stale */ })
-            .finally(() => { existing.isRevalidating = false; });
+            .catch(() => {
+              // Background errors leave existing stale value intact until expiry
+            })
+            .finally(() => {
+              if (existing.swrAbortController === swrAbort) {
+                existing.swrAbortController = undefined;
+              }
+              existing.isRevalidating = false;
+            });
         }
-        
+
         cacheStore.delete(key);
         cacheStore.set(key, existing);
-        // Provide a dummy record for this specific caller resolving instantly
         return {
           key,
           record: {
@@ -395,9 +424,10 @@ function getOrStartRequest(
       .then((settled) => {
         const isOk = settled.status >= 200 && settled.status < 300;
         if (isOk && ttlMs > 0) {
-          record.until = Date.now() + ttlMs + swrMs;
-          record.freshUntil = Date.now() + ttlMs;
-          record.staleUntil = Date.now() + ttlMs + swrMs;
+          const settledAt = Date.now();
+          record.until = settledAt + ttlMs + swrMs;
+          record.freshUntil = settledAt + ttlMs;
+          record.staleUntil = settledAt + ttlMs + swrMs;
           record.settledValue = settled;
           record.expiryTimer = globalThis.setTimeout(() => {
             deleteCacheEntry(key, record);
@@ -489,7 +519,7 @@ export async function sharedFetchJson<T = unknown>(
 }
 
 /**
- * Evicts a single cached URL entry cleanly (cancels its expiry timer).
+ * Evicts a single cached URL entry cleanly (cancels its expiry timer and active SWR flight).
  */
 export function invalidateSharedFetch(
   url: string,
@@ -500,13 +530,12 @@ export function invalidateSharedFetch(
 }
 
 /**
- * Clears all cached responses and cancels every pending eviction timer.
+ * Clears all cached responses, cancels every pending eviction timer, and aborts active SWR flights.
  */
 export function clearSharedFetch(): void {
-  for (const record of cacheStore.values()) {
-    clearRecordTimer(record);
+  for (const [key, record] of cacheStore.entries()) {
+    deleteCacheEntry(key, record);
   }
-  cacheStore.clear();
 }
 
 export function sharedFetchSize(): number {

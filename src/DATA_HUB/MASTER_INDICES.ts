@@ -6,8 +6,8 @@ import type { MasterInstrument } from './MARKET_TYPES';
  * ============================================================================
  * CANONICAL MASTER INDICES REGISTRY (SINGLE SOURCE OF TRUTH)
  * Single Responsibility: Verified Upstox v2/v3 Index Keys, Lot Sizes,
- * Strike Steps, Core vs Sectoral vs Extended classification, and O(1)
- * Symbol/Key/Sector Resolution.
+ * Strike Steps, Core vs Sectoral vs Extended classification, O(1)
+ * Symbol/Key/Sector Resolution, and Canonical Express Index Symbols list.
  * Zero UI, zero network fetch, zero guessed fallback keys.
  * ============================================================================
  */
@@ -79,6 +79,18 @@ export const CORE_INDICES: readonly MasterInstrument[] = Object.freeze([
     sectorId: 'index',
     sectorName: 'INDEX',
   }),
+]);
+
+/**
+ * Priority-ranked Core tradable indices used for express-lane candle seeding & telemetry.
+ * Single source of truth exported for CANDLE_CACHE and DATA_HUB_COORDINATOR.
+ */
+export const CORE_EXPRESS_INDEX_SYMBOLS: readonly string[] = Object.freeze([
+  'NIFTY',
+  'BANKNIFTY',
+  'SENSEX',
+  'FINNIFTY',
+  'MIDCPNIFTY',
 ]);
 
 /**
@@ -392,7 +404,6 @@ export const INDEX_BY_KEY: ReadonlyMap<string, MasterInstrument> = (() => {
 
 export const INDEX_BY_SECTOR_ID: ReadonlyMap<string, MasterInstrument> = (() => {
   const map = new Map<string, MasterInstrument>();
-  // Iterate backwards or check specific primary index so NIFTY_SERVICES is primary for 'services'
   for (let i = 0; i < SECTOR_INDICES.length; i++) {
     const item = SECTOR_INDICES[i];
     if (item.sectorId && item.symbol !== 'NIFTY_MEDIA' && !map.has(item.sectorId)) {

@@ -471,7 +471,7 @@ class DataHubCoordinator {
     }
 
     if (typeof document !== 'undefined' && this.visibilityListenerAttached) {
-      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+      document.removeEventListener('visibilitychange', this.visibilityListenerAttached);
       this.visibilityListenerAttached = false;
     }
 

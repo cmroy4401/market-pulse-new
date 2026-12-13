@@ -3,43 +3,113 @@
 /**
  * ============================================================================
  * INSTITUTIONAL NUMBER FORMATTING ENGINE
- * Single Responsibility: Fast, zero-allocation number formatters for Prices, 
- * Options OI, Volatility, and Levels.
- * Zero DOM, Zero UI, Cached Intl.NumberFormat to prevent GC Pauses.
+ * Single Responsibility: High-frequency, zero-allocation number formatters for
+ * Spot Prices, Strikes/Levels, Option OI, Implied Volatility, Percentages, and
+ * Indian Rupee (INR) Capital/Risk metrics.
+ * Zero DOM, Zero React, Zero Fake-Zero Fallbacks, Zero Negative-Zero Glitches.
  * ============================================================================
  */
 
-/**
- * Pre-instantiated formatters to completely eliminate Garbage Collection (GC)
- * lag during 60fps React renders. (Creating Intl.NumberFormat is expensive).
- * UX Rule: No digit grouping (commas) anywhere for faster cognitive parsing.
- */
-const FORMATTER_0_DP = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 0, useGrouping: false });
-const FORMATTER_1_DP = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false });
-const FORMATTER_2_DP = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
+const EM_DASH = '—';
+const TRUE_MINUS = '−'; // U+2212 for crisp tabular column alignment
 
 /**
- * Safely calculates the mantissa for large numbers to prevent IEEE-754 
- * float rounding errors before applying `toFixed`.
+ * Pre-instantiated no-grouping formatters (0 to 4 decimal places) to eliminate
+ * Garbage Collection (GC) pauses during 60fps tick updates.
+ * UX Rule: Market prices, strikes, and chain metrics never carry commas.
  */
-function unitMantissa(abs: number, unit: number, decimals: number): number {
-  const f = 10 ** decimals;
-  return Math.round(abs / (unit / f)) / f;
+const FIXED_DP_FORMATTERS: readonly Intl.NumberFormat[] = Object.freeze([
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+    useGrouping: false,
+  }),
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+    useGrouping: false,
+  }),
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+    useGrouping: false,
+  }),
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 3,
+    maximumFractionDigits: 3,
+    useGrouping: false,
+  }),
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 4,
+    maximumFractionDigits: 4,
+    useGrouping: false,
+  }),
+]);
+
+/**
+ * Pre-instantiated Indian grouping formatters for Rupee Capital & Risk displays.
+ */
+const INR_FORMATTERS: readonly Intl.NumberFormat[] = Object.freeze([
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+    useGrouping: true,
+  }),
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+    useGrouping: true,
+  }),
+  new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+    useGrouping: true,
+  }),
+]);
+
+function isValidNumber(val: number | undefined | null): val is number {
+  return typeof val === 'number' && Number.isFinite(val);
+}
+
+function clampDecimals(decimals: number, max = 4): number {
+  if (!Number.isFinite(decimals)) return 2;
+  return Math.max(0, Math.min(max, Math.floor(decimals)));
 }
 
 /**
- * Validates if a value is a strict, finite number.
+ * Rounds |value| to `decimals` places and returns normalized non-negative zero
+ * to eliminate `-0` / `-0.00` visual glitches.
  */
-function isValidNumber(val: number | undefined | null): val is number {
-  return val !== undefined && val !== null && !Number.isNaN(val) && Number.isFinite(val);
+function roundFixedAbs(absVal: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  const rounded = Math.round(absVal * factor) / factor;
+  return rounded === 0 ? 0 : rounded;
+}
+
+/**
+ * Integer-shifted decimal mantissa scaling so binary IEEE-754 midpoints
+ * (e.g. 555000 / 1e5 = 5.549999...) round to exact decimal midpoints (5.6L)
+ * and unit seams (99.997L) promote cleanly to 1.00Cr.
+ */
+function unitMantissa(abs: number, unit: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(abs / (unit / factor)) / factor;
+}
+
+function trimTrailingZeros(fixedStr: string): string {
+  return fixedStr.replace(/\.?0+$/, '');
 }
 
 /**
  * Universal Compact Formatter (Thousands as K, Lakhs as L, Crores as Cr).
- * E.g. 150000 -> 1.5L
+ * Supports 0 to 4 decimal places for sub-1000 values (e.g. Option Greeks).
+ * E.g. 150000 -> "1.5L", 9999600 -> "1.00Cr", -0.001 -> "0.00".
  */
-export function fmtNum(num: number | undefined | null, decimals = 2): string {
-  if (!isValidNumber(num)) return '—';
+export function fmtNum(
+  num: number | undefined | null,
+  decimals = 2
+): string {
+  if (!isValidNumber(num)) return EM_DASH;
   if (num === 0) return '0';
 
   const absNum = Math.abs(num);
@@ -56,18 +126,19 @@ export function fmtNum(num: number | undefined | null, decimals = 2): string {
     }
     return `${sign}${unitMantissa(absNum, 10_000_000, 2).toFixed(2)}Cr`;
   }
-  
-  if (decimals === 0) return `${sign}${FORMATTER_0_DP.format(absNum)}`;
-  if (decimals === 1) return `${sign}${FORMATTER_1_DP.format(absNum)}`;
-  return `${sign}${FORMATTER_2_DP.format(absNum)}`;
+
+  const dp = clampDecimals(decimals, 4);
+  const rounded = roundFixedAbs(absNum, dp);
+  const safeSign = rounded === 0 ? '' : sign;
+  return `${safeSign}${FIXED_DP_FORMATTERS[dp].format(rounded)}`;
 }
 
 /**
- * Open Interest Formatter.
- * Specific rule: Keeps 2 decimals for Lakhs (e.g. 11.44L) and promotes to Crore at 1e7.
+ * Open Interest Formatter:
+ * Keeps 2 decimals for Lakhs (e.g. 11.44L) and promotes seamlessly to Crore at 1e7.
  */
 export function fmtOiLakh(num: number | undefined | null): string {
-  if (!isValidNumber(num)) return '—';
+  if (!isValidNumber(num)) return EM_DASH;
   if (num === 0) return '0';
 
   const abs = Math.abs(num);
@@ -84,62 +155,130 @@ export function fmtOiLakh(num: number | undefined | null): string {
     }
     return `${sign}${unitMantissa(abs, 10_000_000, 2).toFixed(2)}Cr`;
   }
-  
-  return `${sign}${Math.round(abs)}`;
+
+  const rounded = Math.round(abs);
+  return rounded === 0 ? '0' : `${sign}${rounded}`;
 }
 
 /**
- * Standard string rounding helper for large raw units without decimals.
+ * Compact Unit Formatter with space separator ("1.5 L", "2.4 Cr", "12.5 K").
+ * Zero Fake Data Rule: Returns '—' when input is missing/invalid (never '0').
  */
 export function compactUnits(units: number | undefined | null): string {
-  if (!isValidNumber(units) || units === 0) return '0';
-  
+  if (!isValidNumber(units)) return EM_DASH;
+  if (units === 0) return '0';
+
   const abs = Math.abs(units);
   const sign = units < 0 ? '-' : '';
-  
-  if (abs >= 1e7) return `${sign}${(abs / 1e7).toFixed(2).replace(/\.?0+$/, '')} Cr`;
-  if (abs >= 1e5) return `${sign}${(abs / 1e5).toFixed(2).replace(/\.?0+$/, '')} L`;
-  if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(1).replace(/\.?0+$/, '')} K`;
-  
-  return `${sign}${Math.round(abs)}`;
+
+  if (abs >= 1_000) {
+    if (abs < 100_000) {
+      const k = unitMantissa(abs, 1_000, 1);
+      if (k < 100) return `${sign}${trimTrailingZeros(k.toFixed(1))} K`;
+    }
+    if (abs < 10_000_000) {
+      const l = unitMantissa(abs, 100_000, 2);
+      if (l < 100) return `${sign}${trimTrailingZeros(l.toFixed(2))} L`;
+    }
+    const cr = unitMantissa(abs, 10_000_000, 2);
+    return `${sign}${trimTrailingZeros(cr.toFixed(2))} Cr`;
+  }
+
+  const rounded = Math.round(abs);
+  return rounded === 0 ? '0' : `${sign}${rounded}`;
 }
 
 /**
- * Strict 2-decimal formatter for Trading Prices (LTP, Entry, StopLoss).
+ * Strict 2-decimal formatter for Spot Prices, Option Premiums, Entry, SL, and Targets.
+ * Eliminates negative-zero ("-0.00") output.
  */
 export function fmtPrice(price: number | undefined | null): string {
-  if (!isValidNumber(price)) return '—';
-  return FORMATTER_2_DP.format(price);
+  if (!isValidNumber(price)) return EM_DASH;
+  const rounded = roundFixedAbs(Math.abs(price), 2);
+  const sign = price < 0 && rounded > 0 ? '-' : '';
+  return `${sign}${FIXED_DP_FORMATTERS[2].format(rounded)}`;
 }
 
 /**
- * Strict 0-decimal formatter for Market Levels (Spot, Strikes, Max Pain).
- * Crucial: Prevents a 1550 point distance from reading as "1.6K pts".
+ * Strict 0-decimal formatter for Market Levels (Strikes, Spot Anchors, Max Pain).
+ * Never compacts or inserts grouping commas.
  */
 export function fmtLevel(level: number | undefined | null): string {
-  if (!isValidNumber(level)) return '—';
-  return FORMATTER_0_DP.format(Math.round(level));
+  if (!isValidNumber(level)) return EM_DASH;
+  const rounded = Math.round(Math.abs(level));
+  const sign = level < 0 && rounded > 0 ? '-' : '';
+  return `${sign}${FIXED_DP_FORMATTERS[0].format(rounded)}`;
 }
 
 /**
  * Implied Volatility (IV) Formatter.
- * Always returns exactly 2 decimals with a trailing '%' sign.
+ * Always returns 2 decimals with '%' for positive IV; '—' for non-positive/missing values.
  */
 export function fmtIv(iv: number | undefined | null): string {
-  if (!isValidNumber(iv) || iv <= 0) return '—';
-  return `${FORMATTER_2_DP.format(iv)}%`;
+  if (!isValidNumber(iv) || iv <= 0) return EM_DASH;
+  return `${FIXED_DP_FORMATTERS[2].format(iv)}%`;
 }
 
 /**
- * Implied Volatility Change Formatter.
- * Explicitly signed with true minus (U+2212) rather than hyphen, appended with 'pts'.
+ * Signed Implied Volatility Change Formatter in vol points.
+ * Uses true Unicode minus (U+2212) and renders rounded zero unsigned.
  */
 export function fmtIvChange(delta: number | undefined | null): string {
-  if (!isValidNumber(delta)) return '—';
-  
-  const absDelta = Math.abs(delta);
-  const digits = FORMATTER_2_DP.format(absDelta);
-  
-  if (Number(digits) === 0) return `${digits} pts`;
-  return `${delta < 0 ? '−' : '+'}${digits} pts`;
+  if (!isValidNumber(delta)) return EM_DASH;
+  const rounded = roundFixedAbs(Math.abs(delta), 2);
+  const digits = FIXED_DP_FORMATTERS[2].format(rounded);
+  if (rounded === 0) return `${digits} pts`;
+  return `${delta < 0 ? TRUE_MINUS : '+'}${digits} pts`;
+}
+
+/**
+ * Signed/Unsigned Percentage Formatter (e.g. "+1.45%", "−0.82%", "0.00%").
+ * Uses true Unicode minus (U+2212) and pre-instantiated formatters.
+ */
+export function fmtPct(
+  pct: number | undefined | null,
+  decimals = 2,
+  signed = true
+): string {
+  if (!isValidNumber(pct)) return EM_DASH;
+  const dp = clampDecimals(decimals, 4);
+  const rounded = roundFixedAbs(Math.abs(pct), dp);
+  const digits = FIXED_DP_FORMATTERS[dp].format(rounded);
+
+  if (rounded === 0) return `${digits}%`;
+  if (!signed) return `${pct < 0 ? TRUE_MINUS : ''}${digits}%`;
+  return `${pct < 0 ? TRUE_MINUS : '+'}${digits}%`;
+}
+
+/**
+ * Signed Points / Delta Formatter (e.g. "+24.50", "−12.10", "0.00").
+ */
+export function fmtSigned(
+  value: number | undefined | null,
+  decimals = 2
+): string {
+  if (!isValidNumber(value)) return EM_DASH;
+  const dp = clampDecimals(decimals, 4);
+  const rounded = roundFixedAbs(Math.abs(value), dp);
+  const digits = FIXED_DP_FORMATTERS[dp].format(rounded);
+
+  if (rounded === 0) return digits;
+  return `${value < 0 ? TRUE_MINUS : '+'}${digits}`;
+}
+
+/**
+ * Cached Indian Rupee (INR) Currency Formatter for Capital, Margin & Risk displays.
+ * E.g. 125000 -> "₹1,25,000", -2500 -> "−₹2,500".
+ */
+export function fmtInr(
+  amount: number | undefined | null,
+  decimals = 0
+): string {
+  if (!isValidNumber(amount)) return EM_DASH;
+  const dp = clampDecimals(decimals, 2);
+  const rounded = roundFixedAbs(Math.abs(amount), dp);
+  const digits = INR_FORMATTERS[dp].format(rounded);
+
+  if (rounded === 0) return `₹${digits}`;
+  return `${amount < 0 ? TRUE_MINUS : ''}₹${digits}`;
 }

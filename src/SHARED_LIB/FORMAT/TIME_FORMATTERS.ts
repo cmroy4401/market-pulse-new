@@ -1,17 +1,19 @@
 // src/SHARED_LIB/FORMAT/TIME_FORMATTERS.ts
 
-import { isMarketSessionTime } from '../SESSION/MARKET_SESSION';
+import { isMarketSessionTime } from '../SESSION';
 
 /**
  * ============================================================================
- * INSTITUTIONAL TIME FORMATTING ENGINE
- * Single Responsibility: Pure UTC-shifted, zero-allocation IST Time & Clock
- * formatters independent of host browser timezone or DST rules.
- * Zero DOM, Zero `getTimezoneOffset()`, Zero `Intl` GC overhead in tick-loops.
+ * INSTITUTIONAL IST TIME & LATENCY FORMATTING ENGINE
+ * Single Responsibility: Pure UTC+05:30 shifted, zero-allocation IST Date,
+ * Clock, Date-Key, and Live Latency formatters independent of host OS timezone
+ * or Daylight Saving Time.
+ * Zero DOM, Zero `Intl` GC overhead in hot loops, Zero Fake-Timestamp Fallbacks.
  * ============================================================================
  */
 
 const IST_OFFSET_MS = 330 * 60_000; // +05:30 IST (constant year-round, no DST)
+const EM_DASH = '—';
 
 const DAYS_OF_WEEK = [
   'Sunday',
@@ -32,7 +34,7 @@ const MONTHS_SHORT = [
   'Jun',
   'Jul',
   'Aug',
-  'Sept',
+  'Sep',
   'Oct',
   'Nov',
   'Dec',
@@ -43,22 +45,58 @@ function padZero(num: number): string {
 }
 
 /**
- * Returns a pure UTC-shifted IST Date object (`epochMs + 05:30`).
- * Always read calendar/clock fields using `getUTC*()` methods so output is
- * 100% deterministic across every host browser timezone and DST transition.
+ * Normalizes Unix seconds (1e9), Unix milliseconds (1e12), or Date instances
+ * into valid epoch milliseconds. Returns null for missing/invalid/non-positive values.
  */
-export function getISTDateObject(epochMs: number = Date.now()): Date {
-  const safeMs = Number.isFinite(epochMs) ? epochMs : Date.now();
-  return new Date(safeMs + IST_OFFSET_MS);
+export function normalizeEpochMs(
+  ts: number | Date | null | undefined
+): number | null {
+  if (ts === null || ts === undefined) return null;
+
+  if (ts instanceof Date) {
+    const ms = ts.getTime();
+    return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null;
+  }
+
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) {
+    return null;
+  }
+
+  return ts < 1e12 ? Math.round(ts * 1000) : Math.round(ts);
+}
+
+function resolveOptionalEpochMs(
+  argCount: number,
+  ts: number | Date | null | undefined
+): number | null {
+  if (argCount === 0) return Date.now();
+  return normalizeEpochMs(ts);
 }
 
 /**
- * High-performance IST date-time clock formatter.
- * Output: "Saturday, 12 Dec 2026 · 6:14:30 PM IST"
+ * Returns a pure UTC-shifted IST Date object (`epochMs + 05:30`).
+ * Always read calendar/clock fields via `getUTC*()` methods so output is
+ * 100% deterministic across every browser timezone and DST transition.
+ * Throws RangeError on explicit invalid input (zero silent fake fallback).
  */
-export function getISTDateTime(epochMs: number = Date.now()): string {
-  const ist = getISTDateObject(epochMs);
+export function getISTDateObject(ts?: number | Date): Date {
+  const epochMs =
+    arguments.length === 0 ? Date.now() : normalizeEpochMs(ts);
+  if (epochMs === null) {
+    throw new RangeError('Invalid timestamp provided to getISTDateObject');
+  }
+  return new Date(epochMs + IST_OFFSET_MS);
+}
 
+/**
+ * Full IST date-time header clock string.
+ * Output: "Sunday, 13 Dec 2026 · 8:26:05 PM IST" (or '—' if invalid).
+ */
+export function getISTDateTime(ts?: number | Date | null): string {
+  const epochMs = resolveOptionalEpochMs(arguments.length, ts);
+  if (epochMs === null) return EM_DASH;
+
+  const ist = new Date(epochMs + IST_OFFSET_MS);
   const dayName = DAYS_OF_WEEK[ist.getUTCDay()];
   const date = ist.getUTCDate();
   const month = MONTHS_SHORT[ist.getUTCMonth()];
@@ -75,14 +113,17 @@ export function getISTDateTime(epochMs: number = Date.now()): string {
 }
 
 /**
- * Fast IST clock string for trade timestamps & badges.
+ * 12-hour IST clock string for trade timestamps & journal badges.
  * Output: "09:20 AM" (or "09:20:05 AM" when includeSeconds = true).
  */
 export function formatISTClock(
-  epochMs: number = Date.now(),
+  ts?: number | Date | null,
   includeSeconds = false
 ): string {
-  const ist = getISTDateObject(epochMs);
+  const epochMs = resolveOptionalEpochMs(arguments.length, ts);
+  if (epochMs === null) return EM_DASH;
+
+  const ist = new Date(epochMs + IST_OFFSET_MS);
   const rawHours = ist.getUTCHours();
   const ampm = rawHours >= 12 ? 'PM' : 'AM';
   const hours12 = padZero(rawHours % 12 || 12);
@@ -97,17 +138,105 @@ export function formatISTClock(
 }
 
 /**
- * Fast IST calendar date label.
- * Output: "12 Dec 2026"
+ * 24-hour IST clock string for chart axes, Market Flow & event timelines.
+ * Output: "09:15" (or "09:15:30" when includeSeconds = true).
  */
-export function formatISTDate(epochMs: number = Date.now()): string {
-  const ist = getISTDateObject(epochMs);
+export function formatIST24hClock(
+  ts?: number | Date | null,
+  includeSeconds = false
+): string {
+  const epochMs = resolveOptionalEpochMs(arguments.length, ts);
+  if (epochMs === null) return EM_DASH;
+
+  const ist = new Date(epochMs + IST_OFFSET_MS);
+  const hours = padZero(ist.getUTCHours());
+  const minutes = padZero(ist.getUTCMinutes());
+
+  if (!includeSeconds) {
+    return `${hours}:${minutes}`;
+  }
+
+  const seconds = padZero(ist.getUTCSeconds());
+  return `${hours}:${minutes}:${seconds}`;
+}
+
+/**
+ * Compact IST calendar date label.
+ * Output: "13 Dec 2026"
+ */
+export function formatISTDate(ts?: number | Date | null): string {
+  const epochMs = resolveOptionalEpochMs(arguments.length, ts);
+  if (epochMs === null) return EM_DASH;
+
+  const ist = new Date(epochMs + IST_OFFSET_MS);
   return `${ist.getUTCDate()} ${MONTHS_SHORT[ist.getUTCMonth()]} ${ist.getUTCFullYear()}`;
 }
 
 /**
- * Strictly wraps the continuous domestic session logic (Spot F&O).
+ * Compact IST date + 24-hour time string for OfflineBanner & Alert Diagnostics.
+ * Output: "13 Dec, 10:41:05" (or "13 Dec, 10:41" when includeSeconds = false).
  */
-export function isDomesticSessionOpen(epochMs: number = Date.now()): boolean {
+export function formatISTShortDateTime(
+  ts?: number | Date | null,
+  includeSeconds = true
+): string {
+  const epochMs = resolveOptionalEpochMs(arguments.length, ts);
+  if (epochMs === null) return EM_DASH;
+
+  const ist = new Date(epochMs + IST_OFFSET_MS);
+  const day = padZero(ist.getUTCDate());
+  const month = MONTHS_SHORT[ist.getUTCMonth()];
+  const hours = padZero(ist.getUTCHours());
+  const minutes = padZero(ist.getUTCMinutes());
+
+  if (!includeSeconds) {
+    return `${day} ${month}, ${hours}:${minutes}`;
+  }
+
+  const seconds = padZero(ist.getUTCSeconds());
+  return `${day} ${month}, ${hours}:${minutes}:${seconds}`;
+}
+
+/**
+ * Canonical IST calendar date key (YYYY-MM-DD) for Journal, ORB & API date ranges.
+ * Output: "2026-12-13"
+ */
+export function formatISTDateKey(ts?: number | Date | null): string {
+  const epochMs = resolveOptionalEpochMs(arguments.length, ts);
+  if (epochMs === null) return EM_DASH;
+
+  const ist = new Date(epochMs + IST_OFFSET_MS);
+  const y = ist.getUTCFullYear();
+  const m = padZero(ist.getUTCMonth() + 1);
+  const d = padZero(ist.getUTCDate());
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Compact live-feed latency formatter for Header Latency Badge & Doctor logs.
+ * Output: "0.5s" | "14s" | "3m" | "2h" (or '—' if no tick received).
+ */
+export function formatLatency(
+  fromMs: number | null | undefined,
+  nowMs: number = Date.now()
+): string {
+  const startMs = normalizeEpochMs(fromMs);
+  const refMs = normalizeEpochMs(nowMs);
+  if (startMs === null || refMs === null) return EM_DASH;
+
+  const diffSec = Math.max(0, (refMs - startMs) / 1000);
+  if (diffSec < 10) return `${diffSec.toFixed(1)}s`;
+  if (diffSec < 60) return `${Math.floor(diffSec)}s`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  return `${Math.floor(diffSec / 3600)}h`;
+}
+
+/**
+ * Strictly checks if NSE domestic cash/F&O session is open at the given instant.
+ */
+export function isDomesticSessionOpen(ts?: number | Date): boolean {
+  const epochMs =
+    arguments.length === 0 ? Date.now() : normalizeEpochMs(ts);
+  if (epochMs === null) return false;
   return isMarketSessionTime(epochMs);
 }

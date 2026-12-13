@@ -4,8 +4,8 @@
  * ============================================================================
  * CENTRAL TYPED DATA ERROR TAXONOMY & CLASSIFIER
  * Single Responsibility: Canonical DataErrorCode constants, DataError class,
- * retryability/severity metadata, HTTP status mapping, and unknown-error
- * normalization.
+ * retryability/severity metadata, automatic HTTP status & context extraction,
+ * credential redaction, and unknown-error normalization.
  * Zero UI, Zero User-Facing Copy (lives in ERROR_MESSAGES.ts), Zero Secrets.
  * ============================================================================
  */
@@ -54,6 +54,13 @@ export interface DataErrorOptions {
   readonly detail?: string;
   readonly retryAfterMs?: number;
   readonly cause?: unknown;
+}
+
+export interface NormalizeDataErrorContext {
+  readonly source?: string;
+  readonly symbol?: string;
+  readonly httpStatus?: number;
+  readonly retryAfterMs?: number;
 }
 
 export interface SerializedDataError {
@@ -154,6 +161,65 @@ export const DATA_ERROR_META: Readonly<Record<DataErrorCode, DataErrorMeta>> =
   });
 
 const VALID_CODE_SET = new Set<string>(Object.values(DATA_ERROR_CODES));
+const MAX_DETAIL_LENGTH = 320;
+
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const SECRET_PAIR_RE =
+  /\b(access_token|refresh_token|api_key|apikey|authorization|secret|token)\s*([:=])\s*[^\s&;,"']+/gi;
+
+/**
+ * Scrubs accidental Bearer tokens or secret query/header pairs from upstream
+ * error details so sensitive values never enter logs or telemetry.
+ */
+function redactSensitiveDetail(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  const scrubbed = trimmed
+    .replace(BEARER_RE, 'Bearer [REDACTED]')
+    .replace(SECRET_PAIR_RE, '$1$2[REDACTED]');
+
+  return scrubbed.length > MAX_DETAIL_LENGTH
+    ? `${scrubbed.slice(0, MAX_DETAIL_LENGTH)}…`
+    : scrubbed;
+}
+
+function readObjectProp(
+  obj: unknown,
+  key: string
+): unknown {
+  if (obj !== null && typeof obj === 'object' && key in obj) {
+    return (obj as Record<string, unknown>)[key];
+  }
+  return undefined;
+}
+
+function extractHttpStatus(err: unknown): number | undefined {
+  const raw =
+    readObjectProp(err, 'httpStatus') ??
+    readObjectProp(err, 'status') ??
+    readObjectProp(err, 'statusCode');
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 100 && raw <= 599) {
+    return raw;
+  }
+  return undefined;
+}
+
+function extractRetryAfterMs(err: unknown): number | undefined {
+  const raw = readObjectProp(err, 'retryAfterMs');
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw);
+  }
+  return undefined;
+}
+
+function extractErrorMessage(err: unknown): string | undefined {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err.trim()) return err;
+  const msg = readObjectProp(err, 'error') ?? readObjectProp(err, 'message');
+  return typeof msg === 'string' && msg.trim() ? msg : undefined;
+}
 
 /**
  * Strongly-typed institutional error class for all DATA_HUB, feed, and parsing boundaries.
@@ -172,11 +238,13 @@ export class DataError extends Error {
 
   constructor(code: DataErrorCode, options: DataErrorOptions = {}) {
     const meta = DATA_ERROR_META[code];
-    const message = options.detail
-      ? `[${code}] ${options.detail}`
-      : `[${code}]`;
+    const safeDetail = redactSensitiveDetail(options.detail);
+    const message = safeDetail ? `[${code}] ${safeDetail}` : `[${code}]`;
 
-    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    super(
+      message,
+      options.cause !== undefined ? { cause: options.cause } : undefined
+    );
     Object.setPrototypeOf(this, new.target.prototype);
 
     this.name = 'DataError';
@@ -187,13 +255,13 @@ export class DataError extends Error {
     this.httpStatus = options.httpStatus;
     this.source = options.source;
     this.symbol = options.symbol;
-    this.detail = options.detail;
+    this.detail = safeDetail;
     this.retryAfterMs = options.retryAfterMs;
     this.timestamp = Date.now();
   }
 
   /**
-   * Safe diagnostic payload (omits raw stacks and potential auth details).
+   * Safe diagnostic payload (omits raw stacks and sensitive auth details).
    */
   public toJSON(): SerializedDataError {
     return {
@@ -202,7 +270,9 @@ export class DataError extends Error {
       severity: this.severity,
       category: this.category,
       retryable: this.retryable,
-      ...(this.httpStatus !== undefined ? { httpStatus: this.httpStatus } : {}),
+      ...(this.httpStatus !== undefined
+        ? { httpStatus: this.httpStatus }
+        : {}),
       ...(this.source ? { source: this.source } : {}),
       ...(this.symbol ? { symbol: this.symbol } : {}),
       ...(this.retryAfterMs !== undefined
@@ -230,6 +300,25 @@ export function isRetryableErrorCode(code: DataErrorCode): boolean {
 }
 
 /**
+ * Ergonomic 1-liner check for retry loops (accepts DataError, Error, or unknown).
+ */
+export function isRetryableError(err: unknown): boolean {
+  if (isDataError(err)) return err.retryable;
+  return normalizeDataError(err).retryable;
+}
+
+/**
+ * Returns true if the error represents a benign AbortError / ABORTED cancellation.
+ */
+export function isAbortDataError(err: unknown): boolean {
+  if (isDataError(err)) return err.code === DATA_ERROR_CODES.ABORTED;
+  if (err instanceof DOMException || err instanceof Error) {
+    return err.name === 'AbortError';
+  }
+  return false;
+}
+
+/**
  * Maps HTTP status codes (and optional backend hints) to canonical DataErrorCode.
  */
 export function classifyHttpStatus(
@@ -238,7 +327,11 @@ export function classifyHttpStatus(
 ): DataErrorCode {
   const lower = (hint ?? '').toLowerCase();
 
-  if (lower.includes('no-token') || lower.includes('token is not set')) {
+  if (
+    lower.includes('no-token') ||
+    lower.includes('token is not set') ||
+    lower.includes('token missing')
+  ) {
     return DATA_ERROR_CODES.NO_TOKEN;
   }
 
@@ -257,43 +350,49 @@ export function classifyHttpStatus(
       return DATA_ERROR_CODES.BACKEND_WARMING_UP;
     default:
       if (status >= 500) return DATA_ERROR_CODES.UPSTREAM_ERROR;
-      if (status === 400 || status === 422) return DATA_ERROR_CODES.SCHEMA_INVALID;
+      if (status === 400 || status === 422) {
+        return DATA_ERROR_CODES.SCHEMA_INVALID;
+      }
       return DATA_ERROR_CODES.UNKNOWN;
   }
 }
 
 /**
- * Normalizes any thrown error (AbortError, TimeoutError, TypeError network failure,
- * QuotaExceededError, or existing DataError) into a clean typed DataError instance.
+ * Normalizes any thrown error (AbortError, TimeoutError, SyntaxError,
+ * TypeError network failure, QuotaExceededError, response-like `{ status }`,
+ * or existing DataError) into a clean typed DataError instance with context.
  */
 export function normalizeDataError(
   err: unknown,
-  context: {
-    readonly source?: string;
-    readonly symbol?: string;
-    readonly httpStatus?: number;
-  } = {}
+  context: NormalizeDataErrorContext = {}
 ): DataError {
   if (isDataError(err)) {
-    return err;
-  }
+    const needsEnrich =
+      (!err.source && Boolean(context.source)) ||
+      (!err.symbol && Boolean(context.symbol)) ||
+      (err.httpStatus === undefined && context.httpStatus !== undefined) ||
+      (err.retryAfterMs === undefined && context.retryAfterMs !== undefined);
 
-  if (context.httpStatus !== undefined && context.httpStatus >= 400) {
-    const rawMsg = err instanceof Error ? err.message : undefined;
-    const code = classifyHttpStatus(context.httpStatus, rawMsg);
-    return new DataError(code, {
-      httpStatus: context.httpStatus,
-      source: context.source,
-      symbol: context.symbol,
-      detail: rawMsg,
-      cause: err,
+    if (!needsEnrich) return err;
+
+    return new DataError(err.code, {
+      httpStatus: err.httpStatus ?? context.httpStatus,
+      source: err.source ?? context.source,
+      symbol: err.symbol ?? context.symbol,
+      detail: err.detail,
+      retryAfterMs: err.retryAfterMs ?? context.retryAfterMs,
+      cause: err.cause ?? err,
     });
   }
 
+  const rawMsg = extractErrorMessage(err);
+  const lowerMsg = (rawMsg ?? '').toLowerCase();
+  const resolvedStatus = context.httpStatus ?? extractHttpStatus(err);
+  const resolvedRetryAfter = context.retryAfterMs ?? extractRetryAfterMs(err);
+
+  // 1. Inspect DOMException / Error subclasses first for exact classification
   if (err instanceof DOMException || err instanceof Error) {
     const name = err.name;
-    const msg = err.message || '';
-    const lower = msg.toLowerCase();
 
     if (name === 'AbortError') {
       return new DataError(DATA_ERROR_CODES.ABORTED, {
@@ -303,63 +402,93 @@ export function normalizeDataError(
       });
     }
 
-    if (name === 'TimeoutError' || lower.includes('timed out') || lower.includes('timeout')) {
+    if (
+      name === 'TimeoutError' ||
+      lowerMsg.includes('timed out') ||
+      lowerMsg.includes('timeout')
+    ) {
       return new DataError(DATA_ERROR_CODES.TIMEOUT, {
+        httpStatus: resolvedStatus,
         source: context.source,
         symbol: context.symbol,
-        detail: msg,
+        detail: rawMsg,
+        retryAfterMs: resolvedRetryAfter,
         cause: err,
       });
     }
 
-    if (name === 'QuotaExceededError' || lower.includes('localstorage')) {
+    // Classify JSON / payload SyntaxError before network-offline check
+    if (name === 'SyntaxError') {
+      return new DataError(DATA_ERROR_CODES.SCHEMA_INVALID, {
+        httpStatus: resolvedStatus,
+        source: context.source,
+        symbol: context.symbol,
+        detail: rawMsg,
+        cause: err,
+      });
+    }
+
+    if (name === 'QuotaExceededError' || lowerMsg.includes('localstorage')) {
       return new DataError(DATA_ERROR_CODES.STORAGE_ERROR, {
         source: context.source,
         symbol: context.symbol,
-        detail: msg,
+        detail: rawMsg,
         cause: err,
       });
     }
+  }
 
-    const browserOffline =
-      typeof navigator !== 'undefined' && navigator.onLine === false;
-
-    if (
-      browserOffline ||
-      name === 'TypeError' &&
-        (lower.includes('failed to fetch') ||
-          lower.includes('network') ||
-          lower.includes('load failed'))
-    ) {
-      return new DataError(DATA_ERROR_CODES.NETWORK_OFFLINE, {
-        source: context.source,
-        symbol: context.symbol,
-        detail: msg,
-        cause: err,
-      });
-    }
-
-    if (lower.includes('no-token') || lower.includes('access token missing')) {
-      return new DataError(DATA_ERROR_CODES.NO_TOKEN, {
-        source: context.source,
-        symbol: context.symbol,
-        detail: msg,
-        cause: err,
-      });
-    }
-
-    return new DataError(DATA_ERROR_CODES.UNKNOWN, {
+  // 2. Explicit or extracted HTTP status >= 400
+  if (resolvedStatus !== undefined && resolvedStatus >= 400) {
+    const code = classifyHttpStatus(resolvedStatus, rawMsg);
+    return new DataError(code, {
+      httpStatus: resolvedStatus,
       source: context.source,
       symbol: context.symbol,
-      detail: msg,
+      detail: rawMsg,
+      retryAfterMs: resolvedRetryAfter,
+      cause: err,
+    });
+  }
+
+  // 3. Explicit missing broker token hints
+  if (
+    lowerMsg.includes('no-token') ||
+    lowerMsg.includes('access token missing') ||
+    lowerMsg.includes('token is not set')
+  ) {
+    return new DataError(DATA_ERROR_CODES.NO_TOKEN, {
+      source: context.source,
+      symbol: context.symbol,
+      detail: rawMsg,
+      cause: err,
+    });
+  }
+
+  // 4. Network offline or fetch transport TypeError
+  const browserOffline =
+    typeof navigator !== 'undefined' && navigator.onLine === false;
+  const isFetchTypeError =
+    err instanceof TypeError &&
+    (lowerMsg.includes('failed to fetch') ||
+      lowerMsg.includes('network') ||
+      lowerMsg.includes('load failed'));
+
+  if (browserOffline || isFetchTypeError) {
+    return new DataError(DATA_ERROR_CODES.NETWORK_OFFLINE, {
+      source: context.source,
+      symbol: context.symbol,
+      detail: rawMsg,
       cause: err,
     });
   }
 
   return new DataError(DATA_ERROR_CODES.UNKNOWN, {
+    httpStatus: resolvedStatus,
     source: context.source,
     symbol: context.symbol,
-    detail: typeof err === 'string' ? err : undefined,
+    detail: rawMsg,
+    retryAfterMs: resolvedRetryAfter,
     cause: err,
   });
 }

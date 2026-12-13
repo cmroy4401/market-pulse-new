@@ -19,7 +19,7 @@ export type { AtmOptionRecord };
  * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
  * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
  * monotonic race-condition guard, shallow-diff listener guard, and proactive
- * ATM strike drift detector.
+ * ATM strike drift detector with 20% hysteresis.
  * Benchmarked: Polly.js / Axios-Retry (Error-Streak Exponential Backoff)
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
@@ -226,6 +226,11 @@ class OptionsAtmApiService {
     return Math.round(spotLtp / step) * step;
   }
 
+  /**
+   * QuantConnect Lean Hysteresis Pattern:
+   * Requires spot to cross by >= 20% of the strike step beyond the boundary
+   * before confirming an ATM strike drift, preventing boundary flicker polling.
+   */
   public detectAtmDrift(symbol: string, spotLtp: number): AtmDriftReport {
     const clean = canonicalizeSymbol(symbol);
     const currentCached = this.getAtmPremium(clean);
@@ -243,13 +248,20 @@ class OptionsAtmApiService {
       };
     }
 
+    const step = this.getStrikeStep(clean, spotLtp);
+    const hysteresisBuffer = step * 0.2;
+    const distFromCached = Math.abs(spotLtp - cachedStrike);
+    const hasCrossedHysteresis = distFromCached >= step * 0.5 + hysteresisBuffer;
+
+    const hasShifted = cachedStrike !== targetAtmStrike && hasCrossedHysteresis;
+
     return {
       symbol: clean,
       spotLtp,
       cachedStrike,
       targetAtmStrike,
-      hasShifted: cachedStrike !== targetAtmStrike,
-      shiftDeltaPts: targetAtmStrike - cachedStrike,
+      hasShifted,
+      shiftDeltaPts: hasShifted ? targetAtmStrike - cachedStrike : 0,
     };
   }
 
@@ -320,7 +332,6 @@ class OptionsAtmApiService {
           return null;
         }
 
-        // On success: reset error counter
         this.consecutiveErrors = 0;
         this.appliedSeq = currentSeq;
 
@@ -503,7 +514,6 @@ class OptionsAtmApiService {
           ? FAST_POLL_INTERVAL_MS
           : SLOW_POLL_INTERVAL_MS;
 
-    // Polly.js Error-streak backoff: adds jittered exponential delay on persistent failures
     if (this.consecutiveErrors > 0 && delayMs === undefined) {
       const errorBackoff = calculateBackoffWithJitter(
         this.consecutiveErrors,

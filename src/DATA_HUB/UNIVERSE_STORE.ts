@@ -222,7 +222,7 @@ class UniverseStore {
       try {
         localStorage.removeItem(STORAGE_KEY);
       } catch {
-        // Ignore quota/sandbox errors
+        // Ignore storage restrictions
       }
     }
   }

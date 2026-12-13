@@ -23,8 +23,9 @@ import type { ConnectionStatus, Quote } from './MARKET_TYPES';
  * ============================================================================
  * CENTRAL DATA HUB LIFECYCLE COORDINATOR
  * Single Responsibility: Deterministic Boot, Teardown, Reconnect Gap-Fill,
- * Focus Express Seeding, Proactive ATM Drift Revalidation, No-Token Guard,
- * Unified Session Predicate Wiring, and Read-Only Health Telemetry.
+ * Focus Express Seeding, Proactive ATM Drift Revalidation, Window Focus Revalidation
+ * (TanStack Query / Apollo Pattern), No-Token Guard, Unified Session Predicate Wiring,
+ * and Read-Only Health Telemetry.
  * Zero UI, Zero Fake Data, React StrictMode Safe.
  * ============================================================================
  */
@@ -53,6 +54,7 @@ export interface DataHubHealthSnapshot {
 }
 
 type HealthListener = (snapshot: DataHubHealthSnapshot) => void;
+type HubEventListener = (event: 'ready' | 'sync' | 'stale') => void;
 export type SessionActivePredicate = (nowMs: number) => boolean;
 
 const CORE_EXPRESS_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
@@ -63,6 +65,7 @@ const PRE_OPEN_END_MIN = 9 * 60 + 15; // 09:15 IST
 const UNIVERSE_CHECK_MS = 120_000;
 const MOVER_SEED_COOLDOWN_MS = 30_000;
 const RECONNECT_SYNC_COOLDOWN_MS = 5_000;
+const VISIBILITY_STALE_THRESHOLD_MS = 30_000;
 
 function getIstMinuteOfDay(nowMs = Date.now()): number {
   const ist = new Date(nowMs + IST_OFFSET_MS);
@@ -79,15 +82,18 @@ class DataHubCoordinator {
 
   private unsubscribers: Array<() => void> = [];
   private healthListeners = new Set<HealthListener>();
+  private hubEventListeners = new Set<HubEventListener>();
   private universeTimer: ReturnType<typeof globalThis.setInterval> | null =
     null;
   private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null =
     null;
   private lastMoverSeedAt = 0;
   private lastReconnectSyncAt = 0;
+  private lastVisibleAt = Date.now();
   private hasConnectedOnce = false;
   private prevSseStatus: ConnectionStatus = 'disconnected';
   private onlineListenerAttached = false;
+  private visibilityListenerAttached = false;
 
   /**
    * Wires a single external session-active predicate (e.g. SHARED_LIB `isMarketSessionTime`)
@@ -105,11 +111,28 @@ class DataHubCoordinator {
     try {
       listener(this.getHealth());
     } catch {
-      // isolate subscriber error
+      // Isolate subscriber error
     }
     return () => {
       this.healthListeners.delete(listener);
     };
+  }
+
+  public subscribeEvents(listener: HubEventListener): () => void {
+    this.hubEventListeners.add(listener);
+    return () => {
+      this.hubEventListeners.delete(listener);
+    };
+  }
+
+  private emitEvent(event: 'ready' | 'sync' | 'stale'): void {
+    this.hubEventListeners.forEach((fn) => {
+      try {
+        fn(event);
+      } catch {
+        // Isolate subscriber error
+      }
+    });
   }
 
   private notifyHealthListeners(): void {
@@ -119,7 +142,7 @@ class DataHubCoordinator {
       try {
         fn(snap);
       } catch {
-        // isolate subscriber error
+        // Isolate subscriber error
       }
     });
   }
@@ -188,6 +211,7 @@ class DataHubCoordinator {
       if (Object.keys(snapshot).length > 0) {
         useMarketStore.getState().updateBatchQuotes(snapshot, true);
         candleCache.ingestQuoteBatch(snapshot);
+        this.emitEvent('sync');
       }
     } catch {
       // Abort or transient error — SSE continues updating
@@ -208,6 +232,32 @@ class DataHubCoordinator {
       void optionsAtmApi.fetchAtmQuotes(true);
       void optionChainService.refreshMarket(true);
       void sseStream.connect();
+    }
+  };
+
+  /**
+   * TanStack Query v5 / Apollo Client Pattern (Window Focus Revalidation):
+   * When user returns to the tab after >30s away, immediately revalidates quotes and chain.
+   */
+  private handleVisibilityChange = (): void => {
+    if (!this.running || typeof document === 'undefined') return;
+
+    if (document.visibilityState === 'visible') {
+      const now = Date.now();
+      const elapsed = now - this.lastVisibleAt;
+      this.lastVisibleAt = now;
+
+      if (elapsed >= VISIBILITY_STALE_THRESHOLD_MS) {
+        this.emitEvent('stale');
+        void this.recoverMissedQuotesSnapshot(this.bootGeneration);
+        void optionsAtmApi.fetchAtmQuotes(true);
+        void optionChainService.refreshMarket(true);
+        if (!sseStream.isConnected()) {
+          void sseStream.connect();
+        }
+      }
+    } else {
+      this.lastVisibleAt = Date.now();
     }
   };
 
@@ -233,12 +283,12 @@ class DataHubCoordinator {
           this.hasConnectedOnce &&
           (previous === 'disconnected' || previous === 'error')
         ) {
-          // Reconnect hook: refresh Spot, Options ATM & Option Chain immediately
           void this.recoverMissedQuotesSnapshot(gen);
           void optionsAtmApi.fetchAtmQuotes(true);
           void optionChainService.refreshMarket(true);
         }
         this.hasConnectedOnce = true;
+        this.emitEvent('ready');
       }
     });
 
@@ -247,7 +297,6 @@ class DataHubCoordinator {
       useMarketStore.getState().setLastTickAt(ts);
     });
 
-    // Express-Lane Candle Seed whenever user switches focus symbol
     const unsubFocus = useMarketStore.subscribe((state, prevState) => {
       if (!this.running || this.bootGeneration !== gen) return;
       if (state.focus && state.focus !== prevState.focus) {
@@ -255,11 +304,11 @@ class DataHubCoordinator {
       }
     });
 
-    // Register any newly discovered F&O stock keys after daily universe sync
     const unsubUniverse = universeStore.subscribe(() => {
       if (!this.running || this.bootGeneration !== gen) return;
       candleCache.registerInstrumentKeys(universeStore.getAllStocks());
       this.notifyHealthListeners();
+      this.emitEvent('sync');
     });
 
     this.unsubscribers.push(
@@ -273,6 +322,11 @@ class DataHubCoordinator {
     if (typeof window !== 'undefined' && !this.onlineListenerAttached) {
       window.addEventListener('online', this.handleBrowserOnline);
       this.onlineListenerAttached = true;
+    }
+
+    if (typeof document !== 'undefined' && !this.visibilityListenerAttached) {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+      this.visibilityListenerAttached = true;
     }
   }
 
@@ -298,10 +352,6 @@ class DataHubCoordinator {
     }
   }
 
-  /**
-   * Idempotent Central Boot:
-   * Safe under React StrictMode double-mounts; guarantees zero duplicate streams/pollers.
-   */
   public start(): void {
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
@@ -338,13 +388,11 @@ class DataHubCoordinator {
     forceFresh = false
   ): Promise<void> {
     try {
-      // Step 1: Always verify live Backend Health & Token Status (bypassCache = true)
       const statusRes = await fetchBackendStatus(signal, true);
       if (!this.running || this.bootGeneration !== gen || signal.aborted) {
         return;
       }
 
-      // No-Token Fast Guard: stop immediately instead of spamming reconnect loops
       if (statusRes.ok && !statusRes.hasToken) {
         useMarketStore
           .getState()
@@ -356,7 +404,6 @@ class DataHubCoordinator {
         return;
       }
 
-      // Step 2: Fast REST Quotes Bootstrap (/api/quotes)
       if (statusRes.ok) {
         const initialQuotes = await fetchLiveQuotes(signal, forceFresh);
         if (!this.running || this.bootGeneration !== gen || signal.aborted) {
@@ -364,14 +411,13 @@ class DataHubCoordinator {
         }
 
         if (Object.keys(initialQuotes).length > 0) {
-          // updateTickTimer = false here so we don't fake a 0s latency tick on boot
           useMarketStore.getState().updateBatchQuotes(initialQuotes, false);
           candleCache.ingestQuoteBatch(initialQuotes);
           this.scheduleTopMoverCandleSeeds(initialQuotes);
+          this.emitEvent('sync');
         }
       }
 
-      // Step 3: Start Live Stream & Adaptive Option Pollers
       sseStream.start();
       optionsAtmApi.startAtmPolling();
       optionChainService.startPolling();
@@ -381,7 +427,6 @@ class DataHubCoordinator {
         void optionChainService.refreshMarket(true);
       }
 
-      // Step 4: Express-Lane Candle Seed for Core Indices + Active Focus Symbol
       if (statusRes.ok) {
         const focusSym = useMarketStore.getState().focus;
         const expressTargets = Array.from(
@@ -390,11 +435,11 @@ class DataHubCoordinator {
         void candleCache.seedBatch(expressTargets, true);
       }
       this.notifyHealthListeners();
+      this.emitEvent('ready');
     } catch (err: unknown) {
       if (isAbortError(err)) return;
       if (!this.running || this.bootGeneration !== gen) return;
 
-      // If REST snapshot fails, still start live stream & pollers
       sseStream.start();
       optionsAtmApi.startAtmPolling();
       optionChainService.startPolling();
@@ -402,10 +447,6 @@ class DataHubCoordinator {
     }
   }
 
-  /**
-   * Clean Teardown: aborts in-flight boot calls & candle seed workers, stops all
-   * pollers, closes SSE, and unregisters all listeners cleanly.
-   */
   public stop(): void {
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
@@ -429,11 +470,16 @@ class DataHubCoordinator {
       this.onlineListenerAttached = false;
     }
 
+    if (typeof document !== 'undefined' && this.visibilityListenerAttached) {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+      this.visibilityListenerAttached = false;
+    }
+
     for (let i = 0; i < this.unsubscribers.length; i++) {
       try {
         this.unsubscribers[i]();
       } catch {
-        // isolate cleanup failures
+        // Isolate cleanup failures
       }
     }
     this.unsubscribers = [];
@@ -444,10 +490,6 @@ class DataHubCoordinator {
     this.notifyHealthListeners();
   }
 
-  /**
-   * Manual / Auto-Healer Hard Reconnect (used by WS Status Badge, Alert Bell & Doctor Agent).
-   * Bypasses cached status/quotes/options snapshots so recovery takes effect immediately.
-   */
   public reconnect(): void {
     this.stop();
     this.forceNextBoot = true;
@@ -457,9 +499,6 @@ class DataHubCoordinator {
     }, 250);
   }
 
-  /**
-   * Read-only diagnostic snapshot for Alert Bell & System Doctor Agent.
-   */
   public getHealth(): DataHubHealthSnapshot {
     const storeState = useMarketStore.getState();
     const sseStats = sseStream.getConnectionStats();
@@ -501,6 +540,9 @@ export const getDataHubHealth = (): DataHubHealthSnapshot =>
 export const subscribeDataHubHealth = (
   listener: HealthListener
 ): (() => void) => dataHubCoordinator.subscribeHealth(listener);
+export const subscribeDataHubEvents = (
+  listener: HubEventListener
+): (() => void) => dataHubCoordinator.subscribeEvents(listener);
 export const configureDataHubSessionPredicate = (
   predicate: SessionActivePredicate
 ): void => dataHubCoordinator.configureSessionPredicate(predicate);

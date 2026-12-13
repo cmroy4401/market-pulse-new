@@ -3,49 +3,84 @@
 /**
  * ============================================================================
  * INSTITUTIONAL BUILD-UP CLASSIFICATION ENGINE
- * Single Responsibility: Determines Long/Short Buildup based on Price & OI Delta.
- * Zero DOM, HFT-Optimized Early-Exit Branching, Strict Readonly Thresholds.
+ * Single Responsibility: Fail-safe Price + Open Interest buildup classification,
+ * multi-timeframe noise floors, thin-book starting-OI guards, and O(1)
+ * directional/positioning predicates.
+ * Zero DOM, Zero React, Zero NaN Noise-Floor Bypass, Pure O(1) Branching.
  * ============================================================================
  */
 
-/**
- * Core institutional build-up classifications.
- * Replaces loose strings with strict type union.
- */
-export type BuildUpCode = 
-  | 'LONG_BUILD' 
-  | 'SHORT_BUILD' 
-  | 'SHORT_COVER' 
-  | 'LONG_UNWIND' 
+export type BuildUpCode =
+  | 'LONG_BUILD'
+  | 'SHORT_BUILD'
+  | 'SHORT_COVER'
+  | 'LONG_UNWIND'
   | 'NEUTRAL';
 
-export type BuildUpWindow = '1m' | '5m' | '15m' | '1h' | '1d' | 'live';
+/** Backward-compatible type alias for Market Flow & Option Scanner bridges. */
+export type BuildUp = BuildUpCode;
 
-/**
- * Pre-defined noise floors per timeframe.
- * If moves are smaller than these percentages, it is classified as 'NEUTRAL' 
- * to filter out standard market chop.
- * Typed as strictly readonly for V8 engine optimization.
- */
-export const BUILD_UP_NOISE_FLOOR: Record<BuildUpWindow, { readonly oiPct: number; readonly pricePct: number }> = {
-  '1m':   { oiPct: 0.5, pricePct: 1.0 },
-  '5m':   { oiPct: 1.0, pricePct: 0.5 },
-  '15m':  { oiPct: 1.0, pricePct: 0.5 },
-  '1h':   { oiPct: 2.0, pricePct: 0.5 },
-  '1d':   { oiPct: 2.0, pricePct: 0.5 },
-  'live': { oiPct: 2.0, pricePct: 0.5 },
-} as const;
+export type BuildUpWindow = '1m' | '5m' | '15m' | '30m' | '1h' | '1d' | 'live';
 
-/**
- * Safely validates if a metric is usable for math.
- */
-function isUsable(val: number | undefined | null): val is number {
-  return val !== undefined && val !== null && !Number.isNaN(val) && Number.isFinite(val);
+export interface BuildUpNoiseFloor {
+  readonly oiPct: number;
+  readonly pricePct: number;
 }
 
 /**
- * O(1) Classifies market direction based on Price and Open Interest (OI) changes.
- * Handles edge cases like new contracts (0 previous OI).
+ * Frozen multi-timeframe noise floors.
+ * Moves strictly smaller than these percentage thresholds classify as 'NEUTRAL'
+ * to filter out low-conviction intraday chop.
+ */
+export const BUILD_UP_NOISE_FLOOR: Readonly<
+  Record<BuildUpWindow, BuildUpNoiseFloor>
+> = Object.freeze({
+  '1m': Object.freeze({ oiPct: 0.5, pricePct: 1.0 }),
+  '5m': Object.freeze({ oiPct: 1.0, pricePct: 0.5 }),
+  '15m': Object.freeze({ oiPct: 1.0, pricePct: 0.5 }),
+  '30m': Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
+  '1h': Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
+  '1d': Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
+  live: Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
+});
+
+const NORMALIZE_MAP: Readonly<Record<string, BuildUpCode>> = Object.freeze({
+  LONG_BUILD: 'LONG_BUILD',
+  'LONG BUILDUP': 'LONG_BUILD',
+  'LONG BUILD-UP': 'LONG_BUILD',
+  'LONG BUILD': 'LONG_BUILD',
+  LB: 'LONG_BUILD',
+
+  SHORT_BUILD: 'SHORT_BUILD',
+  'SHORT BUILDUP': 'SHORT_BUILD',
+  'SHORT BUILD-UP': 'SHORT_BUILD',
+  'SHORT BUILD': 'SHORT_BUILD',
+  SB: 'SHORT_BUILD',
+
+  SHORT_COVER: 'SHORT_COVER',
+  'SHORT COVERING': 'SHORT_COVER',
+  'SHORT COVER': 'SHORT_COVER',
+  SC: 'SHORT_COVER',
+
+  LONG_UNWIND: 'LONG_UNWIND',
+  'LONG UNWINDING': 'LONG_UNWIND',
+  'LONG UNWIND': 'LONG_UNWIND',
+  LU: 'LONG_UNWIND',
+
+  NEUTRAL: 'NEUTRAL',
+  'NO CLEAR PATTERN': 'NEUTRAL',
+});
+
+function isUsable(val: number | undefined | null): val is number {
+  return typeof val === 'number' && Number.isFinite(val);
+}
+
+/**
+ * O(1) Fail-Safe Institutional Build-Up Classifier:
+ * - Guards every numeric input against NaN/Infinity before threshold comparisons
+ * - Applies timeframe noise floors to both price and Open Interest changes
+ * - Handles newly opened contracts (prevOi === 0) with price-floor protection
+ * - Supports optional `minStartOi` thin-book guard to prevent tiny-base % distortion
  */
 export function classifyBuildUp(
   priceChg: number,
@@ -53,34 +88,92 @@ export function classifyBuildUp(
   oiChgPct: number,
   prevOi?: number,
   timeframe: BuildUpWindow = 'live',
-  priceChgPct?: number
+  priceChgPct?: number,
+  minStartOi = 0
 ): BuildUpCode {
-  
-  // Guard: New listed contracts with 0 previous OI but positive new OI
+  if (!isUsable(priceChg) || !isUsable(oiChg)) {
+    return 'NEUTRAL';
+  }
+  if (priceChg === 0 || oiChg === 0) {
+    return 'NEUTRAL';
+  }
+
+  const floor = BUILD_UP_NOISE_FLOOR[timeframe] ?? BUILD_UP_NOISE_FLOOR.live;
+  const priceMetric = isUsable(priceChgPct)
+    ? Math.abs(priceChgPct)
+    : Math.abs(priceChg);
+
+  // Price noise floor applies to all contracts (including fresh openings)
+  if (priceMetric < floor.pricePct) {
+    return 'NEUTRAL';
+  }
+
+  const safeMinOi =
+    isUsable(minStartOi) && minStartOi > 0 ? minStartOi : 0;
+
+  // Freshly opened contract (0 starting OI, positive new OI added)
   if (prevOi === 0 && oiChg > 0) {
-    if (priceChg > 0) return 'LONG_BUILD';
-    if (priceChg < 0) return 'SHORT_BUILD';
+    if (safeMinOi > 0 && oiChg < safeMinOi) {
+      return 'NEUTRAL';
+    }
+    return priceChg > 0 ? 'LONG_BUILD' : 'SHORT_BUILD';
+  }
+
+  // Thin-book starting OI guard
+  if (safeMinOi > 0 && isUsable(prevOi) && prevOi < safeMinOi) {
     return 'NEUTRAL';
   }
 
-  const hasPct = isUsable(priceChgPct);
-  const priceMetric = hasPct ? Math.abs(priceChgPct) : Math.abs(priceChg);
-  
-  const floor = BUILD_UP_NOISE_FLOOR[timeframe];
-
-  // HFT Early-Exit: Ignore chops inside the noise floor
-  if (Math.abs(oiChgPct) < floor.oiPct || priceMetric < floor.pricePct) {
+  // Strict NaN guard prevents IEEE-754 `Math.abs(NaN) < floor.oiPct === false` bypass
+  if (!isUsable(oiChgPct) || Math.abs(oiChgPct) < floor.oiPct) {
     return 'NEUTRAL';
   }
 
-  // Branch-optimized Institutional Classification logic
   if (priceChg > 0) {
     return oiChg > 0 ? 'LONG_BUILD' : 'SHORT_COVER';
   }
-  
-  if (priceChg < 0) {
-    return oiChg > 0 ? 'SHORT_BUILD' : 'LONG_UNWIND';
-  }
+  return oiChg > 0 ? 'SHORT_BUILD' : 'LONG_UNWIND';
+}
 
-  return 'NEUTRAL';
+/** Drop-in alias for Market Flow & Option Scanner modules. */
+export const classify = classifyBuildUp;
+
+/** Returns true for bullish positioning (Long build-up or Short covering). */
+export function isBullishBuildUp(
+  code: BuildUpCode | null | undefined
+): boolean {
+  return code === 'LONG_BUILD' || code === 'SHORT_COVER';
+}
+
+/** Returns true for bearish positioning (Short build-up or Long unwinding). */
+export function isBearishBuildUp(
+  code: BuildUpCode | null | undefined
+): boolean {
+  return code === 'SHORT_BUILD' || code === 'LONG_UNWIND';
+}
+
+/** Returns true when fresh positions are opening (OI rising: LB / SB). */
+export function isFreshBuildUp(
+  code: BuildUpCode | null | undefined
+): boolean {
+  return code === 'LONG_BUILD' || code === 'SHORT_BUILD';
+}
+
+/** Returns true when existing positions are closing (OI falling: SC / LU). */
+export function isUnwindingBuildUp(
+  code: BuildUpCode | null | undefined
+): boolean {
+  return code === 'SHORT_COVER' || code === 'LONG_UNWIND';
+}
+
+/**
+ * O(1) Normalizer converting any canonical code, short code ('LB'), or display
+ * label ('Long Buildup', 'Short covering') into a strict BuildUpCode.
+ */
+export function normalizeBuildUpCode(
+  input: string | null | undefined
+): BuildUpCode {
+  if (!input) return 'NEUTRAL';
+  const key = input.trim().toUpperCase().replace(/\s+/g, ' ');
+  return NORMALIZE_MAP[key] ?? 'NEUTRAL';
 }

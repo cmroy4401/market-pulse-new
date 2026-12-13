@@ -25,6 +25,13 @@ export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
  * Telemetry, Focus Symbol, and Chart Popup Launcher.
  * Zero Network Fetch, Zero Secret Storage, Canonical Key Normalization,
  * and Atomic + Shallow-Diff Selectors (including `useQuoteChangePts`).
+ * 
+ * Benchmarked Repos:
+ *   1. Zustand v5 (pmndrs/zustand): Shallow-diff atomic selectors and React 19
+ *      `useSyncExternalStore` optimization.
+ *   2. Redux Toolkit (reduxjs/redux-toolkit): Immutable normalized slice updates.
+ *   3. OpenBB (OpenBB-finance/OpenBBTerminal): Ticker key canonicalization and
+ *      rupees/percentage change precomputations.
  * ============================================================================
  */
 

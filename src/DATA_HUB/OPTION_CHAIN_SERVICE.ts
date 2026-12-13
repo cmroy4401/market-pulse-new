@@ -36,15 +36,17 @@ export type { OptionChainDiagnostics };
  * ============================================================================
  * OPTION CHAIN CENTRAL SERVICE & MULTI-EXPIRY LEG SELECTOR
  * Single Responsibility: Central Option Chain Cache, 35s Adaptive Poller,
- * Monotonic Race-Guard, WeakMap OI Walls Cache, Expiry-Keyed Structural Sharing,
+ * Monotonic Race-Guard, WeakMap OI Walls Cache with Expected Move & Straddle Premium,
+ * Composite Expiry-Keyed Indexing (QuantConnect Lean Pattern), Structural Sharing,
  * and Verified 1-ITM (Index) / ATM (Stock) Multi-Expiry Leg Selector.
  * 
  * Benchmarked Repos:
  *   1. QuantConnect Lean (QuantConnect/Lean): Multi-expiry option chain snapshot
- *      provider and strike/leg resolution models.
+ *      provider, strike resolution models, and composite expiry index lookups.
  *   2. Vercel SWR (vercel/swr): Structural sharing on nested arrays to eliminate
  *      React component re-render cascades.
- *   3. OpenBB (OpenBB-finance/OpenBBTerminal): Greeks and bid-ask spread liquidity gating.
+ *   3. OpenBB (OpenBB-finance/OpenBBTerminal): Greeks, straddle expected move,
+ *      and bid-ask spread liquidity gating.
  * 
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================
@@ -55,6 +57,8 @@ type SessionActivePredicate = (nowMs: number) => boolean;
 interface MemoizedSeriesWalls {
   readonly maxPainStrike: number | null;
   readonly pcr: number | null;
+  readonly straddlePremium: number | null;
+  readonly expectedMovePts: number | null;
   lastSpot: number;
   walls: OptionChainWalls;
 }
@@ -192,8 +196,9 @@ class OptionChainService {
   private fetchSeq = 0;
   private appliedSeq = 0;
 
+  // QuantConnect Lean Pattern: Composite Pre-Indexed Lookups (Zero array scanning)
   private nearSeriesIndex = new Map<string, ParsedContractSeries>();
-  private seriesByExpiryIndex = new Map<string, ParsedContractSeries>();
+  private seriesBySymbolAndExpiryIndex = new Map<string, ParsedContractSeries>();
   private expiriesBySymbol = new Map<string, string[]>();
   private wallsCache = new WeakMap<ParsedContractSeries, MemoizedSeriesWalls>();
 
@@ -310,17 +315,19 @@ class OptionChainService {
     if (!symbol || !expiry) return null;
     const canonical = canonicalizeSymbol(symbol);
     return canonical
-      ? this.seriesByExpiryIndex.get(`${canonical}|${expiry.trim()}`) ?? null
+      ? this.seriesBySymbolAndExpiryIndex.get(
+          `${canonical}|${expiry.trim()}`
+        ) ?? null
       : null;
   }
 
   private rebuildSeriesIndexes(market: ParsedMarketFile): void {
     const nextNear = new Map<string, ParsedContractSeries>();
-    const nextByExpiry = new Map<string, ParsedContractSeries>();
+    const nextBySymbolAndExpiry = new Map<string, ParsedContractSeries>();
 
     for (let i = 0; i < market.series.length; i++) {
       const s = market.series[i];
-      nextByExpiry.set(`${s.symbol}|${s.expiry}`, s);
+      nextBySymbolAndExpiry.set(`${s.symbol}|${s.expiry}`, s);
 
       if (!s.isLive) continue;
       const existing = nextNear.get(s.symbol);
@@ -330,7 +337,7 @@ class OptionChainService {
     }
 
     this.nearSeriesIndex = nextNear;
-    this.seriesByExpiryIndex = nextByExpiry;
+    this.seriesBySymbolAndExpiryIndex = nextBySymbolAndExpiry;
     this.expiriesBySymbol.clear();
   }
 
@@ -374,7 +381,6 @@ class OptionChainService {
           }
         );
 
-        // Monotonic sequence guard: ignore if a newer forced request has already completed
         if (currentSeq < this.appliedSeq) {
           return this.cachedMarket;
         }
@@ -391,7 +397,6 @@ class OptionChainService {
           return this.cachedMarket;
         }
 
-        // Reject out-of-order older market snapshot timestamps
         if (
           this.cachedMarket &&
           (parsed.date < this.cachedMarket.date ||
@@ -403,10 +408,9 @@ class OptionChainService {
 
         this.appliedSeq = currentSeq;
 
-        // Apply Expiry-Keyed Structural Sharing & Rebuild Matrices only when modified
         for (let i = 0; i < parsed.series.length; i++) {
           const incoming = parsed.series[i];
-          const prevSeries = this.seriesByExpiryIndex.get(
+          const prevSeries = this.seriesBySymbolAndExpiryIndex.get(
             `${incoming.symbol}|${incoming.expiry}`
           );
           const shared = shareSeries(prevSeries, incoming);
@@ -450,49 +454,59 @@ class OptionChainService {
   }
 
   /**
-   * Computes Open Interest Walls (Call Wall, Put Wall, Max Pain & PCR) via pure
-   * `STRIKE_MATRIX_INDEXER.computeOiWalls` and memoizes per series instance via WeakMap.
+   * Computes Open Interest Walls, Straddle Premium, and Expected Move via pure math
+   * and memoizes per series instance via WeakMap (OpenBB Pattern).
    */
   public findOiWalls(
     series: ParsedContractSeries,
     spot: number
-  ): OptionChainWalls {
+  ): OptionChainWalls & { straddlePremium: number | null; expectedMovePts: number | null } {
     const effectiveSpot = spot > 0 ? spot : series.spot;
     const cached = this.wallsCache.get(series);
 
     if (cached && cached.lastSpot === effectiveSpot) {
-      return cached.walls;
+      return {
+        ...cached.walls,
+        straddlePremium: cached.straddlePremium,
+        expectedMovePts: cached.expectedMovePts,
+      };
     }
 
-    if (cached) {
-      const updatedWalls = computeOiWalls(
-        series.quotes,
-        series.strikes,
-        effectiveSpot,
-        {
-          maxPainStrike: cached.maxPainStrike,
-          pcr: cached.pcr,
-        }
-      );
-      cached.lastSpot = effectiveSpot;
-      cached.walls = updatedWalls;
-      return updatedWalls;
-    }
-
-    const initialWalls = computeOiWalls(
-      series.quotes,
-      series.strikes,
-      effectiveSpot
-    );
-
-    this.wallsCache.set(series, {
-      maxPainStrike: initialWalls.maxPainStrike,
-      pcr: initialWalls.pcr,
-      lastSpot: effectiveSpot,
-      walls: initialWalls,
+    const walls = computeOiWalls(series.quotes, series.strikes, effectiveSpot, {
+      maxPainStrike: cached?.maxPainStrike,
+      pcr: cached?.pcr,
     });
 
-    return initialWalls;
+    const atmStrike =
+      series.atm && series.atm > 0
+        ? series.atm
+        : findLiquidAtmStrike(series.strikeMap, series.strikes, effectiveSpot);
+
+    let straddlePremium: number | null = null;
+    let expectedMovePts: number | null = null;
+
+    if (atmStrike > 0) {
+      const pair = getStrikePair(series.strikeMap, atmStrike);
+      if (pair && pair.ce && pair.pe && pair.ce.ltp > 0 && pair.pe.ltp > 0) {
+        straddlePremium = Number((pair.ce.ltp + pair.pe.ltp).toFixed(2));
+        expectedMovePts = Number((straddlePremium * 0.85).toFixed(2));
+      }
+    }
+
+    this.wallsCache.set(series, {
+      maxPainStrike: walls.maxPainStrike,
+      pcr: walls.pcr,
+      straddlePremium,
+      expectedMovePts,
+      lastSpot: effectiveSpot,
+      walls,
+    });
+
+    return {
+      ...walls,
+      straddlePremium,
+      expectedMovePts,
+    };
   }
 
   /**
@@ -518,7 +532,6 @@ class OptionChainService {
 
     const liveAtm: AtmOptionRecord | null = optionsAtmApi.getAtmQuote(sym);
 
-    // QuantConnect Lean Pattern: Multi-expiry support
     const series = targetExpiry
       ? this.getSeriesByExpiry(sym, targetExpiry) ?? this.getNearSeries(sym)
       : this.getNearSeries(sym);
@@ -528,11 +541,13 @@ class OptionChainService {
     let targetStrike =
       preferredStrike && preferredStrike > 0 ? preferredStrike : 0;
     let chainQuote: ParsedContractQuote | null = null;
-    let walls: OptionChainWalls = {
-      putWallStrike: null,
-      callWallStrike: null,
-      maxPainStrike: null,
-      pcr: null,
+    let walls = {
+      putWallStrike: null as number | null,
+      callWallStrike: null as number | null,
+      maxPainStrike: null as number | null,
+      pcr: null as number | null,
+      straddlePremium: null as number | null,
+      expectedMovePts: null as number | null,
     };
 
     if (series && effectiveSpot > 0) {
@@ -571,8 +586,9 @@ class OptionChainService {
     let liveAsk = 0;
     let liveOi = 0;
 
-    // Overlay live ATM quotes only when evaluating near expiry
-    const isNearExpiry = !targetExpiry || (series && series.expiry === this.getNearSeries(sym)?.expiry);
+    const isNearExpiry =
+      !targetExpiry ||
+      (series && series.expiry === this.getNearSeries(sym)?.expiry);
 
     if (liveAtm && isNearExpiry) {
       if (isIndex) {

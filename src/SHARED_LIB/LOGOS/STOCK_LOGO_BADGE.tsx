@@ -1,6 +1,11 @@
 // src/SHARED_LIB/LOGOS/STOCK_LOGO_BADGE.tsx
 
-import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   getLogoManifestVersion,
   isLogoManifestLoaded,
@@ -13,10 +18,11 @@ import {
 /**
  * ============================================================================
  * SHARED STOCK & INDEX LOGO BADGE UI
- * Single Responsibility: Renders a crisp local brand logo from LOGO_MANIFEST
- * with instant deterministic monogram fallback, zero broken-image flash, and
- * zero external CDN requests.
- * React 19 Concurrent-Safe (`useSyncExternalStore`) + Memoized for 220+ rows.
+ * Single Responsibility: Renders a zero-flash local brand logo from
+ * LOGO_MANIFEST with synchronous cached-image detection, instant deterministic
+ * monogram fallback, and zero external CDN requests.
+ * Benchmarked: Radix UI Avatar (`img.complete` + status state machine) &
+ * React 19 `useSyncExternalStore` for 220+ stock rows.
  * ============================================================================
  */
 
@@ -32,15 +38,22 @@ export interface StockLogoBadgeProps {
 
 const INDEX_MONOGRAMS: Readonly<Record<string, string>> = Object.freeze({
   NIFTY: 'NF',
+  'NIFTY 50': 'NF',
+  NIFTY50: 'NF',
   BANKNIFTY: 'BN',
+  'BANK NIFTY': 'BN',
+  'NIFTY BANK': 'BN',
   FINNIFTY: 'FN',
+  'FIN NIFTY': 'FN',
   MIDCPNIFTY: 'MC',
+  'MIDCAP NIFTY': 'MC',
   NIFTYNXT50: 'N5',
   SENSEX: 'SX',
   SENSEX50: 'S5',
   BANKEX: 'BX',
   FOCIT: 'IT',
   INDIAVIX: 'VX',
+  'INDIA VIX': 'VX',
 });
 
 const AUTO_PALETTES: readonly string[] = Object.freeze([
@@ -63,7 +76,20 @@ const SIZE_CLASSES: Readonly<Record<StockBadgeSize, string>> = Object.freeze({
   lg: 'w-8 h-8 text-xs',
 });
 
+/** Global memory cache of already-decoded local logo URLs for zero-flash re-mounts. */
+const loadedLogoUrls = new Set<string>();
+const MAX_LOADED_CACHE = 400;
+
 const getServerManifestVersion = (): number => 0;
+
+function stripExchangePrefix(raw: string): string {
+  return (raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^(NSE|BSE):/, '')
+    .replace(/^(NSE_EQ|BSE_EQ|NSE_INDEX|BSE_INDEX)[|:]/, '')
+    .trim();
+}
 
 function getPaletteClass(symbol: string): string {
   if (!symbol) return AUTO_PALETTES[0];
@@ -74,8 +100,17 @@ function getPaletteClass(symbol: string): string {
   return AUTO_PALETTES[Math.abs(hash) % AUTO_PALETTES.length];
 }
 
+function rememberLoadedUrl(url: string): void {
+  if (loadedLogoUrls.has(url)) return;
+  if (loadedLogoUrls.size >= MAX_LOADED_CACHE) {
+    const oldest = loadedLogoUrls.values().next().value;
+    if (oldest) loadedLogoUrls.delete(oldest);
+  }
+  loadedLogoUrls.add(url);
+}
+
 export function getSymbolMonogram(symbol: string): string {
-  const clean = (symbol || '').trim().toUpperCase();
+  const clean = stripExchangePrefix(symbol);
   if (!clean) return '--';
   if (INDEX_MONOGRAMS[clean]) return INDEX_MONOGRAMS[clean];
   const alnum = clean.replace(/[^A-Z0-9]/g, '');
@@ -84,26 +119,53 @@ export function getSymbolMonogram(symbol: string): string {
 
 export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
   ({ symbol, size = 'sm', rounded = 'md', className = '' }) => {
-    const clean = (symbol || '').trim().toUpperCase();
+    const clean = stripExchangePrefix(symbol);
 
-    // Subscribes to global manifest load + global failed-URL updates
     const manifestVersion = useSyncExternalStore(
       subscribeLogoManifest,
       getLogoManifestVersion,
       getServerManifestVersion
     );
 
-    const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+    const logoUrl =
+      manifestVersion >= 0 && clean ? underlyingLogoUrl(clean) : null;
+
+    const [loadedUrl, setLoadedUrl] = useState<string | null>(() =>
+      logoUrl && loadedLogoUrls.has(logoUrl) ? logoUrl : null
+    );
 
     useEffect(() => {
-      if (clean && !isLogoManifestLoaded()) {
-        void loadUnderlyingLogos();
-      }
+      if (!clean || isLogoManifestLoaded()) return undefined;
+      const controller = new AbortController();
+      void loadUnderlyingLogos(false, controller.signal).catch(() => {
+        // Ignored on unmount abort or transient error — monogram remains visible
+      });
+      return () => {
+        controller.abort();
+      };
     }, [clean]);
 
-    // Reading manifestVersion ensures re-evaluation when manifest loads or an asset fails
-    const logoUrl = manifestVersion >= 0 && clean ? underlyingLogoUrl(clean) : null;
-    const isImageReady = Boolean(logoUrl && loadedUrl === logoUrl);
+    useEffect(() => {
+      if (logoUrl && loadedLogoUrls.has(logoUrl) && loadedUrl !== logoUrl) {
+        setLoadedUrl(logoUrl);
+      }
+    }, [logoUrl, loadedUrl]);
+
+    // Radix Avatar pattern: immediately mark ready if browser already decoded image
+    const handleImgRef = useCallback(
+      (img: HTMLImageElement | null) => {
+        if (!img || !logoUrl) return;
+        if (img.complete && img.naturalWidth > 0) {
+          rememberLoadedUrl(logoUrl);
+          setLoadedUrl((prev) => (prev === logoUrl ? prev : logoUrl));
+        }
+      },
+      [logoUrl]
+    );
+
+    const isImageReady = Boolean(
+      logoUrl && (loadedUrl === logoUrl || loadedLogoUrls.has(logoUrl))
+    );
 
     const radiusClass = rounded === 'full' ? 'rounded-full' : 'rounded-md';
     const sizeClass = SIZE_CLASSES[size];
@@ -127,6 +189,7 @@ export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
 
         {logoUrl && (
           <img
+            ref={handleImgRef}
             key={logoUrl}
             src={logoUrl}
             alt=""
@@ -134,8 +197,12 @@ export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
             loading="lazy"
             decoding="async"
             draggable={false}
-            onLoad={() => setLoadedUrl(logoUrl)}
+            onLoad={() => {
+              rememberLoadedUrl(logoUrl);
+              setLoadedUrl(logoUrl);
+            }}
             onError={() => {
+              loadedLogoUrls.delete(logoUrl);
               markLogoUrlFailed(logoUrl);
               setLoadedUrl(null);
             }}

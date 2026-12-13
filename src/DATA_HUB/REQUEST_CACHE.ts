@@ -16,15 +16,16 @@ import {
  * CENTRAL SHARED GET REQUEST DEDUPLICATION, TAGGED LRU CACHE & SWR ENGINE
  * Single Responsibility: Coalescing concurrent identical GET requests,
  * ref-counted AbortSignal cancellation, race-safe Stale-While-Revalidate (SWR)
- * background updates with subscriber broadcast, RFC 7234 Cache-Control header
- * inspection (no-store/max-age), TanStack Query-style in-memory cache mutation
- * (setCachedData/getCachedData), tag-based surgical eviction, RFC 7231 Retry-After
- * parsing, caller data isolation, and token-bucket retries.
+ * background updates with subscriber broadcast & monotonic sequence guard,
+ * RFC 7234 Cache-Control header inspection (no-store/max-age), TanStack Query-style
+ * in-memory cache mutation (setCachedData/getCachedData), tag-based surgical
+ * eviction, RFC 7231 Retry-After parsing, caller data isolation, and token-bucket retries.
  * 
  * Benchmarked Repos:
  *   1. TanStack Query v5 (TanStack/query): Offline pause, query cache subscriber bus,
  *      and setQueryData/getQueryData in-memory mutation pattern.
- *   2. Vercel SWR (vercel/swr): Stale-While-Revalidate mutation broadcast & stale-if-error.
+ *   2. Vercel SWR (vercel/swr): Stale-While-Revalidate mutation broadcast, race-safe
+ *      revalidation sequence tags, and stale-if-error fallback.
  *   3. Axios Cache Interceptor (arthurfiorette/axios-cache-interceptor): RFC 7234
  *      Cache-Control (no-store, no-cache, max-age) upstream header compliance.
  *   4. Next.js Cache (vercel/next.js): Tag-based surgical cache eviction (revalidateTag).
@@ -54,6 +55,8 @@ interface CacheRecord {
   staleUntil: number;
   settledValue?: SettledEntry;
   isRevalidating?: boolean;
+  /** Monotonic sequence counter to prevent out-of-order SWR background updates */
+  revalidateSeq: number;
   swrAbortController?: AbortController;
   abortController: AbortController;
   /** Counts EVERY active caller (both with and without AbortSignal) */
@@ -588,6 +591,7 @@ function getOrStartRequest(
 
         if (!existing.isRevalidating) {
           existing.isRevalidating = true;
+          const currentSeq = ++existing.revalidateSeq;
           const swrAbort = new AbortController();
           existing.swrAbortController = swrAbort;
 
@@ -599,14 +603,16 @@ function getOrStartRequest(
             swrAbort.signal
           )
             .then((settled) => {
+              // Discard out-of-order background responses or cancelled requests
               if (
                 swrAbort.signal.aborted ||
-                cacheStore.get(key) !== existing
+                cacheStore.get(key) !== existing ||
+                existing.revalidateSeq !== currentSeq
               ) {
                 return;
               }
+
               if (settled.status >= 200 && settled.status < 300) {
-                // If upstream specifies no-store, do not cache for future TTL reads
                 if (settled.noStore) {
                   deleteCacheEntry(key, existing);
                   return;
@@ -660,6 +666,7 @@ function getOrStartRequest(
     until: 0,
     freshUntil: 0,
     staleUntil: 0,
+    revalidateSeq: 0,
     abortController: sharedAbort,
     totalWaiters: 0,
     expiryTimer: null,
@@ -827,6 +834,7 @@ export function setCachedData<T = unknown>(
     existing.freshUntil = settledAt + ttlMs;
     existing.staleUntil = settledAt + ttlMs + swrMs;
     existing.until = existing.staleUntil;
+    existing.revalidateSeq += 1;
     if (tags.length > 0) {
       for (let t = 0; t < tags.length; t++) existing.tags.add(tags[t]);
     }
@@ -850,6 +858,7 @@ export function setCachedData<T = unknown>(
     until: settledAt + ttlMs + swrMs,
     freshUntil: settledAt + ttlMs,
     staleUntil: settledAt + ttlMs + swrMs,
+    revalidateSeq: 0,
     abortController: sharedAbort,
     totalWaiters: 0,
     expiryTimer: null,

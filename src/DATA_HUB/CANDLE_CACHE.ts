@@ -18,7 +18,7 @@ import type { Quote } from './MARKET_TYPES';
  * CENTRAL SHARED CANDLE CACHE & DUAL-LANE SEED ENGINE
  * Single Responsibility: 1m/5m Shared Candle Buffers (O(1) Ring Buffers),
  * O(1) Direct Forming Bar Accessor, O(1) Memoized IST Session-Anchored
- * Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m), Real-Time Tick Aggregator,
+ * Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m/1440m Daily), Real-Time Tick Aggregator,
  * Abortable Dual-Lane Priority Seed Queue, and Completeness-Verified ORB Range Lock.
  * 
  * Benchmarked Repos:
@@ -27,14 +27,15 @@ import type { Quote } from './MARKET_TYPES';
  *   2. CCXT Pro (ccxt/ccxt.pro): Real-time OHLCV bar consolidation and O(1) latest
  *      forming bar access.
  *   3. TradingView Pine (TradingView/pine-script): Session-anchored multi-timeframe
- *      bar consolidation starting at 09:15 IST.
- *   4. QuantConnect Lean (QuantConnect/Lean): Dual-lane rate-limit safe worker queue.
+ *      bar consolidation starting at 09:15 IST (including Daily 1D TF support).
+ *   4. QuantConnect Lean (QuantConnect/Lean): Dual-lane rate-limit safe worker queue
+ *      with volume anomaly integrity checks.
  * 
  * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
  */
 
-export type ResampleTimeframeMin = 1 | 3 | 5 | 15 | 30 | 60;
+export type ResampleTimeframeMin = 1 | 3 | 5 | 15 | 30 | 60 | 1440;
 
 export interface CachedCandle {
   time: number; // Unix timestamp in seconds (bucket start)
@@ -69,7 +70,7 @@ const IST_OFFSET_MS = IST_OFFSET_SEC * 1_000;
 const DAY_MS = 86_400_000;
 const MARKET_OPEN_MIN = 9 * 60 + 15; // 09:15 IST (555)
 const ORB_LOCK_MIN = 9 * 60 + 30; // 09:30 IST (570)
-const MARKET_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (940 - CAS derivatives close)
+const MARKET_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS derivatives close)
 
 const MAX_1M_BARS = 2250;
 const MAX_5M_BARS = 450;
@@ -95,7 +96,6 @@ const NSE_HOLIDAY_INTS = new Set<number>([
 
 /**
  * High-Performance O(1) Circular Ring Buffer (LMAX Disruptor Pattern)
- * Avoids array reallocation, memory fragmentation, and GC spikes on streaming tick flushes.
  */
 class CandleRingBuffer {
   private buffer: CachedCandle[];
@@ -192,16 +192,21 @@ function normalizeTimestampMs(rawTs: string | number): number {
 
 /**
  * Anchors intraday candle buckets strictly to NSE's 09:15 IST market open
- * (critical for 30m -> 09:15/09:45 and 60m -> 09:15/10:15 bar alignment).
+ * and handles Daily 1440m session day-start buckets.
  */
 function sessionBucketStartSec(
   timeSec: number,
   tfMinutes: ResampleTimeframeMin
 ): number {
   if (tfMinutes === 1) return Math.floor(timeSec / 60) * 60;
-  const stepSec = tfMinutes * 60;
   const istSec = timeSec + IST_OFFSET_SEC;
   const istDayStart = Math.floor(istSec / 86_400) * 86_400;
+
+  if (tfMinutes === 1440) {
+    return istDayStart - IST_OFFSET_SEC;
+  }
+
+  const stepSec = tfMinutes * 60;
   const sessionOpenIst = istDayStart + MARKET_OPEN_MIN * 60;
   const offset = istSec - sessionOpenIst;
   if (offset <= 0) return sessionOpenIst - IST_OFFSET_SEC;
@@ -457,10 +462,6 @@ class SharedCandleCacheEngine {
     await Promise.all(unique.map((s) => this.seedSymbol(s, undefined, priority)));
   }
 
-  /**
-   * Aborts all in-flight candle seed requests and clears pending queues immediately
-   * without wiping already-populated candle buffers.
-   */
   public abortPendingSeeds(): void {
     this.expressQueue = [];
     this.normalQueue = [];
@@ -542,10 +543,6 @@ class SharedCandleCacheEngine {
     }
   }
 
-  /**
-   * Institutional background-safe seed fetcher:
-   * Continues cleanly in background tabs without premature silent drops.
-   */
   private async fetchAndPopulateDualBuffers(
     symbol: string,
     signal: AbortSignal
@@ -670,7 +667,6 @@ class SharedCandleCacheEngine {
       }
     }
 
-    // Merge newer live 1m ticks already captured in memory
     const liveRing1m = this.buffers1m.get(symbol);
     if (liveRing1m && liveRing1m.length() > 0) {
       const liveExisting1m = liveRing1m.toArray();
@@ -699,7 +695,6 @@ class SharedCandleCacheEngine {
       }
       this.buffers1m.set(symbol, ring1m);
 
-      // Build 5m bars strictly from deduplicated sorted1m
       const map5m = new Map<number, CachedCandle>();
       for (let i = 0; i < sorted1m.length; i++) {
         const b1 = sorted1m[i];
@@ -734,8 +729,6 @@ class SharedCandleCacheEngine {
       this.bumpBufferVersion(symbol);
     }
 
-    // Completeness-verified ORB Lock:
-    // Lock only when 09:29 bar is present (`maxOrbMinute >= 569`) OR clock is past 09:32 IST.
     if (hasOrbData && orbHigh > 0 && orbLow < Infinity) {
       const existingOrb = this.orbRanges.get(symbol);
       if (!existingOrb?.locked) {
@@ -757,10 +750,6 @@ class SharedCandleCacheEngine {
     return 'ok';
   }
 
-  /**
-   * Real-time O(1) Tick-to-Candle Aggregator for 1m & 5m forming bars + live ORB.
-   * Handles cumulative broker volume rollover/reset without negative spikes.
-   */
   public ingestQuote(quote: Quote): void {
     if (!quote || !Number.isFinite(quote.ltp) || !(quote.ltp > 0)) return;
     this.checkDayRollover();
@@ -898,8 +887,7 @@ class SharedCandleCacheEngine {
 
   /**
    * CCXT Pro / TradingView Pattern:
-   * High-Performance O(1) Direct Accessor for the active forming bar.
-   * Eliminates full array copies when indicators or HUD only inspect the current bar.
+   * High-Performance O(1) Direct Accessor for the active forming bar with volume integrity checks.
    */
   public getLatestBar(
     symbol: string,
@@ -908,24 +896,28 @@ class SharedCandleCacheEngine {
     const clean = canonicalizeSymbol(symbol);
     if (!clean) return null;
 
+    let bar: CachedCandle | undefined;
     if (tfMinutes === 1) {
-      const ring = this.buffers1m.get(clean);
-      return ring?.getLast() ?? null;
+      bar = this.buffers1m.get(clean)?.getLast();
+    } else if (tfMinutes === 5) {
+      bar = this.buffers5m.get(clean)?.getLast();
+    } else {
+      const resampled = this.getResampledCandles(clean, tfMinutes);
+      bar = resampled.length > 0 ? resampled[resampled.length - 1] : undefined;
     }
 
-    if (tfMinutes === 5) {
-      const ring = this.buffers5m.get(clean);
-      return ring?.getLast() ?? null;
-    }
+    if (!bar) return null;
 
-    const resampled = this.getResampledCandles(clean, tfMinutes);
-    return resampled.length > 0 ? resampled[resampled.length - 1] : null;
+    // Volume integrity check: ensure volume is non-negative and finite
+    return {
+      ...bar,
+      volume: Number.isFinite(bar.volume) && bar.volume >= 0 ? bar.volume : 0,
+    };
   }
 
   /**
    * O(1) Memoized IST 09:15 session-anchored resampler from the shared 1m buffer.
-   * Recomputes ONLY when the symbol's underlying 1m buffer version changes.
-   * Ensures 1m/3m/5m/15m/30m/60m candles are identical across Chart, Strategies, and AI Agents.
+   * Supports 1m, 3m, 5m, 15m, 30m, 60m, and 1440m (Daily 1D) timeframes.
    */
   public getResampledCandles(
     symbol: string,
@@ -957,7 +949,7 @@ class SharedCandleCacheEngine {
         last.high = Math.max(last.high, bar.high);
         last.low = Math.min(last.low, bar.low);
         last.close = bar.close;
-        last.volume += bar.volume;
+        last.volume += Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
       } else {
         out.push({
           time: bucketTime,
@@ -965,7 +957,7 @@ class SharedCandleCacheEngine {
           high: bar.high,
           low: bar.low,
           close: bar.close,
-          volume: bar.volume,
+          volume: Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0,
         });
       }
     }

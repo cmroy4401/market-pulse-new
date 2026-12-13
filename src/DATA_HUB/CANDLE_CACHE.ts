@@ -945,11 +945,13 @@ class SharedCandleCacheEngine {
       const bucketTime = sessionBucketStartSec(bar.time, tfMinutes);
       const last = out[out.length - 1];
 
+      const safeVol = Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
+
       if (last && last.time === bucketTime) {
         last.high = Math.max(last.high, bar.high);
         last.low = Math.min(last.low, bar.low);
         last.close = bar.close;
-        last.volume += Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
+        last.volume += safeVol;
       } else {
         out.push({
           time: bucketTime,
@@ -957,7 +959,7 @@ class SharedCandleCacheEngine {
           high: bar.high,
           low: bar.low,
           close: bar.close,
-          volume: Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0,
+          volume: safeVol,
         });
       }
     }

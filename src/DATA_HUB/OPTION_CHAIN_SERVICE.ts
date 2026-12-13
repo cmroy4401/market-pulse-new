@@ -38,7 +38,7 @@ export type { OptionChainDiagnostics };
  * Single Responsibility: Central Option Chain Cache, 35s Adaptive Poller,
  * Monotonic Race-Guard, WeakMap OI Walls Cache with Expected Move & Straddle Premium,
  * Composite Expiry-Keyed Indexing (QuantConnect Lean Pattern), Structural Sharing,
- * and Verified 1-ITM (Index) / ATM (Stock) Multi-Expiry Leg Selector.
+ * Zero-Depth Liquidity Guard, and Verified 1-ITM (Index) / ATM (Stock) Leg Selector.
  * 
  * Benchmarked Repos:
  *   1. QuantConnect Lean (QuantConnect/Lean): Multi-expiry option chain snapshot
@@ -515,6 +515,7 @@ class OptionChainService {
    * - Stocks: Exact ATM (nearest liquid listed strike)
    * - Supports optional `targetExpiry?: string` (defaults to nearest live expiry series)
    * - Synchronizes live LTP/Bid/Ask/OI from fast OPTIONS_ATM_API when strike & expiry match.
+   * - OpenBB Zero Depth Guard: Flags `Zero Bid/Ask Depth` when bid === 0 && ask === 0.
    * - Exposes unsigned |delta| magnitude (0..1) for risk scaling.
    * - Zero fake prices or guessed deltas: returns null delta & 'unavailable' when missing.
    */
@@ -661,6 +662,10 @@ class OptionChainService {
     if (ltp <= 0) {
       liquid = false;
       liquidityWarning = 'Awaiting real option LTP';
+    } else if (bid === 0 && ask === 0) {
+      // OpenBB Pattern: Zero depth guard for unquoted thin strikes
+      liquid = false;
+      liquidityWarning = 'Zero Bid/Ask Depth';
     } else if (spreadPct !== null && spreadPct > maxAllowedSpread) {
       liquid = false;
       liquidityWarning = `Wide Bid-Ask Spread (${spreadPct}%)`;

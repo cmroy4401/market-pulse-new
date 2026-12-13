@@ -1,15 +1,20 @@
 // src/SHARED_LIB/LOGOS/LOGO_MANIFEST.ts
 
-import { API_TIMEOUTS, buildApiUrl } from '../../DATA_HUB/API_CONFIG';
-import { sharedFetchJson } from '../../DATA_HUB/REQUEST_CACHE';
+import {
+  API_TIMEOUTS,
+  buildApiUrl,
+  isAbortError,
+  sharedFetchJson,
+} from '../../DATA_HUB';
 
 /**
  * ============================================================================
  * LOCAL BRAND LOGO MANIFEST ENGINE
- * Single Responsibility: Load/validate /brand/underlyings/manifest.json via
- * central DATA_HUB cache, resolve safe local asset URLs with symbol alias
- * mapping, track failed image URLs globally, and notify UI subscribers.
- * Zero React/DOM UI, Zero External URLs, Zero Fabricated Paths.
+ * Single Responsibility: Load and validate /brand/underlyings/manifest.json
+ * via the central DATA_HUB barrel cache, resolve safe local asset URLs with
+ * canonical symbol aliases, track globally failed URLs, and notify React 19
+ * `useSyncExternalStore` subscribers.
+ * Zero React/DOM UI, Zero Deep Imports, Zero External URLs, Zero Fake Paths.
  * ============================================================================
  */
 
@@ -26,16 +31,23 @@ export const LOGO_MANIFEST_PATH = `${LOGO_BASE_PATH}/manifest.json`;
 
 const SAFE_FILENAME_RE = /^[A-Za-z0-9._&()-]+\.(?:svg|png|jpe?g|webp|ico)$/i;
 const MAX_FAILED_CACHE = 500;
+const MANIFEST_CACHE_TTL_MS = 300_000;
 
 const SYMBOL_LOGO_ALIASES: Readonly<Record<string, string>> = Object.freeze({
   'NIFTY 50': 'NIFTY',
   NIFTY50: 'NIFTY',
+  NIFTY_50: 'NIFTY',
   'BANK NIFTY': 'BANKNIFTY',
   'NIFTY BANK': 'BANKNIFTY',
+  BANK_NIFTY: 'BANKNIFTY',
   'FIN NIFTY': 'FINNIFTY',
   'NIFTY FIN SERVICE': 'FINNIFTY',
   'MIDCAP NIFTY': 'MIDCPNIFTY',
   'NIFTY MID SELECT': 'MIDCPNIFTY',
+  'NIFTY NEXT 50': 'NIFTYNXT50',
+  'BSE SENSEX': 'SENSEX',
+  'SENSEX 50': 'SENSEX50',
+  'INDIA VIX': 'INDIAVIX',
   TATAMOTORS: 'TMPV',
   ZOMATO: 'ETERNAL',
   LTIM: 'LTM',
@@ -44,7 +56,9 @@ const SYMBOL_LOGO_ALIASES: Readonly<Record<string, string>> = Object.freeze({
 });
 
 let loadedManifest: Readonly<Record<string, UnderlyingLogoEntry>> | null = null;
-let inFlightLoad: Promise<Readonly<Record<string, UnderlyingLogoEntry>>> | null = null;
+let loadedCount = 0;
+let inFlightLoad: Promise<Readonly<Record<string, UnderlyingLogoEntry>>> | null =
+  null;
 let manifestVersion = 0;
 
 const failedUrls = new Set<string>();
@@ -73,23 +87,60 @@ function notifyListeners(): void {
     try {
       fn();
     } catch {
-      // Isolate subscriber errors
+      // Isolate failing UI subscriber
     }
+  });
+}
+
+function createAbortError(signal: AbortSignal): unknown {
+  return (
+    signal.reason ??
+    new DOMException('The operation was aborted.', 'AbortError')
+  );
+}
+
+function raceWithSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError(signal));
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
   });
 }
 
 /**
  * Loads and validates the same-origin logo manifest once via DATA_HUB shared cache.
- * Never locks an empty object on transient network failures so recovery succeeds automatically.
+ * Never caches empty/failed responses so transient warm-up failures cleanly recover.
  */
 export function loadUnderlyingLogos(
-  force = false
+  force = false,
+  signal?: AbortSignal
 ): Promise<Readonly<Record<string, UnderlyingLogoEntry>>> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
   if (!force && loadedManifest !== null) {
     return Promise.resolve(loadedManifest);
   }
   if (!force && inFlightLoad) {
-    return inFlightLoad;
+    return raceWithSignal(inFlightLoad, signal);
   }
 
   const url = buildApiUrl(LOGO_MANIFEST_PATH);
@@ -100,10 +151,11 @@ export function loadUnderlyingLogos(
         url,
         { cache: 'no-cache' },
         {
-          ttlMs: force ? 0 : 300_000,
+          ttlMs: force ? 0 : MANIFEST_CACHE_TTL_MS,
           timeoutMs: API_TIMEOUTS.CATALOGUE,
           bypassCache: force,
           retries: 1,
+          tags: ['logos', 'manifest'],
         }
       );
 
@@ -112,6 +164,8 @@ export function loadUnderlyingLogos(
       }
 
       const validated: Record<string, UnderlyingLogoEntry> = {};
+      let validCount = 0;
+
       for (const [rawKey, rawVal] of Object.entries(res.data)) {
         if (!isPlainRecord(rawVal)) continue;
 
@@ -130,12 +184,20 @@ export function loadUnderlyingLogos(
           name: name || sym,
           ...(kind ? { kind } : {}),
         });
+        validCount += 1;
+      }
+
+      // Guard against negative-cache lock on empty or malformed payloads
+      if (validCount === 0) {
+        return loadedManifest ?? {};
       }
 
       loadedManifest = Object.freeze(validated);
+      loadedCount = validCount;
       notifyListeners();
       return loadedManifest;
-    } catch {
+    } catch (err: unknown) {
+      if (isAbortError(err)) throw err;
       return loadedManifest ?? {};
     } finally {
       if (inFlightLoad === task) {
@@ -145,7 +207,7 @@ export function loadUnderlyingLogos(
   })();
 
   inFlightLoad = task;
-  return task;
+  return raceWithSignal(task, signal);
 }
 
 /**
@@ -172,7 +234,7 @@ export function underlyingLogoUrl(symbol: string): string | null {
 }
 
 /**
- * Marks a local logo URL as failed globally so no other component retries a known 404.
+ * Marks a local logo URL as failed globally so no other card retries a known 404.
  */
 export function markLogoUrlFailed(url: string): void {
   if (!url || failedUrls.has(url)) return;
@@ -188,8 +250,18 @@ export function isLogoUrlFailed(url: string): boolean {
   return Boolean(url && failedUrls.has(url));
 }
 
+export function clearFailedLogoUrls(): void {
+  if (failedUrls.size === 0) return;
+  failedUrls.clear();
+  notifyListeners();
+}
+
 export function isLogoManifestLoaded(): boolean {
   return loadedManifest !== null;
+}
+
+export function getLogoCount(): number {
+  return loadedCount;
 }
 
 /**

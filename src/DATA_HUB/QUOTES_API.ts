@@ -25,7 +25,9 @@ import {
  * LIVE QUOTES & BACKEND HEALTH REST API
  * Single Responsibility: /api/quotes, /api/quotes/:symbol & /api/status
  * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution.
- * Benchmarked: Sensibull / Quantsapp (Noise-floor Buildup Anti-Chop Filters)
+ * Benchmarked Patterns:
+ *   1. OpenBB / CCXT: Canonical symbol/ISIN normalization & zero-copy parsing.
+ *   2. Sensibull / Quantsapp: Noise-floor buildup anti-chop filtering.
  * 100% Spot & Real OI only. Precomputed `changePts` alongside `changePct`.
  * Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
@@ -75,7 +77,7 @@ interface SingleQuoteApiPayload {
   error?: unknown;
 }
 
-// Institutional noise floors: prevents a 0.001% fluctuation from flashing false buildup tags
+// Institutional noise floors: prevents micro-ticks from flashing false buildup tags
 const MIN_PRICE_CHANGE_PCT_FLOOR = 0.25;
 const MIN_OI_CHANGE_PCT_FLOOR = 1.0;
 
@@ -107,7 +109,7 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
   if (!trimmed) return '';
   const upper = trimmed.toUpperCase();
 
-  // Upstox Market Quote v3 keys sometimes use ':' instead of '|' (e.g. 'NSE_INDEX:Nifty 50')
+  // Upstox Market Quote v3 keys sometimes use ':' instead of '|'
   const pipeVariant =
     trimmed.includes(':') && !trimmed.includes('|')
       ? trimmed.replace(':', '|')
@@ -146,13 +148,15 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
 
 /**
  * Institutional Smart Money Buildup Classifier (Price + Real OI Delta only).
- * Benchmarked: Sensibull / Quantsapp / TradingView Pine standards.
  * Zero Fake Data Rule: Filters out noise under 0.25% Price and 1.0% OI change floors.
  */
 export function classifyBuildup(
   priceDeltaPct: number,
   oiDeltaPct: number
 ): BuildupType {
+  if (!Number.isFinite(priceDeltaPct) || !Number.isFinite(oiDeltaPct)) {
+    return 'Neutral';
+  }
   const pSignificant = Math.abs(priceDeltaPct) >= MIN_PRICE_CHANGE_PCT_FLOOR;
   const oiSignificant = Math.abs(oiDeltaPct) >= MIN_OI_CHANGE_PCT_FLOOR;
 
@@ -253,7 +257,6 @@ export function sanitizeQuote(
     changePct = Number((((ltp - prevClose) / prevClose) * 100).toFixed(2));
   }
 
-  // Precompute clean rupees delta (changePts) when prevClose > 0
   const changePts =
     prevClose > 0 ? Number((ltp - prevClose).toFixed(2)) : undefined;
 
@@ -332,7 +335,7 @@ export function sanitizeQuote(
 
 /**
  * Fetches whole-market live quotes via REST (/api/quotes) with error transparency.
- * Uses single-pass sharedFetchJson (1500ms cache TTL unless force=true).
+ * Uses strict `swrMs: 0` + zero-copy parsing (`clonePayload: false`).
  */
 export async function fetchLiveQuotesWithMeta(
   signal?: AbortSignal,
@@ -346,8 +349,11 @@ export async function fetchLiveQuotesWithMeta(
       { cache: 'no-store', signal },
       {
         ttlMs: force ? 0 : 1_500,
+        swrMs: 0,
         timeoutMs: API_TIMEOUTS.QUOTES,
         bypassCache: force,
+        clonePayload: false,
+        tags: ['quotes', 'realtime'],
       }
     );
 
@@ -380,25 +386,19 @@ export async function fetchLiveQuotesWithMeta(
     }
 
     const normalizedMap: Record<string, Quote> = {};
-    let count = 0;
 
     for (const [key, rawQuote] of Object.entries(rawMap)) {
       const q = sanitizeQuote(rawQuote, key);
       if (q) {
         normalizedMap[q.symbol] = q;
-        count += 1;
       }
     }
 
-    if (
-      normalizedMap['NIFTY_FIN_SERVICE'] &&
-      !normalizedMap['FINNIFTY']
-    ) {
+    if (normalizedMap['NIFTY_FIN_SERVICE'] && !normalizedMap['FINNIFTY']) {
       normalizedMap['FINNIFTY'] = {
         ...normalizedMap['NIFTY_FIN_SERVICE'],
         symbol: 'FINNIFTY',
       };
-      count += 1;
     } else if (
       normalizedMap['FINNIFTY'] &&
       !normalizedMap['NIFTY_FIN_SERVICE']
@@ -407,7 +407,6 @@ export async function fetchLiveQuotesWithMeta(
         ...normalizedMap['FINNIFTY'],
         symbol: 'NIFTY_FIN_SERVICE',
       };
-      count += 1;
     }
 
     const serverTs = readFinite(res.data?.timestamp) ?? Date.now();
@@ -416,7 +415,7 @@ export async function fetchLiveQuotesWithMeta(
       httpStatus: res.status,
       retryable: false,
       quotes: normalizedMap,
-      count,
+      count: Object.keys(normalizedMap).length,
       timestamp: serverTs,
       error: null,
     };
@@ -474,8 +473,11 @@ export async function fetchQuoteBySymbol(
       { cache: 'no-store', signal },
       {
         ttlMs: force ? 0 : 1_500,
+        swrMs: 0,
         timeoutMs: API_TIMEOUTS.QUOTES,
         bypassCache: force,
+        clonePayload: false,
+        tags: ['quotes', 'realtime'],
       }
     );
 
@@ -529,8 +531,11 @@ export async function fetchBackendStatus(
       { cache: 'no-store', signal },
       {
         ttlMs: force ? 0 : 4_000,
+        swrMs: 0,
         timeoutMs: API_TIMEOUTS.STATUS,
         bypassCache: force,
+        clonePayload: false,
+        tags: ['status', 'health'],
       }
     );
     const latencyMs = Math.max(1, Date.now() - t0);

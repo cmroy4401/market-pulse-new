@@ -1,13 +1,16 @@
 // src/SHARED_LIB/HOOKS/USE_OUTSIDE_DISMISS.ts
 
 import { useEffect, useRef, type RefObject } from 'react';
+import { getActiveDialogDepth } from './USE_DIALOG';
 
 /**
  * ============================================================================
  * POPOVER & ANCHORED PANEL OUTSIDE-DISMISS HOOK
- * Single Responsibility: Dismisses anchored popovers/menus on outside pointer
- * or keyboard clicks while preserving trigger toggles, portalled aria-owned
- * sub-menus, nested dialogs, and browser scrollbar interactions.
+ * Single Responsibility: Dismisses anchored popovers, dropdowns, and menus on
+ * outside pointer, click, Escape, or optional focus-out interactions while
+ * preserving trigger toggles, portalled aria-owned sub-menus, nested modal
+ * dialogs, and browser scrollbar interactions.
+ * Benchmarked: Radix UI DismissableLayer & Floating UI `useDismiss`
  * ============================================================================
  */
 
@@ -16,8 +19,10 @@ export interface OutsideDismissOptions {
   readonly triggers?: readonly RefObject<HTMLElement | null>[];
   /** Optional CSS selector for elements (e.g. toast layers) that should not dismiss. */
   readonly ignoreSelector?: string;
-  /** Also close when Escape is pressed. Default: false. */
+  /** Also close when Escape is pressed (respecting nested modals). Default: false. */
   readonly dismissOnEscape?: boolean;
+  /** Also close when keyboard focus moves outside the ownership boundary. Default: false. */
+  readonly dismissOnFocusOutside?: boolean;
 }
 
 const EMPTY_TRIGGERS: readonly RefObject<HTMLElement | null>[] = Object.freeze([]);
@@ -42,6 +47,11 @@ function isScrollbarInteraction(event: PointerEvent | MouseEvent): boolean {
   return false;
 }
 
+function asElement(target: Node): Element | null {
+  if (target instanceof Element) return target;
+  return target.parentElement;
+}
+
 function isInsideOwnershipTree(
   event: Event,
   panel: HTMLElement,
@@ -51,7 +61,8 @@ function isInsideOwnershipTree(
   const target = event.target;
   if (!(target instanceof Node)) return true;
 
-  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const path =
+    typeof event.composedPath === 'function' ? event.composedPath() : [];
 
   // 1. Inside panel boundary itself
   if (panel.contains(target) || path.includes(panel)) {
@@ -66,8 +77,10 @@ function isInsideOwnershipTree(
     }
   }
 
+  const targetEl = asElement(target);
+
   // 3. Optional ignored selector (e.g. global toast / overlay layer)
-  if (ignoreSelector && target instanceof Element && target.closest(ignoreSelector)) {
+  if (ignoreSelector && targetEl && targetEl.closest(ignoreSelector)) {
     return true;
   }
 
@@ -75,16 +88,16 @@ function isInsideOwnershipTree(
   const frame = panel.closest('.tw-widget');
   if (
     frame &&
-    target instanceof Element &&
-    target.closest('[data-widget-settings-trigger]') &&
-    frame === target.closest('.tw-widget')
+    targetEl &&
+    targetEl.closest('[data-widget-settings-trigger]') &&
+    frame === targetEl.closest('.tw-widget')
   ) {
     return true;
   }
 
   // 5. Any desktop/mobile trigger whose aria-controls references this panel's id
-  if (target instanceof Element && panel.id) {
-    const controller = target.closest('[aria-controls]');
+  if (targetEl && panel.id) {
+    const controller = targetEl.closest('[aria-controls]');
     const controlledIds = controller?.getAttribute('aria-controls');
     if (controlledIds && controlledIds.split(/\s+/).includes(panel.id)) {
       return true;
@@ -106,7 +119,9 @@ function isInsideOwnershipTree(
 
       const ids = rawIds.split(/\s+/);
       for (let k = 0; k < ids.length; k += 1) {
-        const owned = document.getElementById(ids[k]);
+        const id = ids[k];
+        if (!id) continue;
+        const owned = document.getElementById(id);
         if (!owned || visited.has(owned)) continue;
         if (owned.contains(target) || path.includes(owned)) {
           return true;
@@ -146,6 +161,7 @@ export function useOutsideDismiss(
     triggers = EMPTY_TRIGGERS,
     ignoreSelector,
     dismissOnEscape = false,
+    dismissOnFocusOutside = false,
   } = options;
 
   const latestRef = useRef({
@@ -153,30 +169,50 @@ export function useOutsideDismiss(
     triggers,
     ignoreSelector,
     dismissOnEscape,
+    dismissOnFocusOutside,
   });
   latestRef.current = {
     onClose,
     triggers,
     ignoreSelector,
     dismissOnEscape,
+    dismissOnFocusOutside,
   };
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return undefined;
 
     let lastPointerTarget: EventTarget | null = null;
+    let pointerResetTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+    const clearPointerTarget = (): void => {
+      lastPointerTarget = null;
+      if (pointerResetTimer !== null) {
+        globalThis.clearTimeout(pointerResetTimer);
+        pointerResetTimer = null;
+      }
+    };
 
     const onPointerDown = (event: PointerEvent): void => {
-      // Ignore secondary/right mouse clicks and browser scrollbar drags
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       if (isScrollbarInteraction(event)) return;
 
       const panel = boundary.current;
       if (!panel) return;
 
+      clearPointerTarget();
       lastPointerTarget = event.target;
-      const { triggers: curTriggers, ignoreSelector: curIgnore, onClose: close } =
-        latestRef.current;
+      // Guard against detached DOM retention if no click follows pointerdown
+      pointerResetTimer = globalThis.setTimeout(() => {
+        lastPointerTarget = null;
+        pointerResetTimer = null;
+      }, 400);
+
+      const {
+        triggers: curTriggers,
+        ignoreSelector: curIgnore,
+        onClose: close,
+      } = latestRef.current;
 
       if (!isInsideOwnershipTree(event, panel, curTriggers, curIgnore)) {
         close();
@@ -184,20 +220,39 @@ export function useOutsideDismiss(
     };
 
     const onClick = (event: MouseEvent): void => {
-      // Deduplicate ordinary click following a pointerdown; release ref immediately
       if (event.target === lastPointerTarget) {
-        lastPointerTarget = null;
+        clearPointerTarget();
         return;
       }
-      lastPointerTarget = null;
+      clearPointerTarget();
 
       if (isScrollbarInteraction(event)) return;
 
       const panel = boundary.current;
       if (!panel) return;
 
-      const { triggers: curTriggers, ignoreSelector: curIgnore, onClose: close } =
-        latestRef.current;
+      const {
+        triggers: curTriggers,
+        ignoreSelector: curIgnore,
+        onClose: close,
+      } = latestRef.current;
+
+      if (!isInsideOwnershipTree(event, panel, curTriggers, curIgnore)) {
+        close();
+      }
+    };
+
+    const onFocusIn = (event: FocusEvent): void => {
+      const {
+        dismissOnFocusOutside: focusDismiss,
+        triggers: curTriggers,
+        ignoreSelector: curIgnore,
+        onClose: close,
+      } = latestRef.current;
+      if (!focusDismiss) return;
+
+      const panel = boundary.current;
+      if (!panel) return;
 
       if (!isInsideOwnershipTree(event, panel, curTriggers, curIgnore)) {
         close();
@@ -207,20 +262,34 @@ export function useOutsideDismiss(
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!latestRef.current.dismissOnEscape) return;
       if (event.defaultPrevented || event.isComposing) return;
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        latestRef.current.onClose();
+      if (event.key !== 'Escape') return;
+
+      const panel = boundary.current;
+      // Do not dismiss an underlying popover if a modal dialog owns the top stack
+      if (
+        getActiveDialogDepth() > 0 &&
+        panel &&
+        !panel.closest('[role="dialog"]')
+      ) {
+        return;
       }
+
+      event.preventDefault();
+      latestRef.current.onClose();
     };
 
     document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('pointercancel', clearPointerTarget, true);
     document.addEventListener('click', onClick, true);
+    document.addEventListener('focusin', onFocusIn, true);
     document.addEventListener('keydown', onKeyDown);
 
     return () => {
-      lastPointerTarget = null;
+      clearPointerTarget();
       document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('pointercancel', clearPointerTarget, true);
       document.removeEventListener('click', onClick, true);
+      document.removeEventListener('focusin', onFocusIn, true);
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open, boundary]);

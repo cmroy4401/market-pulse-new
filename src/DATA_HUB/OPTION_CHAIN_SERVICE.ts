@@ -26,7 +26,11 @@ import type {
   ParsedMarketFile,
   RawMarketFilePayload,
 } from './OPTION_CHAIN_TYPES';
-import { computeSpreadPct, parseMarketFile } from './OPTION_CHAIN_PARSER';
+import {
+  computeSpreadPct,
+  isLiveExpiry,
+  parseMarketFile,
+} from './OPTION_CHAIN_PARSER';
 import {
   buildStrikeMatrix,
   computeOiWalls,
@@ -37,16 +41,21 @@ import {
 
 export type { OptionChainDiagnostics };
 
+export interface OptionChainServiceDiagnostics extends OptionChainDiagnostics {
+  readonly lastErrorStatus: number | null;
+}
+
 /**
  * ============================================================================
  * OPTION CHAIN CENTRAL SERVICE & MULTI-EXPIRY LEG SELECTOR
  * Single Responsibility: Central Option Chain Cache, 35s Adaptive Poller,
  * Monotonic Race-Guard, WeakMap OI Walls Cache with Expected Move & Straddle
- * Premium, Composite Expiry-Keyed Indexing, Structural Sharing, Session-Aware
+ * Premium, Live-Expiry Rollover Filtering, Structural Sharing, Session-Aware
  * Depth Liquidity Guard, and Verified 1-ITM (Index) / ATM (Stock) Leg Selector.
  *
  * Benchmarked Patterns:
- *   1. QuantConnect Lean: Multi-expiry option chain snapshot & strike selection.
+ *   1. QuantConnect Lean: Multi-expiry option chain snapshot, live-expiry
+ *      rollover filtering, & liquid strike selection.
  *   2. Vercel SWR: Structural sharing on nested quote arrays.
  *   3. OpenBB: Session-aware bid-ask depth guard & straddle expected move.
  *
@@ -66,6 +75,7 @@ interface MemoizedSeriesWalls {
 const CHAIN_CACHE_TTL_LIVE_MS = 35_000;
 const CHAIN_CACHE_TTL_IDLE_MS = 120_000;
 const ERROR_RETRY_COOLDOWN_MS = 12_000;
+const MAX_RETRY_AFTER_POLL_MS = 60_000;
 const IST_OFFSET_MS = 330 * 60_000;
 const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
 const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
@@ -192,6 +202,8 @@ class OptionChainService {
   private cachedAt = 0;
   private lastAttemptAt = 0;
   private lastError: string | null = null;
+  private lastErrorStatus: number | null = null;
+  private lastRetryAfterMs: number | null = null;
   private inFlightPromise: Promise<ParsedMarketFile | null> | null = null;
   private fetchSeq = 0;
   private appliedSeq = 0;
@@ -239,7 +251,7 @@ class OptionChainService {
     return this.cachedMarket;
   }
 
-  public getDiagnostics(): OptionChainDiagnostics {
+  public getDiagnostics(): OptionChainServiceDiagnostics {
     let status: OptionChainServiceStatus = 'idle';
     if (this.inFlightPromise && !this.cachedMarket) {
       status = 'loading';
@@ -262,46 +274,70 @@ class OptionChainService {
       lastUpdatedAt: this.cachedAt,
       lastFetchedAt: this.cachedAt,
       lastError: this.lastError,
+      lastErrorStatus: this.lastErrorStatus,
     };
   }
 
   /**
-   * Returns sorted active expiry dates (YYYY-MM-DD) available for a symbol.
+   * Returns sorted active (non-settled) expiry dates (YYYY-MM-DD) for a symbol.
+   * Dynamically filters against CAS settlement time so settled today expiries
+   * never linger past 15:40 IST.
    */
   public getExpiries(symbol: string): string[] {
     if (!symbol || !this.cachedMarket) return [];
     const canonical = canonicalizeSymbol(symbol);
     if (!canonical) return [];
 
-    const cached = this.expiriesBySymbol.get(canonical);
-    if (cached) return cached;
+    const nowMs = Date.now();
+    const marketDate = this.cachedMarket.date;
 
-    const ladder = this.cachedMarket.ladders?.[canonical];
-    if (ladder && ladder.length > 0) {
-      const sorted = [...ladder].sort();
-      this.expiriesBySymbol.set(canonical, sorted);
-      return sorted;
-    }
-
-    const expiries: string[] = [];
-    for (let i = 0; i < this.cachedMarket.series.length; i++) {
-      const s = this.cachedMarket.series[i];
-      if (s.symbol === canonical && s.isLive && !expiries.includes(s.expiry)) {
-        expiries.push(s.expiry);
+    let rawSorted = this.expiriesBySymbol.get(canonical);
+    if (!rawSorted) {
+      const ladder = this.cachedMarket.ladders?.[canonical];
+      if (ladder && ladder.length > 0) {
+        rawSorted = [...ladder].sort();
+      } else {
+        const expiries: string[] = [];
+        for (let i = 0; i < this.cachedMarket.series.length; i++) {
+          const s = this.cachedMarket.series[i];
+          if (s.symbol === canonical && !expiries.includes(s.expiry)) {
+            expiries.push(s.expiry);
+          }
+        }
+        rawSorted = expiries.sort();
       }
+      this.expiriesBySymbol.set(canonical, rawSorted);
     }
-    const sorted = expiries.sort();
-    this.expiriesBySymbol.set(canonical, sorted);
-    return sorted;
+
+    return rawSorted.filter((exp) => isLiveExpiry(marketDate, exp, nowMs));
   }
 
   /**
-   * O(1) lookup for the active near-expiry Option Chain series of a symbol.
+   * O(1) lookup for the active near-expiry Option Chain series of a symbol,
+   * automatically rolling over to the next live expiry once today's contract settles.
    */
   public getNearSeries(symbol: string): ParsedContractSeries | null {
     if (!symbol) return null;
     const canonical = canonicalizeSymbol(symbol);
-    return canonical ? this.nearSeriesIndex.get(canonical) ?? null : null;
+    if (!canonical) return null;
+
+    const candidate = this.nearSeriesIndex.get(canonical) ?? null;
+    if (!candidate) return null;
+
+    if (
+      this.cachedMarket &&
+      !isLiveExpiry(this.cachedMarket.date, candidate.expiry, Date.now())
+    ) {
+      const liveExpiries = this.getExpiries(canonical);
+      for (let i = 0; i < liveExpiries.length; i++) {
+        const nextSeries = this.seriesBySymbolAndExpiryIndex.get(
+          `${canonical}|${liveExpiries[i]}`
+        );
+        if (nextSeries) return nextSeries;
+      }
+    }
+
+    return candidate;
   }
 
   /**
@@ -347,6 +383,7 @@ class OptionChainService {
   public async refreshMarket(force = false): Promise<ParsedMarketFile | null> {
     if (!isBrowserOnline()) {
       this.lastError = 'Network offline';
+      this.lastErrorStatus = 0;
       return this.cachedMarket;
     }
 
@@ -392,6 +429,8 @@ class OptionChainService {
         }
 
         if (!res.ok || !res.data) {
+          this.lastErrorStatus = res.status;
+          this.lastRetryAfterMs = res.retryAfterMs ?? null;
           this.lastError =
             res.error || `HTTP ${res.status} fetching /api/market`;
           return this.cachedMarket;
@@ -399,6 +438,8 @@ class OptionChainService {
 
         const parsed = parseMarketFile(res.data);
         if (!parsed) {
+          this.lastErrorStatus = res.status;
+          this.lastRetryAfterMs = null;
           this.lastError = 'Invalid /api/market schema-1 payload';
           return this.cachedMarket;
         }
@@ -436,12 +477,16 @@ class OptionChainService {
         this.cachedMarket = parsed;
         this.cachedAt = Date.now();
         this.lastError = null;
+        this.lastErrorStatus = null;
+        this.lastRetryAfterMs = null;
         this.rebuildSeriesIndexes(parsed);
         this.notify();
 
         return this.cachedMarket;
       } catch (err: unknown) {
         if (currentSeq >= this.appliedSeq) {
+          this.lastErrorStatus = 0;
+          this.lastRetryAfterMs = null;
           this.lastError =
             err instanceof Error
               ? err.message
@@ -744,14 +789,25 @@ class OptionChainService {
       this.pollerTimer = null;
     }
 
-    const interval =
-      delayMs !== undefined
-        ? delayMs
-        : !isBrowserOnline() || !isTabVisible()
-          ? CHAIN_CACHE_TTL_IDLE_MS
-          : this.sessionPredicate(Date.now())
-            ? CHAIN_CACHE_TTL_LIVE_MS
-            : CHAIN_CACHE_TTL_IDLE_MS;
+    let baseInterval =
+      !isBrowserOnline() || !isTabVisible()
+        ? CHAIN_CACHE_TTL_IDLE_MS
+        : this.sessionPredicate(Date.now())
+          ? CHAIN_CACHE_TTL_LIVE_MS
+          : CHAIN_CACHE_TTL_IDLE_MS;
+
+    if (
+      delayMs === undefined &&
+      this.lastRetryAfterMs !== null &&
+      this.lastRetryAfterMs > 0
+    ) {
+      baseInterval = Math.max(
+        baseInterval,
+        Math.min(MAX_RETRY_AFTER_POLL_MS, this.lastRetryAfterMs)
+      );
+    }
+
+    const interval = delayMs !== undefined ? delayMs : baseInterval;
 
     this.pollerTimer = globalThis.setTimeout(async () => {
       if (!this.isPollingActive) return;
@@ -782,6 +838,7 @@ class OptionChainService {
     if (typeof window !== 'undefined' && this.onlineHandler === null) {
       this.onlineHandler = () => {
         if (this.isPollingActive && isTabVisible()) {
+          this.lastRetryAfterMs = null;
           void this.scheduleNextPoll(0);
         }
       };

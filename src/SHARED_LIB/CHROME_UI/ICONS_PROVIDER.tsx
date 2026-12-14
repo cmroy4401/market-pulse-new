@@ -31,7 +31,7 @@ import {
  * CENTRAL UI ICON PROVIDER & OPTICAL-WEIGHT GLYPH REGISTRY
  * Single Responsibility: App-wide Phosphor IconContext defaults + tree-shaken,
  * memoized, accessible named UI icons with automatic optical bolding (< 16px).
- * Zero `export *` barrel bloat.
+ * Zero `export *` barrel bloat, Zero hardcoded color literals.
  * ============================================================================
  */
 
@@ -46,6 +46,7 @@ export type UiIconProps = Omit<
 
 /** Below 16px, Phosphor glyphs automatically step to bold cut for crisp legibility. */
 const OPTICAL_BOLD_BELOW_PX = 16;
+const DEFAULT_ICON_SIZE_PX = 20;
 
 const UI_ICON_DEFAULTS: Readonly<PhosphorIconProps> = Object.freeze({
   color: 'currentColor',
@@ -58,35 +59,49 @@ const UI_ICON_DEFAULTS: Readonly<PhosphorIconProps> = Object.freeze({
  * Root-level provider supplying consistent Phosphor defaults without re-creating
  * context object identities across renders.
  */
-export function UiIconProvider({ children }: { readonly children: ReactNode }) {
-  return (
-    <IconContext.Provider value={UI_ICON_DEFAULTS}>
-      {children}
-    </IconContext.Provider>
-  );
-}
+export const UiIconProvider: React.FC<{ readonly children: ReactNode }> =
+  React.memo(function UiIconProvider({ children }) {
+    return (
+      <IconContext.Provider value={UI_ICON_DEFAULTS}>
+        {children}
+      </IconContext.Provider>
+    );
+  });
 
-function createUiGlyph(
+UiIconProvider.displayName = 'UiIconProvider';
+
+/**
+ * Wraps a Phosphor icon glyph with consistent `currentColor`, optical weight
+ * stepping (<16px bold), size validation, and accessible ARIA labelling.
+ */
+export function createUiGlyph(
   Glyph: PhosphorGlyph,
   displayName: string
 ): React.NamedExoticComponent<UiIconProps> {
   const UiGlyph = React.memo(function UiGlyph({
-    size = 20,
+    size = DEFAULT_ICON_SIZE_PX,
     weight,
     title,
     className,
     ...rest
   }: UiIconProps) {
+    const safeSize =
+      typeof size === 'number' && Number.isFinite(size) && size > 0
+        ? size
+        : DEFAULT_ICON_SIZE_PX;
+
     const ariaLabel = title || rest['aria-label'];
-    const labelled = Boolean(ariaLabel);
+    const labelled = Boolean(
+      ariaLabel || rest['aria-labelledby'] || rest['aria-hidden'] === false
+    );
     const resolvedWeight =
-      weight ?? (size < OPTICAL_BOLD_BELOW_PX ? 'bold' : 'regular');
+      weight ?? (safeSize < OPTICAL_BOLD_BELOW_PX ? 'bold' : 'regular');
 
     return (
       <Glyph
         {...rest}
         className={className ? `ui-icon ${className}` : 'ui-icon'}
-        size={size}
+        size={safeSize}
         color="currentColor"
         weight={resolvedWeight}
         focusable="false"

@@ -1,0 +1,362 @@
+/* src/SHARED_LIB/CHROME_UI/BUTTON.css */
+
+/* ============================================================================
+   SHARED DESIGN-SYSTEM BUTTON STYLESHEET (CAPITAL MODULE)
+   Single Responsibility: Token-driven geometry, 4-step height ladder
+   (M 48px, S 40px, SM 34px, XS 28px + 44px touch floor), 6 semantic intents,
+   square icon-only parity, full-width mode, and accessible loading spinner.
+   ============================================================================ */
+
+:root {
+  --btn-h-xs: 28px;
+  --btn-h-sm: 34px;
+  --btn-h-md: 40px;
+  --btn-h-lg: 48px;
+  --btn-h-tap: var(--tap-min, 44px);
+}
+
+@keyframes ui-btn-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ui-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-small, 8px);
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    border-color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    box-shadow var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    transform var(--dur-tap, 120ms) var(--ease-ios-out, ease);
+}
+
+.ui-btn.is-full {
+  display: flex;
+  width: 100%;
+}
+
+.ui-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.ui-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.ui-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+.ui-btn.is-loading {
+  cursor: progress;
+}
+
+/* ── Size Ladder (M / S / SM / XS) ───────────────────────────────────────── */
+
+.ui-btn-m {
+  height: var(--btn-h-lg, 48px);
+  padding: 0 var(--spacing-large, 16px);
+  font-size: 14px;
+}
+
+.ui-btn-s {
+  height: var(--btn-h-md, 40px);
+  padding: 0 var(--spacing-medium, 12px);
+  font-size: 12px;
+}
+
+.ui-btn-sm {
+  height: var(--btn-h-sm, 34px);
+  padding: 0 var(--spacing-small, 8px);
+  font-size: 12px;
+}
+
+.ui-btn-xs {
+  height: var(--btn-h-xs, 28px);
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* Square parity for icon-only buttons across all 4 size steps */
+.ui-btn.is-icon-only:not(.ui-btn-intent-underline) {
+  padding: 0;
+  flex: none;
+}
+
+.ui-btn-m.is-icon-only:not(.ui-btn-intent-underline) {
+  width: var(--btn-h-lg, 48px);
+}
+
+.ui-btn-s.is-icon-only:not(.ui-btn-intent-underline) {
+  width: var(--btn-h-md, 40px);
+}
+
+.ui-btn-sm.is-icon-only:not(.ui-btn-intent-underline) {
+  width: var(--btn-h-sm, 34px);
+}
+
+.ui-btn-xs.is-icon-only:not(.ui-btn-intent-underline) {
+  width: var(--btn-h-xs, 28px);
+}
+
+/* Coarse pointer (touch) 44px floor */
+@media (pointer: coarse) {
+  .ui-btn-m,
+  .ui-btn-s,
+  .ui-btn-sm,
+  .ui-btn-xs {
+    min-height: var(--btn-h-tap, 44px);
+  }
+
+  .ui-btn-s,
+  .ui-btn-sm,
+  .ui-btn-xs,
+  .ui-btn.is-icon-only:not(.ui-btn-intent-underline) {
+    min-width: var(--btn-h-tap, 44px);
+  }
+
+  .ui-btn-intent-underline {
+    min-width: 0;
+  }
+}
+
+/* ── Inner Elements (Label, Leading/Trailing Icons, Spinner) ─────────────── */
+
+.ui-btn-label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  line-height: 1.2;
+}
+
+.ui-btn-icon-leading,
+.ui-btn-icon-trailing {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.ui-btn-m .ui-btn-icon-leading svg,
+.ui-btn-m .ui-btn-icon-trailing svg {
+  width: 24px;
+  height: 24px;
+}
+
+.ui-btn-s .ui-btn-icon-leading svg,
+.ui-btn-s .ui-btn-icon-trailing svg {
+  width: 16px;
+  height: 16px;
+}
+
+.ui-btn-sm .ui-btn-icon-leading svg,
+.ui-btn-sm .ui-btn-icon-trailing svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ui-btn-xs .ui-btn-icon-leading svg,
+.ui-btn-xs .ui-btn-icon-trailing svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ui-btn-spinner {
+  box-sizing: border-box;
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: ui-btn-spin 650ms linear infinite;
+}
+
+.ui-btn-m .ui-btn-spinner {
+  width: 16px;
+  height: 16px;
+}
+
+/* ── Semantic Intents (Fill & Ink Only) ──────────────────────────────────── */
+
+.ui-btn-intent-primary {
+  background: var(--cta-fill, var(--brand-600));
+  color: var(--cta-text, var(--capital-white));
+  border-color: transparent;
+  box-shadow: none;
+}
+
+@media (hover: hover) {
+  .ui-btn-intent-primary:hover:not(:disabled) {
+    background: color-mix(
+      in srgb,
+      var(--cta-fill, var(--brand-700)) 86%,
+      var(--cta-text, var(--capital-white))
+    );
+    box-shadow: none;
+  }
+}
+
+.ui-btn-intent-primary:active:not(:disabled) {
+  background: var(--brand-700);
+  box-shadow: var(--shadow-2);
+}
+
+.ui-btn-intent-secondary {
+  background: var(--surface2);
+  color: var(--text);
+  border-color: var(--border2);
+  box-shadow: var(--shadow-smooth-L1);
+}
+
+@media (hover: hover) {
+  .ui-btn-intent-secondary:hover:not(:disabled) {
+    background: var(--surface3);
+    border-color: color-mix(in srgb, var(--accent) 38%, var(--border2));
+    box-shadow:
+      0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent),
+      0 0 16px color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+}
+
+.ui-btn-intent-secondary:active:not(:disabled) {
+  background: var(--press-wash);
+}
+
+.ui-btn-intent-tertiary {
+  background: transparent;
+  color: var(--text2);
+  box-shadow: none;
+}
+
+@media (hover: hover) {
+  .ui-btn-intent-tertiary:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--chip-surface-unselected);
+    border-color: color-mix(
+      in srgb,
+      var(--accent) 34%,
+      var(--chip-stroke-unselected)
+    );
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+}
+
+.ui-btn-intent-tertiary:active:not(:disabled) {
+  background: var(--press-wash);
+}
+
+.ui-btn-intent-underline {
+  height: auto;
+  padding: 0;
+  background: transparent;
+  color: var(--text2);
+  box-shadow: none;
+}
+
+.ui-btn-intent-underline .ui-btn-label {
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 38%, transparent);
+}
+
+@media (hover: hover) {
+  .ui-btn-intent-underline:hover:not(:disabled) {
+    color: var(--text);
+  }
+
+  .ui-btn-intent-underline:hover:not(:disabled) .ui-btn-label {
+    box-shadow: inset 0 -1px 0 currentColor;
+  }
+}
+
+.ui-btn-intent-underline:active:not(:disabled) {
+  transform: none;
+  opacity: 0.72;
+}
+
+.ui-btn-intent-critical {
+  background: var(--toast-negative-bg);
+  color: var(--toast-negative-text);
+  border-color: var(--toast-negative-border);
+  box-shadow: none;
+}
+
+@media (hover: hover) {
+  .ui-btn-intent-critical:hover:not(:disabled) {
+    background: color-mix(
+      in srgb,
+      var(--toast-negative-bg) 78%,
+      var(--hover-wash)
+    );
+  }
+}
+
+.ui-btn-intent-critical:active:not(:disabled) {
+  background: color-mix(
+    in srgb,
+    var(--toast-negative-bg) 78%,
+    var(--press-wash)
+  );
+}
+
+.ui-btn-intent-positive {
+  background: linear-gradient(
+    180deg,
+    var(--ui-positive-strong, var(--positive)),
+    var(--ui-positive, var(--positive))
+  );
+  color: var(--capital-white);
+  border-color: var(--line-strong);
+}
+
+@media (hover: hover) {
+  .ui-btn-intent-positive:hover:not(:disabled) {
+    filter: brightness(1.04) saturate(1.04);
+  }
+}
+
+.ui-btn-intent-positive:active:not(:disabled) {
+  filter: brightness(0.97);
+}
+
+/* Sticky selected state */
+.ui-btn.is-active {
+  border-color: var(--selection-line);
+  box-shadow: 0 0 0 1px var(--selection-ink) inset;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-btn {
+    transition-duration: 1ms;
+  }
+
+  .ui-btn:active:not(:disabled) {
+    transform: none;
+  }
+
+  .ui-btn-spinner {
+    animation-duration: 1.5s;
+  }
+}

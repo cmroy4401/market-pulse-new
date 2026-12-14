@@ -7,11 +7,13 @@ import './Button.css';
  * ============================================================================
  * SHARED DESIGN-SYSTEM BUTTON COMPONENT
  * Single Responsibility: Accessible, ref-forwarding, memoized button primitive
- * supporting M/S scale, semantic intents, icons, active state, and loading guard.
+ * supporting M/S/SM/XS scale, semantic intents, icon-only square parity,
+ * active state, and double-submit-safe loading guard.
+ * Benchmarked: Vercel Geist / Radix UI Button Primitive
  * ============================================================================
  */
 
-export type ButtonSize = 'M' | 'S';
+export type ButtonSize = 'M' | 'S' | 'SM' | 'XS';
 
 export type ButtonIntent =
   | 'primary'
@@ -28,8 +30,17 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   readonly trailingIcon?: ReactNode;
   readonly active?: boolean;
   readonly loading?: boolean;
+  readonly loadingText?: string;
   readonly fullWidth?: boolean;
+  readonly iconOnly?: boolean;
 }
+
+const SIZE_CLASS_MAP: Readonly<Record<ButtonSize, string>> = Object.freeze({
+  M: 'ui-btn-m',
+  S: 'ui-btn-s',
+  SM: 'ui-btn-sm',
+  XS: 'ui-btn-xs',
+});
 
 export const Button = React.memo(
   forwardRef<HTMLButtonElement, ButtonProps>(function Button(
@@ -40,7 +51,9 @@ export const Button = React.memo(
       trailingIcon,
       active = false,
       loading = false,
+      loadingText,
       fullWidth = false,
+      iconOnly,
       type = 'button',
       disabled = false,
       className = '',
@@ -50,14 +63,24 @@ export const Button = React.memo(
     ref
   ) {
     const isDisabled = disabled || loading;
+    const labelContent = loading && loadingText ? loadingText : children;
+    const hasLabel =
+      labelContent !== undefined &&
+      labelContent !== null &&
+      typeof labelContent !== 'boolean' &&
+      labelContent !== '';
+
+    const isIconOnly =
+      iconOnly ?? (!hasLabel && Boolean(leadingIcon || trailingIcon || loading));
 
     const classes = [
       'ui-btn',
-      size === 'M' ? 'ui-btn-m' : 'ui-btn-s',
+      SIZE_CLASS_MAP[size] ?? 'ui-btn-m',
       `ui-btn-intent-${intent}`,
       active ? 'is-active' : '',
       loading ? 'is-loading' : '',
       fullWidth ? 'is-full' : '',
+      isIconOnly ? 'is-icon-only' : '',
       className,
     ]
       .filter(Boolean)
@@ -81,8 +104,8 @@ export const Button = React.memo(
             </span>
           )
         )}
-        {children && <span className="ui-btn-label">{children}</span>}
-        {trailingIcon && (
+        {hasLabel && <span className="ui-btn-label">{labelContent}</span>}
+        {!loading && trailingIcon && (
           <span className="ui-btn-icon-trailing" aria-hidden="true">
             {trailingIcon}
           </span>

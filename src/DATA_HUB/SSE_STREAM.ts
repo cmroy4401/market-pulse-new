@@ -6,16 +6,23 @@ import {
   isBrowserOnline,
   isTabVisible,
 } from './API_CONFIG';
-import type { Quote, ConnectionStatus } from './MARKET_TYPES';
+import type {
+  Quote,
+  ConnectionStatus,
+  SessionActivePredicate,
+} from './MARKET_TYPES';
 import { sanitizeQuote } from './QUOTES_API';
 
 /**
  * ============================================================================
  * LIVE SSE STREAM SERVICE (/api/stream)
  * Single Responsibility: EventSource connection lifecycle, O(1) Map-backed
- * 300ms tick batching, 60s active-session stale watchdog, mobile bfcache
- * (pageshow/pagehide) recovery, 3-minute background tab pause/resume, and
- * jittered exponential backoff reconnect.
+ * 300ms tick batching, dual socket + quote-staleness watchdog, mobile bfcache
+ * (pageshow/pagehide) recovery, offline pause/resume, 3-minute background tab
+ * pause/resume, and jittered exponential backoff reconnect.
+ * Benchmarked Patterns:
+ *   1. CCXT Pro: Dual heartbeat + real quote-staleness watchdog.
+ *   2. TanStack Query v5: Offline-aware pause & visibility/bfcache recovery.
  * Zero store coupling, zero UI, zero legacy imports, zero fake data.
  * ============================================================================
  */
@@ -26,7 +33,6 @@ export type StatusChangeHandler = (
   error: string | null
 ) => void;
 export type TickTimestampHandler = (timestamp: number) => void;
-export type SessionActivePredicate = (nowMs: number) => boolean;
 
 export interface SseConnectionStats {
   readonly status: ConnectionStatus;
@@ -44,7 +50,8 @@ export interface SseConnectionStats {
 
 const TICK_FLUSH_MS = 300;
 const BURST_FLUSH_THRESHOLD = 80;
-const STALE_AFTER_MS = 60_000;
+const SOCKET_STALE_AFTER_MS = 60_000;
+const QUOTE_STALE_AFTER_MS = 75_000;
 const WATCHDOG_POLL_MS = 15_000;
 const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -241,10 +248,7 @@ class SseStreamService {
       });
     }
 
-    if (
-      immediate ||
-      this.pendingTicksMap.size >= BURST_FLUSH_THRESHOLD
-    ) {
+    if (immediate || this.pendingTicksMap.size >= BURST_FLUSH_THRESHOLD) {
       this.flushTicks();
       return;
     }
@@ -298,18 +302,28 @@ class SseStreamService {
 
     this.staleWatchdogTimer = globalThis.setInterval(() => {
       if (this.isDestroyed || !this.sse) return;
+      if (!isTabVisible() || !isBrowserOnline()) return;
 
       const now = Date.now();
-      if (
-        this.sessionPredicate(now) &&
-        isTabVisible() &&
-        isBrowserOnline() &&
-        now - this.lastMessageAt > STALE_AFTER_MS
-      ) {
+      const inSession = this.sessionPredicate(now);
+      if (!inSession) return;
+
+      const socketSilent = now - this.lastMessageAt > SOCKET_STALE_AFTER_MS;
+      const lastQuoteActivity =
+        this.lastQuoteTickAt >= this.connectedSince
+          ? this.lastQuoteTickAt
+          : this.connectedSince;
+      const quotesStalled =
+        lastQuoteActivity > 0 &&
+        now - lastQuoteActivity > QUOTE_STALE_AFTER_MS;
+
+      if (socketSilent || quotesStalled) {
         this.closeEventSource();
         this.setStatus(
           'disconnected',
-          'Live feed stalled (>60s without ticks). Reconnecting...'
+          quotesStalled && !socketSilent
+            ? 'Live market ticks stalled (>75s). Reconnecting...'
+            : 'Live feed stalled (>60s without frames). Reconnecting...'
         );
         this.scheduleReconnect();
       }
@@ -362,13 +376,19 @@ class SseStreamService {
           }
         } else {
           this.clearBackgroundPauseTimer();
-          if (this.isDestroyed || this.currentStatus === 'no-token') return;
+          if (
+            this.isDestroyed ||
+            this.currentStatus === 'no-token' ||
+            !isBrowserOnline()
+          ) {
+            return;
+          }
 
           const now = Date.now();
           const isStale =
             this.sessionPredicate(now) &&
             this.lastMessageAt > 0 &&
-            now - this.lastMessageAt > STALE_AFTER_MS;
+            now - this.lastMessageAt > SOCKET_STALE_AFTER_MS;
 
           if (this.isPausedForBackground || !this.isConnected() || isStale) {
             this.isPausedForBackground = false;
@@ -381,6 +401,30 @@ class SseStreamService {
     }
 
     if (typeof window !== 'undefined') {
+      window.addEventListener('offline', () => {
+        this.flushTicks();
+        if (this.reconnectTimeout !== null) {
+          globalThis.clearTimeout(this.reconnectTimeout);
+          this.reconnectTimeout = null;
+        }
+        if (!this.isDestroyed) {
+          this.closeEventSource();
+          this.setStatus('disconnected', 'Network offline — stream paused');
+        }
+      });
+
+      window.addEventListener('online', () => {
+        if (
+          !this.isDestroyed &&
+          this.currentStatus !== 'no-token' &&
+          !this.isConnected()
+        ) {
+          this.isPausedForBackground = false;
+          this.reconnectAttempts = 0;
+          void this.connect();
+        }
+      });
+
       window.addEventListener('pagehide', (event: PageTransitionEvent) => {
         this.flushTicks();
         if (!event.persisted && !this.isDestroyed) {
@@ -393,6 +437,7 @@ class SseStreamService {
           event.persisted &&
           !this.isDestroyed &&
           this.currentStatus !== 'no-token' &&
+          isBrowserOnline() &&
           !this.isConnected()
         ) {
           this.isPausedForBackground = false;
@@ -419,7 +464,8 @@ class SseStreamService {
     if (
       this.reconnectTimeout !== null ||
       this.isDestroyed ||
-      this.isPausedForBackground
+      this.isPausedForBackground ||
+      !isBrowserOnline()
     ) {
       return;
     }
@@ -436,7 +482,7 @@ class SseStreamService {
 
     this.reconnectTimeout = globalThis.setTimeout(() => {
       this.reconnectTimeout = null;
-      if (!this.isDestroyed) {
+      if (!this.isDestroyed && isBrowserOnline()) {
         void this.connect();
       }
     }, delay);
@@ -444,6 +490,10 @@ class SseStreamService {
 
   public async connect(): Promise<boolean> {
     if (this.isConnecting || this.isDestroyed) return false;
+    if (!isBrowserOnline()) {
+      this.setStatus('disconnected', 'Network offline — waiting to reconnect');
+      return false;
+    }
     if (
       this.sse &&
       (this.sse.readyState === EventSource.OPEN ||
@@ -561,7 +611,12 @@ class SseStreamService {
       stream.onerror = () => {
         if (this.isDestroyed || this.sse !== stream) return;
         this.closeEventSource();
-        this.setStatus('disconnected', 'Live feed reconnecting...');
+        this.setStatus(
+          'disconnected',
+          isBrowserOnline()
+            ? 'Live feed reconnecting...'
+            : 'Network offline — waiting to reconnect'
+        );
         this.scheduleReconnect();
       };
 

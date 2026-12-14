@@ -51,9 +51,11 @@ export interface DataHubHealthSnapshot {
   readonly atmCachedCount: number;
   readonly atmLastFetchAt: number;
   readonly atmLastError: string | null;
+  readonly atmLastErrorStatus: number | null;
   readonly optionChainLoaded: boolean;
   readonly optionChainDate: string | null;
   readonly optionChainLastError: string | null;
+  readonly optionChainLastErrorStatus: number | null;
   readonly candleStats: CandleCacheStats;
   readonly requestCacheStats: RequestCacheStats;
   readonly universeSyncedToday: boolean;
@@ -521,7 +523,13 @@ class DataHubCoordinator {
 
   public reconnect(): void {
     this.stop();
-    invalidateSharedFetchByTags(['quotes', 'options', 'status']);
+    invalidateSharedFetchByTags([
+      'quotes',
+      'options',
+      'status',
+      'market',
+      'chain',
+    ]);
     this.forceNextBoot = true;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
@@ -548,9 +556,11 @@ class DataHubCoordinator {
       atmCachedCount: atmStatus.totalCached,
       atmLastFetchAt: atmStatus.lastFetchAt,
       atmLastError: atmStatus.lastError,
+      atmLastErrorStatus: atmStatus.lastErrorStatus,
       optionChainLoaded: chainDiag.loaded,
       optionChainDate: chainDiag.marketDate,
       optionChainLastError: chainDiag.lastError,
+      optionChainLastErrorStatus: chainDiag.lastErrorStatus,
       candleStats: candleCache.getStats(),
       requestCacheStats: getRequestCacheStats(),
       universeSyncedToday: universeStore.isSyncedToday(),

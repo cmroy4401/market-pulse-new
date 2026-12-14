@@ -5,10 +5,11 @@ import {
   API_TIMEOUTS,
   buildApiUrl,
   calculateBackoffWithJitter,
+  isBrowserOnline,
   isTabVisible,
 } from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
-import type { AtmOptionRecord } from './MARKET_TYPES';
+import type { AtmOptionRecord, SessionActivePredicate } from './MARKET_TYPES';
 import { getIndexStrikeStep, resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
 
@@ -18,9 +19,12 @@ export type { AtmOptionRecord };
  * ============================================================================
  * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
  * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
- * monotonic race-condition guard, shallow-diff listener guard, and proactive
- * ATM strike drift detector with 20% hysteresis.
- * Benchmarked: Polly.js / Axios-Retry (Error-Streak Exponential Backoff)
+ * monotonic race-condition guard, shallow-diff listener guard, expiry-rollover
+ * guard, and proactive ATM strike drift detector with 20% hysteresis.
+ * Benchmarked Patterns:
+ *   1. QuantConnect Lean: 20% hysteresis ATM drift + expiry-rollover guard.
+ *   2. Polly.js / AWS SDK v3: Error-streak jittered exponential backoff.
+ *   3. TanStack Query v5: Zero-copy fetch (`clonePayload: false`) + online sync.
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
  */
@@ -52,12 +56,12 @@ interface AtmApiPayload {
 
 type AtmBatchListener = (records: Record<string, AtmOptionRecord>) => void;
 type SymbolAtmListener = (record: AtmOptionRecord | null) => void;
-type SessionActivePredicate = (nowMs: number) => boolean;
 
 const FAST_POLL_INTERVAL_MS = 20_000;
 const SLOW_POLL_INTERVAL_MS = 90_000;
 const CACHE_TTL_MS = 2_000;
 const DRIFT_REFRESH_COOLDOWN_MS = 5_000;
+const ROLLOVER_REFRESH_COOLDOWN_MS = 60_000;
 
 const IST_OFFSET_MS = 330 * 60_000;
 const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
@@ -72,19 +76,27 @@ const NSE_HOLIDAY_INTS = new Set<number>([
   20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
 ]);
 
+function getIstDateIntAndMin(epochMs = Date.now()): {
+  dateInt: number;
+  minuteOfDay: number;
+  weekday: number;
+} {
+  const ist = new Date(epochMs + IST_OFFSET_MS);
+  return {
+    dateInt:
+      ist.getUTCFullYear() * 10000 +
+      (ist.getUTCMonth() + 1) * 100 +
+      ist.getUTCDate(),
+    minuteOfDay: ist.getUTCHours() * 60 + ist.getUTCMinutes(),
+    weekday: ist.getUTCDay(),
+  };
+}
+
 function defaultIsMarketSessionActive(nowMs = Date.now()): boolean {
-  const ist = new Date(nowMs + IST_OFFSET_MS);
-  const day = ist.getUTCDay();
-  if (day === 0 || day === 6) return false;
-
-  const dateInt =
-    ist.getUTCFullYear() * 10000 +
-    (ist.getUTCMonth() + 1) * 100 +
-    ist.getUTCDate();
+  const { dateInt, minuteOfDay, weekday } = getIstDateIntAndMin(nowMs);
+  if (weekday === 0 || weekday === 6) return false;
   if (NSE_HOLIDAY_INTS.has(dateInt)) return false;
-
-  const min = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return min >= SESSION_OPEN_MIN && min <= SESSION_CLOSE_MIN;
+  return minuteOfDay >= SESSION_OPEN_MIN && minuteOfDay <= SESSION_CLOSE_MIN;
 }
 
 function readFinite(val: unknown): number | undefined {
@@ -153,6 +165,7 @@ class OptionsAtmApiService {
   private cache = new Map<string, AtmOptionRecord>();
   private lastServerTimestamp = 0;
   private lastFetchTime = 0;
+  private lastRolloverRefreshAt = 0;
   private lastError: string | null = null;
   private consecutiveErrors = 0;
   private isPollingActive = false;
@@ -169,19 +182,66 @@ class OptionsAtmApiService {
   private batchListeners = new Set<AtmBatchListener>();
   private symbolListeners = new Map<string, Set<SymbolAtmListener>>();
   private visibilityHandler: (() => void) | null = null;
+  private onlineHandler: (() => void) | null = null;
 
   constructor() {
-    this.attachVisibilityWatchdog();
+    this.attachEnvironmentWatchdogs();
   }
 
   public setSessionActivePredicate(predicate: SessionActivePredicate): void {
     this.sessionPredicate = predicate;
   }
 
+  /**
+   * Checks whether a cached record's expiry belongs to a past calendar day
+   * or has crossed its expiry-day settlement close.
+   */
+  private checkRecordExpiry(
+    expiryRaw: number,
+    nowMs = Date.now()
+  ): 'live' | 'settled-today' | 'past-day' {
+    if (!(expiryRaw > 0)) return 'live';
+    const expiryMs = expiryRaw > 1e12 ? expiryRaw : expiryRaw * 1000;
+    const expIst = getIstDateIntAndMin(expiryMs);
+    const nowIst = getIstDateIntAndMin(nowMs);
+
+    if (expIst.dateInt < nowIst.dateInt) return 'past-day';
+    if (
+      expIst.dateInt === nowIst.dateInt &&
+      nowIst.minuteOfDay > SESSION_CLOSE_MIN
+    ) {
+      return 'settled-today';
+    }
+    return 'live';
+  }
+
+  private triggerRolloverRefreshIfNeeded(): void {
+    const now = Date.now();
+    if (
+      now - this.lastRolloverRefreshAt >= ROLLOVER_REFRESH_COOLDOWN_MS &&
+      isBrowserOnline()
+    ) {
+      this.lastRolloverRefreshAt = now;
+      void this.fetchAtmQuotes(true);
+    }
+  }
+
   public getAtmPremium(symbol: string): AtmOptionRecord | null {
     if (!symbol) return null;
     const sym = canonicalizeSymbol(symbol);
-    return this.cache.get(sym) ?? null;
+    const rec = this.cache.get(sym);
+    if (!rec) return null;
+
+    const expiryState = this.checkRecordExpiry(rec.expiry);
+    if (expiryState === 'past-day') {
+      this.cache.delete(sym);
+      this.triggerRolloverRefreshIfNeeded();
+      return null;
+    }
+    if (expiryState === 'settled-today') {
+      this.triggerRolloverRefreshIfNeeded();
+    }
+    return rec;
   }
 
   public getAtmQuote(symbol: string): AtmOptionRecord | null {
@@ -190,8 +250,11 @@ class OptionsAtmApiService {
 
   public getAllAtmQuotes(): Record<string, AtmOptionRecord> {
     const result: Record<string, AtmOptionRecord> = {};
+    const now = Date.now();
     this.cache.forEach((quote, sym) => {
-      result[sym] = quote;
+      if (this.checkRecordExpiry(quote.expiry, now) !== 'past-day') {
+        result[sym] = quote;
+      }
     });
     return result;
   }
@@ -251,9 +314,11 @@ class OptionsAtmApiService {
     const step = this.getStrikeStep(clean, spotLtp);
     const hysteresisBuffer = step * 0.2;
     const distFromCached = Math.abs(spotLtp - cachedStrike);
-    const hasCrossedHysteresis = distFromCached >= step * 0.5 + hysteresisBuffer;
+    const hasCrossedHysteresis =
+      distFromCached >= step * 0.5 + hysteresisBuffer;
 
-    const hasShifted = cachedStrike !== targetAtmStrike && hasCrossedHysteresis;
+    const hasShifted =
+      cachedStrike !== targetAtmStrike && hasCrossedHysteresis;
 
     return {
       symbol: clean,
@@ -267,7 +332,7 @@ class OptionsAtmApiService {
 
   public refreshIfAtmDrifted(symbol: string, spotLtp: number): AtmDriftReport {
     const report = this.detectAtmDrift(symbol, spotLtp);
-    if (report.hasShifted) {
+    if (report.hasShifted && isBrowserOnline()) {
       const now = Date.now();
       const lastTriggered =
         this.lastDriftRefreshBySymbol.get(report.symbol) ?? 0;
@@ -282,6 +347,10 @@ class OptionsAtmApiService {
   public async fetchAtmQuotes(
     force = false
   ): Promise<Record<string, AtmOptionRecord> | null> {
+    if (!isBrowserOnline()) {
+      this.lastError = 'Network offline';
+      return null;
+    }
     if (this.inFlightPromise && !force) {
       return this.inFlightPromise;
     }
@@ -300,8 +369,11 @@ class OptionsAtmApiService {
           },
           {
             ttlMs: force ? 0 : CACHE_TTL_MS,
+            swrMs: 0,
             timeoutMs: API_TIMEOUTS.OPTIONS_ATM,
             bypassCache: force,
+            clonePayload: false,
+            tags: ['options', 'atm'],
           }
         );
 
@@ -335,12 +407,13 @@ class OptionsAtmApiService {
         this.consecutiveErrors = 0;
         this.appliedSeq = currentSeq;
 
+        const nowMs = Date.now();
         const serverTs =
           readFinite(data.updatedAt) ??
           readFinite(data.timestamp) ??
-          Date.now();
+          nowMs;
 
-        this.lastFetchTime = Date.now();
+        this.lastFetchTime = nowMs;
         this.lastError = null;
 
         const updatedBatch: Record<string, AtmOptionRecord> = {};
@@ -361,6 +434,11 @@ class OptionsAtmApiService {
           const strike = readPositive(rec.strike);
           if (strike === undefined) continue;
 
+          const expiry = readFinite(rec.expiry) ?? 0;
+          if (this.checkRecordExpiry(expiry, nowMs) === 'past-day') {
+            continue;
+          }
+
           const ceLtp = readFinite(rec.ceLtp) ?? 0;
           const peLtp = readFinite(rec.peLtp) ?? 0;
           const itmCeLtp = readPositive(rec.itmCeLtp);
@@ -376,7 +454,7 @@ class OptionsAtmApiService {
           const normalized: AtmOptionRecord = {
             symbol: sym,
             strike,
-            expiry: readFinite(rec.expiry) ?? 0,
+            expiry,
             ceKey: typeof rec.ceKey === 'string' ? rec.ceKey : '',
             peKey: typeof rec.peKey === 'string' ? rec.peKey : '',
             ceLtp: ceLtp > 0 ? ceLtp : 0,
@@ -465,7 +543,7 @@ class OptionsAtmApiService {
   public startAtmPolling(): void {
     if (this.isPollingActive) return;
     this.isPollingActive = true;
-    this.attachVisibilityWatchdog();
+    this.attachEnvironmentWatchdogs();
     this.scheduleNextPoll(0);
   }
 
@@ -482,6 +560,7 @@ class OptionsAtmApiService {
     this.lastDriftRefreshBySymbol.clear();
     this.lastServerTimestamp = 0;
     this.lastFetchTime = 0;
+    this.lastRolloverRefreshAt = 0;
     this.lastError = null;
     this.consecutiveErrors = 0;
   }
@@ -491,6 +570,10 @@ class OptionsAtmApiService {
     if (typeof document !== 'undefined' && this.visibilityHandler) {
       document.removeEventListener('visibilitychange', this.visibilityHandler);
       this.visibilityHandler = null;
+    }
+    if (typeof window !== 'undefined' && this.onlineHandler) {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
     }
     this.batchListeners.clear();
     this.symbolListeners.clear();
@@ -505,10 +588,11 @@ class OptionsAtmApiService {
     }
 
     const visible = isTabVisible();
+    const online = isBrowserOnline();
     const inSession = this.sessionPredicate(Date.now());
 
     let baseInterval =
-      !visible
+      !online || !visible
         ? SLOW_POLL_INTERVAL_MS
         : inSession
           ? FAST_POLL_INTERVAL_MS
@@ -527,33 +611,47 @@ class OptionsAtmApiService {
 
     this.pollTimer = globalThis.setTimeout(async () => {
       if (!this.isPollingActive) return;
-      await this.fetchAtmQuotes(false);
+      if (isBrowserOnline() && isTabVisible()) {
+        await this.fetchAtmQuotes(false);
+      }
       this.scheduleNextPoll();
     }, interval);
   }
 
-  private attachVisibilityWatchdog(): void {
-    if (typeof document === 'undefined' || this.visibilityHandler !== null) {
-      return;
+  private attachEnvironmentWatchdogs(): void {
+    if (typeof document !== 'undefined' && this.visibilityHandler === null) {
+      this.visibilityHandler = () => {
+        if (
+          document.visibilityState === 'visible' &&
+          this.isPollingActive &&
+          isBrowserOnline()
+        ) {
+          const elapsed = Date.now() - this.lastFetchTime;
+          if (elapsed > 15_000) {
+            this.scheduleNextPoll(0);
+          }
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
     }
 
-    this.visibilityHandler = () => {
-      if (document.visibilityState === 'visible' && this.isPollingActive) {
-        const elapsed = Date.now() - this.lastFetchTime;
-        if (elapsed > 15_000) {
+    if (typeof window !== 'undefined' && this.onlineHandler === null) {
+      this.onlineHandler = () => {
+        if (this.isPollingActive && isTabVisible()) {
+          this.consecutiveErrors = 0;
           this.scheduleNextPoll(0);
         }
-      }
-    };
-
-    document.addEventListener('visibilitychange', this.visibilityHandler);
+      };
+      window.addEventListener('online', this.onlineHandler);
+    }
   }
 
   public subscribeAtmUpdates(fn: AtmBatchListener): () => void {
     this.batchListeners.add(fn);
-    if (this.cache.size > 0) {
+    const active = this.getAllAtmQuotes();
+    if (Object.keys(active).length > 0) {
       try {
-        fn(this.getAllAtmQuotes());
+        fn(active);
       } catch {
         // isolate subscriber sync error
       }

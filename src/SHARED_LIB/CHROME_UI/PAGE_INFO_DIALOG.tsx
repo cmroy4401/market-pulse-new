@@ -28,7 +28,7 @@ import {
   type PageExplanation,
   type PageTerm,
 } from './PAGE_INFO_CONTENT';
-import './PageInfo.css';
+import './PAGE_INFO.css';
 
 export type { PageAction, PageExplanation, PageTerm };
 
@@ -82,7 +82,10 @@ export const PageInfoDialog: React.FC<PageInfoDialogProps> = React.memo(
       const list: CapsuleOption<HelpSection>[] = [
         { value: 'overview', label: 'Overview' },
       ];
-      if ((help.actions && help.actions.length > 0) || (help.tips && help.tips.length > 0)) {
+      if (
+        (help.actions && help.actions.length > 0) ||
+        (help.tips && help.tips.length > 0)
+      ) {
         list.push({ value: 'controls', label: 'Controls' });
       }
       if (help.terms && help.terms.length > 0) {
@@ -94,7 +97,6 @@ export const PageInfoDialog: React.FC<PageInfoDialogProps> = React.memo(
       return list;
     }, [help.actions, help.tips, help.terms, help.guide, help.glimpse]);
 
-    // Derived active section prevents blank tabpanel if help prop changes
     const activeSection: HelpSection = sections.some((s) => s.value === section)
       ? section
       : 'overview';

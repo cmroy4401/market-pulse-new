@@ -1,7 +1,7 @@
 // src/SHARED_LIB/CHROME_UI/BUTTON_UI.tsx
 
 import React, { forwardRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
-import './Button.css';
+import './BUTTON.css';
 
 /**
  * ============================================================================
@@ -9,7 +9,6 @@ import './Button.css';
  * Single Responsibility: Accessible, ref-forwarding, memoized button primitive
  * supporting M/S/SM/XS scale, semantic intents, icon-only square parity,
  * active state, and double-submit-safe loading guard.
- * Benchmarked: Vercel Geist / Radix UI Button Primitive
  * ============================================================================
  */
 

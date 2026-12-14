@@ -4,11 +4,18 @@
  * ============================================================================
  * CENTRAL MARKET DOMAIN TYPE CONTRACTS
  * Single Responsibility: Pure TypeScript interfaces & discriminated unions for
- * Spot Quotes, Master Instruments/Sectors, Connection Telemetry & Real Options.
- * Benchmarked: OpenBB EquityQuote + QuantConnect Lean OptionContract (Full Greeks)
+ * Spot Quotes, Master Instruments/Sectors, Connection Telemetry, Real Options,
+ * and Session Clock Injection.
+ * Benchmarked: OpenBB EquityQuote + QuantConnect Lean OptionContract
  * Zero runtime logic, zero UI, zero network fetch, zero `any`.
  * ============================================================================
  */
+
+/**
+ * Injects an external exchange-session clock (e.g. SHARED_LIB `isMarketSessionTime`)
+ * into DATA_HUB pollers, streams, and candle buffers without circular imports.
+ */
+export type SessionActivePredicate = (nowMs: number) => boolean;
 
 /**
  * Institutional Price + Open Interest buildup classifications.

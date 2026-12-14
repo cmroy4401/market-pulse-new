@@ -20,10 +20,11 @@ export type { AtmOptionRecord };
  * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
  * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
  * monotonic race-condition guard, shallow-diff listener guard, expiry-rollover
- * guard, and proactive ATM strike drift detector with 20% hysteresis.
+ * guard, HTTP status + Retry-After telemetry, and proactive ATM strike drift
+ * detector with 20% hysteresis.
  * Benchmarked Patterns:
  *   1. QuantConnect Lean: 20% hysteresis ATM drift + expiry-rollover guard.
- *   2. Polly.js / AWS SDK v3: Error-streak jittered exponential backoff.
+ *   2. Polly.js / AWS SDK v3: Error-streak jittered exponential backoff + Retry-After.
  *   3. TanStack Query v5: Zero-copy fetch (`clonePayload: false`) + online sync.
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
@@ -44,6 +45,7 @@ export interface AtmApiStatus {
   readonly serverTimestamp: number;
   readonly totalCached: number;
   readonly lastError: string | null;
+  readonly lastErrorStatus: number | null;
 }
 
 interface AtmApiPayload {
@@ -62,6 +64,7 @@ const SLOW_POLL_INTERVAL_MS = 90_000;
 const CACHE_TTL_MS = 2_000;
 const DRIFT_REFRESH_COOLDOWN_MS = 5_000;
 const ROLLOVER_REFRESH_COOLDOWN_MS = 60_000;
+const MAX_RETRY_AFTER_POLL_MS = 60_000;
 
 const IST_OFFSET_MS = 330 * 60_000;
 const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
@@ -167,6 +170,8 @@ class OptionsAtmApiService {
   private lastFetchTime = 0;
   private lastRolloverRefreshAt = 0;
   private lastError: string | null = null;
+  private lastErrorStatus: number | null = null;
+  private lastRetryAfterMs: number | null = null;
   private consecutiveErrors = 0;
   private isPollingActive = false;
   private pollTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
@@ -266,6 +271,7 @@ class OptionsAtmApiService {
       serverTimestamp: this.lastServerTimestamp,
       totalCached: this.cache.size,
       lastError: this.lastError,
+      lastErrorStatus: this.lastErrorStatus,
     };
   }
 
@@ -344,11 +350,17 @@ class OptionsAtmApiService {
     return report;
   }
 
+  /**
+   * Fetches /api/options/atm and updates the internal cache.
+   * Always resolves to the active cached dictionary (`getAllAtmQuotes()`) on success,
+   * while notifying `batchListeners` strictly with changed diffs (`updatedBatch`).
+   */
   public async fetchAtmQuotes(
     force = false
   ): Promise<Record<string, AtmOptionRecord> | null> {
     if (!isBrowserOnline()) {
       this.lastError = 'Network offline';
+      this.lastErrorStatus = 0;
       return null;
     }
     if (this.inFlightPromise && !force) {
@@ -383,6 +395,8 @@ class OptionsAtmApiService {
 
         if (!res.ok) {
           this.consecutiveErrors += 1;
+          this.lastErrorStatus = res.status;
+          this.lastRetryAfterMs = res.retryAfterMs ?? null;
           this.lastError =
             res.error || `HTTP ${res.status}: Failed to fetch ATM options`;
           return null;
@@ -397,6 +411,8 @@ class OptionsAtmApiService {
           Array.isArray(data.premiums)
         ) {
           this.consecutiveErrors += 1;
+          this.lastErrorStatus = res.status;
+          this.lastRetryAfterMs = null;
           this.lastError =
             typeof data?.error === 'string'
               ? data.error
@@ -415,6 +431,8 @@ class OptionsAtmApiService {
 
         this.lastFetchTime = nowMs;
         this.lastError = null;
+        this.lastErrorStatus = null;
+        this.lastRetryAfterMs = null;
 
         const updatedBatch: Record<string, AtmOptionRecord> = {};
         let newestRecordTs = 0;
@@ -519,10 +537,12 @@ class OptionsAtmApiService {
           });
         }
 
-        return updatedBatch;
+        return this.getAllAtmQuotes();
       } catch (err: unknown) {
         if (currentSeq >= this.appliedSeq) {
           this.consecutiveErrors += 1;
+          this.lastErrorStatus = 0;
+          this.lastRetryAfterMs = null;
           this.lastError =
             err instanceof Error
               ? err.message
@@ -562,6 +582,8 @@ class OptionsAtmApiService {
     this.lastFetchTime = 0;
     this.lastRolloverRefreshAt = 0;
     this.lastError = null;
+    this.lastErrorStatus = null;
+    this.lastRetryAfterMs = null;
     this.consecutiveErrors = 0;
   }
 
@@ -605,6 +627,12 @@ class OptionsAtmApiService {
         30_000
       );
       baseInterval = Math.max(baseInterval, errorBackoff);
+      if (this.lastRetryAfterMs !== null && this.lastRetryAfterMs > 0) {
+        baseInterval = Math.max(
+          baseInterval,
+          Math.min(MAX_RETRY_AFTER_POLL_MS, this.lastRetryAfterMs)
+        );
+      }
     }
 
     const interval = delayMs !== undefined ? delayMs : baseInterval;
@@ -639,6 +667,7 @@ class OptionsAtmApiService {
       this.onlineHandler = () => {
         if (this.isPollingActive && isTabVisible()) {
           this.consecutiveErrors = 0;
+          this.lastRetryAfterMs = null;
           this.scheduleNextPoll(0);
         }
       };

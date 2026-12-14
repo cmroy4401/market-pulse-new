@@ -12,7 +12,9 @@ import type {
  * STRIKE MATRIX INDEXER & O(1) / O(log K) LOOKUP ENGINE
  * Single Responsibility: Strike-indexed Call/Put Matrix Building, Bisect Lookups,
  * Liquid ATM / 1-Step ITM Selection, Max Pain, and OI Wall Pure Math.
- * Benchmarked: QuantConnect Lean (Consolidation) + OpenBB (Symmetric Proximity Wall Tie-Breaking)
+ * Benchmarked Patterns:
+ *   1. QuantConnect Lean: O(log K) bisect lookups & liquid strike resolution.
+ *   2. OpenBB: Symmetric proximity tie-breaking for Call & Put OI Walls.
  * Pure Math & Memory Indexing. Zero UI, Zero Network Fetch, Zero Fake Strikes.
  * ============================================================================
  */
@@ -454,19 +456,23 @@ export function calculateMaxPainStrike(
 ): number | null {
   if (strikes.length === 0 || quotes.length === 0) return null;
 
+  const activeOiQuotes: ParsedContractQuote[] = [];
+  for (let i = 0; i < quotes.length; i++) {
+    if (quotes[i].oi > 0) {
+      activeOiQuotes.push(quotes[i]);
+    }
+  }
+  if (activeOiQuotes.length === 0) return null;
+
   let minTotalPain = Infinity;
   let maxPainStrike: number | null = null;
-  let hasPositiveOi = false;
 
   for (let sIdx = 0; sIdx < strikes.length; sIdx++) {
     const testStrike = strikes[sIdx];
     let pain = 0;
 
-    for (let qIdx = 0; qIdx < quotes.length; qIdx++) {
-      const q = quotes[qIdx];
-      if (q.oi <= 0) continue;
-      hasPositiveOi = true;
-
+    for (let qIdx = 0; qIdx < activeOiQuotes.length; qIdx++) {
+      const q = activeOiQuotes[qIdx];
       if (q.side === 'CE' && testStrike > q.strike) {
         pain += (testStrike - q.strike) * q.oi;
       } else if (q.side === 'PE' && testStrike < q.strike) {
@@ -480,15 +486,14 @@ export function calculateMaxPainStrike(
     }
   }
 
-  return hasPositiveOi ? maxPainStrike : null;
+  return maxPainStrike;
 }
 
 /**
  * Pure Open Interest Walls & PCR Calculator:
  * - Put Wall: heaviest PE OI at or below `spot` (tied OI prefers strike closest to spot)
  * - Call Wall: heaviest CE OI at or above `spot` (tied OI prefers strike closest to spot)
- * - Benchmarked: OpenBB / QuantConnect Lean symmetric proximity tie-breaker.
- * - Supports precomputed `maxPainStrike` & `pcr` from series-level caches.
+ * - Order-independent symmetric proximity tie-breaker on both sides.
  */
 export function computeOiWalls(
   quotes: readonly ParsedContractQuote[],
@@ -499,6 +504,7 @@ export function computeOiWalls(
     readonly pcr?: number | null;
   }
 ): OptionChainWalls {
+  const validSpot = Number.isFinite(spot) && spot > 0;
   let putOiSum = 0;
   let callOiSum = 0;
   let maxPutOi = -1;
@@ -512,8 +518,7 @@ export function computeOiWalls(
 
     if (q.side === 'PE') {
       putOiSum += q.oi;
-      if (q.strike <= spot) {
-        // OpenBB Tie-Breaker: on identical OI, choose strike closest to spot (higher strike <= spot)
+      if (validSpot && q.strike <= spot) {
         if (
           q.oi > maxPutOi ||
           (q.oi === maxPutOi &&
@@ -525,10 +530,12 @@ export function computeOiWalls(
       }
     } else {
       callOiSum += q.oi;
-      if (q.strike >= spot) {
-        // For Calls: ascending iteration naturally encounters the lowest strike >= spot first.
-        // If tied, keep the one closer to spot (lowest strike >= spot).
-        if (q.oi > maxCallOi) {
+      if (validSpot && q.strike >= spot) {
+        if (
+          q.oi > maxCallOi ||
+          (q.oi === maxCallOi &&
+            (callWallStrike === null || q.strike < callWallStrike))
+        ) {
           maxCallOi = q.oi;
           callWallStrike = q.strike;
         }

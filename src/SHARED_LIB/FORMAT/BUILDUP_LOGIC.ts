@@ -4,9 +4,11 @@
  * ============================================================================
  * INSTITUTIONAL BUILD-UP CLASSIFICATION ENGINE
  * Single Responsibility: Fail-safe Price + Open Interest buildup classification,
- * multi-timeframe noise floors, thin-book starting-OI guards, and O(1)
- * directional/positioning predicates.
- * Zero DOM, Zero React, Zero NaN Noise-Floor Bypass, Pure O(1) Branching.
+ * unit-safe multi-timeframe noise floors (% vs ₹ tick floor), self-healing
+ * percentage derivation, thin-book starting-OI guards, and O(1) directional
+ * & positioning predicates.
+ * Benchmarked: OpenBB Option Chain Analytics + QuantConnect Lean
+ * Zero DOM, Zero React, Zero Unit-Mismatch Bugs, Pure O(1) Branching.
  * ============================================================================
  */
 
@@ -17,31 +19,73 @@ export type BuildUpCode =
   | 'LONG_UNWIND'
   | 'NEUTRAL';
 
-/** Backward-compatible type alias for Market Flow & Option Scanner bridges. */
+/** Backward-compatible type alias for Market Flow & Option Scanner modules. */
 export type BuildUp = BuildUpCode;
+
+/** Canonical display label matching DATA_HUB `BuildupType`. */
+export type BuildUpDisplayLabel =
+  | 'Long Buildup'
+  | 'Short Buildup'
+  | 'Short Covering'
+  | 'Long Unwinding'
+  | 'Neutral';
 
 export type BuildUpWindow = '1m' | '5m' | '15m' | '30m' | '1h' | '1d' | 'live';
 
 export interface BuildUpNoiseFloor {
+  /** Minimum Open Interest change in percent (%) */
   readonly oiPct: number;
+  /** Minimum Price change in percent (%) when percentage or prevPrice is known */
   readonly pricePct: number;
+  /** Minimum absolute Rupee tick move (₹0.05 = 1 NSE F&O tick) when only raw priceChg is known */
+  readonly minPriceAbs: number;
 }
+
+const NSE_MIN_TICK_INR = 0.05;
 
 /**
  * Frozen multi-timeframe noise floors.
- * Moves strictly smaller than these percentage thresholds classify as 'NEUTRAL'
- * to filter out low-conviction intraday chop.
+ * Separates percentage floors (`pricePct`) from absolute tick floors (`minPriceAbs`)
+ * so raw Rupee changes are never mistakenly compared against percentage thresholds.
  */
 export const BUILD_UP_NOISE_FLOOR: Readonly<
   Record<BuildUpWindow, BuildUpNoiseFloor>
 > = Object.freeze({
-  '1m': Object.freeze({ oiPct: 0.5, pricePct: 1.0 }),
-  '5m': Object.freeze({ oiPct: 1.0, pricePct: 0.5 }),
-  '15m': Object.freeze({ oiPct: 1.0, pricePct: 0.5 }),
-  '30m': Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
-  '1h': Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
-  '1d': Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
-  live: Object.freeze({ oiPct: 2.0, pricePct: 0.5 }),
+  '1m': Object.freeze({
+    oiPct: 0.5,
+    pricePct: 1.0,
+    minPriceAbs: NSE_MIN_TICK_INR,
+  }),
+  '5m': Object.freeze({
+    oiPct: 1.0,
+    pricePct: 0.5,
+    minPriceAbs: NSE_MIN_TICK_INR,
+  }),
+  '15m': Object.freeze({
+    oiPct: 1.0,
+    pricePct: 0.5,
+    minPriceAbs: NSE_MIN_TICK_INR,
+  }),
+  '30m': Object.freeze({
+    oiPct: 2.0,
+    pricePct: 0.5,
+    minPriceAbs: NSE_MIN_TICK_INR,
+  }),
+  '1h': Object.freeze({
+    oiPct: 2.0,
+    pricePct: 0.5,
+    minPriceAbs: NSE_MIN_TICK_INR,
+  }),
+  '1d': Object.freeze({
+    oiPct: 2.0,
+    pricePct: 0.5,
+    minPriceAbs: NSE_MIN_TICK_INR,
+  }),
+  live: Object.freeze({
+    oiPct: 2.0,
+    pricePct: 0.5,
+    minPriceAbs: NSE_MIN_TICK_INR,
+  }),
 });
 
 const NORMALIZE_MAP: Readonly<Record<string, BuildUpCode>> = Object.freeze({
@@ -71,25 +115,37 @@ const NORMALIZE_MAP: Readonly<Record<string, BuildUpCode>> = Object.freeze({
   'NO CLEAR PATTERN': 'NEUTRAL',
 });
 
+const DISPLAY_LABEL_MAP: Readonly<Record<BuildUpCode, BuildUpDisplayLabel>> =
+  Object.freeze({
+    LONG_BUILD: 'Long Buildup',
+    SHORT_BUILD: 'Short Buildup',
+    SHORT_COVER: 'Short Covering',
+    LONG_UNWIND: 'Long Unwinding',
+    NEUTRAL: 'Neutral',
+  });
+
 function isUsable(val: number | undefined | null): val is number {
   return typeof val === 'number' && Number.isFinite(val);
 }
 
 /**
  * O(1) Fail-Safe Institutional Build-Up Classifier:
- * - Guards every numeric input against NaN/Infinity before threshold comparisons
- * - Applies timeframe noise floors to both price and Open Interest changes
- * - Handles newly opened contracts (prevOi === 0) with price-floor protection
- * - Supports optional `minStartOi` thin-book guard to prevent tiny-base % distortion
+ * - Guards every numeric input against NaN/Infinity before threshold comparisons.
+ * - Unit-Safe Price Floor: compares `pricePct` ONLY against true percentages
+ *   (`priceChgPct` or derived from `prevPrice`), and uses `minPriceAbs` (₹0.05)
+ *   when only raw currency delta (`priceChg`) is supplied.
+ * - Self-Healing OI %: derives `oiChgPct` from `(oiChg / prevOi) * 100` if omitted.
+ * - Handles newly opened contracts (`prevOi === 0`) and thin-book `minStartOi` guards.
  */
 export function classifyBuildUp(
   priceChg: number,
   oiChg: number,
-  oiChgPct: number,
-  prevOi?: number,
+  oiChgPct?: number | null,
+  prevOi?: number | null,
   timeframe: BuildUpWindow = 'live',
-  priceChgPct?: number,
-  minStartOi = 0
+  priceChgPct?: number | null,
+  minStartOi = 0,
+  prevPrice?: number | null
 ): BuildUpCode {
   if (!isUsable(priceChg) || !isUsable(oiChg)) {
     return 'NEUTRAL';
@@ -99,19 +155,26 @@ export function classifyBuildUp(
   }
 
   const floor = BUILD_UP_NOISE_FLOOR[timeframe] ?? BUILD_UP_NOISE_FLOOR.live;
-  const priceMetric = isUsable(priceChgPct)
-    ? Math.abs(priceChgPct)
-    : Math.abs(priceChg);
 
-  // Price noise floor applies to all contracts (including fresh openings)
-  if (priceMetric < floor.pricePct) {
+  // 1. Unit-Safe Price Noise Floor Check (% vs ₹ tick floor)
+  let resolvedPricePct: number | null = null;
+  if (isUsable(priceChgPct)) {
+    resolvedPricePct = Math.abs(priceChgPct);
+  } else if (isUsable(prevPrice) && prevPrice > 0) {
+    resolvedPricePct = (Math.abs(priceChg) / prevPrice) * 100;
+  }
+
+  if (resolvedPricePct !== null) {
+    if (resolvedPricePct < floor.pricePct) {
+      return 'NEUTRAL';
+    }
+  } else if (Math.abs(priceChg) < floor.minPriceAbs) {
     return 'NEUTRAL';
   }
 
-  const safeMinOi =
-    isUsable(minStartOi) && minStartOi > 0 ? minStartOi : 0;
+  const safeMinOi = isUsable(minStartOi) && minStartOi > 0 ? minStartOi : 0;
 
-  // Freshly opened contract (0 starting OI, positive new OI added)
+  // 2. Freshly opened contract (0 starting OI, positive new OI added)
   if (prevOi === 0 && oiChg > 0) {
     if (safeMinOi > 0 && oiChg < safeMinOi) {
       return 'NEUTRAL';
@@ -119,13 +182,20 @@ export function classifyBuildUp(
     return priceChg > 0 ? 'LONG_BUILD' : 'SHORT_BUILD';
   }
 
-  // Thin-book starting OI guard
+  // 3. Thin-book starting OI guard
   if (safeMinOi > 0 && isUsable(prevOi) && prevOi < safeMinOi) {
     return 'NEUTRAL';
   }
 
-  // Strict NaN guard prevents IEEE-754 `Math.abs(NaN) < floor.oiPct === false` bypass
-  if (!isUsable(oiChgPct) || Math.abs(oiChgPct) < floor.oiPct) {
+  // 4. Resolve or derive OI % change and apply OI noise floor
+  let resolvedOiPct: number | null = null;
+  if (isUsable(oiChgPct) && (oiChgPct !== 0 || oiChg === 0)) {
+    resolvedOiPct = Math.abs(oiChgPct);
+  } else if (isUsable(prevOi) && prevOi > 0) {
+    resolvedOiPct = (Math.abs(oiChg) / prevOi) * 100;
+  }
+
+  if (resolvedOiPct === null || resolvedOiPct < floor.oiPct) {
     return 'NEUTRAL';
   }
 
@@ -140,30 +210,34 @@ export const classify = classifyBuildUp;
 
 /** Returns true for bullish positioning (Long build-up or Short covering). */
 export function isBullishBuildUp(
-  code: BuildUpCode | null | undefined
+  code: BuildUpCode | string | null | undefined
 ): boolean {
-  return code === 'LONG_BUILD' || code === 'SHORT_COVER';
+  const canonical = typeof code === 'string' ? normalizeBuildUpCode(code) : code;
+  return canonical === 'LONG_BUILD' || canonical === 'SHORT_COVER';
 }
 
 /** Returns true for bearish positioning (Short build-up or Long unwinding). */
 export function isBearishBuildUp(
-  code: BuildUpCode | null | undefined
+  code: BuildUpCode | string | null | undefined
 ): boolean {
-  return code === 'SHORT_BUILD' || code === 'LONG_UNWIND';
+  const canonical = typeof code === 'string' ? normalizeBuildUpCode(code) : code;
+  return canonical === 'SHORT_BUILD' || canonical === 'LONG_UNWIND';
 }
 
 /** Returns true when fresh positions are opening (OI rising: LB / SB). */
 export function isFreshBuildUp(
-  code: BuildUpCode | null | undefined
+  code: BuildUpCode | string | null | undefined
 ): boolean {
-  return code === 'LONG_BUILD' || code === 'SHORT_BUILD';
+  const canonical = typeof code === 'string' ? normalizeBuildUpCode(code) : code;
+  return canonical === 'LONG_BUILD' || canonical === 'SHORT_BUILD';
 }
 
 /** Returns true when existing positions are closing (OI falling: SC / LU). */
 export function isUnwindingBuildUp(
-  code: BuildUpCode | null | undefined
+  code: BuildUpCode | string | null | undefined
 ): boolean {
-  return code === 'SHORT_COVER' || code === 'LONG_UNWIND';
+  const canonical = typeof code === 'string' ? normalizeBuildUpCode(code) : code;
+  return canonical === 'SHORT_COVER' || canonical === 'LONG_UNWIND';
 }
 
 /**
@@ -176,4 +250,15 @@ export function normalizeBuildUpCode(
   if (!input) return 'NEUTRAL';
   const key = input.trim().toUpperCase().replace(/\s+/g, ' ');
   return NORMALIZE_MAP[key] ?? 'NEUTRAL';
+}
+
+/**
+ * O(1) Converter mapping any BuildUpCode or alias string into DATA_HUB's
+ * canonical `BuildupType` display string ('Long Buildup', 'Short Covering', etc.).
+ */
+export function toBuildUpDisplayLabel(
+  input: BuildUpCode | string | null | undefined
+): BuildUpDisplayLabel {
+  const canonical = normalizeBuildUpCode(input);
+  return DISPLAY_LABEL_MAP[canonical];
 }

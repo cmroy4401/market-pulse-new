@@ -1,6 +1,6 @@
 // src/DATA_HUB/CANDLE_CACHE.ts
 
-import { isAbortError } from './API_CONFIG';
+import { isAbortError, isBrowserOnline } from './API_CONFIG';
 import {
   fetchHistoryCandles,
   fetchIntradayCandles,
@@ -11,26 +11,23 @@ import {
   resolveIndexSymbol,
 } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
-import type { Quote } from './MARKET_TYPES';
+import type { Quote, SessionActivePredicate } from './MARKET_TYPES';
 
 /**
  * ============================================================================
  * CENTRAL SHARED CANDLE CACHE & DUAL-LANE SEED ENGINE
  * Single Responsibility: 1m/5m Shared Candle Buffers (O(1) Ring Buffers),
  * O(1) Direct Forming Bar Accessor, O(1) Memoized IST Session-Anchored
- * Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m/1440m Daily), Real-Time Tick Aggregator,
- * Abortable Dual-Lane Priority Seed Queue, and Completeness-Verified ORB Range Lock.
- * 
- * Benchmarked Repos:
- *   1. LMAX Disruptor (LMAX-Exchange/disruptor): O(1) Circular Ring Buffer avoiding
- *      memory fragmentation and GC pauses on high-frequency streaming ticks.
- *   2. CCXT Pro (ccxt/ccxt.pro): Real-time OHLCV bar consolidation and O(1) latest
- *      forming bar access.
- *   3. TradingView Pine (TradingView/pine-script): Session-anchored multi-timeframe
- *      bar consolidation starting at 09:15 IST (including Daily 1D TF support).
- *   4. QuantConnect Lean (QuantConnect/Lean): Dual-lane rate-limit safe worker queue
- *      with volume anomaly integrity checks.
- * 
+ * Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m/1440m Daily), Real-Time Tick
+ * Aggregator, Abortable Dual-Lane Priority Seed Queue, and Completeness-Verified
+ * ORB Range Lock.
+ *
+ * Benchmarked Patterns:
+ *   1. LMAX Disruptor: O(1) Circular Ring Buffer avoiding GC pauses.
+ *   2. CCXT Pro: Identity-safe async seed workers & timestamp-guarded live merge.
+ *   3. TradingView Pine: Session-anchored multi-timeframe bar consolidation (09:15 IST).
+ *   4. QuantConnect Lean: Dual-lane priority queue + completeness-verified ORB lock.
+ *
  * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
  */
@@ -63,7 +60,6 @@ export interface CandleCacheStats {
 }
 
 type CandleUpdateListener = (symbol: string) => void;
-type SessionActivePredicate = (nowMs: number) => boolean;
 
 const IST_OFFSET_SEC = 330 * 60;
 const IST_OFFSET_MS = IST_OFFSET_SEC * 1_000;
@@ -137,10 +133,22 @@ class CandleRingBuffer {
   }
 
   public toArray(): CachedCandle[] {
+    const len = this.length();
+    const out = new Array<CachedCandle>(len);
     if (!this.isFull) {
-      return this.buffer.slice(0, this.head);
+      for (let i = 0; i < this.head; i++) {
+        out[i] = { ...this.buffer[i] };
+      }
+      return out;
     }
-    return this.buffer.slice(this.tail).concat(this.buffer.slice(0, this.tail));
+    let idx = 0;
+    for (let i = this.tail; i < this.capacity; i++) {
+      out[idx++] = { ...this.buffer[i] };
+    }
+    for (let i = 0; i < this.tail; i++) {
+      out[idx++] = { ...this.buffer[i] };
+    }
+    return out;
   }
 }
 
@@ -385,6 +393,8 @@ class SharedCandleCacheEngine {
     explicitKey?: string,
     priority = false
   ): Promise<void> {
+    if (!isBrowserOnline()) return Promise.resolve();
+
     const clean = canonicalizeSymbol(symbol);
     if (!clean) return Promise.resolve();
     if (explicitKey && explicitKey.trim()) {
@@ -490,18 +500,23 @@ class SharedCandleCacheEngine {
     try {
       while (
         !currentSignal.aborted &&
+        isBrowserOnline() &&
         (this.expressQueue.length > 0 || this.normalQueue.length > 0)
       ) {
         const now = Date.now();
         if (this.rateLimitUntilMs > now) {
           await sleep(this.rateLimitUntilMs - now);
-          if (currentSignal.aborted) break;
+          if (currentSignal.aborted || !isBrowserOnline()) break;
         }
 
         const sym = this.expressQueue.shift() ?? this.normalQueue.shift();
         if (!sym) break;
 
+        // Capture exact pending flight reference before await so an old aborted
+        // worker never resolves/deletes a newer seedSymbol() flight for `sym`.
+        const myPending = this.inFlightSeeds.get(sym);
         let requeuedForRetry = false;
+
         try {
           const outcome = await this.fetchAndPopulateDualBuffers(
             sym,
@@ -516,17 +531,19 @@ class SharedCandleCacheEngine {
             }
           }
         } finally {
-          if (!requeuedForRetry) {
-            const pending = this.inFlightSeeds.get(sym);
-            if (pending) {
-              this.inFlightSeeds.delete(sym);
-              pending.resolve();
-            }
+          if (
+            !requeuedForRetry &&
+            myPending &&
+            this.inFlightSeeds.get(sym) === myPending
+          ) {
+            this.inFlightSeeds.delete(sym);
+            myPending.resolve();
           }
         }
 
         if (
           !currentSignal.aborted &&
+          isBrowserOnline() &&
           (this.expressQueue.length > 0 || this.normalQueue.length > 0)
         ) {
           await sleep(WORKER_SPACING_MS);
@@ -536,6 +553,7 @@ class SharedCandleCacheEngine {
       this.activeWorkers = Math.max(0, this.activeWorkers - 1);
       if (
         !currentSignal.aborted &&
+        isBrowserOnline() &&
         (this.expressQueue.length > 0 || this.normalQueue.length > 0)
       ) {
         this.pumpWorkers();
@@ -547,7 +565,7 @@ class SharedCandleCacheEngine {
     symbol: string,
     signal: AbortSignal
   ): Promise<'ok' | 'retry-429'> {
-    if (signal.aborted) return 'ok';
+    if (signal.aborted || !isBrowserOnline()) return 'ok';
     const key = this.instrumentKeyMap.get(symbol);
     if (!key) return 'ok';
 
@@ -561,12 +579,24 @@ class SharedCandleCacheEngine {
     const [histRes, intraRes] = await Promise.all([
       fetchHistoryCandles(key, '1minute', toDate, fromDate, signal).catch(
         (err) => {
-          if (isAbortError(err)) return { ok: false, status: 0, candles: [] as RawCandleTuple[] };
+          if (isAbortError(err)) {
+            return {
+              ok: false,
+              status: 0,
+              candles: [] as RawCandleTuple[],
+            };
+          }
           return { ok: false, status: 0, candles: [] as RawCandleTuple[] };
         }
       ),
       fetchIntradayCandles(key, '1minute', signal).catch((err) => {
-        if (isAbortError(err)) return { ok: false, status: 0, candles: [] as RawCandleTuple[] };
+        if (isAbortError(err)) {
+          return {
+            ok: false,
+            status: 0,
+            candles: [] as RawCandleTuple[],
+          };
+        }
         return { ok: false, status: 0, candles: [] as RawCandleTuple[] };
       }),
     ]);
@@ -583,6 +613,11 @@ class SharedCandleCacheEngine {
         this.retried429.add(symbol);
         return 'retry-429';
       }
+      return 'ok';
+    }
+
+    if (!histRes.ok && !intraRes.ok) {
+      this.seededAt.delete(symbol);
       return 'ok';
     }
 
@@ -607,6 +642,7 @@ class SharedCandleCacheEngine {
     let orbLow = Infinity;
     let hasOrbData = false;
     let maxOrbMinute = -1;
+    let maxRestTime = 0;
 
     for (let i = 0; i < combined.length; i++) {
       const row = combined[i];
@@ -649,6 +685,8 @@ class SharedCandleCacheEngine {
 
       const safeVol = Number.isFinite(volume) && volume > 0 ? volume : 0;
       const bucket1m = Math.floor(Math.floor(ms / 1000) / 60) * 60;
+      if (bucket1m > maxRestTime) maxRestTime = bucket1m;
+
       const prev1m = map1m.get(bucket1m);
       if (prev1m) {
         prev1m.high = Math.max(prev1m.high, high);
@@ -676,8 +714,11 @@ class SharedCandleCacheEngine {
         if (seeded) {
           seeded.high = Math.max(seeded.high, live.high);
           seeded.low = Math.min(seeded.low, live.low);
-          seeded.close = live.close;
           seeded.volume = Math.max(seeded.volume, live.volume);
+          // Timestamp-guarded close merge: only live developing bar overrides REST close
+          if (live.time >= maxRestTime) {
+            seeded.close = live.close;
+          }
         } else {
           map1m.set(live.time, { ...live });
         }
@@ -908,7 +949,6 @@ class SharedCandleCacheEngine {
 
     if (!bar) return null;
 
-    // Volume integrity check: ensure volume is non-negative and finite
     return {
       ...bar,
       volume: Number.isFinite(bar.volume) && bar.volume >= 0 ? bar.volume : 0,
@@ -917,7 +957,7 @@ class SharedCandleCacheEngine {
 
   /**
    * O(1) Memoized IST 09:15 session-anchored resampler from the shared 1m buffer.
-   * Supports 1m, 3m, 5m, 15m, 30m, 60m, and 1440m (Daily 1D) timeframes.
+   * Returns an isolated copy so caller mutations cannot corrupt the internal cache.
    */
   public getResampledCandles(
     symbol: string,
@@ -933,7 +973,7 @@ class SharedCandleCacheEngine {
     const memoKey = `${clean}|${tfMinutes}`;
     const cached = this.resampledMemo.get(memoKey);
     if (cached && cached.version === version) {
-      return cached.candles;
+      return cached.candles.map((b) => ({ ...b }));
     }
 
     const base1m = this.getCandles1m(clean);
@@ -945,7 +985,8 @@ class SharedCandleCacheEngine {
       const bucketTime = sessionBucketStartSec(bar.time, tfMinutes);
       const last = out[out.length - 1];
 
-      const safeVol = Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
+      const safeVol =
+        Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
 
       if (last && last.time === bucketTime) {
         last.high = Math.max(last.high, bar.high);
@@ -970,7 +1011,7 @@ class SharedCandleCacheEngine {
     }
     this.resampledMemo.set(memoKey, { version, candles: out });
 
-    return out;
+    return out.map((b) => ({ ...b }));
   }
 
   public getOrbRange(symbol: string): OrbRange | null {

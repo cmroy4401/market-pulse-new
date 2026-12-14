@@ -19,16 +19,22 @@ import {
   STOCK_BY_KEY,
   resolveStockSymbol,
 } from './MASTER_STOCKS';
+import {
+  classifyBuildUp,
+  toBuildUpDisplayLabel,
+  normalizeBuildUpCode,
+} from '../SHARED_LIB/FORMAT';
 
 /**
  * ============================================================================
  * LIVE QUOTES & BACKEND HEALTH REST API
  * Single Responsibility: /api/quotes, /api/quotes/:symbol & /api/status
- * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution.
+ * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution
+ * + SHARED_LIB/FORMAT Buildup Engine integration.
  * Benchmarked Patterns:
  *   1. OpenBB / CCXT: Canonical symbol/ISIN normalization, ISO+Epoch
  *      timestamp parsing (`readTimestampMs`), & zero-copy parsing.
- *   2. Sensibull / Quantsapp: Noise-floor buildup anti-chop filtering.
+ *   2. Sensibull / Quantsapp: Unit-safe noise-floor buildup anti-chop filtering.
  * 100% Spot & Real OI only. Precomputed `changePts` alongside `changePct`.
  * Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
@@ -80,10 +86,6 @@ interface SingleQuoteApiPayload {
   quote?: unknown;
   error?: unknown;
 }
-
-// Institutional noise floors: prevents micro-ticks from flashing false buildup tags
-const MIN_PRICE_CHANGE_PCT_FLOOR = 0.25;
-const MIN_OI_CHANGE_PCT_FLOOR = 1.0;
 
 function readFinite(val: unknown): number | undefined {
   if (typeof val === 'number') {
@@ -173,45 +175,30 @@ export function resolveStandardSymbol(rawKeyOrSym: string): string {
 }
 
 /**
- * Institutional Smart Money Buildup Classifier (Price + Real OI Delta only).
- * Zero Fake Data Rule: Filters out noise under 0.25% Price and 1.0% OI change floors.
+ * Institutional Smart Money Buildup Classifier delegated directly to SHARED_LIB/FORMAT.
+ * Zero Fake Data Rule: Noise-floor filtered Price + Real OI Delta only.
  */
 export function classifyBuildup(
   priceDeltaPct: number,
   oiDeltaPct: number
 ): BuildupType {
-  if (!Number.isFinite(priceDeltaPct) || !Number.isFinite(oiDeltaPct)) {
-    return 'Neutral';
-  }
-  const pSignificant = Math.abs(priceDeltaPct) >= MIN_PRICE_CHANGE_PCT_FLOOR;
-  const oiSignificant = Math.abs(oiDeltaPct) >= MIN_OI_CHANGE_PCT_FLOOR;
-
-  if (!pSignificant || !oiSignificant) {
-    return 'Neutral';
-  }
-
-  const pUp = priceDeltaPct > 0;
-  const oiUp = oiDeltaPct > 0;
-
-  if (pUp && oiUp) return 'Long Buildup';
-  if (!pUp && oiUp) return 'Short Buildup';
-  if (pUp && !oiUp) return 'Short Covering';
-  return 'Long Unwinding';
+  const code = classifyBuildUp(
+    priceDeltaPct,
+    oiDeltaPct,
+    oiDeltaPct,
+    undefined,
+    'live',
+    priceDeltaPct
+  );
+  return toBuildUpDisplayLabel(code);
 }
-
-const VALID_BUILDUP_SET = new Set<BuildupType>([
-  'Long Buildup',
-  'Short Buildup',
-  'Short Covering',
-  'Long Unwinding',
-  'Neutral',
-]);
 
 /**
  * Normalizes backend REST/SSE quote objects AND raw Upstox v2/v3 Full Market
  * Quote / LTP payloads (`last_price`, `prev_close_price`, `cp`, `previous_oi`,
  * `average_price`, `ohlc`, `last_trade_time`) without fabricating missing fields.
- * Precomputes `changePts` (rupees difference) alongside `changePct`.
+ * Precomputes `changePts` (rupees difference) alongside `changePct` and
+ * evaluates buildup via SHARED_LIB's unit-safe noise floors.
  */
 export function sanitizeQuote(
   rawInput: unknown,
@@ -307,14 +294,32 @@ export function sanitizeQuote(
     oiChangePct = Number((((oi - prevOi) / prevOi) * 100).toFixed(2));
   }
 
+  // Delegate buildup evaluation directly to SHARED_LIB/FORMAT
   const rawBuildup =
-    typeof raw.buildup === 'string'
-      ? (raw.buildup as BuildupType)
+    typeof raw.buildup === 'string' && raw.buildup.trim()
+      ? raw.buildup.trim()
       : undefined;
-  const buildup: BuildupType =
-    rawBuildup && VALID_BUILDUP_SET.has(rawBuildup)
-      ? rawBuildup
-      : classifyBuildup(changePct, oiChangePct ?? 0);
+
+  let buildup: BuildupType;
+  if (rawBuildup) {
+    buildup = toBuildUpDisplayLabel(normalizeBuildUpCode(rawBuildup));
+  } else {
+    const priceDelta = prevClose > 0 ? ltp - prevClose : changePct;
+    const oiDelta =
+      oi !== undefined && prevOi !== undefined ? oi - prevOi : (oiChangePct ?? 0);
+
+    const code = classifyBuildUp(
+      priceDelta,
+      oiDelta,
+      oiChangePct ?? 0,
+      prevOi,
+      'live',
+      changePct,
+      0,
+      prevClose > 0 ? prevClose : undefined
+    );
+    buildup = toBuildUpDisplayLabel(code);
+  }
 
   const rawAvgVol =
     readFinite(raw.avgVolume) ??

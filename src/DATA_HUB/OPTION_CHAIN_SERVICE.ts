@@ -28,7 +28,6 @@ import type {
 } from './OPTION_CHAIN_TYPES';
 import {
   computeSpreadPct,
-  isLiveExpiry,
   parseMarketFile,
 } from './OPTION_CHAIN_PARSER';
 import {
@@ -38,6 +37,10 @@ import {
   findLiquidStepItmStrike,
   getStrikePair,
 } from './STRIKE_MATRIX_INDEXER';
+import {
+  isMarketSessionTime,
+  isExpirySettled,
+} from '../SHARED_LIB/SESSION';
 
 export type { OptionChainDiagnostics };
 
@@ -58,6 +61,8 @@ export interface OptionChainServiceDiagnostics extends OptionChainDiagnostics {
  *      rollover filtering, & liquid strike selection.
  *   2. Vercel SWR: Structural sharing on nested quote arrays.
  *   3. OpenBB: Session-aware bid-ask depth guard & straddle expected move.
+ *   4. SHARED_LIB Integration: Centralized session clock & CAS settlement
+ *      verification (`isMarketSessionTime` + `isExpirySettled`).
  *
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================
@@ -76,33 +81,6 @@ const CHAIN_CACHE_TTL_LIVE_MS = 35_000;
 const CHAIN_CACHE_TTL_IDLE_MS = 120_000;
 const ERROR_RETRY_COOLDOWN_MS = 12_000;
 const MAX_RETRY_AFTER_POLL_MS = 60_000;
-const IST_OFFSET_MS = 330 * 60_000;
-const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
-const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
-
-const NSE_HOLIDAY_INTS = new Set<number>([
-  20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
-  20250815, 20250827, 20251002, 20251021, 20251022, 20251105, 20251225,
-  20260115, 20260126, 20260303, 20260326, 20260331, 20260403, 20260414,
-  20260501, 20260528, 20260626, 20260914, 20261002, 20261020, 20261110,
-  20261124, 20261225, 20270126, 20270308, 20270322, 20270414, 20270416,
-  20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
-]);
-
-function defaultIsMarketSessionActive(nowMs = Date.now()): boolean {
-  const ist = new Date(nowMs + IST_OFFSET_MS);
-  const day = ist.getUTCDay();
-  if (day === 0 || day === 6) return false;
-
-  const dateInt =
-    ist.getUTCFullYear() * 10000 +
-    (ist.getUTCMonth() + 1) * 100 +
-    ist.getUTCDate();
-  if (NSE_HOLIDAY_INTS.has(dateInt)) return false;
-
-  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return mins >= SESSION_OPEN_MIN && mins <= SESSION_CLOSE_MIN;
-}
 
 function canonicalizeSymbol(raw: string): string {
   const clean = (raw || '').toUpperCase().trim();
@@ -213,8 +191,8 @@ class OptionChainService {
   private expiriesBySymbol = new Map<string, string[]>();
   private wallsCache = new WeakMap<ParsedContractSeries, MemoizedSeriesWalls>();
 
-  private sessionPredicate: SessionActivePredicate =
-    defaultIsMarketSessionActive;
+  // Single-source session clock from SHARED_LIB/SESSION (overrideable via setSessionActivePredicate)
+  private sessionPredicate: SessionActivePredicate = isMarketSessionTime;
 
   private listeners = new Set<() => void>();
   private pollerTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
@@ -280,8 +258,8 @@ class OptionChainService {
 
   /**
    * Returns sorted active (non-settled) expiry dates (YYYY-MM-DD) for a symbol.
-   * Dynamically filters against CAS settlement time so settled today expiries
-   * never linger past 15:40 IST.
+   * Dynamically filters against SHARED_LIB's CAS settlement engine (`isExpirySettled`)
+   * so settled today expiries never linger past 15:40 IST or during next morning's pre-open.
    */
   public getExpiries(symbol: string): string[] {
     if (!symbol || !this.cachedMarket) return [];
@@ -289,7 +267,6 @@ class OptionChainService {
     if (!canonical) return [];
 
     const nowMs = Date.now();
-    const marketDate = this.cachedMarket.date;
 
     let rawSorted = this.expiriesBySymbol.get(canonical);
     if (!rawSorted) {
@@ -309,7 +286,7 @@ class OptionChainService {
       this.expiriesBySymbol.set(canonical, rawSorted);
     }
 
-    return rawSorted.filter((exp) => isLiveExpiry(marketDate, exp, nowMs));
+    return rawSorted.filter((exp) => !isExpirySettled(exp, nowMs));
   }
 
   /**
@@ -324,10 +301,7 @@ class OptionChainService {
     const candidate = this.nearSeriesIndex.get(canonical) ?? null;
     if (!candidate) return null;
 
-    if (
-      this.cachedMarket &&
-      !isLiveExpiry(this.cachedMarket.date, candidate.expiry, Date.now())
-    ) {
+    if (isExpirySettled(candidate.expiry, Date.now())) {
       const liveExpiries = this.getExpiries(canonical);
       for (let i = 0; i < liveExpiries.length; i++) {
         const nextSeries = this.seriesBySymbolAndExpiryIndex.get(
@@ -359,12 +333,14 @@ class OptionChainService {
   private rebuildSeriesIndexes(market: ParsedMarketFile): void {
     const nextNear = new Map<string, ParsedContractSeries>();
     const nextBySymbolAndExpiry = new Map<string, ParsedContractSeries>();
+    const nowMs = Date.now();
 
     for (let i = 0; i < market.series.length; i++) {
       const s = market.series[i];
       nextBySymbolAndExpiry.set(`${s.symbol}|${s.expiry}`, s);
 
-      if (!s.isLive) continue;
+      // Settle check via SHARED_LIB/SESSION
+      if (isExpirySettled(s.expiry, nowMs)) continue;
       const existing = nextNear.get(s.symbol);
       if (!existing || s.expiry < existing.expiry) {
         nextNear.set(s.symbol, s);

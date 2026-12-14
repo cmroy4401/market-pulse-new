@@ -18,11 +18,12 @@ import { sanitizeQuote } from './QUOTES_API';
  * LIVE SSE STREAM SERVICE (/api/stream)
  * Single Responsibility: EventSource connection lifecycle, O(1) Map-backed
  * 300ms tick batching, dual socket + quote-staleness watchdog, mobile bfcache
- * (pageshow/pagehide) recovery, offline pause/resume, 3-minute background tab
- * pause/resume, and jittered exponential backoff reconnect.
+ * (pageshow/pagehide) recovery, offline pause/resume, hidden-tab reconnect
+ * deferral, 3-minute background tab pause/resume, and jittered backoff reconnect.
  * Benchmarked Patterns:
  *   1. CCXT Pro: Dual heartbeat + real quote-staleness watchdog.
- *   2. TanStack Query v5: Offline-aware pause & visibility/bfcache recovery.
+ *   2. TanStack Query v5: Offline-aware pause, hidden-tab reconnect deferral &
+ *      visibility/bfcache recovery.
  * Zero store coupling, zero UI, zero legacy imports, zero fake data.
  * ============================================================================
  */
@@ -344,6 +345,13 @@ class SseStreamService {
     }
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimeout !== null) {
+      globalThis.clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+  }
+
   private attachEnvironmentListeners(): void {
     if (this.environmentListenersAttached) return;
     this.environmentListenersAttached = true;
@@ -393,6 +401,7 @@ class SseStreamService {
           if (this.isPausedForBackground || !this.isConnected() || isStale) {
             this.isPausedForBackground = false;
             this.reconnectAttempts = 0;
+            this.clearReconnectTimer();
             this.closeEventSource();
             void this.connect();
           }
@@ -403,10 +412,7 @@ class SseStreamService {
     if (typeof window !== 'undefined') {
       window.addEventListener('offline', () => {
         this.flushTicks();
-        if (this.reconnectTimeout !== null) {
-          globalThis.clearTimeout(this.reconnectTimeout);
-          this.reconnectTimeout = null;
-        }
+        this.clearReconnectTimer();
         if (!this.isDestroyed) {
           this.closeEventSource();
           this.setStatus('disconnected', 'Network offline — stream paused');
@@ -415,14 +421,20 @@ class SseStreamService {
 
       window.addEventListener('online', () => {
         if (
-          !this.isDestroyed &&
-          this.currentStatus !== 'no-token' &&
-          !this.isConnected()
+          this.isDestroyed ||
+          this.currentStatus === 'no-token' ||
+          this.isConnected()
         ) {
-          this.isPausedForBackground = false;
-          this.reconnectAttempts = 0;
-          void this.connect();
+          return;
         }
+        this.reconnectAttempts = 0;
+        if (!isTabVisible()) {
+          this.isPausedForBackground = true;
+          this.setStatus('disconnected', 'Stream paused while tab is inactive');
+          return;
+        }
+        this.isPausedForBackground = false;
+        void this.connect();
       });
 
       window.addEventListener('pagehide', (event: PageTransitionEvent) => {
@@ -438,6 +450,7 @@ class SseStreamService {
           !this.isDestroyed &&
           this.currentStatus !== 'no-token' &&
           isBrowserOnline() &&
+          isTabVisible() &&
           !this.isConnected()
         ) {
           this.isPausedForBackground = false;
@@ -471,6 +484,14 @@ class SseStreamService {
     }
     if (this.currentStatus === 'no-token') return;
 
+    // TanStack / CCXT Pro pattern: defer reconnect loops while tab is hidden
+    if (!isTabVisible()) {
+      this.clearBackgroundPauseTimer();
+      this.isPausedForBackground = true;
+      this.setStatus('disconnected', 'Stream paused while tab is inactive');
+      return;
+    }
+
     const jitter = Math.floor(Math.random() * 600);
     const delay = Math.min(
       RECONNECT_MAX_MS,
@@ -483,6 +504,11 @@ class SseStreamService {
     this.reconnectTimeout = globalThis.setTimeout(() => {
       this.reconnectTimeout = null;
       if (!this.isDestroyed && isBrowserOnline()) {
+        if (!isTabVisible()) {
+          this.isPausedForBackground = true;
+          this.setStatus('disconnected', 'Stream paused while tab is inactive');
+          return;
+        }
         void this.connect();
       }
     }, delay);
@@ -509,11 +535,7 @@ class SseStreamService {
     this.isConnecting = true;
     this.isPausedForBackground = false;
     this.clearBackgroundPauseTimer();
-
-    if (this.reconnectTimeout !== null) {
-      globalThis.clearTimeout(this.reconnectTimeout);
-      this.reconnectTimeout = null;
-    }
+    this.clearReconnectTimer();
 
     this.closeEventSource();
     this.setStatus('connecting', null);
@@ -648,11 +670,8 @@ class SseStreamService {
     this.isDestroyed = true;
     this.isPausedForBackground = false;
     this.clearBackgroundPauseTimer();
+    this.clearReconnectTimer();
 
-    if (this.reconnectTimeout !== null) {
-      globalThis.clearTimeout(this.reconnectTimeout);
-      this.reconnectTimeout = null;
-    }
     if (this.flushTimer !== null) {
       globalThis.clearTimeout(this.flushTimer);
       this.flushTimer = null;

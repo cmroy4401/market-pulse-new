@@ -12,6 +12,11 @@ import { sharedFetchJson } from './REQUEST_CACHE';
 import type { AtmOptionRecord, SessionActivePredicate } from './MARKET_TYPES';
 import { getIndexStrikeStep, resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
+import {
+  isMarketSessionTime,
+  isExpirySettled,
+  marketParts,
+} from '../SHARED_LIB/SESSION';
 
 export type { AtmOptionRecord };
 
@@ -22,10 +27,14 @@ export type { AtmOptionRecord };
  * monotonic race-condition guard, shallow-diff listener guard, expiry-rollover
  * guard, HTTP status + Retry-After telemetry, and proactive ATM strike drift
  * detector with 20% hysteresis.
+ *
  * Benchmarked Patterns:
  *   1. QuantConnect Lean: 20% hysteresis ATM drift + expiry-rollover guard.
  *   2. Polly.js / AWS SDK v3: Error-streak jittered exponential backoff + Retry-After.
  *   3. TanStack Query v5: Zero-copy fetch (`clonePayload: false`) + online sync.
+ *   4. SHARED_LIB Integration: Centralized session clock (`isMarketSessionTime`)
+ *      and CAS settlement verification (`isExpirySettled`).
+ *
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
  */
@@ -65,42 +74,6 @@ const CACHE_TTL_MS = 2_000;
 const DRIFT_REFRESH_COOLDOWN_MS = 5_000;
 const ROLLOVER_REFRESH_COOLDOWN_MS = 60_000;
 const MAX_RETRY_AFTER_POLL_MS = 60_000;
-
-const IST_OFFSET_MS = 330 * 60_000;
-const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
-const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
-
-const NSE_HOLIDAY_INTS = new Set<number>([
-  20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
-  20250815, 20250827, 20251002, 20251021, 20251022, 20251105, 20251225,
-  20260115, 20260126, 20260303, 20260326, 20260331, 20260403, 20260414,
-  20260501, 20260528, 20260626, 20260914, 20261002, 20261020, 20261110,
-  20261124, 20261225, 20270126, 20270308, 20270322, 20270414, 20270416,
-  20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
-]);
-
-function getIstDateIntAndMin(epochMs = Date.now()): {
-  dateInt: number;
-  minuteOfDay: number;
-  weekday: number;
-} {
-  const ist = new Date(epochMs + IST_OFFSET_MS);
-  return {
-    dateInt:
-      ist.getUTCFullYear() * 10000 +
-      (ist.getUTCMonth() + 1) * 100 +
-      ist.getUTCDate(),
-    minuteOfDay: ist.getUTCHours() * 60 + ist.getUTCMinutes(),
-    weekday: ist.getUTCDay(),
-  };
-}
-
-function defaultIsMarketSessionActive(nowMs = Date.now()): boolean {
-  const { dateInt, minuteOfDay, weekday } = getIstDateIntAndMin(nowMs);
-  if (weekday === 0 || weekday === 6) return false;
-  if (NSE_HOLIDAY_INTS.has(dateInt)) return false;
-  return minuteOfDay >= SESSION_OPEN_MIN && minuteOfDay <= SESSION_CLOSE_MIN;
-}
 
 function readFinite(val: unknown): number | undefined {
   if (typeof val === 'number') {
@@ -181,8 +154,9 @@ class OptionsAtmApiService {
   private appliedSeq = 0;
 
   private lastDriftRefreshBySymbol = new Map<string, number>();
-  private sessionPredicate: SessionActivePredicate =
-    defaultIsMarketSessionActive;
+
+  // Single-source session clock from SHARED_LIB/SESSION (overrideable via setSessionActivePredicate)
+  private sessionPredicate: SessionActivePredicate = isMarketSessionTime;
 
   private batchListeners = new Set<AtmBatchListener>();
   private symbolListeners = new Map<string, Set<SymbolAtmListener>>();
@@ -199,7 +173,7 @@ class OptionsAtmApiService {
 
   /**
    * Checks whether a cached record's expiry belongs to a past calendar day
-   * or has crossed its expiry-day settlement close.
+   * or has crossed its expiry-day settlement close (CAS 15:40) using SHARED_LIB.
    */
   private checkRecordExpiry(
     expiryRaw: number,
@@ -207,24 +181,26 @@ class OptionsAtmApiService {
   ): 'live' | 'settled-today' | 'past-day' {
     if (!(expiryRaw > 0)) return 'live';
     const expiryMs = expiryRaw > 1e12 ? expiryRaw : expiryRaw * 1000;
-    const expIst = getIstDateIntAndMin(expiryMs);
-    const nowIst = getIstDateIntAndMin(nowMs);
+    const expParts = marketParts(expiryMs);
+    const nowParts = marketParts(nowMs);
 
-    if (expIst.dateInt < nowIst.dateInt) return 'past-day';
-    if (
-      expIst.dateInt === nowIst.dateInt &&
-      nowIst.minuteOfDay > SESSION_CLOSE_MIN
-    ) {
-      return 'settled-today';
+    if (expParts.dateKey < nowParts.dateKey) return 'past-day';
+    if (expParts.dateKey === nowParts.dateKey) {
+      return isExpirySettled(expParts.dateKey, nowMs) ? 'settled-today' : 'live';
     }
     return 'live';
   }
 
+  /**
+   * Session-aware rollover refresh: only triggers network fetch if browser
+   * is online AND market session is active (prevents off-hours refresh loops).
+   */
   private triggerRolloverRefreshIfNeeded(): void {
     const now = Date.now();
     if (
       now - this.lastRolloverRefreshAt >= ROLLOVER_REFRESH_COOLDOWN_MS &&
-      isBrowserOnline()
+      isBrowserOnline() &&
+      this.sessionPredicate(now)
     ) {
       this.lastRolloverRefreshAt = now;
       void this.fetchAtmQuotes(true);
@@ -338,7 +314,7 @@ class OptionsAtmApiService {
 
   public refreshIfAtmDrifted(symbol: string, spotLtp: number): AtmDriftReport {
     const report = this.detectAtmDrift(symbol, spotLtp);
-    if (report.hasShifted && isBrowserOnline()) {
+    if (report.hasShifted && isBrowserOnline() && this.sessionPredicate(Date.now())) {
       const now = Date.now();
       const lastTriggered =
         this.lastDriftRefreshBySymbol.get(report.symbol) ?? 0;

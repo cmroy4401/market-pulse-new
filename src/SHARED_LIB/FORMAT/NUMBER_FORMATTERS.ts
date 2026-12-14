@@ -4,8 +4,9 @@
  * ============================================================================
  * INSTITUTIONAL NUMBER FORMATTING ENGINE
  * Single Responsibility: High-frequency, zero-allocation number formatters for
- * Spot Prices, Strikes/Levels, Option OI, Implied Volatility, Percentages, and
- * Indian Rupee (INR) Capital/Risk metrics.
+ * Spot Prices, Strikes/Levels, Option OI, Implied Volatility, Percentages,
+ * R-Multiples, and Indian Rupee (INR) Capital/Risk metrics.
+ * Benchmarked: TradingView Lightweight Charts PriceFormatter + OpenBB
  * Zero DOM, Zero React, Zero Fake-Zero Fallbacks, Zero Negative-Zero Glitches.
  * ============================================================================
  */
@@ -103,7 +104,7 @@ function trimTrailingZeros(fixedStr: string): string {
 /**
  * Universal Compact Formatter (Thousands as K, Lakhs as L, Crores as Cr).
  * Supports 0 to 4 decimal places for sub-1000 values (e.g. Option Greeks).
- * E.g. 150000 -> "1.5L", 9999600 -> "1.00Cr", -0.001 -> "0.00".
+ * E.g. 150000 -> "1.5L", 9999600 -> "1.00Cr", -0.0001 -> "0".
  */
 export function fmtNum(
   num: number | undefined | null,
@@ -129,8 +130,8 @@ export function fmtNum(
 
   const dp = clampDecimals(decimals, 4);
   const rounded = roundFixedAbs(absNum, dp);
-  const safeSign = rounded === 0 ? '' : sign;
-  return `${safeSign}${FIXED_DP_FORMATTERS[dp].format(rounded)}`;
+  if (rounded === 0) return '0';
+  return `${sign}${FIXED_DP_FORMATTERS[dp].format(rounded)}`;
 }
 
 /**
@@ -267,12 +268,31 @@ export function fmtSigned(
 }
 
 /**
- * Cached Indian Rupee (INR) Currency Formatter for Capital, Margin & Risk displays.
- * E.g. 125000 -> "₹1,25,000", -2500 -> "−₹2,500".
+ * R-Multiple Formatter for Backtester, Journal & AI Agents (e.g. "+2.20R", "−1.00R", "0.00R").
+ */
+export function fmtR(
+  rValue: number | undefined | null,
+  decimals = 2,
+  signed = true
+): string {
+  if (!isValidNumber(rValue)) return EM_DASH;
+  const dp = clampDecimals(decimals, 3);
+  const rounded = roundFixedAbs(Math.abs(rValue), dp);
+  const digits = FIXED_DP_FORMATTERS[dp].format(rounded);
+
+  if (rounded === 0) return `${digits}R`;
+  if (!signed) return `${rValue < 0 ? TRUE_MINUS : ''}${digits}R`;
+  return `${rValue < 0 ? TRUE_MINUS : '+'}${digits}R`;
+}
+
+/**
+ * Cached Indian Rupee (INR) Currency Formatter for Capital, Margin, P&L & Risk displays.
+ * E.g. 125000 -> "₹1,25,000", -2500 -> "−₹2,500", signed +2500 -> "+₹2,500".
  */
 export function fmtInr(
   amount: number | undefined | null,
-  decimals = 0
+  decimals = 0,
+  signed = false
 ): string {
   if (!isValidNumber(amount)) return EM_DASH;
   const dp = clampDecimals(decimals, 2);
@@ -280,5 +300,38 @@ export function fmtInr(
   const digits = INR_FORMATTERS[dp].format(rounded);
 
   if (rounded === 0) return `₹${digits}`;
-  return `${amount < 0 ? TRUE_MINUS : ''}₹${digits}`;
+  if (amount < 0) return `${TRUE_MINUS}₹${digits}`;
+  return signed ? `+₹${digits}` : `₹${digits}`;
+}
+
+/**
+ * Compact Indian Rupee (INR) Formatter ("₹1.25 Cr", "₹14.5 L", "₹25.0 K").
+ * Ideal for dense option turnover, capital budget, and risk badges.
+ */
+export function fmtInrCompact(
+  amount: number | undefined | null,
+  signed = false
+): string {
+  if (!isValidNumber(amount)) return EM_DASH;
+  if (amount === 0) return '₹0';
+
+  const abs = Math.abs(amount);
+  const prefix = amount < 0 ? `${TRUE_MINUS}₹` : signed ? '+₹' : '₹';
+
+  if (abs >= 1_000) {
+    if (abs < 100_000) {
+      const k = unitMantissa(abs, 1_000, 1);
+      if (k < 100) return `${prefix}${trimTrailingZeros(k.toFixed(1))} K`;
+    }
+    if (abs < 10_000_000) {
+      const l = unitMantissa(abs, 100_000, 2);
+      if (l < 100) return `${prefix}${trimTrailingZeros(l.toFixed(2))} L`;
+    }
+    const cr = unitMantissa(abs, 10_000_000, 2);
+    return `${prefix}${trimTrailingZeros(cr.toFixed(2))} Cr`;
+  }
+
+  const rounded = Math.round(abs);
+  if (rounded === 0) return '₹0';
+  return `${prefix}${INR_FORMATTERS[0].format(rounded)}`;
 }

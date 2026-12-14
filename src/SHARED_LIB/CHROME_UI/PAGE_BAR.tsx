@@ -4,7 +4,7 @@ import React, { forwardRef, type ReactNode } from 'react';
 import { Link, useInRouterContext, useLocation } from 'react-router-dom';
 import { PageInfo, type PageTerm } from './PAGE_INFO_DIALOG';
 import { ThemeToggle } from './THEME_TOGGLE_UI';
-import './PageBar.css';
+import './PAGE_BAR.css';
 
 /**
  * ============================================================================

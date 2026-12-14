@@ -1,8 +1,9 @@
 // src/DATA_HUB/DATA_HUB_COORDINATOR.ts
 
-import { isAbortError, isTabVisible } from './API_CONFIG';
+import { isAbortError, isBrowserOnline, isTabVisible } from './API_CONFIG';
 import {
   getRequestCacheStats,
+  invalidateSharedFetchByTags,
   type RequestCacheStats,
 } from './REQUEST_CACHE';
 import {
@@ -17,15 +18,22 @@ import { optionsAtmApi } from './OPTIONS_ATM_API';
 import { optionChainService } from './OPTION_CHAIN_SERVICE';
 import { candleCache, type CandleCacheStats } from './CANDLE_CACHE';
 import { useMarketStore } from './MARKET_STORE';
-import type { ConnectionStatus, Quote } from './MARKET_TYPES';
+import type {
+  ConnectionStatus,
+  Quote,
+  SessionActivePredicate,
+} from './MARKET_TYPES';
 
 /**
  * ============================================================================
  * CENTRAL DATA HUB LIFECYCLE COORDINATOR
  * Single Responsibility: Deterministic Boot, Teardown, Reconnect Gap-Fill,
- * Focus Express Seeding, Proactive ATM Drift Revalidation, Window Focus Revalidation
- * (TanStack Query / Apollo Pattern), No-Token Guard, Unified Session Predicate Wiring,
- * and Read-Only Health Telemetry.
+ * Focus Express Seeding, Proactive ATM Drift Revalidation, Window Focus
+ * Revalidation (with no-token & offline guards), Cold-Start Seed Recovery,
+ * Unified Session Predicate Wiring, and Read-Only Health Telemetry.
+ * Benchmarked Patterns:
+ *   1. TanStack Query v5: Visibility & online revalidation + surgical tag reset.
+ *   2. QuantConnect Lean: Express-lane index seeding & clock injection.
  * Zero UI, Zero Fake Data, React StrictMode Safe.
  * ============================================================================
  */
@@ -55,7 +63,6 @@ export interface DataHubHealthSnapshot {
 
 type HealthListener = (snapshot: DataHubHealthSnapshot) => void;
 type HubEventListener = (event: 'ready' | 'sync' | 'stale') => void;
-export type SessionActivePredicate = (nowMs: number) => boolean;
 
 const CORE_EXPRESS_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
 
@@ -79,6 +86,7 @@ class DataHubCoordinator {
   private bootAbortController: AbortController | null = null;
   private keysRegistered = false;
   private forceNextBoot = false;
+  private initialExpressSeeded = false;
 
   private unsubscribers: Array<() => void> = [];
   private healthListeners = new Set<HealthListener>();
@@ -156,6 +164,16 @@ class DataHubCoordinator {
     candleCache.registerInstrumentKeys(universeStore.getAllStocks());
   }
 
+  private seedCoreExpressAndFocus(): void {
+    if (this.initialExpressSeeded || !isBrowserOnline()) return;
+    this.initialExpressSeeded = true;
+    const focusSym = useMarketStore.getState().focus;
+    const expressTargets = Array.from(
+      new Set([...CORE_EXPRESS_INDEX_SYMBOLS, ...(focusSym ? [focusSym] : [])])
+    );
+    void candleCache.seedBatch(expressTargets, true);
+  }
+
   private checkAtmDriftOnBatch(batch: Record<string, Quote>): void {
     const focusSym = useMarketStore.getState().focus;
     const entries = Object.entries(batch);
@@ -169,7 +187,7 @@ class DataHubCoordinator {
   }
 
   private scheduleTopMoverCandleSeeds(quotes: Record<string, Quote>): void {
-    if (!this.running || !isTabVisible()) return;
+    if (!this.running || !isTabVisible() || !isBrowserOnline()) return;
     const now = Date.now();
     if (now - this.lastMoverSeedAt < MOVER_SEED_COOLDOWN_MS) return;
     this.lastMoverSeedAt = now;
@@ -198,6 +216,7 @@ class DataHubCoordinator {
   }
 
   private async recoverMissedQuotesSnapshot(gen: number): Promise<void> {
+    if (!isBrowserOnline()) return;
     const now = Date.now();
     if (now - this.lastReconnectSyncAt < RECONNECT_SYNC_COOLDOWN_MS) return;
     this.lastReconnectSyncAt = now;
@@ -236,8 +255,8 @@ class DataHubCoordinator {
   };
 
   /**
-   * TanStack Query v5 / Apollo Client Pattern (Window Focus Revalidation):
-   * When user returns to the tab after >30s away, immediately revalidates quotes and chain.
+   * TanStack Query v5 Window Focus Revalidation:
+   * When user returns after >30s away (and online with valid token), revalidates quotes & chain.
    */
   private handleVisibilityChange = (): void => {
     if (!this.running || typeof document === 'undefined') return;
@@ -246,6 +265,11 @@ class DataHubCoordinator {
       const now = Date.now();
       const elapsed = now - this.lastVisibleAt;
       this.lastVisibleAt = now;
+
+      const status = useMarketStore.getState().connectionStatus;
+      if (status === 'no-token' || !isBrowserOnline()) {
+        return;
+      }
 
       if (elapsed >= VISIBILITY_STALE_THRESHOLD_MS) {
         this.emitEvent('stale');
@@ -279,9 +303,13 @@ class DataHubCoordinator {
       this.notifyHealthListeners();
 
       if (status === 'connected') {
+        if (!this.initialExpressSeeded) {
+          this.seedCoreExpressAndFocus();
+        }
         if (
-          this.hasConnectedOnce &&
-          (previous === 'disconnected' || previous === 'error')
+          (this.hasConnectedOnce &&
+            (previous === 'disconnected' || previous === 'error')) ||
+          useMarketStore.getState().liveQuoteCount === 0
         ) {
           void this.recoverMissedQuotesSnapshot(gen);
           void optionsAtmApi.fetchAtmQuotes(true);
@@ -363,6 +391,7 @@ class DataHubCoordinator {
     this.bootedAt = Date.now();
     this.bootGeneration += 1;
     this.hasConnectedOnce = false;
+    this.initialExpressSeeded = false;
     this.prevSseStatus = 'connecting';
 
     const forceFresh = this.forceNextBoot;
@@ -428,11 +457,7 @@ class DataHubCoordinator {
       }
 
       if (statusRes.ok) {
-        const focusSym = useMarketStore.getState().focus;
-        const expressTargets = Array.from(
-          new Set([...CORE_EXPRESS_INDEX_SYMBOLS, ...(focusSym ? [focusSym] : [])])
-        );
-        void candleCache.seedBatch(expressTargets, true);
+        this.seedCoreExpressAndFocus();
       }
       this.notifyHealthListeners();
       this.emitEvent('ready');
@@ -456,6 +481,7 @@ class DataHubCoordinator {
 
     this.running = false;
     this.bootGeneration += 1;
+    this.initialExpressSeeded = false;
 
     if (this.bootAbortController) {
       this.bootAbortController.abort();
@@ -471,7 +497,10 @@ class DataHubCoordinator {
     }
 
     if (typeof document !== 'undefined' && this.visibilityListenerAttached) {
-      document.removeEventListener('visibilitychange', this.visibilityListenerAttached);
+      document.removeEventListener(
+        'visibilitychange',
+        this.handleVisibilityChange
+      );
       this.visibilityListenerAttached = false;
     }
 
@@ -492,6 +521,7 @@ class DataHubCoordinator {
 
   public reconnect(): void {
     this.stop();
+    invalidateSharedFetchByTags(['quotes', 'options', 'status']);
     this.forceNextBoot = true;
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;

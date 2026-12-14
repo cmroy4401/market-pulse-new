@@ -2,7 +2,7 @@
 
 import React, { useRef, type KeyboardEvent } from 'react';
 import { motion, useReducedMotion, type Transition } from 'motion/react';
-import './capsule-segmented.css';
+import './CAPSULE_SEGMENTED.css';
 
 /**
  * ============================================================================

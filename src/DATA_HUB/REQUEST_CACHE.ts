@@ -15,23 +15,18 @@ import {
  * ============================================================================
  * CENTRAL SHARED GET REQUEST DEDUPLICATION, TAGGED LRU CACHE & SWR ENGINE
  * Single Responsibility: Coalescing concurrent identical GET requests,
- * ref-counted AbortSignal cancellation, race-safe Stale-While-Revalidate (SWR)
- * background updates with subscriber broadcast & monotonic sequence guard,
- * RFC 7234 Cache-Control header inspection (no-store/max-age), TanStack Query-style
- * in-memory cache mutation (setCachedData/getCachedData), tag-based surgical
- * eviction, RFC 7231 Retry-After parsing, caller data isolation, and token-bucket retries.
- * 
- * Benchmarked Repos:
- *   1. TanStack Query v5 (TanStack/query): Offline pause, query cache subscriber bus,
- *      and setQueryData/getQueryData in-memory mutation pattern.
- *   2. Vercel SWR (vercel/swr): Stale-While-Revalidate mutation broadcast, race-safe
- *      revalidation sequence tags, and stale-if-error fallback.
- *   3. Axios Cache Interceptor (arthurfiorette/axios-cache-interceptor): RFC 7234
- *      Cache-Control (no-store, no-cache, max-age) upstream header compliance.
- *   4. Next.js Cache (vercel/next.js): Tag-based surgical cache eviction (revalidateTag).
- *   5. CCXT (ccxt/ccxt): URL query normalization & in-flight request coalescer.
- *   6. AWS SDK v3 (@smithy/middleware-retry): Token-bucket retry budget coordination.
- * 
+ * ref-counted AbortSignal cancellation, opt-in race-safe Stale-While-Revalidate
+ * (SWR) with subscriber broadcast & monotonic sequence guard, memory-lean JSON
+ * caching, TanStack Query-style in-memory cache mutation, tag-based surgical
+ * eviction, RFC 7231 Retry-After parsing, and token-bucket retries.
+ *
+ * Benchmarked Patterns:
+ *   1. TanStack Query v5: Query cache subscriber bus & setQueryData/getQueryData.
+ *   2. Vercel SWR: Opt-in Stale-While-Revalidate + monotonic sequence guard.
+ *   3. Next.js Cache: Tag-based surgical cache eviction (`invalidateSharedFetchByTags`).
+ *   4. CCXT: URL query normalization & in-flight request coalescer.
+ *   5. AWS SDK v3: Self-healing token-bucket retry budget coordination.
+ *
  * Zero domain logic, zero UI, zero fake fallback data, zero external links.
  * ============================================================================
  */
@@ -40,9 +35,10 @@ interface SettledEntry {
   status: number;
   statusText: string;
   headers: [string, string][];
-  body: string;
+  body?: string;
   parsedJson?: unknown;
-  noStore?: boolean;
+  hasParsedJson?: boolean;
+  noStoreHeader?: boolean;
 }
 
 interface CacheRecord {
@@ -69,7 +65,7 @@ interface CacheRecord {
 export interface SharedFetchOptions {
   /** Time (ms) the data remains completely fresh. Default: 1500ms. */
   ttlMs?: number;
-  /** Time (ms) to serve stale data while fetching fresh in background. Default: 5000ms. */
+  /** Opt-in window (ms) to serve stale data while revalidating in background. Default: 0ms (no stale). */
   swrMs?: number;
   /** Cache-buster query params stripped when computing the canonical dedupe key. */
   ignoreParams?: readonly string[];
@@ -81,6 +77,10 @@ export interface SharedFetchOptions {
   retries?: number;
   /** Optional tags for surgical bulk invalidation (e.g. ['quotes'], ['candles']) */
   tags?: readonly string[];
+  /** When true, deep-clones parsed JSON per caller to isolate mutations. Default: true. */
+  clonePayload?: boolean;
+  /** When true, bypasses in-memory TTL caching if server sends Cache-Control: no-store. Default: false. */
+  respectCacheControl?: boolean;
 }
 
 export interface SharedJsonResult<T> {
@@ -111,13 +111,12 @@ export interface CacheUpdateEvent {
 type CacheUpdateListener = (event: CacheUpdateEvent) => void;
 
 const DEFAULT_TTL_MS = 1_500;
-const DEFAULT_SWR_MS = 5_000;
+const DEFAULT_SWR_MS = 0;
 const DEFAULT_IGNORED_PARAMS = ['t', 'v', '_'] as const;
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 const MAX_CACHE_ENTRIES = 120;
 const MIN_RETRY_DELAY_MS = 100;
 const MAX_RETRY_DELAY_MS = 4_000;
-const MAX_OFFLINE_WAIT_MS = 30_000;
 
 const cacheStore = new Map<string, CacheRecord>();
 const updateListeners = new Set<CacheUpdateListener>();
@@ -138,7 +137,7 @@ function notifyCacheUpdate(event: CacheUpdateEvent): void {
 }
 
 /**
- * Subscribes to SWR background cache updates (TanStack Query / SWR Pattern).
+ * Subscribes to cache updates (TanStack Query / SWR Pattern).
  * Returns an unsubscription teardown function.
  */
 export function subscribeCacheUpdate(listener: CacheUpdateListener): () => void {
@@ -222,8 +221,15 @@ function sweepExpired(now: number): void {
 }
 
 function buildResponse(settled: SettledEntry): Response {
+  const rawBody =
+    settled.body !== undefined
+      ? settled.body
+      : settled.hasParsedJson
+        ? JSON.stringify(settled.parsedJson ?? null) ?? 'null'
+        : '';
+
   return new Response(
-    NULL_BODY_STATUS.has(settled.status) ? null : settled.body,
+    NULL_BODY_STATUS.has(settled.status) ? null : rawBody,
     {
       status: settled.status,
       statusText: settled.statusText,
@@ -290,61 +296,31 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * TanStack Query v5 Pattern: Pauses retry loops when offline until internet recovers.
- */
-function waitForOnlineRecovery(signal: AbortSignal): Promise<void> {
-  if (isBrowserOnline() || typeof window === 'undefined') {
-    return Promise.resolve();
-  }
-  if (signal.aborted) {
-    return Promise.reject(createAbortError(signal));
-  }
-
-  return new Promise<void>((resolve, reject) => {
-    const timer = globalThis.setTimeout(() => {
-      cleanup();
-      resolve();
-    }, MAX_OFFLINE_WAIT_MS);
-
-    const onOnline = (): void => {
-      cleanup();
-      resolve();
-    };
-
-    const onAbort = (): void => {
-      cleanup();
-      reject(createAbortError(signal));
-    };
-
-    const cleanup = (): void => {
-      globalThis.clearTimeout(timer);
-      window.removeEventListener('online', onOnline);
-      signal.removeEventListener('abort', onAbort);
-    };
-
-    window.addEventListener('online', onOnline, { once: true });
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-/**
- * Isolates and parses JSON safely without frozen mutations breaking caller execution.
+ * Parses JSON safely once and releases raw text buffer for valid 2xx responses
+ * to avoid retaining duplicate 2-3 MB string + object trees in memory.
  */
 function parseAndCacheJson(settled: SettledEntry): void {
-  if (settled.parsedJson !== undefined) return;
+  if (settled.hasParsedJson) return;
   try {
-    settled.parsedJson = settled.body ? (JSON.parse(settled.body) as unknown) : null;
+    settled.parsedJson = settled.body
+      ? (JSON.parse(settled.body) as unknown)
+      : null;
+    settled.hasParsedJson = true;
+    if (settled.status >= 200 && settled.status < 300) {
+      settled.body = undefined;
+    }
   } catch {
     settled.parsedJson = null;
+    settled.hasParsedJson = true;
   }
 }
 
 /**
- * Deep clones plain data where possible to guarantee caller isolation.
+ * Deep clones plain data when requested to guarantee caller isolation.
  */
-function cloneDataPayload<T>(source: unknown): T | null {
+function cloneDataPayload<T>(source: unknown, shouldClone = true): T | null {
   if (source === null || source === undefined) return null;
-  if (typeof source !== 'object') return source as T;
+  if (!shouldClone || typeof source !== 'object') return source as T;
 
   if (typeof structuredClone === 'function') {
     try {
@@ -361,7 +337,10 @@ function cloneDataPayload<T>(source: unknown): T | null {
   return { ...source } as T;
 }
 
-function formatJsonResult<T>(settled: SettledEntry): SharedJsonResult<T> {
+function formatJsonResult<T>(
+  settled: SettledEntry,
+  shouldClone = true
+): SharedJsonResult<T> {
   const ok = settled.status >= 200 && settled.status < 300;
   parseAndCacheJson(settled);
 
@@ -376,7 +355,7 @@ function formatJsonResult<T>(settled: SettledEntry): SharedJsonResult<T> {
     return {
       ok: false,
       status: settled.status,
-      data: cloneDataPayload<T>(settled.parsedJson),
+      data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
       error: msg,
     };
   }
@@ -384,7 +363,7 @@ function formatJsonResult<T>(settled: SettledEntry): SharedJsonResult<T> {
   return {
     ok: true,
     status: settled.status,
-    data: cloneDataPayload<T>(settled.parsedJson),
+    data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
   };
 }
 
@@ -460,7 +439,7 @@ function awaitWithCallerSignal(
 }
 
 /**
- * Executes a network fetch attempt with RFC 7234 Cache-Control header inspection.
+ * Executes a network fetch attempt with fast-fail offline check and token-budget retry.
  */
 async function executeFetchWithRetry(
   url: string,
@@ -469,13 +448,13 @@ async function executeFetchWithRetry(
   maxRetries: number,
   sharedSignal: AbortSignal
 ): Promise<SettledEntry> {
+  if (!isBrowserOnline()) {
+    throw new TypeError('NetworkError: Browser is offline');
+  }
+
   let attempt = 0;
 
   for (;;) {
-    if (!isBrowserOnline()) {
-      await waitForOnlineRecovery(sharedSignal);
-    }
-
     const { signal: attemptSignal, cleanup } = createTimeoutSignal(
       timeoutMs,
       sharedSignal
@@ -486,11 +465,9 @@ async function executeFetchWithRetry(
       const body = await res.text();
       const retryAfter = res.headers?.get?.('retry-after') ?? null;
 
-      // RFC 7234 Header Inspection (axios-cache-interceptor pattern)
-      const cacheControl = res.headers?.get?.('cache-control') || '';
-      const noStore =
-        cacheControl.toLowerCase().includes('no-store') ||
-        cacheControl.toLowerCase().includes('no-cache');
+      const cacheControl = (res.headers?.get?.('cache-control') || '').toLowerCase();
+      const noStoreHeader =
+        cacheControl.includes('no-store') || cacheControl.includes('no-cache');
 
       const settled: SettledEntry = {
         status: res.status,
@@ -500,13 +477,14 @@ async function executeFetchWithRetry(
             ? [...res.headers.entries()]
             : [],
         body,
-        noStore,
+        noStoreHeader,
       };
 
       if (
         !res.ok &&
         attempt < maxRetries &&
         !sharedSignal.aborted &&
+        isBrowserOnline() &&
         isRetryableHttpStatus(res.status) &&
         retryBudget.canRetry()
       ) {
@@ -526,6 +504,7 @@ async function executeFetchWithRetry(
       if (
         attempt < maxRetries &&
         !sharedSignal.aborted &&
+        isBrowserOnline() &&
         !isAbortError(err) &&
         isTransientError(err) &&
         retryBudget.canRetry()
@@ -556,7 +535,11 @@ function getOrStartRequest(
     bypassCache = false,
     retries = 1,
     tags = [],
+    respectCacheControl = false,
   } = options;
+
+  const safeTtl = Math.max(0, Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS);
+  const safeSwr = Math.max(0, Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS);
 
   const now = Date.now();
   sweepExpired(now);
@@ -568,7 +551,7 @@ function getOrStartRequest(
   const { signal: _callerSignal, ...restInit } = init;
 
   if (existing) {
-    if (tags && tags.length > 0) {
+    if (tags.length > 0) {
       for (let t = 0; t < tags.length; t++) {
         existing.tags.add(tags[t]);
       }
@@ -603,7 +586,6 @@ function getOrStartRequest(
             swrAbort.signal
           )
             .then((settled) => {
-              // Discard out-of-order background responses or cancelled requests
               if (
                 swrAbort.signal.aborted ||
                 cacheStore.get(key) !== existing ||
@@ -613,7 +595,7 @@ function getOrStartRequest(
               }
 
               if (settled.status >= 200 && settled.status < 300) {
-                if (settled.noStore) {
+                if (respectCacheControl && settled.noStoreHeader) {
                   deleteCacheEntry(key, existing);
                   return;
                 }
@@ -621,13 +603,13 @@ function getOrStartRequest(
                 existing.settledValue = settled;
                 existing.promise = Promise.resolve(settled);
                 const settledAt = Date.now();
-                existing.freshUntil = settledAt + ttlMs;
-                existing.staleUntil = settledAt + ttlMs + swrMs;
+                existing.freshUntil = settledAt + safeTtl;
+                existing.staleUntil = settledAt + safeTtl + safeSwr;
                 existing.until = existing.staleUntil;
                 clearRecordTimer(existing);
                 existing.expiryTimer = globalThis.setTimeout(
                   () => deleteCacheEntry(key, existing),
-                  ttlMs + swrMs + 50
+                  safeTtl + safeSwr + 50
                 );
 
                 notifyCacheUpdate({
@@ -639,7 +621,7 @@ function getOrStartRequest(
               }
             })
             .catch(() => {
-              // Stale-if-Error (RFC 5861): keep serving existing stale value until staleUntil
+              // Stale-if-Error (RFC 5861): keep serving valid stale entry until staleUntil
             })
             .finally(() => {
               if (existing.swrAbortController === swrAbort) {
@@ -680,15 +662,19 @@ function getOrStartRequest(
     )
       .then((settled) => {
         const isOk = settled.status >= 200 && settled.status < 300;
-        if (isOk && ttlMs > 0 && !settled.noStore) {
+        const blockedByHeader =
+          respectCacheControl && Boolean(settled.noStoreHeader);
+        const totalWindow = safeTtl + safeSwr;
+
+        if (isOk && totalWindow > 0 && !blockedByHeader) {
           const settledAt = Date.now();
-          record.until = settledAt + ttlMs + swrMs;
-          record.freshUntil = settledAt + ttlMs;
-          record.staleUntil = settledAt + ttlMs + swrMs;
+          record.freshUntil = settledAt + safeTtl;
+          record.staleUntil = settledAt + totalWindow;
+          record.until = record.staleUntil;
           record.settledValue = settled;
           record.expiryTimer = globalThis.setTimeout(() => {
             deleteCacheEntry(key, record);
-          }, ttlMs + swrMs + 50);
+          }, totalWindow + 50);
         } else {
           deleteCacheEntry(key, record);
         }
@@ -739,7 +725,9 @@ export async function sharedFetchJson<T = unknown>(
     throw createAbortError(init.signal);
   }
 
+  const shouldClone = options.clonePayload ?? true;
   const method = (init.method || 'GET').toUpperCase();
+
   if (method !== 'GET') {
     const { signal: callerSignal, ...restInit } = init;
     const timeoutMs = options.timeoutMs ?? API_TIMEOUTS.DEFAULT;
@@ -763,7 +751,7 @@ export async function sharedFetchJson<T = unknown>(
         maxRetries,
         abortCtrl.signal
       );
-      return formatJsonResult<T>(settled);
+      return formatJsonResult<T>(settled, shouldClone);
     } finally {
       if (callerSignal) {
         callerSignal.removeEventListener('abort', onCallerAbort);
@@ -773,15 +761,13 @@ export async function sharedFetchJson<T = unknown>(
 
   const { key, record } = getOrStartRequest(url, init, options);
   const settled = await awaitWithCallerSignal(key, record, init.signal);
-  return formatJsonResult<T>(settled);
+  return formatJsonResult<T>(settled, shouldClone);
 }
 
 /**
  * TanStack Query v5 Pattern (`setQueryData`):
- * In-memory Cache Mutation Helper.
- * Allows updating cached data directly from high-frequency WebSocket ticks,
- * circuit-breaker notifications, or optimistic UI updates without making an HTTP round-trip.
- * Broadcasts update to all SWR subscribers.
+ * Updates cached data directly in memory from WebSocket/SSE ticks without HTTP round-trips
+ * and broadcasts the update to subscribers.
  */
 export function setCachedData<T = unknown>(
   url: string,
@@ -800,39 +786,44 @@ export function setCachedData<T = unknown>(
     ignoreParams = DEFAULT_IGNORED_PARAMS,
   } = options;
 
+  const safeTtl = Math.max(0, Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS);
+  const safeSwr = Math.max(0, Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS);
+
   const key = normalizeCacheKey(url, ignoreParams);
   const existing = cacheStore.get(key);
 
   let prevData: T | null = null;
   if (existing?.settledValue) {
     parseAndCacheJson(existing.settledValue);
-    prevData = cloneDataPayload<T>(existing.settledValue.parsedJson);
+    prevData = cloneDataPayload<T>(existing.settledValue.parsedJson, true);
   }
 
-  const nextData =
+  const rawNext =
     typeof updater === 'function'
       ? (updater as (prev: T | null) => T)(prevData)
       : updater;
 
-  const clonedNext = cloneDataPayload<T>(nextData);
-  const bodyString = JSON.stringify(clonedNext);
+  const safeNext = rawNext === undefined ? null : rawNext;
+  const clonedNext = cloneDataPayload<T>(safeNext, true);
   const settledAt = Date.now();
 
   const newSettled: SettledEntry = {
     status: 200,
     statusText: 'OK',
     headers: [['content-type', 'application/json']],
-    body: bodyString,
     parsedJson: clonedNext,
+    hasParsedJson: true,
   };
+
+  const totalWindow = safeTtl + safeSwr;
 
   if (existing) {
     clearRecordTimer(existing);
     abortBackgroundSwr(existing);
     existing.settledValue = newSettled;
     existing.promise = Promise.resolve(newSettled);
-    existing.freshUntil = settledAt + ttlMs;
-    existing.staleUntil = settledAt + ttlMs + swrMs;
+    existing.freshUntil = settledAt + safeTtl;
+    existing.staleUntil = settledAt + totalWindow;
     existing.until = existing.staleUntil;
     existing.revalidateSeq += 1;
     if (tags.length > 0) {
@@ -840,7 +831,7 @@ export function setCachedData<T = unknown>(
     }
     existing.expiryTimer = globalThis.setTimeout(() => {
       deleteCacheEntry(key, existing);
-    }, ttlMs + swrMs + 50);
+    }, totalWindow + 50);
 
     notifyCacheUpdate({
       key,
@@ -855,9 +846,9 @@ export function setCachedData<T = unknown>(
   const recordTags = new Set<string>(tags);
 
   const record: CacheRecord = {
-    until: settledAt + ttlMs + swrMs,
-    freshUntil: settledAt + ttlMs,
-    staleUntil: settledAt + ttlMs + swrMs,
+    until: settledAt + totalWindow,
+    freshUntil: settledAt + safeTtl,
+    staleUntil: settledAt + totalWindow,
     revalidateSeq: 0,
     abortController: sharedAbort,
     totalWaiters: 0,
@@ -869,7 +860,7 @@ export function setCachedData<T = unknown>(
 
   record.expiryTimer = globalThis.setTimeout(() => {
     deleteCacheEntry(key, record);
-  }, ttlMs + swrMs + 50);
+  }, totalWindow + 50);
 
   cacheStore.set(key, record);
 
@@ -901,7 +892,7 @@ export function getCachedData<T = unknown>(
   }
 
   parseAndCacheJson(existing.settledValue);
-  return cloneDataPayload<T>(existing.settledValue.parsedJson);
+  return cloneDataPayload<T>(existing.settledValue.parsedJson, true);
 }
 
 /**
@@ -916,8 +907,7 @@ export function invalidateSharedFetch(
 }
 
 /**
- * Selectively invalidates cached requests matching a URL path prefix or substring
- * (e.g. '/api/candles' or '/api/quotes') without clearing unrelated static data like '/underlyings.json'.
+ * Selectively invalidates cached requests matching a URL path prefix or substring.
  * Returns the count of evicted entries.
  */
 export function invalidateSharedFetchByPrefix(pathPrefix: string): number {
@@ -935,8 +925,7 @@ export function invalidateSharedFetchByPrefix(pathPrefix: string): number {
 
 /**
  * Next.js / TanStack Pattern:
- * Selectively invalidates cached requests matching any of the specified cache tags
- * (e.g. ['quotes'], ['options'], ['candles']).
+ * Selectively invalidates cached requests matching any of the specified cache tags.
  * Returns the count of evicted entries.
  */
 export function invalidateSharedFetchByTags(tags: readonly string[]): number {

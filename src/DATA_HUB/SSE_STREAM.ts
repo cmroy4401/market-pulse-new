@@ -12,6 +12,7 @@ import type {
   SessionActivePredicate,
 } from './MARKET_TYPES';
 import { sanitizeQuote } from './QUOTES_API';
+import { isMarketSessionTime } from '../SHARED_LIB/SESSION';
 
 /**
  * ============================================================================
@@ -20,10 +21,14 @@ import { sanitizeQuote } from './QUOTES_API';
  * 300ms tick batching, dual socket + quote-staleness watchdog, mobile bfcache
  * (pageshow/pagehide) recovery, offline pause/resume, hidden-tab reconnect
  * deferral, 3-minute background tab pause/resume, and jittered backoff reconnect.
+ *
  * Benchmarked Patterns:
  *   1. CCXT Pro: Dual heartbeat + real quote-staleness watchdog.
  *   2. TanStack Query v5: Offline-aware pause, hidden-tab reconnect deferral &
  *      visibility/bfcache recovery.
+ *   3. SHARED_LIB Integration: Centralized zero-allocation IST session clock
+ *      (CAS 15:40 + Muhurat + NSE holiday calendar).
+ *
  * Zero store coupling, zero UI, zero legacy imports, zero fake data.
  * ============================================================================
  */
@@ -58,40 +63,11 @@ const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_MS = 30_000;
 const BACKGROUND_PAUSE_MS = 180_000; // 3 min: avoids reconnect churn on quick tab switches
 
-const IST_OFFSET_MS = 330 * 60_000;
-const SESSION_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
-const SESSION_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS close)
-
-const NSE_HOLIDAY_INTS = new Set<number>([
-  20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
-  20250815, 20250827, 20251002, 20251021, 20251022, 20251105, 20251225,
-  20260115, 20260126, 20260303, 20260326, 20260331, 20260403, 20260414,
-  20260501, 20260528, 20260626, 20260914, 20261002, 20261020, 20261110,
-  20261124, 20261225, 20270126, 20270308, 20270322, 20270414, 20270416,
-  20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
-]);
-
-function defaultIsSessionActiveIst(nowMs = Date.now()): boolean {
-  const ist = new Date(nowMs + IST_OFFSET_MS);
-  const day = ist.getUTCDay();
-  if (day === 0 || day === 6) return false;
-
-  const dateInt =
-    ist.getUTCFullYear() * 10000 +
-    (ist.getUTCMonth() + 1) * 100 +
-    ist.getUTCDate();
-  if (NSE_HOLIDAY_INTS.has(dateInt)) return false;
-
-  const min = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return min >= SESSION_OPEN_MIN && min <= SESSION_CLOSE_MIN;
-}
-
 class SseStreamService {
   private sse: EventSource | null = null;
   private isDestroyed = true;
   private isConnecting = false;
-  private reconnectTimeout: ReturnType<typeof globalThis.setTimeout> | null =
-    null;
+  private reconnectTimeout: ReturnType<typeof globalThis.setTimeout> | null = null;
   private reconnectAttempts = 0;
   private totalReconnects = 0;
   private totalTicksReceived = 0;
@@ -102,18 +78,16 @@ class SseStreamService {
 
   private lastMessageAt = 0;
   private lastQuoteTickAt = 0;
-  private staleWatchdogTimer: ReturnType<typeof globalThis.setInterval> | null =
-    null;
+  private staleWatchdogTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
-  private backgroundPauseTimer: ReturnType<
-    typeof globalThis.setTimeout
-  > | null = null;
+  private backgroundPauseTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private isPausedForBackground = false;
 
   private currentStatus: ConnectionStatus = 'disconnected';
   private currentError: string | null = null;
 
-  private sessionPredicate: SessionActivePredicate = defaultIsSessionActiveIst;
+  // Single-source session clock from SHARED_LIB/SESSION (overrideable via setSessionActivePredicate)
+  private sessionPredicate: SessionActivePredicate = isMarketSessionTime;
 
   private quoteListeners = new Set<QuoteBatchHandler>();
   private statusListeners = new Set<StatusChangeHandler>();
@@ -126,7 +100,7 @@ class SseStreamService {
 
   /**
    * Allows linking SHARED_LIB/SESSION/MARKET_SESSION (`isMarketSessionTime`)
-   * without touching stream internals.
+   * or injecting a mock clock during integration testing.
    */
   public setSessionActivePredicate(predicate: SessionActivePredicate): void {
     this.sessionPredicate = predicate;

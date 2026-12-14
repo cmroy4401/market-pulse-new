@@ -17,15 +17,16 @@ import {
  * Single Responsibility: Coalescing concurrent identical GET requests,
  * ref-counted AbortSignal cancellation, opt-in race-safe Stale-While-Revalidate
  * (SWR) with subscriber broadcast & monotonic sequence guard, memory-lean JSON
- * caching, TanStack Query-style in-memory cache mutation, tag-based surgical
- * eviction, RFC 7231 Retry-After parsing, and token-bucket retries.
+ * caching, invalid-JSON payload protection, recursive deep-clone isolation,
+ * TanStack Query-style in-memory cache mutation, tag-based surgical eviction,
+ * RFC 7231 Retry-After telemetry, and token-bucket retries.
  *
  * Benchmarked Patterns:
  *   1. TanStack Query v5: Query cache subscriber bus & setQueryData/getQueryData.
  *   2. Vercel SWR: Opt-in Stale-While-Revalidate + monotonic sequence guard.
  *   3. Next.js Cache: Tag-based surgical cache eviction (`invalidateSharedFetchByTags`).
  *   4. CCXT: URL query normalization & in-flight request coalescer.
- *   5. AWS SDK v3: Self-healing token-bucket retry budget coordination.
+ *   5. AWS SDK v3: Self-healing token-bucket retry budget + Retry-After header parsing.
  *
  * Zero domain logic, zero UI, zero fake fallback data, zero external links.
  * ============================================================================
@@ -38,7 +39,9 @@ interface SettledEntry {
   body?: string;
   parsedJson?: unknown;
   hasParsedJson?: boolean;
+  jsonParseError?: boolean;
   noStoreHeader?: boolean;
+  retryAfterMs?: number;
 }
 
 interface CacheRecord {
@@ -88,6 +91,7 @@ export interface SharedJsonResult<T> {
   status: number;
   data: T | null;
   error?: string;
+  retryAfterMs?: number;
 }
 
 export interface RequestCacheStats {
@@ -247,30 +251,36 @@ function createAbortError(signal?: AbortSignal | null): unknown {
  * Parses Retry-After header supporting both integer seconds ("5")
  * and RFC 7231 HTTP-Date timestamps ("Sat, 12 Dec 2026 21:30:00 GMT").
  */
+function parseRetryAfterMs(retryAfterHeader: string | null): number | undefined {
+  if (!retryAfterHeader) return undefined;
+  const trimmed = retryAfterHeader.trim();
+  if (!trimmed) return undefined;
+
+  const parsedSec = Number(trimmed);
+  if (Number.isFinite(parsedSec) && parsedSec > 0) {
+    return Math.round(parsedSec * 1_000);
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const deltaMs = parsedDateMs - Date.now();
+    if (deltaMs > 0) {
+      return Math.round(deltaMs);
+    }
+  }
+
+  return undefined;
+}
+
 function computeRetryDelayMs(
   attempt: number,
-  retryAfterHeader: string | null
+  retryAfterMs?: number
 ): number {
-  if (retryAfterHeader) {
-    const trimmed = retryAfterHeader.trim();
-    const parsedSec = Number(trimmed);
-    if (Number.isFinite(parsedSec) && parsedSec > 0) {
-      return Math.max(
-        MIN_RETRY_DELAY_MS,
-        Math.min(MAX_RETRY_DELAY_MS, Math.round(parsedSec * 1_000))
-      );
-    }
-
-    const parsedDateMs = Date.parse(trimmed);
-    if (Number.isFinite(parsedDateMs)) {
-      const deltaMs = parsedDateMs - Date.now();
-      if (deltaMs > 0) {
-        return Math.max(
-          MIN_RETRY_DELAY_MS,
-          Math.min(MAX_RETRY_DELAY_MS, Math.round(deltaMs))
-        );
-      }
-    }
+  if (retryAfterMs !== undefined && retryAfterMs > 0) {
+    return Math.max(
+      MIN_RETRY_DELAY_MS,
+      Math.min(MAX_RETRY_DELAY_MS, retryAfterMs)
+    );
   }
 
   return calculateBackoffWithJitter(attempt, 350, MAX_RETRY_DELAY_MS);
@@ -296,23 +306,79 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Parses JSON safely once and releases raw text buffer for valid 2xx responses
- * to avoid retaining duplicate 2-3 MB string + object trees in memory.
+ * Parses JSON safely once, flagging malformed/HTML payloads via `jsonParseError`
+ * so `sharedFetchJson` never mistakes a broken 200 HTML page for valid null data.
  */
 function parseAndCacheJson(settled: SettledEntry): void {
   if (settled.hasParsedJson) return;
-  try {
-    settled.parsedJson = settled.body
-      ? (JSON.parse(settled.body) as unknown)
-      : null;
+
+  if (NULL_BODY_STATUS.has(settled.status)) {
+    settled.parsedJson = null;
     settled.hasParsedJson = true;
+    settled.jsonParseError = false;
+    return;
+  }
+
+  const rawBody = settled.body ?? '';
+  if (rawBody.trim().length === 0) {
+    settled.parsedJson = null;
+    settled.hasParsedJson = true;
+    settled.jsonParseError = true;
+    return;
+  }
+
+  try {
+    settled.parsedJson = JSON.parse(rawBody) as unknown;
+    settled.hasParsedJson = true;
+    settled.jsonParseError = false;
     if (settled.status >= 200 && settled.status < 300) {
       settled.body = undefined;
     }
   } catch {
     settled.parsedJson = null;
     settled.hasParsedJson = true;
+    settled.jsonParseError = true;
   }
+}
+
+/**
+ * Recursive deep clone fallback with circular-reference protection when
+ * `structuredClone` is unavailable or encounters non-cloneable descriptors.
+ */
+function deepCloneFallback(
+  value: unknown,
+  seen = new WeakMap<object, unknown>()
+): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+
+  if (seen.has(value)) {
+    return seen.get(value);
+  }
+
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+
+  if (Array.isArray(value)) {
+    const arrCopy: unknown[] = new Array(value.length);
+    seen.set(value, arrCopy);
+    for (let i = 0; i < value.length; i += 1) {
+      arrCopy[i] = deepCloneFallback(value[i], seen);
+    }
+    return arrCopy;
+  }
+
+  const sourceObj = value as Record<string, unknown>;
+  const objCopy: Record<string, unknown> = {};
+  seen.set(value, objCopy);
+  const keys = Object.keys(sourceObj);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    objCopy[k] = deepCloneFallback(sourceObj[k], seen);
+  }
+  return objCopy;
 }
 
 /**
@@ -326,15 +392,11 @@ function cloneDataPayload<T>(source: unknown, shouldClone = true): T | null {
     try {
       return structuredClone(source) as T;
     } catch {
-      // Fallback below if structuredClone encounters complex descriptors
+      // Fallback below if structuredClone encounters non-cloneable descriptors
     }
   }
 
-  if (Array.isArray(source)) {
-    return [...source] as unknown as T;
-  }
-
-  return { ...source } as T;
+  return deepCloneFallback(source) as T;
 }
 
 function formatJsonResult<T>(
@@ -343,6 +405,20 @@ function formatJsonResult<T>(
 ): SharedJsonResult<T> {
   const ok = settled.status >= 200 && settled.status < 300;
   parseAndCacheJson(settled);
+
+  if (settled.jsonParseError) {
+    return {
+      ok: false,
+      status: settled.status,
+      data: null,
+      error: ok
+        ? 'Invalid JSON response'
+        : settled.statusText || `HTTP ${settled.status}`,
+      ...(settled.retryAfterMs !== undefined
+        ? { retryAfterMs: settled.retryAfterMs }
+        : {}),
+    };
+  }
 
   if (!ok) {
     const errPayload = settled.parsedJson as Record<string, unknown> | null;
@@ -357,6 +433,9 @@ function formatJsonResult<T>(
       status: settled.status,
       data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
       error: msg,
+      ...(settled.retryAfterMs !== undefined
+        ? { retryAfterMs: settled.retryAfterMs }
+        : {}),
     };
   }
 
@@ -364,6 +443,9 @@ function formatJsonResult<T>(
     ok: true,
     status: settled.status,
     data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
+    ...(settled.retryAfterMs !== undefined
+      ? { retryAfterMs: settled.retryAfterMs }
+      : {}),
   };
 }
 
@@ -463,9 +545,13 @@ async function executeFetchWithRetry(
     try {
       const res = await fetch(url, { ...restInit, signal: attemptSignal });
       const body = await res.text();
-      const retryAfter = res.headers?.get?.('retry-after') ?? null;
+      const retryAfterMs = parseRetryAfterMs(
+        res.headers?.get?.('retry-after') ?? null
+      );
 
-      const cacheControl = (res.headers?.get?.('cache-control') || '').toLowerCase();
+      const cacheControl = (
+        res.headers?.get?.('cache-control') || ''
+      ).toLowerCase();
       const noStoreHeader =
         cacheControl.includes('no-store') || cacheControl.includes('no-cache');
 
@@ -478,6 +564,7 @@ async function executeFetchWithRetry(
             : [],
         body,
         noStoreHeader,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       };
 
       if (
@@ -489,7 +576,7 @@ async function executeFetchWithRetry(
         retryBudget.canRetry()
       ) {
         retryBudget.recordRetryAttempt();
-        const waitMs = computeRetryDelayMs(attempt, retryAfter);
+        const waitMs = computeRetryDelayMs(attempt, retryAfterMs);
         attempt += 1;
         await sleepAbortable(waitMs, sharedSignal);
         continue;
@@ -510,7 +597,7 @@ async function executeFetchWithRetry(
         retryBudget.canRetry()
       ) {
         retryBudget.recordRetryAttempt();
-        const waitMs = computeRetryDelayMs(attempt, null);
+        const waitMs = computeRetryDelayMs(attempt);
         attempt += 1;
         await sleepAbortable(waitMs, sharedSignal);
         continue;
@@ -714,6 +801,7 @@ export async function sharedFetch(
 
 /**
  * Deduplicated GET fetch that parses JSON safely across all concurrent/cached callers.
+ * Rejects malformed/HTML 2xx payloads cleanly and evicts poisoned cache entries.
  * Non-GET requests bypass the shared cache automatically.
  */
 export async function sharedFetchJson<T = unknown>(
@@ -761,7 +849,14 @@ export async function sharedFetchJson<T = unknown>(
 
   const { key, record } = getOrStartRequest(url, init, options);
   const settled = await awaitWithCallerSignal(key, record, init.signal);
-  return formatJsonResult<T>(settled, shouldClone);
+  const result = formatJsonResult<T>(settled, shouldClone);
+
+  // Never keep a malformed/HTML 2xx response in shared cache
+  if (settled.jsonParseError && record.until > 0) {
+    deleteCacheEntry(key, record);
+  }
+
+  return result;
 }
 
 /**
@@ -795,7 +890,9 @@ export function setCachedData<T = unknown>(
   let prevData: T | null = null;
   if (existing?.settledValue) {
     parseAndCacheJson(existing.settledValue);
-    prevData = cloneDataPayload<T>(existing.settledValue.parsedJson, true);
+    if (!existing.settledValue.jsonParseError) {
+      prevData = cloneDataPayload<T>(existing.settledValue.parsedJson, true);
+    }
   }
 
   const rawNext =
@@ -813,6 +910,7 @@ export function setCachedData<T = unknown>(
     headers: [['content-type', 'application/json']],
     parsedJson: clonedNext,
     hasParsedJson: true,
+    jsonParseError: false,
   };
 
   const totalWindow = safeTtl + safeSwr;
@@ -892,6 +990,10 @@ export function getCachedData<T = unknown>(
   }
 
   parseAndCacheJson(existing.settledValue);
+  if (existing.settledValue.jsonParseError) {
+    deleteCacheEntry(key, existing);
+    return null;
+  }
   return cloneDataPayload<T>(existing.settledValue.parsedJson, true);
 }
 

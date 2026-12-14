@@ -6,8 +6,9 @@ import { useEffect, useRef, type RefObject } from 'react';
  * ============================================================================
  * INSTITUTIONAL MODAL & DIALOG ACCESSIBILITY LIFECYCLE HOOK
  * Single Responsibility: LIFO Escape stacking, airtight Tab/Shift+Tab focus
- * trapping, safe initial/return focus management, and optional ref-counted
- * scroll locking.
+ * trapping, safe initial/return focus management, and ref-counted scroll
+ * locking with scrollbar-width layout-shift compensation.
+ * Benchmarked: Radix UI Dialog & Headless UI Modal Lifecycle
  * Immune to parent re-render focus resets during high-frequency live ticks.
  * ============================================================================
  */
@@ -23,6 +24,10 @@ export interface UseDialogOptions {
   readonly lockScroll?: boolean;
   /** Restore focus to opener on close. Default: true. */
   readonly restoreFocus?: boolean;
+  /** Dismiss topmost dialog on Escape key. Default: true. */
+  readonly closeOnEscape?: boolean;
+  /** Trap Tab / Shift+Tab navigation inside dialog boundary. Default: true. */
+  readonly trapFocus?: boolean;
 }
 
 const FOCUSABLE_SELECTOR = [
@@ -34,7 +39,7 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   'summary',
   'iframe',
-  '[contenteditable="true"]',
+  '[contenteditable]:not([contenteditable="false"])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
@@ -46,6 +51,7 @@ const activeDialogStack: symbol[] = [];
 
 let scrollLockDepth = 0;
 let savedBodyOverflow = '';
+let savedBodyPaddingRight = '';
 
 function isTopmostDialog(token: symbol): boolean {
   return (
@@ -66,10 +72,19 @@ function removeDialogStack(token: symbol): void {
 }
 
 function acquireBodyScrollLock(): void {
-  if (typeof document === 'undefined') return;
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
   if (scrollLockDepth === 0) {
-    savedBodyOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    const body = document.body;
+    const docEl = document.documentElement;
+    savedBodyOverflow = body.style.overflow;
+    savedBodyPaddingRight = body.style.paddingRight;
+
+    const scrollbarWidth = window.innerWidth - docEl.clientWidth;
+    if (scrollbarWidth > 0) {
+      const currentPad = parseFloat(window.getComputedStyle(body).paddingRight) || 0;
+      body.style.paddingRight = `${currentPad + scrollbarWidth}px`;
+    }
+    body.style.overflow = 'hidden';
   }
   scrollLockDepth += 1;
 }
@@ -79,13 +94,23 @@ function releaseBodyScrollLock(): void {
   scrollLockDepth -= 1;
   if (scrollLockDepth === 0) {
     document.body.style.overflow = savedBodyOverflow;
+    document.body.style.paddingRight = savedBodyPaddingRight;
     savedBodyOverflow = '';
+    savedBodyPaddingRight = '';
   }
 }
 
 function isFocusableElement(el: HTMLElement): boolean {
   if (el.closest('[hidden], [inert]')) return false;
-  if (el.getClientRects().length === 0) return false;
+  if (el.matches?.(':disabled')) return false;
+  if (el.tabIndex < 0) return false;
+  if (
+    el.offsetWidth === 0 &&
+    el.offsetHeight === 0 &&
+    el.getClientRects().length === 0
+  ) {
+    return false;
+  }
   const style = window.getComputedStyle(el);
   return style.visibility !== 'hidden' && style.display !== 'none';
 }
@@ -100,6 +125,13 @@ function getFocusableItems(container: HTMLElement): HTMLElement[] {
     }
   }
   return result;
+}
+
+/**
+ * Returns the number of currently active dialogs in the LIFO stack.
+ */
+export function getActiveDialogDepth(): number {
+  return activeDialogStack.length;
 }
 
 /**
@@ -121,11 +153,13 @@ export function useDialog(
     returnFocusRef,
     lockScroll = false,
     restoreFocus = true,
+    closeOnEscape = true,
+    trapFocus = true,
   } = options;
 
-  // Store latest callback in a ref so parent re-renders never tear down & reset focus
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  // Store latest callback & flags in refs so parent tick re-renders never reset focus
+  const latestRef = useRef({ onClose, closeOnEscape, trapFocus });
+  latestRef.current = { onClose, closeOnEscape, trapFocus };
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return undefined;
@@ -137,9 +171,12 @@ export function useDialog(
       acquireBodyScrollLock();
     }
 
+    const activeEl = document.activeElement;
     const previousFocused =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
+      activeEl instanceof HTMLElement &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement
+        ? activeEl
         : null;
 
     const dialogNode = ref?.current ?? null;
@@ -150,14 +187,20 @@ export function useDialog(
       if (!isTopmostDialog(token)) return;
       if (event.defaultPrevented || event.isComposing) return;
 
-      if (event.key === 'Escape') {
+      const {
+        onClose: closeFn,
+        closeOnEscape: escEnabled,
+        trapFocus: trapEnabled,
+      } = latestRef.current;
+
+      if (escEnabled && event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onCloseRef.current();
+        closeFn();
         return;
       }
 
-      if (event.key === 'Tab') {
+      if (trapEnabled && event.key === 'Tab') {
         const container = ref?.current ?? dialogNode;
         if (!container) return;
 

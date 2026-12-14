@@ -24,14 +24,14 @@ export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
  * Single Responsibility: High-frequency Live Quotes State, Connection Status,
  * Telemetry, Focus Symbol, and Chart Popup Launcher.
  * Zero Network Fetch, Zero Secret Storage, Canonical Key Normalization,
- * and Atomic + Shallow-Diff Selectors (including `useQuoteChangePts`).
- * 
+ * and Atomic + Shallow-Diff Selectors (including primitive `useQuoteChangePts`).
+ *
  * Benchmarked Repos:
- *   1. Zustand v5 (pmndrs/zustand): Shallow-diff atomic selectors and React 19
+ *   1. Zustand v5: Primitive + shallow-diff atomic selectors and React 19
  *      `useSyncExternalStore` optimization.
- *   2. Redux Toolkit (reduxjs/redux-toolkit): Immutable normalized slice updates.
- *   3. OpenBB (OpenBB-finance/OpenBBTerminal): Ticker key canonicalization and
- *      rupees/percentage change precomputations.
+ *   2. Redux Toolkit: Immutable normalized slice updates.
+ *   3. OpenBB: Ticker key canonicalization and rupees/percentage change
+ *      precomputations.
  * ============================================================================
  */
 
@@ -434,7 +434,7 @@ export function getQuote(symbol: string): Quote | undefined {
 
 /**
  * Granular Atomic Selectors:
- * Ensures only the specific card/badge subscribed to a symbol or metric re-renders.
+ * Ensures only the specific card/badge subscribed to a symbol or primitive metric re-renders.
  */
 export const useQuote = (symbol: string): Quote | undefined => {
   const key = canonicalSymbol(symbol);
@@ -451,15 +451,18 @@ export const useQuoteChangePct = (symbol: string): number => {
   return useMarketStore((state) => state.quotes[key]?.changePct ?? 0);
 };
 
+/**
+ * Primitive `number` selector: computes points delta inside Zustand selector
+ * so volume/OI updates trigger zero unnecessary React re-renders.
+ */
 export const useQuoteChangePts = (symbol: string): number => {
   const key = canonicalSymbol(symbol);
-  const q = useMarketStore((state) => state.quotes[key]);
-  if (!q) return 0;
-  return q.changePts !== undefined
-    ? q.changePts
-    : q.prevClose > 0
-      ? Number((q.ltp - q.prevClose).toFixed(2))
-      : 0;
+  return useMarketStore((state) => {
+    const q = state.quotes[key];
+    if (!q) return 0;
+    if (q.changePts !== undefined) return q.changePts;
+    return q.prevClose > 0 ? Number((q.ltp - q.prevClose).toFixed(2)) : 0;
+  });
 };
 
 /**

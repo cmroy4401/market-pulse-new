@@ -5,6 +5,8 @@ import React, {
   useEffect,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
+  type SyntheticEvent,
 } from 'react';
 import {
   getLogoManifestVersion,
@@ -19,9 +21,10 @@ import {
  * ============================================================================
  * SHARED STOCK & INDEX LOGO BADGE UI
  * Single Responsibility: Renders a zero-flash local brand logo from
- * LOGO_MANIFEST with synchronous cached-image detection, instant deterministic
+ * LOGO_MANIFEST with synchronous cached-image detection, 0x0 naturalWidth
+ * verification, polymorphic sizing (preset or exact px), instant deterministic
  * monogram fallback, and zero external CDN requests.
- * Benchmarked: Radix UI Avatar (`img.complete` + status state machine) &
+ * Benchmarked: Radix UI Avatar (`img.complete` + naturalWidth verification) &
  * React 19 `useSyncExternalStore` for 220+ stock rows.
  * ============================================================================
  */
@@ -31,8 +34,10 @@ export type StockBadgeRadius = 'md' | 'full';
 
 export interface StockLogoBadgeProps {
   readonly symbol: string;
-  readonly size?: StockBadgeSize;
+  /** Preset size token ('xs'|'sm'|'md'|'lg') or exact pixel dimension (e.g. 14, 18, 22). Default: 'sm'. */
+  readonly size?: StockBadgeSize | number;
   readonly rounded?: StockBadgeRadius;
+  readonly showTitle?: boolean;
   readonly className?: string;
 }
 
@@ -118,7 +123,13 @@ export function getSymbolMonogram(symbol: string): string {
 }
 
 export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
-  ({ symbol, size = 'sm', rounded = 'md', className = '' }) => {
+  ({
+    symbol,
+    size = 'sm',
+    rounded = 'md',
+    showTitle = false,
+    className = '',
+  }) => {
     const clean = stripExchangePrefix(symbol);
 
     const manifestVersion = useSyncExternalStore(
@@ -151,30 +162,69 @@ export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
       }
     }, [logoUrl, loadedUrl]);
 
-    // Radix Avatar pattern: immediately mark ready if browser already decoded image
+    const handleImageFailure = useCallback((url: string) => {
+      loadedLogoUrls.delete(url);
+      markLogoUrlFailed(url);
+      setLoadedUrl(null);
+    }, []);
+
+    // Radix Avatar pattern: immediately mark ready if browser already decoded image with valid >0 dimensions
     const handleImgRef = useCallback(
       (img: HTMLImageElement | null) => {
         if (!img || !logoUrl) return;
-        if (img.complete && img.naturalWidth > 0) {
-          rememberLoadedUrl(logoUrl);
-          setLoadedUrl((prev) => (prev === logoUrl ? prev : logoUrl));
+        if (img.complete) {
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            rememberLoadedUrl(logoUrl);
+            setLoadedUrl((prev) => (prev === logoUrl ? prev : logoUrl));
+          }
         }
       },
       [logoUrl]
+    );
+
+    const handleImgLoad = useCallback(
+      (event: SyntheticEvent<HTMLImageElement>) => {
+        if (!logoUrl) return;
+        const img = event.currentTarget;
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          rememberLoadedUrl(logoUrl);
+          setLoadedUrl(logoUrl);
+        } else {
+          handleImageFailure(logoUrl);
+        }
+      },
+      [logoUrl, handleImageFailure]
     );
 
     const isImageReady = Boolean(
       logoUrl && (loadedUrl === logoUrl || loadedLogoUrls.has(logoUrl))
     );
 
+    const isNumericSize =
+      typeof size === 'number' && Number.isFinite(size) && size > 0;
+    const pixelSize = isNumericSize ? Math.max(12, Math.round(size)) : 0;
+
+    const sizeClass = isNumericSize
+      ? ''
+      : SIZE_CLASSES[size as StockBadgeSize] ?? SIZE_CLASSES.sm;
+
+    const inlineSizeStyle: CSSProperties | undefined = isNumericSize
+      ? {
+          width: `${pixelSize}px`,
+          height: `${pixelSize}px`,
+          fontSize: `${Math.max(8, Math.round(pixelSize * 0.45))}px`,
+        }
+      : undefined;
+
     const radiusClass = rounded === 'full' ? 'rounded-full' : 'rounded-md';
-    const sizeClass = SIZE_CLASSES[size];
     const monogram = getSymbolMonogram(clean);
 
     return (
       <span
         role="img"
         aria-label={clean || 'Instrument logo'}
+        title={showTitle && clean ? clean : undefined}
+        style={inlineSizeStyle}
         className={`relative inline-flex items-center justify-center shrink-0 overflow-hidden select-none border ${sizeClass} ${radiusClass} ${
           isImageReady
             ? 'bg-white border-slate-700/40 p-0.5'
@@ -197,15 +247,8 @@ export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
             loading="lazy"
             decoding="async"
             draggable={false}
-            onLoad={() => {
-              rememberLoadedUrl(logoUrl);
-              setLoadedUrl(logoUrl);
-            }}
-            onError={() => {
-              loadedLogoUrls.delete(logoUrl);
-              markLogoUrlFailed(logoUrl);
-              setLoadedUrl(null);
-            }}
+            onLoad={handleImgLoad}
+            onError={() => handleImageFailure(logoUrl)}
             className={`absolute inset-0 w-full h-full object-contain p-0.5 transition-opacity duration-150 ${radiusClass} ${
               isImageReady ? 'opacity-100' : 'opacity-0'
             }`}

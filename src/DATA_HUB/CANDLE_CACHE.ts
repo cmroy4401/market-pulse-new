@@ -19,8 +19,8 @@ import type { Quote, SessionActivePredicate } from './MARKET_TYPES';
  * Single Responsibility: 1m/5m Shared Candle Buffers (O(1) Ring Buffers),
  * O(1) Direct Forming Bar Accessor, O(1) Memoized IST Session-Anchored
  * Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m/1440m Daily), Real-Time Tick
- * Aggregator, Abortable Dual-Lane Priority Seed Queue, and Completeness-Verified
- * ORB Range Lock.
+ * Aggregator (with Muhurat session support & stale-trade guard), Abortable
+ * Dual-Lane Priority Seed Queue, and Completeness-Verified ORB Range Lock.
  *
  * Benchmarked Patterns:
  *   1. LMAX Disruptor: O(1) Circular Ring Buffer avoiding GC pauses.
@@ -67,6 +67,8 @@ const DAY_MS = 86_400_000;
 const MARKET_OPEN_MIN = 9 * 60 + 15; // 09:15 IST (555)
 const ORB_LOCK_MIN = 9 * 60 + 30; // 09:30 IST (570)
 const MARKET_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS derivatives close)
+const STALE_TRADE_WINDOW_MS = 300_000; // 5 minutes
+const FUTURE_CLOCK_SKEW_MS = 30_000;
 
 const MAX_1M_BARS = 2250;
 const MAX_5M_BARS = 450;
@@ -665,10 +667,10 @@ class SharedCandleCacheEngine {
       }
 
       const parts = getIstParts(ms);
-      if (
-        parts.minuteOfDay < MARKET_OPEN_MIN ||
-        parts.minuteOfDay > MARKET_CLOSE_MIN
-      ) {
+      const inRegularHours =
+        parts.minuteOfDay >= MARKET_OPEN_MIN &&
+        parts.minuteOfDay <= MARKET_CLOSE_MIN;
+      if (!inRegularHours && !this.sessionPredicate(ms)) {
         continue;
       }
 
@@ -801,26 +803,33 @@ class SharedCandleCacheEngine {
     const nowMs = Date.now();
     let tickMs = nowMs;
 
-    if (quote.lastTradeAt && quote.lastTradeAt > 0) {
-      if (
-        quote.lastTradeAt <= nowMs + 5000 &&
-        quote.lastTradeAt >= nowMs - 300000
-      ) {
-        tickMs = quote.lastTradeAt;
+    // Stale Yesterday / Delayed Quote Guard:
+    // If upstream supplies `lastTradeAt`, verify it belongs to today and is fresh (< 5 min).
+    // Never overwrite stale prior-day trade timestamps with `nowMs`.
+    if (
+      typeof quote.lastTradeAt === 'number' &&
+      Number.isFinite(quote.lastTradeAt) &&
+      quote.lastTradeAt > 0
+    ) {
+      if (quote.lastTradeAt > nowMs + FUTURE_CLOCK_SKEW_MS) {
+        return;
       }
+      if (quote.lastTradeAt < nowMs - STALE_TRADE_WINDOW_MS) {
+        return;
+      }
+      const tradeParts = getIstParts(quote.lastTradeAt);
+      if (tradeParts.dateKey !== this.todayDateKey) {
+        return;
+      }
+      tickMs = quote.lastTradeAt;
     }
 
+    // Rely strictly on the configured session predicate (supports regular + Muhurat sessions)
     if (!this.sessionPredicate(tickMs)) {
       return;
     }
 
     const parts = getIstParts(tickMs);
-    if (
-      parts.minuteOfDay < MARKET_OPEN_MIN ||
-      parts.minuteOfDay > MARKET_CLOSE_MIN
-    ) {
-      return;
-    }
 
     let volDelta = 0;
     const cumVol = quote.volume || 0;

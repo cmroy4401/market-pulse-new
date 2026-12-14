@@ -16,6 +16,9 @@ import { sharedFetchJson } from './REQUEST_CACHE';
  * Pure network boundary, strict interval validation, non-overlapping chunk
  * pagination, bounded 4-worker concurrency pool, early-abort on failure,
  * tuple sanitization, and guaranteed ascending chronological sort order.
+ * Benchmarked Patterns:
+ *   1. CCXT: Non-overlapping date pagination, 4-worker pool & ascending dedupe.
+ *   2. TanStack Query v5: Tagged zero-copy micro-cache (`swrMs: 0`).
  * Zero state storage, zero UI, zero fake candles.
  * ============================================================================
  */
@@ -51,6 +54,8 @@ export interface CandleFetchResult {
   readonly ok: boolean;
   readonly status: number;
   readonly retryable?: boolean;
+  readonly rateLimited?: boolean;
+  readonly partial?: boolean;
   readonly candles: RawCandleTuple[];
   readonly error?: string;
 }
@@ -78,7 +83,7 @@ const VALID_HIST_INTERVALS = new Set<string>([
 const VALID_INTRA_INTERVALS = new Set<string>(['1minute', '30minute']);
 
 /**
- * Safe chunk sizes (in days) aligned with official Upstox v2/v3 historical limits
+ * Safe chunk sizes (in days) aligned with Upstox v2/v3 historical candle limits
  * to prevent 504 Gateway Timeouts on multi-month / multi-year requests.
  */
 const MAX_DAYS_PER_CHUNK: Readonly<Record<string, number>> = Object.freeze({
@@ -133,8 +138,6 @@ function toYmdString(ms: number): string {
 /**
  * Sanitizes, deduplicates by epoch timestamp, and sorts raw candle tuples
  * into strict ascending chronological order (oldest -> newest).
- * Upstox endpoints return newest-first by default; normalizing here guarantees
- * identical ascending ordering for single-chunk, multi-chunk, and intraday calls.
  */
 function sanitizeAndSortCandles(rawRows: readonly unknown[]): RawCandleTuple[] {
   if (!Array.isArray(rawRows) || rawRows.length === 0) return [];
@@ -192,6 +195,7 @@ async function fetchCandleEndpoint(
   path: string,
   params: Record<string, string>,
   cacheTtlMs: number,
+  tags: readonly string[],
   signal?: AbortSignal,
   sortAndDedupe = true
 ): Promise<CandleFetchResult> {
@@ -203,8 +207,11 @@ async function fetchCandleEndpoint(
       { cache: 'no-store', signal },
       {
         ttlMs: cacheTtlMs,
+        swrMs: 0,
         timeoutMs: API_TIMEOUTS.CANDLES,
         ignoreParams: ['_', 't'],
+        clonePayload: false,
+        tags,
       }
     );
 
@@ -213,6 +220,7 @@ async function fetchCandleEndpoint(
         ok: false,
         status: res.status,
         retryable: isRetryableHttpStatus(res.status),
+        rateLimited: res.status === 429,
         candles: [],
         error: getErrorMessage(res.status, res.data?.error || res.error),
       };
@@ -227,6 +235,7 @@ async function fetchCandleEndpoint(
       ok: true,
       status: res.status,
       retryable: false,
+      rateLimited: false,
       candles,
     };
   } catch (err: unknown) {
@@ -237,6 +246,7 @@ async function fetchCandleEndpoint(
       ok: false,
       status: 0,
       retryable: true,
+      rateLimited: false,
       candles: [],
       error: err instanceof Error ? err.message : 'Backend unreachable',
     };
@@ -311,6 +321,7 @@ export async function fetchHistoryCandles(
 
   const diffDays = Math.round((toMs - fromMs) / DAY_MS);
   const maxChunkDays = MAX_DAYS_PER_CHUNK[cleanInterval] || 30;
+  const histTags = ['candles', 'history'] as const;
 
   if (diffDays <= maxChunkDays) {
     return fetchCandleEndpoint(
@@ -322,6 +333,7 @@ export async function fetchHistoryCandles(
         fromDate: effectiveFrom,
       },
       HISTORY_CACHE_TTL_MS,
+      histTags,
       signal,
       true
     );
@@ -342,7 +354,6 @@ export async function fetchHistoryCandles(
     cursorMs = chunkEndMs + DAY_MS;
   }
 
-  // Bounded 4-worker concurrency pool with linked abort controller
   const poolController = new AbortController();
   const onCallerAbort = (): void => {
     if (!poolController.signal.aborted) {
@@ -391,6 +402,7 @@ export async function fetchHistoryCandles(
             fromDate: chunk.fromStr,
           },
           HISTORY_CACHE_TTL_MS,
+          histTags,
           poolController.signal,
           false
         );
@@ -411,7 +423,22 @@ export async function fetchHistoryCandles(
       throw err;
     }
     if (firstFailure) {
-      return firstFailure;
+      const partialRaw: unknown[] = [];
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (r?.ok) {
+          for (let j = 0; j < r.candles.length; j++) {
+            partialRaw.push(r.candles[j]);
+          }
+        }
+      }
+      const partialCandles = sanitizeAndSortCandles(partialRaw);
+      const failure: CandleFetchResult = firstFailure;
+      return {
+        ...failure,
+        partial: partialCandles.length > 0,
+        candles: partialCandles,
+      };
     }
     if (isAbortError(err)) {
       throw err;
@@ -420,6 +447,7 @@ export async function fetchHistoryCandles(
       ok: false,
       status: 0,
       retryable: true,
+      rateLimited: false,
       candles: [],
       error: err instanceof Error ? err.message : 'Backend unreachable',
     };
@@ -427,10 +455,6 @@ export async function fetchHistoryCandles(
     if (signal) {
       signal.removeEventListener('abort', onCallerAbort);
     }
-  }
-
-  if (firstFailure) {
-    return firstFailure;
   }
 
   const combinedRaw: unknown[] = [];
@@ -441,18 +465,30 @@ export async function fetchHistoryCandles(
       combinedRaw.push(r.candles[j]);
     }
   }
+  const sanitized = sanitizeAndSortCandles(combinedRaw);
+
+  if (firstFailure) {
+    const failure: CandleFetchResult = firstFailure;
+    return {
+      ...failure,
+      partial: sanitized.length > 0,
+      candles: sanitized,
+    };
+  }
 
   return {
     ok: true,
     status: 200,
     retryable: false,
-    candles: sanitizeAndSortCandles(combinedRaw),
+    rateLimited: false,
+    partial: false,
+    candles: sanitized,
   };
 }
 
 /**
  * Fetches Intraday Today's Candles (from market open to current bar).
- * Cached with 5s shared micro-TTL to deduplicate concurrent tab/strategy calls.
+ * Cached with 5s shared micro-TTL (`swrMs: 0`) to deduplicate concurrent tab/strategy calls.
  * Always returns sanitized, ascending chronological candles (oldest -> newest).
  */
 export async function fetchIntradayCandles(
@@ -490,6 +526,7 @@ export async function fetchIntradayCandles(
       interval: cleanInterval,
     },
     INTRADAY_CACHE_TTL_MS,
+    ['candles', 'intraday'],
     signal,
     true
   );

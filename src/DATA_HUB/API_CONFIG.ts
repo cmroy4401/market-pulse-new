@@ -4,11 +4,12 @@
  * ============================================================================
  * CENTRAL BACKEND API CONFIGURATION, ENDPOINT REGISTRY & TIMEOUT CONTROLLER
  * Single Responsibility: Base URL resolution, deterministic URL building,
- * typed endpoint/timeout registries, retryability predicates, token-bucket
- * retry budget, and leak-free AbortSignal composition.
- * Benchmarked Repos:
- *   1. CCXT (ccxt/ccxt): Deterministic URL query parameter & array serialization.
- *   2. AWS SDK for JS v3 (aws/aws-sdk-js-v3): Full Jitter Backoff & Token-Bucket Retry Budget.
+ * typed endpoint/timeout registries, retryability predicates, self-healing
+ * time-replenished token-bucket retry budget, and leak-free AbortSignal
+ * composition.
+ * Benchmarked Patterns:
+ *   1. CCXT: Deterministic URL query parameter & array serialization.
+ *   2. AWS SDK v3: Full Jitter Backoff & Time-Replenished Token-Bucket Budget.
  * Zero state side-effects, zero UI, zero network execution.
  * ============================================================================
  */
@@ -64,11 +65,11 @@ export const API_ENDPOINTS = Object.freeze({
 
 /**
  * Centralized timeout presets (milliseconds) tuned per endpoint payload class.
- * STATUS uses 25,000ms to safely absorb cloud backend cold-start wakeups.
+ * STATUS uses 30,000ms to safely absorb cloud backend cold-start wakeups.
  */
 export const API_TIMEOUTS = Object.freeze({
   DEFAULT: 20_000,
-  STATUS: 25_000,
+  STATUS: 30_000,
   QUOTES: 8_000,
   OPTIONS_ATM: 6_000,
   MARKET: 20_000,
@@ -90,9 +91,8 @@ export type ApiQueryParams = Record<string, ApiQueryParamValue>;
 
 /**
  * Builds a canonical backend URL with deterministically sorted query parameters.
- * Benchmarked with CCXT URL serialization:
  * - Handles fully-qualified URLs (http/https) without double prepending.
- * - Safely serializes array parameters (e.g. symbols: ['NIFTY', 'BANKNIFTY'] -> symbols=NIFTY,BANKNIFTY).
+ * - Safely serializes array parameters (e.g. ['NIFTY', 'BANKNIFTY'] -> 'NIFTY,BANKNIFTY').
  * - Normalizes existing query strings in path and merges parameters deterministically.
  */
 export function buildApiUrl(path: string, params?: ApiQueryParams): string {
@@ -105,8 +105,11 @@ export function buildApiUrl(path: string, params?: ApiQueryParams): string {
   if (/^https?:\/\//i.test(rawPathOnly)) {
     base = rawPathOnly;
   } else {
-    const cleanPath = rawPathOnly.startsWith('/') ? rawPathOnly : `/${rawPathOnly}`;
-    const isSameOriginStatic = cleanPath.endsWith('.json') && !cleanPath.startsWith('/api/');
+    const cleanPath = rawPathOnly.startsWith('/')
+      ? rawPathOnly
+      : `/${rawPathOnly}`;
+    const isSameOriginStatic =
+      cleanPath.endsWith('.json') && !cleanPath.startsWith('/api/');
     base = isSameOriginStatic ? cleanPath : `${API_BASE_URL}${cleanPath}`;
   }
 
@@ -260,13 +263,24 @@ export function isRetryableHttpStatus(status: number): boolean {
 }
 
 /**
- * Returns true for transient transport/timeout glitches (never retries AbortError).
+ * Returns true for transient transport/timeout glitches (never retries AbortError
+ * or local programming TypeErrors).
  */
 export function isTransientError(err: unknown): boolean {
   if (isAbortError(err)) return false;
   if (isTimeoutError(err)) return true;
 
   if (err instanceof TypeError) {
+    const msg = err.message.toLowerCase();
+    if (
+      msg.includes('is not a function') ||
+      msg.includes('cannot read propert') ||
+      msg.includes('cannot set propert') ||
+      msg.includes('undefined is not') ||
+      msg.includes('null is not')
+    ) {
+      return false;
+    }
     return true;
   }
 
@@ -276,6 +290,7 @@ export function isTransientError(err: unknown): boolean {
       msg.includes('network') ||
       msg.includes('failed to fetch') ||
       msg.includes('load failed') ||
+      msg.includes('fetch failed') ||
       msg.includes('timeout') ||
       msg.includes('econnreset') ||
       msg.includes('etimedout')
@@ -296,7 +311,7 @@ export function isBrowserOnline(): boolean {
 }
 
 /**
- * Full Jitter Exponential Backoff Calculation (AWS SDK v3 / CCXT Pattern)
+ * Full Jitter Exponential Backoff Calculation (AWS SDK v3 / CCXT Pattern).
  * Spreads concurrent retry waves to avoid thundering-herd spikes on the server.
  */
 export function calculateBackoffWithJitter(
@@ -309,21 +324,41 @@ export function calculateBackoffWithJitter(
 }
 
 /**
- * Client-Side Token-Bucket Retry Budget (AWS SDK v3 Architecture Pattern)
- * Prevents client-side retry storms when the upstream backend is degraded.
- * Each retry costs 10 tokens; successful responses restore tokens up to capacity (100).
+ * Self-Healing Time-Replenished Token-Bucket Retry Budget (AWS SDK v3 Pattern).
+ * - Prevents client-side retry storms during degraded backend periods.
+ * - Lazily refills 1 token every 2,000ms (zero background timer leak), ensuring
+ *   the budget never deadlocks permanently after an extended outage.
  */
 class ClientRetryBudget {
   private tokens = 100;
+  private lastRefillAt = Date.now();
   private readonly maxTokens = 100;
   private readonly retryCost = 10;
   private readonly successReward = 1;
+  private readonly refillIntervalMs = 2_000;
+
+  private refill(now = Date.now()): void {
+    if (this.tokens >= this.maxTokens) {
+      this.lastRefillAt = now;
+      return;
+    }
+    const elapsed = now - this.lastRefillAt;
+    if (elapsed < this.refillIntervalMs) return;
+
+    const gained = Math.floor(elapsed / this.refillIntervalMs);
+    if (gained > 0) {
+      this.tokens = Math.min(this.maxTokens, this.tokens + gained);
+      this.lastRefillAt += gained * this.refillIntervalMs;
+    }
+  }
 
   public canRetry(): boolean {
+    this.refill();
     return this.tokens >= this.retryCost;
   }
 
   public recordRetryAttempt(): boolean {
+    this.refill();
     if (this.tokens >= this.retryCost) {
       this.tokens -= this.retryCost;
       return true;
@@ -332,17 +367,24 @@ class ClientRetryBudget {
   }
 
   public recordSuccess(): void {
+    const now = Date.now();
+    this.refill(now);
     if (this.tokens < this.maxTokens) {
       this.tokens = Math.min(this.maxTokens, this.tokens + this.successReward);
+    }
+    if (this.tokens >= this.maxTokens) {
+      this.lastRefillAt = now;
     }
   }
 
   public getAvailableTokens(): number {
+    this.refill();
     return this.tokens;
   }
 
   public reset(): void {
     this.tokens = this.maxTokens;
+    this.lastRefillAt = Date.now();
   }
 }
 

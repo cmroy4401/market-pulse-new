@@ -5,20 +5,26 @@ import { useEffect, useLayoutEffect, type RefObject } from 'react';
 /**
  * ============================================================================
  * SCROLL CONTAINER FIT-HEIGHT MEASUREMENT HOOK
- * Single Responsibility: Measures available viewport height inside a parent
- * scroll container and writes a CSS custom property (default `--ui-page-fit-h`)
- * with rAF coalescing and integer diffing to prevent layout thrashing.
+ * Single Responsibility: Measures exact remaining viewport height inside a
+ * host scroll container (`.dashboard-body` or `main.sp-scroll`) and writes a
+ * CSS custom property (default `--ui-page-fit-h`) using single-rAF coalescing
+ * and integer diffing to prevent layout thrashing.
+ * Benchmarked: TanStack Virtual / TradingView Batched ResizeObserver Pattern
  * ============================================================================
  */
 
 export interface FitHeightOptions {
-  /** Ancestor scroll container selector. Default: '.dashboard-body'. */
+  /** Ancestor scroll container selector. Default: '.dashboard-body, main.sp-scroll'. */
   readonly containerSelector?: string;
   /** CSS custom property written on the target node. Default: '--ui-page-fit-h'. */
   readonly cssVar?: string;
+  /** Optional bottom margin / safe-area deduction in pixels. Default: 0. */
+  readonly offsetPx?: number;
+  /** Optional minimum height floor in pixels when container is visible. Default: 0. */
+  readonly minHeightPx?: number;
 }
 
-const DEFAULT_CONTAINER_SELECTOR = '.dashboard-body';
+const DEFAULT_CONTAINER_SELECTOR = '.dashboard-body, main.sp-scroll';
 const DEFAULT_CSS_VAR = '--ui-page-fit-h';
 
 const useIsomorphicLayoutEffect =
@@ -26,9 +32,9 @@ const useIsomorphicLayoutEffect =
 
 /**
  * Sizes a page container to the exact remaining visible height of its scroll host.
- * - Measures synchronously once before first paint (prevents layout jump).
- * - Coalesces subsequent ResizeObserver, window, and visualViewport resizes into
- *   a single requestAnimationFrame and skips DOM writes when height is unchanged.
+ * - Measures synchronously before first paint (prevents initial height jump).
+ * - Observes both scroll host and parent wrapper via rAF-coalesced ResizeObserver.
+ * - Skips DOM writes whenever the rounded integer height is unchanged.
  */
 export function useFitScrollerHeight(
   page: RefObject<HTMLElement | null>,
@@ -38,6 +44,8 @@ export function useFitScrollerHeight(
   const containerSelector =
     options?.containerSelector ?? DEFAULT_CONTAINER_SELECTOR;
   const cssVar = options?.cssVar ?? DEFAULT_CSS_VAR;
+  const offsetPx = options?.offsetPx ?? 0;
+  const minHeightPx = options?.minHeightPx ?? 0;
 
   useIsomorphicLayoutEffect(() => {
     const node = page.current;
@@ -49,6 +57,12 @@ export function useFitScrollerHeight(
       return undefined;
     }
 
+    const safeOffset = Number.isFinite(offsetPx) ? offsetPx : 0;
+    const safeMin =
+      Number.isFinite(minHeightPx) && minHeightPx > 0
+        ? Math.floor(minHeightPx)
+        : 0;
+
     let lastAppliedPx = -1;
     let rafId = 0;
 
@@ -56,7 +70,8 @@ export function useFitScrollerHeight(
       const nodeRect = node.getBoundingClientRect();
       const scrollerRect = scroller.getBoundingClientRect();
       const above = nodeRect.top - scrollerRect.top + scroller.scrollTop;
-      const fit = Math.floor(scroller.clientHeight - above);
+      const rawFit = Math.floor(scroller.clientHeight - above - safeOffset);
+      const fit = safeMin > 0 ? Math.max(safeMin, rawFit) : rawFit;
 
       if (fit > 0 && fit !== lastAppliedPx) {
         lastAppliedPx = fit;
@@ -85,6 +100,11 @@ export function useFitScrollerHeight(
         : null;
     observer?.observe(scroller);
 
+    const parent = node.parentElement;
+    if (parent && parent !== scroller) {
+      observer?.observe(parent);
+    }
+
     window.addEventListener('resize', scheduleMeasure, { passive: true });
 
     const vv = window.visualViewport;
@@ -100,7 +120,7 @@ export function useFitScrollerHeight(
       vv?.removeEventListener('resize', scheduleMeasure);
       node.style.removeProperty(cssVar);
     };
-  }, [page, enabled, containerSelector, cssVar]);
+  }, [page, enabled, containerSelector, cssVar, offsetPx, minHeightPx]);
 }
 
 export const useFitHeight = useFitScrollerHeight;

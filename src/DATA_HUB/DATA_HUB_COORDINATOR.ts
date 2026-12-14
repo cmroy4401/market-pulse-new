@@ -23,6 +23,10 @@ import type {
   Quote,
   SessionActivePredicate,
 } from './MARKET_TYPES';
+import {
+  isMarketSessionTime,
+  getIstMinuteOfDay,
+} from '../SHARED_LIB/SESSION';
 
 /**
  * ============================================================================
@@ -30,7 +34,7 @@ import type {
  * Single Responsibility: Deterministic Boot, Teardown, Reconnect Gap-Fill,
  * Focus Express Seeding, Proactive ATM Drift Revalidation, Window Focus
  * Revalidation (with no-token & offline guards), Cold-Start Seed Recovery,
- * Unified Session Predicate Wiring, and Read-Only Health Telemetry.
+ * Unified SHARED_LIB Session Predicate Wiring, and Read-Only Health Telemetry.
  * Benchmarked Patterns:
  *   1. TanStack Query v5: Visibility & online revalidation + surgical tag reset.
  *   2. QuantConnect Lean: Express-lane index seeding & clock injection.
@@ -68,18 +72,12 @@ type HubEventListener = (event: 'ready' | 'sync' | 'stale') => void;
 
 const CORE_EXPRESS_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
 
-const IST_OFFSET_MS = 330 * 60_000;
 const PRE_OPEN_START_MIN = 9 * 60; // 09:00 IST
 const PRE_OPEN_END_MIN = 9 * 60 + 15; // 09:15 IST
 const UNIVERSE_CHECK_MS = 120_000;
 const MOVER_SEED_COOLDOWN_MS = 30_000;
 const RECONNECT_SYNC_COOLDOWN_MS = 5_000;
 const VISIBILITY_STALE_THRESHOLD_MS = 30_000;
-
-function getIstMinuteOfDay(nowMs = Date.now()): number {
-  const ist = new Date(nowMs + IST_OFFSET_MS);
-  return ist.getUTCHours() * 60 + ist.getUTCMinutes();
-}
 
 class DataHubCoordinator {
   private running = false;
@@ -105,8 +103,13 @@ class DataHubCoordinator {
   private onlineListenerAttached = false;
   private visibilityListenerAttached = false;
 
+  constructor() {
+    // Automatically inject SHARED_LIB/SESSION unified session predicate on creation
+    this.configureSessionPredicate(isMarketSessionTime);
+  }
+
   /**
-   * Wires a single external session-active predicate (e.g. SHARED_LIB `isMarketSessionTime`)
+   * Wires a single external session-active predicate (defaults to SHARED_LIB `isMarketSessionTime`)
    * across SSE Stream, Options ATM Poller, Option Chain Poller, and Candle Cache in one call.
    */
   public configureSessionPredicate(predicate: SessionActivePredicate): void {
@@ -402,6 +405,9 @@ class DataHubCoordinator {
     const gen = this.bootGeneration;
     const ac = new AbortController();
     this.bootAbortController = ac;
+
+    // Ensure session clock is verified on start
+    this.configureSessionPredicate(isMarketSessionTime);
 
     this.ensureInstrumentKeysRegistered();
     useMarketStore.getState().setConnectionStatus('connecting', null);

@@ -4,13 +4,18 @@ import {
   API_ENDPOINTS,
   API_TIMEOUTS,
   buildApiUrl,
+  isBrowserOnline,
   isTabVisible,
 } from './API_CONFIG';
 import { sharedFetchJson } from './REQUEST_CACHE';
-import type { OptionLegSnapshot } from './MARKET_TYPES';
+import type {
+  AtmOptionRecord,
+  OptionLegSnapshot,
+  SessionActivePredicate,
+} from './MARKET_TYPES';
 import { isIndexSymbol, resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
-import { optionsAtmApi, type AtmOptionRecord } from './OPTIONS_ATM_API';
+import { optionsAtmApi } from './OPTIONS_ATM_API';
 import type {
   ContractSide,
   OptionChainDiagnostics,
@@ -36,23 +41,18 @@ export type { OptionChainDiagnostics };
  * ============================================================================
  * OPTION CHAIN CENTRAL SERVICE & MULTI-EXPIRY LEG SELECTOR
  * Single Responsibility: Central Option Chain Cache, 35s Adaptive Poller,
- * Monotonic Race-Guard, WeakMap OI Walls Cache with Expected Move & Straddle Premium,
- * Composite Expiry-Keyed Indexing (QuantConnect Lean Pattern), Structural Sharing,
- * Zero-Depth Liquidity Guard, and Verified 1-ITM (Index) / ATM (Stock) Leg Selector.
- * 
- * Benchmarked Repos:
- *   1. QuantConnect Lean (QuantConnect/Lean): Multi-expiry option chain snapshot
- *      provider, strike resolution models, and composite expiry index lookups.
- *   2. Vercel SWR (vercel/swr): Structural sharing on nested arrays to eliminate
- *      React component re-render cascades.
- *   3. OpenBB (OpenBB-finance/OpenBBTerminal): Greeks, straddle expected move,
- *      and bid-ask spread liquidity gating.
- * 
+ * Monotonic Race-Guard, WeakMap OI Walls Cache with Expected Move & Straddle
+ * Premium, Composite Expiry-Keyed Indexing, Structural Sharing, Session-Aware
+ * Depth Liquidity Guard, and Verified 1-ITM (Index) / ATM (Stock) Leg Selector.
+ *
+ * Benchmarked Patterns:
+ *   1. QuantConnect Lean: Multi-expiry option chain snapshot & strike selection.
+ *   2. Vercel SWR: Structural sharing on nested quote arrays.
+ *   3. OpenBB: Session-aware bid-ask depth guard & straddle expected move.
+ *
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================
  */
-
-type SessionActivePredicate = (nowMs: number) => boolean;
 
 interface MemoizedSeriesWalls {
   readonly maxPainStrike: number | null;
@@ -196,7 +196,6 @@ class OptionChainService {
   private fetchSeq = 0;
   private appliedSeq = 0;
 
-  // QuantConnect Lean Pattern: Composite Pre-Indexed Lookups (Zero array scanning)
   private nearSeriesIndex = new Map<string, ParsedContractSeries>();
   private seriesBySymbolAndExpiryIndex = new Map<string, ParsedContractSeries>();
   private expiriesBySymbol = new Map<string, string[]>();
@@ -209,9 +208,10 @@ class OptionChainService {
   private pollerTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private isPollingActive = false;
   private visibilityHandler: (() => void) | null = null;
+  private onlineHandler: (() => void) | null = null;
 
   constructor() {
-    this.attachVisibilityListener();
+    this.attachEnvironmentWatchdogs();
   }
 
   public setSessionActivePredicate(predicate: SessionActivePredicate): void {
@@ -267,7 +267,6 @@ class OptionChainService {
 
   /**
    * Returns sorted active expiry dates (YYYY-MM-DD) available for a symbol.
-   * QuantConnect Lean Pattern: Memoized per symbol to avoid repeated array allocations.
    */
   public getExpiries(symbol: string): string[] {
     if (!symbol || !this.cachedMarket) return [];
@@ -342,10 +341,15 @@ class OptionChainService {
   }
 
   /**
-   * Fetches and caches /api/market with single-flight JSON deduplication,
-   * monotonic race-condition guard, tagged cache coordination, and structural sharing.
+   * Fetches and caches /api/market with zero-copy JSON parsing, monotonic
+   * race-condition guard, tagged cache coordination, and structural sharing.
    */
   public async refreshMarket(force = false): Promise<ParsedMarketFile | null> {
+    if (!isBrowserOnline()) {
+      this.lastError = 'Network offline';
+      return this.cachedMarket;
+    }
+
     const now = Date.now();
     const inSession = this.sessionPredicate(now);
     const ttl = inSession ? CHAIN_CACHE_TTL_LIVE_MS : CHAIN_CACHE_TTL_IDLE_MS;
@@ -375,8 +379,10 @@ class OptionChainService {
           { cache: 'no-store' },
           {
             ttlMs: force ? 0 : 15_000,
+            swrMs: 0,
             timeoutMs: API_TIMEOUTS.MARKET,
             bypassCache: force,
+            clonePayload: false,
             tags: ['market', 'options', 'chain'],
           }
         );
@@ -455,12 +461,15 @@ class OptionChainService {
 
   /**
    * Computes Open Interest Walls, Straddle Premium, and Expected Move via pure math
-   * and memoizes per series instance via WeakMap (OpenBB Pattern).
+   * and memoizes per series instance via WeakMap.
    */
   public findOiWalls(
     series: ParsedContractSeries,
     spot: number
-  ): OptionChainWalls & { straddlePremium: number | null; expectedMovePts: number | null } {
+  ): OptionChainWalls & {
+    straddlePremium: number | null;
+    expectedMovePts: number | null;
+  } {
     const effectiveSpot = spot > 0 ? spot : series.spot;
     const cached = this.wallsCache.get(series);
 
@@ -510,13 +519,11 @@ class OptionChainService {
   }
 
   /**
-   * QuantConnect Lean & OpenBB Multi-Expiry Option Leg Snapshot Selector:
+   * Multi-Expiry Option Leg Snapshot Selector:
    * - Indices: 1-Step ITM (CE = highest liquid strike < spot, PE = lowest liquid strike > spot)
    * - Stocks: Exact ATM (nearest liquid listed strike)
-   * - Supports optional `targetExpiry?: string` (defaults to nearest live expiry series)
-   * - Synchronizes live LTP/Bid/Ask/OI from fast OPTIONS_ATM_API when strike & expiry match.
-   * - OpenBB Zero Depth Guard: Flags `Zero Bid/Ask Depth` when bid === 0 && ask === 0.
-   * - Exposes unsigned |delta| magnitude (0..1) for risk scaling.
+   * - Session-Aware Zero-Depth Guard: flags `Zero Bid/Ask Depth` during live session,
+   *   and preserves post-market contracts with valid LTP + OI during off-hours.
    * - Zero fake prices or guessed deltas: returns null delta & 'unavailable' when missing.
    */
   public getOptionLegSnapshot(
@@ -642,8 +649,7 @@ class OptionChainService {
         ? Number(Math.abs(rawDelta).toFixed(3))
         : null;
     const iv = chainQuote?.iv ?? null;
-    const oi =
-      sameStrikeLive && liveOi > 0 ? liveOi : chainQuote?.oi ?? 0;
+    const oi = sameStrikeLive && liveOi > 0 ? liveOi : chainQuote?.oi ?? 0;
     const prevOi = chainQuote?.prevOi ?? null;
     const oiChangePct =
       prevOi !== null && prevOi > 0 && oi > 0
@@ -656,16 +662,19 @@ class OptionChainService {
         ? liveAtm.updatedAt
         : chainQuote?.lastTradeAt ?? series?.at ?? null;
 
+    const inSession = this.sessionPredicate(Date.now());
     let liquidityWarning: string | null = null;
     let liquid = ltp > 0;
 
     if (ltp <= 0) {
       liquid = false;
       liquidityWarning = 'Awaiting real option LTP';
-    } else if (bid === 0 && ask === 0) {
-      // OpenBB Pattern: Zero depth guard for unquoted thin strikes
+    } else if (inSession && bid === 0 && ask === 0) {
       liquid = false;
       liquidityWarning = 'Zero Bid/Ask Depth';
+    } else if (!inSession && bid === 0 && ask === 0 && oi <= 0) {
+      liquid = false;
+      liquidityWarning = 'No Open Interest / Depth';
     } else if (spreadPct !== null && spreadPct > maxAllowedSpread) {
       liquid = false;
       liquidityWarning = `Wide Bid-Ask Spread (${spreadPct}%)`;
@@ -692,6 +701,9 @@ class OptionChainService {
       ask,
       spreadPct,
       delta,
+      ...(chainQuote?.gamma !== undefined ? { gamma: chainQuote.gamma } : {}),
+      ...(chainQuote?.theta !== undefined ? { theta: chainQuote.theta } : {}),
+      ...(chainQuote?.vega !== undefined ? { vega: chainQuote.vega } : {}),
       iv,
       oi,
       prevOi,
@@ -712,7 +724,7 @@ class OptionChainService {
   public startPolling(): void {
     if (this.isPollingActive) return;
     this.isPollingActive = true;
-    this.attachVisibilityListener();
+    this.attachEnvironmentWatchdogs();
     void this.scheduleNextPoll(0);
   }
 
@@ -735,7 +747,7 @@ class OptionChainService {
     const interval =
       delayMs !== undefined
         ? delayMs
-        : !isTabVisible()
+        : !isBrowserOnline() || !isTabVisible()
           ? CHAIN_CACHE_TTL_IDLE_MS
           : this.sessionPredicate(Date.now())
             ? CHAIN_CACHE_TTL_LIVE_MS
@@ -743,28 +755,38 @@ class OptionChainService {
 
     this.pollerTimer = globalThis.setTimeout(async () => {
       if (!this.isPollingActive) return;
-      if (isTabVisible()) {
+      if (isBrowserOnline() && isTabVisible()) {
         await this.refreshMarket(false);
       }
       void this.scheduleNextPoll();
     }, interval);
   }
 
-  private attachVisibilityListener(): void {
-    if (typeof document === 'undefined' || this.visibilityHandler !== null) {
-      return;
+  private attachEnvironmentWatchdogs(): void {
+    if (typeof document !== 'undefined' && this.visibilityHandler === null) {
+      this.visibilityHandler = () => {
+        if (
+          document.visibilityState === 'visible' &&
+          this.isPollingActive &&
+          isBrowserOnline()
+        ) {
+          const age = Date.now() - this.cachedAt;
+          if (age >= CHAIN_CACHE_TTL_LIVE_MS) {
+            void this.scheduleNextPoll(0);
+          }
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
     }
 
-    this.visibilityHandler = () => {
-      if (document.visibilityState === 'visible' && this.isPollingActive) {
-        const age = Date.now() - this.cachedAt;
-        if (age >= CHAIN_CACHE_TTL_LIVE_MS) {
+    if (typeof window !== 'undefined' && this.onlineHandler === null) {
+      this.onlineHandler = () => {
+        if (this.isPollingActive && isTabVisible()) {
           void this.scheduleNextPoll(0);
         }
-      }
-    };
-
-    document.addEventListener('visibilitychange', this.visibilityHandler);
+      };
+      window.addEventListener('online', this.onlineHandler);
+    }
   }
 
   public destroy(): void {
@@ -772,6 +794,10 @@ class OptionChainService {
     if (typeof document !== 'undefined' && this.visibilityHandler) {
       document.removeEventListener('visibilitychange', this.visibilityHandler);
       this.visibilityHandler = null;
+    }
+    if (typeof window !== 'undefined' && this.onlineHandler) {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
     }
     this.listeners.clear();
   }

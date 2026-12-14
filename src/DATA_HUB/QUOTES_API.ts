@@ -26,7 +26,8 @@ import {
  * Single Responsibility: /api/quotes, /api/quotes/:symbol & /api/status
  * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution.
  * Benchmarked Patterns:
- *   1. OpenBB / CCXT: Canonical symbol/ISIN normalization & zero-copy parsing.
+ *   1. OpenBB / CCXT: Canonical symbol/ISIN normalization, ISO+Epoch
+ *      timestamp parsing (`readTimestampMs`), & zero-copy parsing.
  *   2. Sensibull / Quantsapp: Noise-floor buildup anti-chop filtering.
  * 100% Spot & Real OI only. Precomputed `changePts` alongside `changePct`.
  * Zero UI, Zero Fake Data, Zero Synthetic Buildup.
@@ -37,6 +38,7 @@ export interface BackendStatusResult {
   readonly ok: boolean;
   readonly httpStatus: number;
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
   readonly status: ConnectionStatus;
   readonly latencyMs: number;
   readonly hasToken: boolean;
@@ -49,6 +51,7 @@ export interface QuotesFetchResult {
   readonly ok: boolean;
   readonly httpStatus: number;
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
   readonly quotes: Record<string, Quote>;
   readonly count: number;
   readonly timestamp: number;
@@ -59,6 +62,7 @@ export interface SingleQuoteFetchResult {
   readonly ok: boolean;
   readonly httpStatus: number;
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
   readonly quote: Quote | null;
   readonly error: string | null;
 }
@@ -88,6 +92,28 @@ function readFinite(val: unknown): number | undefined {
   if (typeof val === 'string' && val.trim().length > 0) {
     const parsed = Number(val);
     return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * CCXT `parseTicker` timestamp normalizer:
+ * Accepts numeric Unix seconds, Unix milliseconds, numeric strings,
+ * or ISO-8601 date-time strings and returns epoch milliseconds.
+ */
+function readTimestampMs(val: unknown): number | undefined {
+  const num = readFinite(val);
+  if (num !== undefined && num > 0) {
+    return num > 1e12 ? Math.round(num) : Math.round(num * 1000);
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed.length > 0) {
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.round(parsed);
+      }
+    }
   }
   return undefined;
 }
@@ -301,16 +327,10 @@ export function sanitizeQuote(
   const volumeSurgeRatio =
     rawSurge !== undefined && rawSurge > 0 ? rawSurge : undefined;
 
-  const rawLastTrade =
-    readFinite(raw.lastTradeAt) ??
-    readFinite(raw.last_trade_time) ??
-    readFinite(ohlc?.ts);
   const lastTradeAt =
-    rawLastTrade !== undefined && rawLastTrade > 0
-      ? rawLastTrade > 1e12
-        ? rawLastTrade
-        : rawLastTrade * 1000
-      : undefined;
+    readTimestampMs(raw.lastTradeAt) ??
+    readTimestampMs(raw.last_trade_time) ??
+    readTimestampMs(ohlc?.ts);
 
   return {
     symbol: standardSymbol,
@@ -362,6 +382,9 @@ export async function fetchLiveQuotesWithMeta(
         ok: false,
         httpStatus: res.status,
         retryable: isRetryableHttpStatus(res.status),
+        ...(res.retryAfterMs !== undefined
+          ? { retryAfterMs: res.retryAfterMs }
+          : {}),
         quotes: {},
         count: 0,
         timestamp: Date.now(),
@@ -409,7 +432,7 @@ export async function fetchLiveQuotesWithMeta(
       };
     }
 
-    const serverTs = readFinite(res.data?.timestamp) ?? Date.now();
+    const serverTs = readTimestampMs(res.data?.timestamp) ?? Date.now();
     return {
       ok: true,
       httpStatus: res.status,
@@ -486,6 +509,9 @@ export async function fetchQuoteBySymbol(
         ok: false,
         httpStatus: res.status,
         retryable: isRetryableHttpStatus(res.status),
+        ...(res.retryAfterMs !== undefined
+          ? { retryAfterMs: res.retryAfterMs }
+          : {}),
         quote: null,
         error:
           (typeof res.data?.error === 'string' && res.data.error) ||
@@ -545,6 +571,9 @@ export async function fetchBackendStatus(
         ok: false,
         httpStatus: res.status,
         retryable: isRetryableHttpStatus(res.status),
+        ...(res.retryAfterMs !== undefined
+          ? { retryAfterMs: res.retryAfterMs }
+          : {}),
         status: 'error',
         latencyMs,
         hasToken: false,
@@ -618,7 +647,7 @@ export async function fetchBackendStatus(
       latencyMs,
       hasToken,
       streamReady,
-      timestamp: readFinite(json.timestamp) ?? Date.now(),
+      timestamp: readTimestampMs(json.timestamp) ?? Date.now(),
       message,
     };
   } catch (err: unknown) {

@@ -12,6 +12,11 @@ import {
 } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
 import type { Quote, SessionActivePredicate } from './MARKET_TYPES';
+import {
+  isMarketSessionTime,
+  marketParts,
+  MARKET_OPEN_MINUTE,
+} from '../SHARED_LIB/SESSION';
 
 /**
  * ============================================================================
@@ -27,6 +32,8 @@ import type { Quote, SessionActivePredicate } from './MARKET_TYPES';
  *   2. CCXT Pro: Identity-safe async seed workers & timestamp-guarded live merge.
  *   3. TradingView Pine: Session-anchored multi-timeframe bar consolidation (09:15 IST).
  *   4. QuantConnect Lean: Dual-lane priority queue + completeness-verified ORB lock.
+ *   5. SHARED_LIB Integration: Centralized session clock (`isMarketSessionTime`)
+ *      and IST market time decomposition (`marketParts`).
  *
  * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
@@ -62,11 +69,9 @@ export interface CandleCacheStats {
 type CandleUpdateListener = (symbol: string) => void;
 
 const IST_OFFSET_SEC = 330 * 60;
-const IST_OFFSET_MS = IST_OFFSET_SEC * 1_000;
 const DAY_MS = 86_400_000;
-const MARKET_OPEN_MIN = 9 * 60 + 15; // 09:15 IST (555)
+const MARKET_OPEN_MIN = MARKET_OPEN_MINUTE; // 09:15 IST (555)
 const ORB_LOCK_MIN = 9 * 60 + 30; // 09:30 IST (570)
-const MARKET_CLOSE_MIN = 15 * 60 + 40; // 15:40 IST (CAS derivatives close)
 const STALE_TRADE_WINDOW_MS = 300_000; // 5 minutes
 const FUTURE_CLOCK_SKEW_MS = 30_000;
 
@@ -82,15 +87,6 @@ const SEED_COOLDOWN_MS = 60_000;
 const ORB_STORAGE_PREFIX = 'sp_orb_range_v2_';
 
 const EXPRESS_INDICES_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
-
-const NSE_HOLIDAY_INTS = new Set<number>([
-  20250226, 20250314, 20250331, 20250410, 20250414, 20250418, 20250501,
-  20250815, 20250827, 20251002, 20251021, 20251022, 20251105, 20251225,
-  20260115, 20260126, 20260303, 20260326, 20260331, 20260403, 20260414,
-  20260501, 20260528, 20260626, 20260914, 20261002, 20261020, 20261110,
-  20261124, 20261225, 20270126, 20270308, 20270322, 20270414, 20270416,
-  20270420, 20270815, 20270905, 20271002, 20271018, 20271029, 20271225,
-]);
 
 /**
  * High-Performance O(1) Circular Ring Buffer (LMAX Disruptor Pattern)
@@ -164,34 +160,6 @@ function canonicalizeSymbol(symbol: string): string {
   );
 }
 
-function getIstParts(epochMs: number): {
-  dateKey: string;
-  dateInt: number;
-  weekday: number;
-  minuteOfDay: number;
-} {
-  const ist = new Date(epochMs + IST_OFFSET_MS);
-  const y = ist.getUTCFullYear();
-  const m = ist.getUTCMonth() + 1;
-  const d = ist.getUTCDate();
-  return {
-    dateKey: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
-    dateInt: y * 10000 + m * 100 + d,
-    weekday: ist.getUTCDay(),
-    minuteOfDay: ist.getUTCHours() * 60 + ist.getUTCMinutes(),
-  };
-}
-
-function defaultIsSessionActiveIst(epochMs = Date.now()): boolean {
-  const parts = getIstParts(epochMs);
-  if (parts.weekday === 0 || parts.weekday === 6) return false;
-  if (NSE_HOLIDAY_INTS.has(parts.dateInt)) return false;
-  return (
-    parts.minuteOfDay >= MARKET_OPEN_MIN &&
-    parts.minuteOfDay <= MARKET_CLOSE_MIN
-  );
-}
-
 function normalizeTimestampMs(rawTs: string | number): number {
   if (typeof rawTs === 'number') {
     return rawTs > 1e12 ? rawTs : rawTs * 1000;
@@ -257,11 +225,13 @@ class SharedCandleCacheEngine {
   private rateLimitUntilMs = 0;
   private seedAbortController = new AbortController();
 
-  private sessionPredicate: SessionActivePredicate = defaultIsSessionActiveIst;
+  // Single-source session clock from SHARED_LIB/SESSION (overrideable via setSessionActivePredicate)
+  private sessionPredicate: SessionActivePredicate = isMarketSessionTime;
+
   private listeners = new Set<CandleUpdateListener>();
   private orbPersistTimer: ReturnType<typeof globalThis.setTimeout> | null =
     null;
-  private todayDateKey = getIstParts(Date.now()).dateKey;
+  private todayDateKey = marketParts(Date.now()).dateKey;
 
   constructor() {
     this.cleanupOldOrbStorage();
@@ -312,7 +282,7 @@ class SharedCandleCacheEngine {
   }
 
   private checkDayRollover(): void {
-    const currentKey = getIstParts(Date.now()).dateKey;
+    const currentKey = marketParts(Date.now()).dateKey;
     if (currentKey !== this.todayDateKey) {
       this.todayDateKey = currentKey;
       this.orbRanges.clear();
@@ -514,8 +484,6 @@ class SharedCandleCacheEngine {
         const sym = this.expressQueue.shift() ?? this.normalQueue.shift();
         if (!sym) break;
 
-        // Capture exact pending flight reference before await so an old aborted
-        // worker never resolves/deletes a newer seedSymbol() flight for `sym`.
         const myPending = this.inFlightSeeds.get(sym);
         let requeuedForRetry = false;
 
@@ -575,8 +543,8 @@ class SharedCandleCacheEngine {
     const now = Date.now();
     this.seededAt.set(symbol, now);
 
-    const toDate = getIstParts(now).dateKey;
-    const fromDate = getIstParts(now - 14 * DAY_MS).dateKey;
+    const toDate = marketParts(now).dateKey;
+    const fromDate = marketParts(now - 14 * DAY_MS).dateKey;
 
     const [histRes, intraRes] = await Promise.all([
       fetchHistoryCandles(key, '1minute', toDate, fromDate, signal).catch(
@@ -666,13 +634,12 @@ class SharedCandleCacheEngine {
         continue;
       }
 
-      const parts = getIstParts(ms);
-      const inRegularHours =
-        parts.minuteOfDay >= MARKET_OPEN_MIN &&
-        parts.minuteOfDay <= MARKET_CLOSE_MIN;
-      if (!inRegularHours && !this.sessionPredicate(ms)) {
+      // Strict session filtering via SHARED_LIB/SESSION predicate
+      if (!this.sessionPredicate(ms)) {
         continue;
       }
+
+      const parts = marketParts(ms);
 
       if (
         parts.dateKey === this.todayDateKey &&
@@ -717,7 +684,6 @@ class SharedCandleCacheEngine {
           seeded.high = Math.max(seeded.high, live.high);
           seeded.low = Math.min(seeded.low, live.low);
           seeded.volume = Math.max(seeded.volume, live.volume);
-          // Timestamp-guarded close merge: only live developing bar overrides REST close
           if (live.time >= maxRestTime) {
             seeded.close = live.close;
           }
@@ -775,7 +741,7 @@ class SharedCandleCacheEngine {
     if (hasOrbData && orbHigh > 0 && orbLow < Infinity) {
       const existingOrb = this.orbRanges.get(symbol);
       if (!existingOrb?.locked) {
-        const nowMin = getIstParts(Date.now()).minuteOfDay;
+        const nowMin = marketParts(Date.now()).minuteOfDay;
         const locked =
           nowMin >= ORB_LOCK_MIN &&
           (maxOrbMinute >= ORB_LOCK_MIN - 1 || nowMin >= ORB_LOCK_MIN + 2);
@@ -803,9 +769,7 @@ class SharedCandleCacheEngine {
     const nowMs = Date.now();
     let tickMs = nowMs;
 
-    // Stale Yesterday / Delayed Quote Guard:
-    // If upstream supplies `lastTradeAt`, verify it belongs to today and is fresh (< 5 min).
-    // Never overwrite stale prior-day trade timestamps with `nowMs`.
+    // Stale yesterday / delayed trade guard
     if (
       typeof quote.lastTradeAt === 'number' &&
       Number.isFinite(quote.lastTradeAt) &&
@@ -817,19 +781,19 @@ class SharedCandleCacheEngine {
       if (quote.lastTradeAt < nowMs - STALE_TRADE_WINDOW_MS) {
         return;
       }
-      const tradeParts = getIstParts(quote.lastTradeAt);
+      const tradeParts = marketParts(quote.lastTradeAt);
       if (tradeParts.dateKey !== this.todayDateKey) {
         return;
       }
       tickMs = quote.lastTradeAt;
     }
 
-    // Rely strictly on the configured session predicate (supports regular + Muhurat sessions)
+    // Active session check via SHARED_LIB/SESSION
     if (!this.sessionPredicate(tickMs)) {
       return;
     }
 
-    const parts = getIstParts(tickMs);
+    const parts = marketParts(tickMs);
 
     let volDelta = 0;
     const cumVol = quote.volume || 0;
@@ -885,22 +849,15 @@ class SharedCandleCacheEngine {
     updateBucket(this.buffers5m, 300, MAX_5M_BARS);
     this.bumpBufferVersion(sym);
 
+    // Clean ORB tracking: tracks strictly verified live LTP during 09:15-09:30 AM IST
     const existingOrb = this.orbRanges.get(sym);
     if (
       parts.minuteOfDay >= MARKET_OPEN_MIN &&
       parts.minuteOfDay < ORB_LOCK_MIN
     ) {
       if (!existingOrb?.locked) {
-        const hi = Math.max(
-          existingOrb?.high ?? -Infinity,
-          quote.high || quote.ltp,
-          quote.ltp
-        );
-        const lo = Math.min(
-          existingOrb?.low ?? Infinity,
-          quote.low || quote.ltp,
-          quote.ltp
-        );
+        const hi = Math.max(existingOrb?.high ?? -Infinity, quote.ltp);
+        const lo = Math.min(existingOrb?.low ?? Infinity, quote.ltp);
         this.orbRanges.set(sym, {
           high: hi,
           low: lo,

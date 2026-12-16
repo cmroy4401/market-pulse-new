@@ -1,6 +1,7 @@
 // src/STRATEGIES_LIB/DEALER_GEX_DRIFT/VANNA_VOL_EFFECT.ts
 
 import type { ParsedContractSeries } from '../../DATA_HUB';
+import { marketParts } from '../../SHARED_LIB/SESSION';
 
 /**
  * ============================================================================
@@ -69,6 +70,7 @@ function resolveDteDays(
 
 /**
  * Analytical Black-Scholes Spot Vanna (dDelta / dIV).
+ * Zero Fallbacks logic used here to reject synthetic math when Spot / IV absent.
  */
 function calculateOptionVanna(
   spot: number,
@@ -97,6 +99,7 @@ function calculateOptionVanna(
 
 /**
  * Calculates Vanna (dDelta / dIV) across strikes strictly using real exchange IV.
+ * NEVER forces an artificial standard deviation if market returns undefined.
  */
 export function calculateNetVannaProfile(
   series: ParsedContractSeries,
@@ -122,10 +125,11 @@ export function calculateNetVannaProfile(
     const ce = pair.ce;
     const pe = pair.pe;
 
-    const hasCeIv = ce?.iv != null && Number.isFinite(ce.iv) && ce.iv > 0;
-    const hasPeIv = pe?.iv != null && Number.isFinite(pe.iv) && pe.iv > 0;
+    // Checks properly exclude falsy arrays safely avoiding 18% fake insertions
+    const hasCeIv = ce?.iv != null && Number.isFinite(ce.iv) && ce.iv > 0.05;
+    const hasPeIv = pe?.iv != null && Number.isFinite(pe.iv) && pe.iv > 0.05;
 
-    // Zero Fake Data: skip strike if real exchange IV is unavailable on both legs
+    // Zero Fake Data Strict Gate: Skip this strike computation entirely if valid IV data falls short
     if (!hasCeIv && !hasPeIv) continue;
 
     const ceOi = ce?.oi ?? 0;
@@ -155,18 +159,16 @@ export function calculateNetVannaProfile(
   return out;
 }
 
-/**
- * Analyzes Vanna Effect: IV Drop/Crush creates dealer buying tailwind when Net Vanna is positive.
- */
 export function analyzeVannaEffect(
   series: ParsedContractSeries,
   spot: number,
   daysToExpiry?: number
 ): VannaReport {
   const effectiveSpot = spot > 0 ? spot : series.spot;
+  const dteDays = resolveDteDays(series.expiry, daysToExpiry);
   const profile = calculateNetVannaProfile(series, effectiveSpot, daysToExpiry);
 
-  if (profile.length === 0) {
+  if (dteDays === null || profile.length === 0) {
     return {
       symbol: series.symbol,
       expiry: series.expiry,

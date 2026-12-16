@@ -4,21 +4,12 @@
  * ============================================================================
  * WORKSPACE HELP GLOSSARY & EXPLANATION REGISTRY
  * Single Responsibility: Immutable, self-contained glossary definitions,
- * workspace help entries, and relative guide link builders.
- * Zero UI, Zero Circular Imports, Zero External URLs, 100% Spot + Option Chain.
+ * workspace help entries, and glossary search helpers for the ⓘ dialog.
+ * Zero UI, Zero Circular Imports, Zero Dead Guide Paths, 100% Spot-Anchored.
  * ============================================================================
  */
 
 export type PageTone = 'call' | 'put' | 'up' | 'down' | 'warn' | 'accent';
-
-export type GuideAnchorPart =
-  | 'measures'
-  | 'steps'
-  | 'caution'
-  | 'actions'
-  | 'terms';
-
-export type GuideAnchors = Partial<Record<GuideAnchorPart, string>>;
 
 export interface PageTerm {
   readonly id?: string;
@@ -38,22 +29,6 @@ export interface PageAction {
   readonly text: string;
 }
 
-export interface GuideImage {
-  readonly src: string;
-  readonly srcLight: string;
-  readonly alt: string;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface GuideGlimpse {
-  readonly title: string;
-  readonly image?: GuideImage;
-  readonly lead: string;
-  readonly example?: string;
-  readonly doors: readonly { readonly label: string; readonly anchor: string }[];
-}
-
 export interface PageExplanation {
   readonly title: string;
   readonly summary: string;
@@ -61,12 +36,10 @@ export interface PageExplanation {
   readonly measures: string;
   readonly steps: readonly string[];
   readonly caution: string;
+  readonly example?: string;
   readonly actions?: readonly PageAction[];
   readonly terms?: readonly PageTerm[];
   readonly tips?: readonly string[];
-  readonly guide?: string;
-  readonly guideAnchors?: GuideAnchors;
-  readonly glimpse?: GuideGlimpse;
 }
 
 interface GlossaryRecord {
@@ -81,7 +54,7 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
     'open-interest': {
       term: 'Open Interest',
       meaning:
-        'Total outstanding derivative contracts that have not been closed or settled.',
+        'Total outstanding option contracts that have not been closed or settled.',
     },
     'oi-change': {
       term: 'Open Interest change',
@@ -122,11 +95,13 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
     },
     'call-wall': {
       term: 'Call wall',
-      meaning: 'Strike holding the largest Call Open Interest.',
+      meaning:
+        'Strike above or at spot carrying the largest Call Open Interest or Call Gamma exposure.',
     },
     'put-wall': {
       term: 'Put wall',
-      meaning: 'Strike holding the largest Put Open Interest.',
+      meaning:
+        'Strike below or at spot carrying the largest Put Open Interest or Put Gamma exposure.',
     },
     'max-pain': {
       term: 'Max pain',
@@ -169,7 +144,8 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
     },
     'gamma-flip': {
       term: 'Gamma flip',
-      meaning: 'Price level where estimated net dealer gamma crosses zero.',
+      meaning:
+        'Spot price level where estimated net dealer gamma crosses zero between calm (+GEX) and volatile (-GEX) regimes.',
     },
     'gamma-wall': {
       term: 'Gamma wall',
@@ -181,6 +157,26 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
       meaning:
         'Estimated dealer hedging sensitivity to spot price movement across strikes.',
     },
+    'net-drift': {
+      term: 'Net Drift',
+      meaning:
+        'Cumulative intraday Call vs Put option premium money flow weighted by aggressive buyers and sellers.',
+    },
+    vpvr: {
+      term: 'Volume Profile (VPVR)',
+      meaning:
+        'Price-binned volume distribution showing Point of Control (POC), 70% Value Area (VAH/VAL), and thin LVN zones.',
+    },
+    lvn: {
+      term: 'Low Volume Node (LVN)',
+      meaning:
+        'Thin-liquidity price band inside the volume profile where spot often travels quickly with low resistance.',
+    },
+    tpo: {
+      term: 'Market Profile (TPO)',
+      meaning:
+        '30-minute time-price bracket distribution classifying P-Shape, b-Shape, D-Shape, and Thin trend sessions.',
+    },
     'ladder-cross': {
       term: 'Ladder cross',
       meaning: 'Strike where net strike-by-strike GEX switches sign.',
@@ -189,20 +185,6 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
       term: 'Gamma concentration',
       meaning:
         'Combined Call and Put gamma magnitude at each strike regardless of sign.',
-    },
-    'gex-heaviest': {
-      term: 'Heaviest strike',
-      meaning: 'Strike carrying the largest absolute gamma exposure.',
-    },
-    'gex-both-sides': {
-      term: 'Both sides',
-      meaning:
-        'Call and Put gamma drawn separately above and below the zero line.',
-    },
-    'gex-dominant': {
-      term: 'Dominant regime',
-      meaning:
-        'Whether net gamma above spot reads positive (dampening) or negative (amplifying).',
     },
     atm: {
       term: 'ATM',
@@ -226,23 +208,14 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
       term: 'Most active',
       meaning: 'Contracts with the largest traded value in rupees.',
     },
-    'traded-today-floor': {
-      term: 'Traded today floor',
-      meaning:
-        'Minimum rupee turnover required so illiquid contracts do not top a scan.',
-    },
-    'starting-size-guards': {
-      term: 'Starting size guards',
-      meaning:
-        'Minimum starting price or Open Interest required before computing percentage moves.',
-    },
     'implied-volatility': {
       term: 'Implied Volatility (IV)',
       meaning: 'Annualised volatility implied by current option prices.',
     },
     'atm-iv': {
       term: 'ATM IV',
-      meaning: 'Implied volatility of the at-the-money option pair.',
+      meaning:
+        'Implied volatility of the at-the-money option pair anchored to live Spot.',
     },
     'priced-move': {
       term: 'Priced move',
@@ -268,139 +241,19 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
       meaning:
         'How implied volatility varies across strikes for the same expiry.',
     },
-    forward: {
-      term: 'Forward price',
-      meaning:
-        'Option-implied underlying price used as the centre of the IV curve.',
-    },
-    'iv-session-range': {
-      term: 'Session IV range',
-      meaning:
-        'High and low of ATM implied volatility during the current session.',
-    },
     delta: {
       term: 'Delta',
       meaning:
-        'Approximate change in option premium for a 1-point move in the underlying.',
-    },
-    'delta-range': {
-      term: 'Delta range',
-      meaning:
-        'Minimum and maximum absolute delta filter for contract selection.',
-    },
-    payoff: {
-      term: 'Payoff',
-      meaning:
-        'Combined profit or loss of all enabled option legs across underlying prices.',
-    },
-    'target-date-estimate': {
-      term: 'Target-date estimate',
-      meaning:
-        'Modelled profit or loss before expiry for a chosen date and IV shift.',
-    },
-    breakeven: {
-      term: 'Breakeven',
-      meaning:
-        'Underlying price at expiry where combined profit and loss equals zero.',
-    },
-    'risk-pill': {
-      term: 'Risk profile',
-      meaning:
-        'Whether maximum loss is capped (defined) or open-ended (undefined).',
-    },
-    'entry-price': {
-      term: 'Entry price',
-      meaning: 'Premium per unit used to price a leg.',
-    },
-    'lots-and-quantity': {
-      term: 'Lots & quantity',
-      meaning: 'Number of lots multiplied by the contract lot size.',
-    },
-    'probability-of-profit': {
-      term: 'Probability of profit',
-      meaning: 'Model estimate of expiring with positive combined payoff.',
-    },
-    'risk-budget': {
-      term: 'Risk budget',
-      meaning: 'Maximum rupees of loss permitted for a structure.',
-    },
-    'maximum-loss': {
-      term: 'Maximum loss',
-      meaning:
-        'Worst-case expiry loss for one lot per leg after entered costs.',
-    },
-    'reward-risk': {
-      term: 'Reward / Risk',
-      meaning: 'Ratio of maximum profit to maximum loss.',
-    },
-    'debit-credit': {
-      term: 'Debit / Credit',
-      meaning:
-        'Whether the structure pays net premium upfront (debit) or receives it (credit).',
-    },
-    'sold-strikes-from-spot': {
-      term: 'Sold strikes from spot',
-      meaning: 'Distance between spot and the nearest short strike.',
-    },
-    'put-skew': {
-      term: 'Put skew',
-      meaning:
-        'Difference in implied volatility between out-of-the-money Puts and Calls.',
+        'Approximate change in option premium for a 1-point move in the underlying spot.',
     },
     'bid-ask-spread': {
       term: 'Bid-ask spread',
       meaning:
         'Gap between best bid and best ask as a percentage of midpoint.',
     },
-    'heatmap-tile': {
-      term: 'Heatmap tile',
-      meaning:
-        'One strike at one timestamp showing Open Interest, change, and build-up.',
-    },
-    'heatmap-shade': {
-      term: 'Tile shading',
-      meaning:
-        'Colour intensity showing relative Open Interest size or build-up direction.',
-    },
-    'strike-rail': {
-      term: 'Strike rail',
-      meaning: 'Centre column of strikes separating Call and Put wings.',
-    },
     'straddle-premium': {
       term: 'Straddle premium',
       meaning: 'Combined price of one Call and one Put at the same strike.',
-    },
-    'straddle-breakevens': {
-      term: 'Straddle breakevens',
-      meaning: 'Strike plus and minus the combined straddle premium.',
-    },
-    strangle: {
-      term: 'Strangle',
-      meaning: 'One Call and one Put held at two different strikes.',
-    },
-    'time-decay-only': {
-      term: 'Time-decay-only',
-      meaning: 'Estimated straddle value holding spot and IV constant.',
-    },
-    'decay-baselines': {
-      term: 'Decay baselines',
-      meaning:
-        'Reference curves comparing current straddle decay against prior sessions.',
-    },
-    spurt: {
-      term: 'OI Spurt',
-      meaning:
-        "Rapid percentage change in a single contract's Open Interest over the window.",
-    },
-    'rotation-map': {
-      term: 'Rotation map',
-      meaning:
-        'Two-axis map plotting price change against Open Interest change across four build-up quadrants.',
-    },
-    'thin-book': {
-      term: 'Thin book',
-      meaning:
-        'A contract with small starting Open Interest where percentage jumps can look oversized.',
     },
     'flow-side': {
       term: 'Side',
@@ -437,11 +290,20 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryRecord>> =
       meaning:
         'Fixed structural stop anchored at the protected swing or order block plus ATR buffer; trailing stop runs separately.',
     },
+    'reward-risk': {
+      term: 'Reward / Risk',
+      meaning:
+        'Ratio of target distance to fixed initial stop-loss distance (minimum structural filter 1.5R).',
+    },
+    'risk-budget': {
+      term: 'Risk budget',
+      meaning: 'Maximum rupees of loss permitted per option trade.',
+    },
+    'lots-and-quantity': {
+      term: 'Lots & quantity',
+      meaning: 'Number of lots multiplied by the exchange contract lot size.',
+    },
   });
-
-export function termHref(id: string): string {
-  return `/guides/glossary.html#${encodeURIComponent(id)}`;
-}
 
 export function pageTerm(
   id: string,
@@ -466,178 +328,53 @@ export function pageTerm(
   });
 }
 
-export function guideImage(
-  dir: string,
-  id: string,
-  width: number,
-  height: number,
-  alt: string
-): GuideImage {
-  return Object.freeze({
-    src: `/guides/img/${dir}/${id}.webp`,
-    srcLight: `/guides/img/${dir}/${id}-light.webp`,
-    alt,
-    width,
-    height,
-  });
-}
-
-export function guideHref(slug: string, anchor?: string): string {
-  return anchor ? `/guides/${slug}.html#${anchor}` : `/guides/${slug}.html`;
+/**
+ * Searches terms (case-insensitive substring across term & meaning) for the in-dialog Glossary search bar.
+ */
+export function searchGlossaryTerms(
+  terms: readonly PageTerm[],
+  query: string
+): PageTerm[] {
+  const clean = query.trim().toLowerCase();
+  if (!clean) return [...terms];
+  return terms.filter(
+    (item) =>
+      item.term.toLowerCase().includes(clean) ||
+      item.meaning.toLowerCase().includes(clean)
+  );
 }
 
 /* ── Workspace Explanations Registry ──────────────────────────────────────── */
 
-const SPURTS_BASE: PageExplanation = {
-  title: 'Open Interest Spurts',
-  summary: "Which contracts' Open Interest moved fastest, opened or closed.",
-  legend: [
-    { label: 'Long build-up', tone: 'up' },
-    { label: 'Short build-up', tone: 'down' },
-    { label: 'Short covering', tone: 'up' },
-    { label: 'Long unwinding', tone: 'down' },
-  ],
-  measures:
-    'One card per build-up, listing its biggest contracts in the window. The rotation map draws the same window as a picture.',
-  steps: [
-    'Start on Top moves: one card per build-up, biggest first.',
-    'Point at or tap a contract for its Open Interest and premium.',
-    'Switch to the rotation map and follow a contract’s path.',
-  ],
-  caution:
-    'A spurt is a recorded change, not who made it or why. Check nearby strikes and a longer window.',
-  actions: [
-    {
-      label: 'Top moves or Rotation map',
-      text: 'The switch in the page bar (Customise on a phone). Both read the same window.',
-    },
-    { label: 'Window', text: '5m, 15m, 30m, 1h or the whole Day.' },
-    {
-      label: 'Big move',
-      text: "How far a contract's Open Interest must move to count: 10%, 20% or 30%. It starts at 20%.",
-    },
-    {
-      label: 'Paths',
-      text: 'On the map, a path runs from the centre (window start) to where the contract is now.',
-    },
-  ],
-  terms: [
-    pageTerm('spurt', { tone: 'accent' }),
-    pageTerm('rotation-map'),
-    pageTerm('long-buildup', { tone: 'up' }),
-    pageTerm('short-buildup', { tone: 'down' }),
-    pageTerm('short-covering', { tone: 'up' }),
-    pageTerm('long-unwinding', { tone: 'down' }),
-    pageTerm('thin-book', { tone: 'warn' }),
-  ],
-  tips: [
-    'Read the size of the change, not only the percentage: a small book can print a large percentage.',
-  ],
-  guide: 'oi-spurts',
-  guideAnchors: {
-    measures: 'sp-what',
-    steps: 'sp-d-board',
-    caution: 'sp-f-lowbase',
-  },
-  glimpse: {
-    title: 'Reading Open Interest Spurts Without the False Positives',
-    lead: 'A spurt is a fast change in the Open Interest of one option, measured against its own book. A far strike going from 6200 to 21300 contracts prints the largest percentage on the map and is a sliver of what moved.',
-    doors: [
-      { label: 'What it is', anchor: 'sp-what' },
-      { label: 'The low-base trap', anchor: 'sp-f-lowbase' },
-      { label: 'The four corners', anchor: 'sp-b-plane' },
-    ],
-  },
-};
-
 export const PAGE_EXPLANATIONS: Readonly<Record<string, PageExplanation>> =
   Object.freeze({
-    'Option Chain': {
-      title: 'Option Chain',
+    'Intraday Booster': {
+      title: 'Intraday Booster',
       summary:
-        'Call and Put prices, open positions and activity, strike by strike.',
+        'Live top Spot gainers, losers, and verified option-buying setups priced strictly from real Option Chain premiums.',
       legend: [
-        { label: 'Call', tone: 'call', hint: 'left side' },
-        { label: 'Put', tone: 'put', hint: 'right side' },
-        { label: 'ATM', tone: 'accent', hint: 'strike nearest the spot' },
+        { label: 'Call', tone: 'call', hint: 'bullish inflow setups' },
+        { label: 'Put', tone: 'put', hint: 'bearish outflow setups' },
+        { label: '1-ITM / ATM', tone: 'accent', hint: 'real chain strikes' },
       ],
       measures:
-        'One row per strike: Call figures on the left, Put figures on the right, the strike in the centre.',
+        'Ranks active F&O stocks and core indices by live Spot momentum, then validates each candidate through active intraday strategies and real Option Chain liquidity checks.',
       steps: [
-        'Find the ATM row, the strike nearest the spot price.',
-        'Compare the Call and Put Open Interest, its change and Volume at that strike.',
-        'Open the insight bar for the walls and the reading.',
+        'Scan 1-Glance Ready Setups for the highest-conviction active triggers.',
+        'Check Top Gainers and Top Losers to see where Spot participation is concentrated.',
+        'Inspect Entry, Fixed SL, T1–T3, Lot Size, and Capital on Stock and Index option cards, or open the AI Inspector modal.',
       ],
       caution:
-        'The table shows positions and prices, not who holds them or why. Read it with spot price and volume.',
-      actions: [
-        {
-          label: 'Simple or Advanced',
-          text: 'Simple shows plain figures. Advanced adds bars and hover details.',
-        },
-        {
-          label: 'Customise',
-          text: 'Pick columns, Call or Put sides, and All, ITM or OTM contracts.',
-        },
-        {
-          label: 'Expiry',
-          text: 'The date above the table chooses the expiry.',
-        },
-        {
-          label: 'Sort',
-          text: 'Press a heading: high to low, low to high, then strike order.',
-        },
-      ],
+        'Setups appear only when real Option Chain premiums and bid-ask spread checks pass; empty cards mean no validated liquid setup is active right now.',
       terms: [
-        pageTerm('open-interest', { tone: 'accent' }),
-        pageTerm('oi-change', { tone: 'accent' }),
-        pageTerm('volume'),
-        pageTerm('long-buildup', { tone: 'up' }),
-        pageTerm('short-buildup', { tone: 'down' }),
-        pageTerm('short-covering', { tone: 'up' }),
-        pageTerm('long-unwinding', { tone: 'down' }),
-        pageTerm('call-wall', { tone: 'warn' }),
-        pageTerm('put-wall', { tone: 'warn' }),
-        pageTerm('max-pain', { tone: 'warn' }),
-        pageTerm('pcr'),
-        pageTerm('greeks'),
-        pageTerm('expected-move'),
-        pageTerm('oi-support-resistance', { tone: 'warn' }),
-        pageTerm('vol-support-resistance'),
-        pageTerm('gamma-flip'),
-        pageTerm('atm'),
-        pageTerm('days-to-expiry'),
+        pageTerm('atm', { tone: 'accent' }),
+        pageTerm('bid-ask-spread', { tone: 'warn' }),
+        pageTerm('walk-forward'),
+        pageTerm('protected-sl', { tone: 'warn' }),
       ],
       tips: [
-        'Read Open Interest and its change together, never either alone.',
-        'Little trading or a wide bid/ask gap makes the calculated figures less reliable.',
+        'Index setups select 1-Step ITM options for higher delta and lower theta decay; stock setups use the liquid ATM strike.',
       ],
-      guide: 'option-chain',
-      guideAnchors: {
-        measures: 'oc-start',
-        steps: 'oc-a-ladder',
-        caution: 'oc-c-oi',
-        actions: 'oc-a-customise',
-        terms: 'oc-index',
-      },
-      glimpse: {
-        title: 'How to Read an Option Chain, Cell by Cell',
-        image: guideImage(
-          'option-chain',
-          'embed-b8015320',
-          1276,
-          274,
-          'Five rows of the NIFTY option chain: Call figures on the left, strike in the middle, Put figures on the right'
-        ),
-        lead: 'Every cell the chain prints, in the Simple and Advanced views, with a worked reading on a live chain.',
-        example:
-          'NIFTY 23346.40 sits between the 23300 and 23350 rows. On the 23350 row the Call last traded at 88.05 and the Put at 84.65.',
-        doors: [
-          { label: 'The start', anchor: 'oc-start' },
-          { label: 'Every cell', anchor: 'oc-index' },
-          { label: 'The reading routine', anchor: 'oc-e-routine' },
-        ],
-      },
     },
 
     'Order Flow': {
@@ -683,38 +420,24 @@ export const PAGE_EXPLANATIONS: Readonly<Record<string, PageExplanation>> =
         'Spot prices and Option Chain walls render immediately while 1-minute Spot candles stream in for the active universe.',
         'Confirm any strong Spot move against nearby Call and Put Open Interest walls before acting.',
       ],
-      guide: 'market-flow',
-      guideAnchors: {
-        measures: 'mf-what',
-        steps: 'mf-fast',
-        caution: 'mf-limits',
-        actions: 'mf-practice',
-      },
     },
 
-    'Intraday Booster': {
-      title: 'Intraday Booster',
+    Stocks: {
+      title: 'Stocks',
       summary:
-        'Live top Spot gainers, losers, and verified option-buying setups priced strictly from real Option Chain premiums.',
-      legend: [
-        { label: 'Call', tone: 'call', hint: 'bullish inflow setups' },
-        { label: 'Put', tone: 'put', hint: 'bearish outflow setups' },
-        { label: '1-ITM / ATM', tone: 'accent', hint: 'real chain strikes' },
-      ],
+        'Unified view of all official NSE sectors and benchmark indices sorted live by Spot advance/decline breadth.',
       measures:
-        'Ranks active F&O stocks and core indices by Spot momentum, then validates each candidate through active intraday strategies and real Option Chain liquidity checks.',
+        'Groups every F&O stock under its canonical sector and benchmark index with real-time Spot percentage change and breadth bars.',
       steps: [
-        'Scan 1-Glance Ready Setups for the highest-conviction active triggers.',
-        'Check Top Gainers and Top Losers to see where Spot participation is concentrated.',
-        'Inspect Entry, Fixed SL, T1–T3, Lot Size, and Capital on Stock and Index option cards, or open the AI Inspector modal.',
+        'Switch between Sector and Indices tabs to inspect market breadth.',
+        'Expand any sector row to compare top Spot gainers on the left and losers on the right.',
+        'Click any stock card to launch its dedicated live chart.',
       ],
       caution:
-        'Setups appear only when real Option Chain premiums and spread checks pass; empty cards mean no validated liquid setup is active right now.',
+        'Breadth counts reflect live Spot quotes only; flat or unquoted symbols remain neutral until live ticks arrive.',
       terms: [
-        pageTerm('atm', { tone: 'accent' }),
-        pageTerm('bid-ask-spread', { tone: 'warn' }),
-        pageTerm('walk-forward'),
-        pageTerm('protected-sl', { tone: 'warn' }),
+        pageTerm('flow-side'),
+        pageTerm('volume'),
       ],
     },
 
@@ -738,183 +461,123 @@ export const PAGE_EXPLANATIONS: Readonly<Record<string, PageExplanation>> =
       ],
     },
 
-    Stocks: {
-      title: 'Stocks',
-      summary:
-        'Unified view of all official NSE sectors and benchmark indices sorted live by Spot advance/decline breadth.',
-      measures:
-        'Groups every F&O stock under its canonical sector and benchmark index with real-time Spot percentage change and breadth bars.',
-      steps: [
-        'Switch between Sector and Indices tabs to inspect market breadth.',
-        'Expand any sector row to compare top Spot gainers on the left and losers on the right.',
-        'Click any stock card to launch its dedicated live chart.',
-      ],
-      caution:
-        'Breadth counts reflect live Spot quotes only; flat or unquoted symbols remain neutral until live ticks arrive.',
-    },
-
     Chart: {
       title: 'Chart',
       summary:
-        'High-speed canvas Spot chart with multi-strategy confluence, SMC structure, clean auto trendlines, and fixed-risk R:R framing.',
+        'Institutional Spot chart featuring 3 permanent left-side profile strips (VOL, DELTA, GEX), bottom Net Drift flow pane, and a single active Intraday/Swing R:R Box.',
+      legend: [
+        { label: 'VOL / VPVR', tone: 'accent', hint: 'left strip 1 + VAH/VAL/LVN' },
+        { label: 'DELTA / GEX', tone: 'call', hint: 'strips 2–3 + Call/Put Walls' },
+        { label: 'NET DRIFT', tone: 'put', hint: 'bottom Call vs Put flow pane' },
+      ],
       measures:
-        'Renders real-time Spot candles, 12 built-in and custom formula indicators, causal swing structure, and a single active R:R box anchored at protected structural stops.',
+        'Combines Spot candles, Volume Profile (VPVR), Delta outliers, Dealer GEX walls (Call Wall, G-Flip, Put Wall), and cumulative option Net Drift alongside the #1 ranked Intraday or Swing setup.',
       steps: [
-        'Choose timeframe and toggle overlays (TL, FIB, PIV, NOVA, POI, TRAIL, HUD) from the toolbar.',
-        'Click any auto trendline, channel, or box to pin or hide it persistently.',
-        'Open INFO to inspect the rules-based research note, sector peers, and SWOT summary.',
+        'Read the 3 left vertical strips for VPVR volume clusters, delta outliers, and GEX Call/Put walls.',
+        'Check the bottom Net Drift sub-pane to verify whether Call or Put option buyers are paying up.',
+        'Follow the top HUD bar to see which #1 strategy controls the single active R:R Box on the chart.',
       ],
       caution:
-        'All signals require closed-candle confirmation and structural minimum R:R; trailing stops never overwrite the initial fixed risk box.',
+        'Profile layers (GEX, VPVR, TPO) never draw trade boxes; only a confirmed Intraday or Swing signal with >= 1.5 structural R:R draws the single active box.',
       terms: [
+        pageTerm('vpvr', { tone: 'accent' }),
+        pageTerm('lvn', { tone: 'warn' }),
+        pageTerm('gex', { tone: 'call' }),
+        pageTerm('gamma-flip', { tone: 'warn' }),
+        pageTerm('net-drift', { tone: 'put' }),
+        pageTerm('tpo'),
         pageTerm('protected-sl', { tone: 'warn' }),
         pageTerm('reward-risk', { tone: 'accent' }),
       ],
+      tips: [
+        'Initial SL (red box) remains fixed at the protected swing/OB level while the trailing stop moves separately as a thin dashed line.',
+      ],
     },
 
-    'Options Scanner': {
-      title: 'Options Scanner',
+    'Stock Journal': {
+      title: 'Stock Journal',
       summary:
-        'List option contracts, underlyings or custom conditions, sorted by the selected figure.',
+        'Automated trade log tracking triggered setups, strategy attribution, and realized R-multiples.',
       measures:
-        'Each row matches a contract or underlying condition compared across two real readings (Day or intraday lookback).',
+        'Records entry time, contract strike, strategy name, timeframe, peak R, and final Win/SL outcome across sessions.',
       steps: [
-        'Pick Contracts, Underlyings or Custom view.',
-        'Choose a scan, window (Day, 5m, 15m, 30m or 1h), expiry and scope.',
-        'Read absolute size change alongside percentage change.',
+        'Filter records by ALL, CE, PE, Triggered, or Target Hit.',
+        'Inspect the Strategy Scorecard to compare 1-week and all-time Net R across strategies.',
       ],
       caution:
-        'A row topping a list matched a filter condition; it is not a forecast. Every Open Interest contract has both a buyer and a writer.',
-      actions: [
-        {
-          label: 'View',
-          text: 'Switch between Contracts, Underlyings and Custom views.',
-        },
-        {
-          label: 'Window',
-          text: 'Day compares with previous close; intraday windows compare with the stored reading that many minutes earlier.',
-        },
-        {
-          label: 'Customise',
-          text: 'Apply liquidity, bid-ask spread, distance from spot, delta and days-to-expiry filters.',
-        },
-      ],
+        'Journal stats reflect recorded setups and paper-feedback outcomes stored locally in your browser.',
       terms: [
-        pageTerm('build-up'),
-        pageTerm('oi-change-pct'),
-        pageTerm('volume-surge'),
-        pageTerm('volume-above-oi'),
-        pageTerm('most-active'),
-        pageTerm('traded-today-floor'),
-        pageTerm('starting-size-guards'),
-        pageTerm('implied-volatility'),
-        pageTerm('delta'),
+        pageTerm('reward-risk', { tone: 'accent' }),
+        pageTerm('protected-sl', { tone: 'warn' }),
+      ],
+    },
+
+    'Option Chain': {
+      title: 'Option Chain',
+      summary:
+        'Call and Put prices, open positions and activity, strike by strike.',
+      legend: [
+        { label: 'Call', tone: 'call', hint: 'left side' },
+        { label: 'Put', tone: 'put', hint: 'right side' },
+        { label: 'ATM', tone: 'accent', hint: 'strike nearest the spot' },
+      ],
+      measures:
+        'One row per strike: Call figures on the left, Put figures on the right, the strike in the centre.',
+      steps: [
+        'Find the ATM row, the strike nearest the spot price.',
+        'Compare the Call and Put Open Interest, its change and Volume at that strike.',
+        'Open the insight bar for the walls and the reading.',
+      ],
+      caution:
+        'The table shows positions and prices, not who holds them or why. Read it with spot price and volume.',
+      example:
+        'When Spot sits at 24520, the 24500 row holds 1-Step ITM Call and OTM Put, while 24500 acts as the ATM anchor.',
+      terms: [
+        pageTerm('open-interest', { tone: 'accent' }),
+        pageTerm('oi-change', { tone: 'accent' }),
+        pageTerm('volume'),
+        pageTerm('long-buildup', { tone: 'up' }),
+        pageTerm('short-buildup', { tone: 'down' }),
+        pageTerm('short-covering', { tone: 'up' }),
+        pageTerm('long-unwinding', { tone: 'down' }),
+        pageTerm('call-wall', { tone: 'warn' }),
+        pageTerm('put-wall', { tone: 'warn' }),
+        pageTerm('max-pain', { tone: 'warn' }),
+        pageTerm('pcr'),
+        pageTerm('greeks'),
+        pageTerm('expected-move'),
+        pageTerm('oi-support-resistance', { tone: 'warn' }),
+        pageTerm('vol-support-resistance'),
+        pageTerm('gamma-flip'),
+        pageTerm('atm'),
         pageTerm('days-to-expiry'),
       ],
-      guide: 'options-scanner',
-      guideAnchors: {
-        measures: 'os-what',
-        steps: 'os-a-scans',
-        caution: 'os-d-traps',
-        actions: 'os-a-header',
-      },
+      tips: [
+        'Read Open Interest and its change together, never either alone.',
+        'Little trading or a wide bid/ask gap makes the calculated figures less reliable.',
+      ],
     },
 
-    'Strategy Builder': {
-      title: 'Strategy Builder',
+    'GEX Levels': {
+      title: 'GEX Levels',
       summary:
-        'Combine option legs and compare their payoff, risk and sensitivities.',
+        'Estimated dealer gamma walls and zero-gamma flip levels derived from real Option Chain IV and Open Interest.',
       measures:
-        'The payoff chart plots underlying price horizontally and combined rupee profit or loss vertically.',
+        'Net GEX per strike (Call minus Put exposure) with Call Wall, Put Wall, and the zero-crossing Gamma Flip price.',
       steps: [
-        'Choose a template or add legs, then verify expiry, strike, side, quantity and premium.',
-        'Read maximum profit, maximum loss and breakevens alongside the payoff curve.',
-        'Adjust target price, date and volatility to inspect scenario sensitivity.',
+        'Locate Call Wall and Put Wall markers where dealer gamma concentrates.',
+        'Compare live Spot against the Gamma Flip level to identify calm (+ve) vs volatile (-ve) gamma regimes.',
       ],
       caution:
-        'Target-date values and probability of profit are model estimates. Building a strategy does not place an order.',
+        'GEX is a model estimate built from real exchange Open Interest and IV using standard dealer positioning assumptions.',
       terms: [
-        pageTerm('payoff'),
-        pageTerm('target-date-estimate'),
-        pageTerm('breakeven'),
-        pageTerm('risk-pill'),
-        pageTerm('entry-price'),
-        pageTerm('lots-and-quantity'),
-        pageTerm('greeks'),
-        pageTerm('probability-of-profit'),
-        pageTerm('atm'),
-        pageTerm('risk-budget'),
+        pageTerm('gex'),
+        pageTerm('gamma-flip'),
+        pageTerm('gamma-wall'),
+        pageTerm('ladder-cross'),
+        pageTerm('gamma-concentration'),
       ],
-      guide: 'strategy-builder',
-      guideAnchors: {
-        measures: 'sb-what',
-        steps: 'sb-start',
-        caution: 'sb-limits',
-        actions: 'sb-leg',
-        terms: 'sb-payoff',
-      },
     },
-
-    'Strategy Finder': {
-      title: 'Strategy Finder',
-      summary:
-        'Compare option structures using available quotes, costs and risk.',
-      measures:
-        'Option baskets built from listed strikes showing estimated risk after charges, quote quality and comparison metrics.',
-      steps: [
-        'Choose market scope and scan.',
-        'Inspect legs, quote time, spread and depth before opening in Strategy Builder.',
-      ],
-      caution:
-        'Results compare structures and do not forecast returns or guarantee fills.',
-      terms: [
-        pageTerm('maximum-loss'),
-        pageTerm('reward-risk'),
-        pageTerm('debit-credit'),
-        pageTerm('sold-strikes-from-spot'),
-        pageTerm('put-skew'),
-        pageTerm('delta-range'),
-        pageTerm('bid-ask-spread'),
-      ],
-      guide: 'strategy-builder',
-      guideAnchors: { measures: 'sb-finder', caution: 'sb-limits' },
-    },
-
-    'Open Interest Heatmap': {
-      title: 'Open Interest Heatmap',
-      summary:
-        'See where option positions sit across strikes and how they moved through the session.',
-      measures:
-        'Strike runs vertically and time runs horizontally; each tile prints Open Interest, change and build-up.',
-      steps: [
-        'Read across a row to see how one strike evolved through the session.',
-        'Read down a column to compare strikes at one timestamp.',
-      ],
-      caution:
-        'A deep tile shows Open Interest concentration, not guaranteed price direction.',
-      terms: [
-        pageTerm('heatmap-tile'),
-        pageTerm('heatmap-shade'),
-        pageTerm('build-up'),
-        pageTerm('strike-rail'),
-        pageTerm('straddle-premium'),
-        pageTerm('expected-move'),
-        pageTerm('max-pain', { tone: 'warn' }),
-        pageTerm('oi-support-resistance', { tone: 'warn' }),
-      ],
-      guide: 'oi-heatmap',
-      guideAnchors: {
-        measures: 'hm-first5',
-        steps: 'hm-b-tile',
-        caution: 'hm-d-traps',
-        actions: 'hm-c-views',
-        terms: 'hm-glossary',
-      },
-    },
-
-    'Open Interest Spurts': SPURTS_BASE,
-    'Spurts · Rotation Map': { ...SPURTS_BASE, title: 'Spurts · Rotation Map' },
-    'Spurts · Top moves': { ...SPURTS_BASE, title: 'Spurts · Top moves' },
 
     PCR: {
       title: 'PCR',
@@ -924,7 +587,7 @@ export const PAGE_EXPLANATIONS: Readonly<Record<string, PageExplanation>> =
         'Plots Put Open Interest divided by Call Open Interest through the session against the 1.00 balance line.',
       steps: [
         'Use the 1.00 line as the balance reference.',
-        'Switch window lengths to inspect intraday shifts and crossings.',
+        'Compare shifts in Put vs Call Open Interest alongside Spot trend.',
       ],
       caution:
         'A ratio measures open interest balance across chosen strikes, not guaranteed price direction.',
@@ -936,24 +599,16 @@ export const PAGE_EXPLANATIONS: Readonly<Record<string, PageExplanation>> =
         pageTerm('put-wall'),
         pageTerm('max-pain'),
       ],
-      guide: 'pcr',
-      guideAnchors: {
-        measures: 'pc-a-formula',
-        steps: 'pc-b-chart',
-        caution: 'pc-limits',
-        actions: 'pc-d-customise',
-        terms: 'pc-glossary',
-      },
     },
 
     Straddle: {
       title: 'Straddle',
       summary:
-        'Track the combined price of a Call and a Put, and choose the strikes for each leg.',
+        'Track the combined price of an at-the-money Call and Put to read priced expected movement.',
       measures:
-        'Plots the combined premium of one Call and one Put (ATM by default) through the session.',
+        'Combined premium of one Call and one Put at the Spot ATM strike.',
       steps: [
-        'Check the chosen Call and Put strikes above the chart.',
+        'Check the chosen Call and Put strikes and combined premium.',
         'Compare combined premium movement with the implied expected move.',
       ],
       caution:
@@ -961,65 +616,20 @@ export const PAGE_EXPLANATIONS: Readonly<Record<string, PageExplanation>> =
       terms: [
         pageTerm('straddle-premium'),
         pageTerm('expected-move'),
-        pageTerm('straddle-breakevens'),
-        pageTerm('strangle'),
-        pageTerm('time-decay-only'),
-        pageTerm('decay-baselines'),
       ],
-      guide: 'atm-premium',
-      guideAnchors: {
-        measures: 'stg-what',
-        steps: 'stg-overview',
-        caution: 'stg-limits',
-        actions: 'stg-customise',
-        terms: 'stg-glossary',
-      },
-    },
-
-    'GEX Levels': {
-      title: 'GEX Levels',
-      summary:
-        'See estimated levels where option hedging may influence price movement.',
-      measures:
-        'Net GEX per strike (Call minus Put exposure) with Call/Put gamma walls and the zero-crossing gamma flip.',
-      steps: [
-        'Locate Call and Put gamma walls where exposure concentrates.',
-        'Compare live Spot against the gamma flip level.',
-      ],
-      caution:
-        'GEX is a model estimate built from Open Interest and standard dealer-positioning assumptions.',
-      terms: [
-        pageTerm('gex'),
-        pageTerm('gamma-flip'),
-        pageTerm('gamma-wall'),
-        pageTerm('ladder-cross'),
-        pageTerm('gamma-concentration'),
-        pageTerm('gex-heaviest'),
-        pageTerm('gex-both-sides'),
-        pageTerm('gex-dominant'),
-      ],
-      guide: 'gamma-exposure',
-      guideAnchors: {
-        measures: 'gx-what',
-        steps: 'gx-fast',
-        caution: 'gx-a-sign',
-        actions: 'gx-d-customise',
-        terms: 'gx-glossary',
-      },
     },
 
     'Implied Volatility': {
       title: 'Implied Volatility',
       summary:
-        'Implied volatility (IV) is the size of move option prices are paying for, translated into points and historical context.',
+        'Implied volatility (IV) reflects the size of move option prices are paying for, anchored to Spot.',
       measures:
-        'ATM IV, priced move by expiry and per day, IV Percentile, IV Rank, strike smile, and term structure.',
+        'ATM IV, priced move by expiry and per day, IV Percentile, IV Rank, and strike volatility smile.',
       steps: [
         'Compare per-day priced move against recent realized daily moves.',
-        'Check IV Percentile to see where current IV sits in its 1-year range.',
+        'Check IV Percentile to see where current IV sits in its historical range.',
       ],
-      caution:
-        'IV indicates priced move magnitude, never market direction.',
+      caution: 'IV indicates priced move magnitude, never market direction.',
       terms: [
         pageTerm('atm-iv'),
         pageTerm('priced-move'),
@@ -1027,16 +637,7 @@ export const PAGE_EXPLANATIONS: Readonly<Record<string, PageExplanation>> =
         pageTerm('iv-percentile'),
         pageTerm('iv-rank'),
         pageTerm('smile'),
-        pageTerm('forward'),
-        pageTerm('iv-session-range'),
       ],
-      guide: 'implied-volatility',
-      guideAnchors: {
-        measures: 'iv-a-points',
-        steps: 'iv-fast',
-        caution: 'iv-limits',
-        terms: 'iv-glossary',
-      },
     },
   });
 

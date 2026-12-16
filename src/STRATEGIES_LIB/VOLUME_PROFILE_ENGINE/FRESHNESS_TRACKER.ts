@@ -5,11 +5,12 @@ import { marketParts } from '../../SHARED_LIB/SESSION';
 
 /**
  * ============================================================================
- * LEVEL FRESHNESS & RETEST TRACKER ENGINE (VIDEO 2)
+ * LEVEL FRESHNESS & RETEST TRACKER ENGINE
  * Single Responsibility: Tracks intraday retest count for active levels (Call/Put
- * Wall, VAH, VAL, LVN), rating 1st Touch (Strongest) vs 3+ Retests (Weak/Breakdown).
+ * Wall, VAH, VAL, LVN), rating 1st Touch (Strongest) vs 3+ Retests (Weak/Breakdown)
+ * without drawing trade boxes.
  * Benchmarked: ModFlow OrderFlow Analysis Suite Level Lifecycle Tracker.
- * 100% Real Candle Data. Zero Fake Counters. Zero UI.
+ * 100% Real Candle Data. Zero Fake Counters. Zero UI. Zero External Links.
  * ============================================================================
  */
 
@@ -35,17 +36,27 @@ export interface FreshnessReport {
   trackedLevels: LevelFreshnessInfo[];
 }
 
+function resolveLatestSessionDateKey(candles: LabCandle[]): string {
+  for (let i = candles.length - 1; i >= 0; i--) {
+    const c = candles[i];
+    if (!Number.isFinite(c.time) || !(c.high > 0) || !(c.low > 0)) continue;
+    const ms = c.time > 1e12 ? c.time : c.time * 1000;
+    return marketParts(ms).dateKey;
+  }
+  return marketParts(Date.now()).dateKey;
+}
+
 /**
- * Evaluates intraday retest count and freshness rating for a single price level.
+ * Evaluates session retest count and freshness rating for a single price level.
  */
 export function evaluateLevelFreshness(
-  symbol: string,
+  _symbol: string,
   levelPrice: number,
   label: string,
   candles: LabCandle[],
   toleranceBufferPct = 0.15
 ): LevelFreshnessInfo {
-  if (!(levelPrice > 0) || !candles || candles.length === 0) {
+  if (!(levelPrice > 0) || !Number.isFinite(levelPrice) || !candles || candles.length === 0) {
     return {
       levelPrice,
       label,
@@ -57,15 +68,16 @@ export function evaluateLevelFreshness(
     };
   }
 
-  const nowMs = Date.now();
-  const todayKey = marketParts(nowMs).dateKey;
+  const sessionDateKey = resolveLatestSessionDateKey(candles);
 
-  // Filter candles belonging strictly to current IST session date
+  // Filter candles belonging strictly to the latest active IST trading session in buffer
   const sessionCandles: Array<{ c: LabCandle; idx: number }> = [];
   for (let i = 0; i < candles.length; i++) {
-    const rawT = candles[i].time > 1e12 ? candles[i].time : candles[i].time * 1000;
-    if (marketParts(rawT).dateKey === todayKey) {
-      sessionCandles.push({ c: candles[i], idx: i });
+    const c = candles[i];
+    if (!Number.isFinite(c.time) || !(c.high > 0) || !(c.low > 0)) continue;
+    const rawMs = c.time > 1e12 ? c.time : c.time * 1000;
+    if (marketParts(rawMs).dateKey === sessionDateKey) {
+      sessionCandles.push({ c, idx: i });
     }
   }
 
@@ -81,7 +93,7 @@ export function evaluateLevelFreshness(
     };
   }
 
-  const buffer = (levelPrice * toleranceBufferPct) / 100;
+  const buffer = (levelPrice * Math.max(0.01, toleranceBufferPct)) / 100;
   const topBound = levelPrice + buffer;
   const botBound = levelPrice - buffer;
 
@@ -132,7 +144,7 @@ export function evaluateLevelFreshness(
 }
 
 /**
- * Evaluates freshness across multiple levels at once.
+ * Evaluates freshness across multiple price levels at once.
  */
 export function evaluateMultipleLevelsFreshness(
   symbol: string,
@@ -140,13 +152,16 @@ export function evaluateMultipleLevelsFreshness(
   candles: LabCandle[]
 ): FreshnessReport {
   const cleanSym = symbol.toUpperCase().trim();
-  const todayKey = marketParts(Date.now()).dateKey;
+  const sessionDateKey =
+    candles && candles.length > 0
+      ? resolveLatestSessionDateKey(candles)
+      : marketParts(Date.now()).dateKey;
 
   const trackedLevels: LevelFreshnessInfo[] = [];
 
   for (let i = 0; i < levels.length; i++) {
     const { price, label } = levels[i];
-    if (price > 0) {
+    if (price > 0 && Number.isFinite(price)) {
       const info = evaluateLevelFreshness(cleanSym, price, label, candles);
       trackedLevels.push(info);
     }
@@ -154,7 +169,7 @@ export function evaluateMultipleLevelsFreshness(
 
   return {
     symbol: cleanSym,
-    dateKey: todayKey,
+    dateKey: sessionDateKey,
     trackedLevels,
   };
 }

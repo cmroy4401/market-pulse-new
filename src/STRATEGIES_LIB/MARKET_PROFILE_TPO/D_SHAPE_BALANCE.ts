@@ -5,19 +5,20 @@ import type { TpoReport } from './TPO_DISTRIBUTION_ENGINE';
 
 /**
  * ============================================================================
- * D-SHAPE BALANCED MARKET PROFILE STRATEGY (VIDEO 3)
+ * D-SHAPE BALANCED MARKET PROFILE CONFIRMATION ENGINE
  * Single Responsibility: Detects D-Shape Profile (Symmetric Bell Curve / Rangebound)
- * and generates "Fade Edges to POC" mean-reversion signals.
+ * using real 70% TPO Value Area (VAH/VAL) and evaluates "Fade Edges to POC"
+ * confirmation signals for HUD & strategy cross-verification (Zero Chart R:R Boxes).
  * Benchmarked: py-market-profile & awesome-institutional-trading.
- * 100% Real Candle & TPO Data. Zero Fake Signals. Zero UI.
+ * 100% Real Candle & TPO Data. Zero Fake Signals. Zero UI. Zero External Links.
  * ============================================================================
  */
 
 export interface DShapeAnalysis {
   isDShape: boolean;
   pocPrice: number | null;
-  vahEstimate: number | null;
-  valEstimate: number | null;
+  vahEstimate: number | null; // True 70% TPO Value Area High
+  valEstimate: number | null; // True 70% TPO Value Area Low
   confidencePct: number;
   description: string;
 }
@@ -27,8 +28,88 @@ export interface DShapeSignalResult {
   side: 'CE' | 'PE';
   entryPrice: number;
   stopLoss: number;
-  target: number; // Always POC Price
+  target: number; // TPO POC Price
   reason: string;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function calcLocalAtr(candles: LabCandle[], period = 14): number {
+  if (!candles || candles.length === 0) return 0;
+  if (candles.length === 1) {
+    return Math.max(candles[0].high - candles[0].low, 1e-6);
+  }
+
+  const start = Math.max(1, candles.length - period);
+  let sum = 0;
+  let count = 0;
+  for (let i = start; i < candles.length; i++) {
+    const cur = candles[i];
+    const prev = candles[i - 1];
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prev.close),
+      Math.abs(cur.low - prev.close)
+    );
+    if (Number.isFinite(tr) && tr > 0) {
+      sum += tr;
+      count++;
+    }
+  }
+  const last = candles[candles.length - 1];
+  return count > 0 ? sum / count : Math.max(last.high - last.low, 1e-6);
+}
+
+function computeTrueTpoValueArea(report: TpoReport): {
+  vah: number;
+  val: number;
+} {
+  const bins = report.bins;
+  const n = bins.length;
+  const targetTpos = report.totalTpos * 0.7;
+
+  let pocIdx = bins.findIndex((b) => b.isPoc);
+  if (pocIdx < 0) {
+    let best = -1;
+    for (let i = 0; i < n; i++) {
+      if (bins[i].tpoCount > best) {
+        best = bins[i].tpoCount;
+        pocIdx = i;
+      }
+    }
+  }
+  if (pocIdx < 0) {
+    return { vah: bins[n - 1].price, val: bins[0].price };
+  }
+
+  let acc = bins[pocIdx].tpoCount;
+  let up = pocIdx;
+  let dn = pocIdx;
+
+  while (acc < targetTpos && (up < n - 1 || dn > 0)) {
+    const upCount = up < n - 1 ? bins[up + 1].tpoCount : -1;
+    const dnCount = dn > 0 ? bins[dn - 1].tpoCount : -1;
+
+    if (upCount >= dnCount && up < n - 1) {
+      up++;
+      acc += bins[up].tpoCount;
+    } else if (dn > 0) {
+      dn--;
+      acc += bins[dn].tpoCount;
+    } else if (up < n - 1) {
+      up++;
+      acc += bins[up].tpoCount;
+    } else {
+      break;
+    }
+  }
+
+  return {
+    vah: round2(Math.max(bins[up].price, bins[dn].price)),
+    val: round2(Math.min(bins[up].price, bins[dn].price)),
+  };
 }
 
 /**
@@ -49,36 +130,43 @@ export function analyzeDShapeProfile(report: TpoReport | null): DShapeAnalysis {
   const minP = report.bins[0].price;
   const maxP = report.bins[report.bins.length - 1].price;
   const range = Math.max(maxP - minP, 1);
-  const pocP = report.pocPrice;
+  const pocP = report.tpoPocPrice;
 
-  // 1. Condition: POC sits in the middle 38% to 62% zone of total price range
+  // 1. Condition: TPO POC sits in the middle 38% to 62% zone of total price range
   const pocPosPct = (pocP - minP) / range;
   const pocCentered = pocPosPct >= 0.38 && pocPosPct <= 0.62;
 
-  // 2. Condition: Bins near POC carry higher TPO count than extreme top and bottom bins
-  const topTpoAvg = (report.bins[report.bins.length - 1].tpoCount + report.bins[report.bins.length - 2].tpoCount) / 2;
+  // 2. Condition: Bins near POC carry higher TPO density than extreme top and bottom bins
+  const topTpoAvg =
+    (report.bins[report.bins.length - 1].tpoCount +
+      report.bins[report.bins.length - 2].tpoCount) /
+    2;
   const botTpoAvg = (report.bins[0].tpoCount + report.bins[1].tpoCount) / 2;
 
-  const isBalancedShape = pocCentered && report.tpoPocCount > topTpoAvg * 1.5 && report.tpoPocCount > botTpoAvg * 1.5;
+  const isBalancedShape =
+    pocCentered &&
+    report.tpoPocCount > topTpoAvg * 1.5 &&
+    report.tpoPocCount > botTpoAvg * 1.5;
 
-  const vahEstimate = Number((maxP - range * 0.15).toFixed(2));
-  const valEstimate = Number((minP + range * 0.15).toFixed(2));
-  const confidencePct = isBalancedShape ? 75 : 0;
+  const { vah, val } = computeTrueTpoValueArea(report);
+  const confidencePct = isBalancedShape
+    ? Math.min(90, Math.round(70 + (1 - Math.abs(pocPosPct - 0.5) * 4) * 20))
+    : 0;
 
   return {
     isDShape: isBalancedShape,
     pocPrice: pocP,
-    vahEstimate,
-    valEstimate,
+    vahEstimate: vah,
+    valEstimate: val,
     confidencePct,
     description: isBalancedShape
-      ? `D-Shape Profile (Balanced Range) · POC @ ${pocP} · Fade VAH/VAL Edges`
+      ? `D-Shape Profile (Balanced Range) · POC @ ${pocP} · Fade Edges [${val}–${vah}]`
       : 'Not a D-Shape profile',
   };
 }
 
 /**
- * Generates "Fade Edges to POC" signal (Sell VAH -> Target POC / Buy VAL -> Target POC).
+ * Evaluates "Fade Edges to POC" confirmation (Sell VAH -> Target POC / Buy VAL -> Target POC).
  */
 export function evaluateDShapeFadeSignal(
   analysis: DShapeAnalysis,
@@ -98,13 +186,17 @@ export function evaluateDShapeFadeSignal(
   const { pocPrice, vahEstimate, valEstimate } = analysis;
   const last = candles[candles.length - 1];
   const prev = candles[candles.length - 2];
-  const atr = Math.max(last.high - last.low, last.close * 0.002);
+  const atr = calcLocalAtr(candles, 14);
 
-  // 1. Fade VAH Edge (Price at/above VAH & closes red -> SELL / BUY PE targeting POC)
-  if (last.high >= vahEstimate - atr * 0.25 && last.close < last.open && last.close < prev.close) {
-    const entryPrice = Number(last.close.toFixed(2));
-    const stopLoss = Number((Math.max(last.high, vahEstimate) + atr * 0.35).toFixed(2));
-    const target = Number(pocPrice.toFixed(2));
+  // 1. Fade VAH Edge (Price at/above VAH & closes red -> BUY PE targeting POC)
+  if (
+    last.high >= vahEstimate - atr * 0.25 &&
+    last.close < last.open &&
+    last.close < prev.close
+  ) {
+    const entryPrice = round2(last.close);
+    const stopLoss = round2(Math.max(last.high, vahEstimate) + atr * 0.35);
+    const target = round2(pocPrice);
 
     if (entryPrice > target) {
       return {
@@ -118,11 +210,15 @@ export function evaluateDShapeFadeSignal(
     }
   }
 
-  // 2. Fade VAL Edge (Price at/below VAL & closes green -> BUY / BUY CE targeting POC)
-  if (last.low <= valEstimate + atr * 0.25 && last.close > last.open && last.close > prev.close) {
-    const entryPrice = Number(last.close.toFixed(2));
-    const stopLoss = Number((Math.min(last.low, valEstimate) - atr * 0.35).toFixed(2));
-    const target = Number(pocPrice.toFixed(2));
+  // 2. Fade VAL Edge (Price at/below VAL & closes green -> BUY CE targeting POC)
+  if (
+    last.low <= valEstimate + atr * 0.25 &&
+    last.close > last.open &&
+    last.close > prev.close
+  ) {
+    const entryPrice = round2(last.close);
+    const stopLoss = round2(Math.min(last.low, valEstimate) - atr * 0.35);
+    const target = round2(pocPrice);
 
     if (entryPrice < target) {
       return {

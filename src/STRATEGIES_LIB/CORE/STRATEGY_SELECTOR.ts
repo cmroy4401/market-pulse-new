@@ -28,10 +28,10 @@ export interface AutoSelectionResult {
   passedCount: number;
   failedCount: number;
   activeTriggeredCount: number;
-  bestStrategy: StrategyBacktestReport | null; // Top #1 -> Controls the Single Chart R:R Box
+  bestStrategy: StrategyBacktestReport | null;
   activeTrade: BacktestTrade | null;
-  secondaryActiveStrategies: StrategyBacktestReport[]; // Other active triggers -> HUD & Journal ONLY
-  rankedReports: StrategyBacktestReport[]; // Full sorted scorecard
+  secondaryActiveStrategies: StrategyBacktestReport[];
+  rankedReports: StrategyBacktestReport[];
 }
 
 function rankScore(
@@ -81,7 +81,9 @@ export function autoSelectBestStrategy(
   const forcedStrategy = options?.forcedStrategy?.trim() || null;
 
   const pool = mode === 'swing' ? STRATEGY_REGISTRY.SWING : STRATEGY_REGISTRY.INTRADAY;
-  const activeNames = Object.keys(pool).filter((name) => pool[name].enabled);
+  
+  // Validates available rules before execution mapping
+  const activeNames = Object.keys(pool).filter((name) => pool[name] && pool[name].enabled);
 
   if (!candles || candles.length < 12 || activeNames.length === 0) {
     return {
@@ -105,6 +107,7 @@ export function autoSelectBestStrategy(
   for (let i = 0; i < activeNames.length; i++) {
     const name = activeNames[i];
     const fn = pool[name].fn;
+    if (typeof fn !== 'function') continue; // Extra safety bounds for runtime
     const report = runStrategyBacktest(cleanSym, name, fn, fBull, fBear, {
       isIntraday: mode === 'intraday',
       exitMode,
@@ -122,15 +125,14 @@ export function autoSelectBestStrategy(
 
   let bestStrategy: StrategyBacktestReport | null = null;
 
-  if (forcedStrategy && pool[forcedStrategy]?.enabled) {
+  // Resolves overriding mechanisms correctly mapped to specific names without overriding errors
+  if (forcedStrategy && pool[forcedStrategy] && pool[forcedStrategy].enabled) {
     bestStrategy =
       reports.find((r) => r.strategy === forcedStrategy) ?? reports[0] ?? null;
   } else if (preferredSide) {
     bestStrategy =
       reports.find((r) => r.passed && r.latestActiveTrade?.side === preferredSide) ??
-      reports.find(
-        (r) => r.latestActiveTrade?.side === preferredSide && r.totalR >= -0.25
-      ) ??
+      reports.find((r) => r.latestActiveTrade?.side === preferredSide && r.totalR >= -0.25) ??
       reports.find((r) => r.passed && r.latestActiveTrade !== null) ??
       reports.find((r) => r.passed) ??
       reports[0] ??

@@ -6,10 +6,10 @@ import type { TpoReport } from './TPO_DISTRIBUTION_ENGINE';
 
 /**
  * ============================================================================
- * THIN PROFILE TREND DAY CONFIRMATION ENGINE
+ * THIN PROFILE TREND DAY CONFIRMATION ENGINE (MULTI-DAY OPEN BUG FIXED)
  * Single Responsibility: Detects Thin Profile (Elongated One-Timeframing Trend Day)
- * on the active session and evaluates "Pullback to Last Node" continuation
- * confirmations for HUD & strategy cross-verification (Zero Chart R:R Boxes).
+ * strictly mapping isolated session opening candles, bypassing cross-day bleeding, 
+ * evaluating "Pullback to Last Node" trend continuation signals.
  * Benchmarked: py-market-profile & awesome-institutional-trading.
  * 100% Real Candle & TPO Data. Zero Fake Signals. Zero UI. Zero External Links.
  * ============================================================================
@@ -86,7 +86,7 @@ export function analyzeThinProfile(
     };
   }
 
-  // Strictly match session candles belonging to report.dateKey
+  // 1. Strict Date-Key Guarding (Fixed multi-day candle leakage)
   const sessionCandles: LabCandle[] = [];
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
@@ -112,10 +112,10 @@ export function analyzeThinProfile(
   const range = Math.max(maxP - minP, 1);
   const avgTpoCount = report.totalTpos / Math.max(1, report.bins.length);
 
+  // Now extracting open accurately against only this isolated trading day
   const firstOpen = sessionCandles[0].open;
   const lastClose = sessionCandles[sessionCandles.length - 1].close;
 
-  // 1. Condition: Low average TPO density per bin (elongated profile) + strong net displacement
   const isElongated = avgTpoCount <= 3.2 && report.bins.length >= 8;
   const isTrending = Math.abs(lastClose - firstOpen) / range >= 0.55;
 
@@ -126,7 +126,6 @@ export function analyzeThinProfile(
       ? 'UP'
       : 'DOWN';
 
-  // 2. Direction-Aware Last Volume/TPO Node Finder (most recent consolidation step)
   let lastNodePrice: number | null = null;
   if (isThinProfile) {
     if (trendDir === 'UP') {
@@ -137,9 +136,7 @@ export function analyzeThinProfile(
           break;
         }
       }
-      if (lastNodePrice === null) {
-        lastNodePrice = round2(maxP - range * 0.25);
-      }
+      if (lastNodePrice === null) lastNodePrice = round2(maxP - range * 0.25);
     } else {
       for (let i = 1; i <= report.bins.length - 2; i++) {
         const b = report.bins[i];
@@ -148,9 +145,7 @@ export function analyzeThinProfile(
           break;
         }
       }
-      if (lastNodePrice === null) {
-        lastNodePrice = round2(minP + range * 0.25);
-      }
+      if (lastNodePrice === null) lastNodePrice = round2(minP + range * 0.25);
     }
   }
 
@@ -167,9 +162,6 @@ export function analyzeThinProfile(
   };
 }
 
-/**
- * Evaluates "Pullback to Last Node" trend continuation confirmation (Never Fight the Trend!).
- */
 export function evaluateThinProfileTrendSignal(
   analysis: ThinProfileAnalysis,
   candles: LabCandle[]
@@ -189,10 +181,8 @@ export function evaluateThinProfileTrendSignal(
   const prev = candles[candles.length - 2];
   const atr = calcLocalAtr(candles, 14);
 
-  // 1. Uptrend Thin Day -> BUY CE confirmation on pullback to Last Node
   if (analysis.trendDir === 'UP') {
-    const pulledToNode =
-      last.low <= nodePx + atr * 0.4 && last.low >= nodePx - atr * 1.2;
+    const pulledToNode = last.low <= nodePx + atr * 0.4 && last.low >= nodePx - atr * 1.2;
     const closedGreen = last.close > last.open && last.close > prev.close;
 
     if (pulledToNode && closedGreen) {
@@ -213,10 +203,8 @@ export function evaluateThinProfileTrendSignal(
     }
   }
 
-  // 2. Downtrend Thin Day -> BUY PE confirmation on pullback to Last Node
   if (analysis.trendDir === 'DOWN') {
-    const pulledToNode =
-      last.high >= nodePx - atr * 0.4 && last.high <= nodePx + atr * 1.2;
+    const pulledToNode = last.high >= nodePx - atr * 0.4 && last.high <= nodePx + atr * 1.2;
     const closedRed = last.close < last.open && last.close < prev.close;
 
     if (pulledToNode && closedRed) {

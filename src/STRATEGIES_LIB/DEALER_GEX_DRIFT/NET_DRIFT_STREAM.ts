@@ -1,36 +1,46 @@
 // src/STRATEGIES_LIB/DEALER_GEX_DRIFT/NET_DRIFT_STREAM.ts
 
-import type { ParsedContractQuote, ParsedContractSeries } from '../../DATA_HUB';
+import type { ParsedContractSeries } from '../../DATA_HUB';
 import { marketParts } from '../../SHARED_LIB/SESSION';
 
 /**
  * ============================================================================
- * NET DRIFT & PREMIUM MONEY FLOW STREAM (VIDEO 1)
+ * NET DRIFT & PREMIUM MONEY FLOW STREAM
  * Single Responsibility: Real-time cumulative money flow tracking (Calls line
- * vs Puts line) to measure whether Bulls or Bears are paying up in options.
+ * vs Puts line) strictly from real Option Chain premiums, volumes, and bid/ask
+ * depth to measure whether Bulls or Bears are paying up (Zero Trade Boxes).
  * Benchmarked: EzOptions-Schwab Net Drift Engine.
- * 100% Real Exchange Data. Zero Fake Fallbacks. Zero UI.
+ * 100% Real Exchange Data. Zero Dummy History. Zero UI. Zero External Links.
  * ============================================================================
  */
 
 export interface NetDriftPoint {
   time: number;
-  callMoneyFlow: number; // in Rupees (Lakhs/Crores)
-  putMoneyFlow: number;  // in Rupees (Lakhs/Crores)
-  netDrift: number;       // callMoneyFlow - putMoneyFlow
+  callMoneyFlow: number; // in Rupees Lakhs
+  putMoneyFlow: number;  // in Rupees Lakhs
+  netDrift: number;      // callMoneyFlow - putMoneyFlow
 }
 
 export interface NetDriftReport {
   symbol: string;
   dateKey: string;
+  hasRealFlow: boolean;
   currentCallFlow: number;
   currentPutFlow: number;
   netDrift: number;
-  driftBias: 'CALLS_BUYING_UP' | 'PUTS_BUYING_UP' | 'FLAT_NO_CONVICTION';
+  driftBias:
+    | 'CALLS_BUYING_UP'
+    | 'PUTS_BUYING_UP'
+    | 'FLAT_NO_CONVICTION'
+    | 'UNAVAILABLE';
   seriesHistory: NetDriftPoint[];
 }
 
-const MAX_HISTORY_POINTS = 375; // 1-min points for a full 6.25 hr session
+const MAX_HISTORY_POINTS = 375; // 1-min points for 09:15–15:30 IST session
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
 
 class NetDriftStreamTracker {
   private historyBySymbol = new Map<string, NetDriftPoint[]>();
@@ -47,7 +57,7 @@ class NetDriftStreamTracker {
   }
 
   /**
-   * Calculates cumulative money flow for Calls and Puts across all active strikes.
+   * Calculates cumulative money flow for Calls and Puts across active strikes.
    */
   public calculateSnapshot(
     series: ParsedContractSeries,
@@ -56,28 +66,33 @@ class NetDriftStreamTracker {
     const symbol = series.symbol.toUpperCase().trim();
     this.resetSessionIfNewDay(symbol, nowMs);
 
-    const todayKey = this.lastDateKeyBySymbol.get(symbol) ?? marketParts(nowMs).dateKey;
+    const todayKey =
+      this.lastDateKeyBySymbol.get(symbol) ?? marketParts(nowMs).dateKey;
     const lot = series.lot || 1;
 
     let callFlowTotal = 0;
     let putFlowTotal = 0;
+    let activeQuotesCount = 0;
 
     for (let i = 0; i < series.quotes.length; i++) {
       const q = series.quotes[i];
-      if (q.volume <= 0 || q.ltp <= 0) continue;
+      if (!(q.volume > 0) || !(q.ltp > 0)) continue;
 
-      const basePx = q.prevClose && q.prevClose > 0 ? q.prevClose : q.avgPrice > 0 ? q.avgPrice : q.ltp;
+      activeQuotesCount += 1;
+
+      const basePx =
+        q.prevClose && q.prevClose > 0
+          ? q.prevClose
+          : q.avgPrice > 0
+            ? q.avgPrice
+            : q.ltp;
       const premDelta = q.ltp - basePx;
 
       // Bid-Ask Spread Weighting: Aggressive buyers hit Ask (+), sellers hit Bid (-)
       let aggressorWeight = 1.0;
       if (q.ask > 0 && q.bid > 0 && q.ask > q.bid) {
         const mid = (q.ask + q.bid) / 2;
-        if (q.ltp >= mid) {
-          aggressorWeight = 1.25; // Buyer paid up at Ask
-        } else {
-          aggressorWeight = 0.75; // Seller dumped at Bid
-        }
+        aggressorWeight = q.ltp >= mid ? 1.25 : 0.75;
       }
 
       const rupeesFlow = premDelta * q.volume * lot * aggressorWeight;
@@ -89,10 +104,25 @@ class NetDriftStreamTracker {
       }
     }
 
-    // Convert raw rupees to Lakhs (1e5) for clean numeric scale
-    const currentCallFlow = Number((callFlowTotal / 100_000).toFixed(2));
-    const currentPutFlow = Number((putFlowTotal / 100_000).toFixed(2));
-    const netDrift = Number((currentCallFlow - currentPutFlow).toFixed(2));
+    const existingHistory = this.historyBySymbol.get(symbol) ?? [];
+
+    // Zero Fake Data: do not append dummy zero points when Option Chain has no active volume
+    if (activeQuotesCount === 0) {
+      return {
+        symbol,
+        dateKey: todayKey,
+        hasRealFlow: false,
+        currentCallFlow: 0,
+        currentPutFlow: 0,
+        netDrift: 0,
+        driftBias: 'UNAVAILABLE',
+        seriesHistory: [...existingHistory],
+      };
+    }
+
+    const currentCallFlow = round2(callFlowTotal / 100_000);
+    const currentPutFlow = round2(putFlowTotal / 100_000);
+    const netDrift = round2(currentCallFlow - currentPutFlow);
 
     let driftBias: NetDriftReport['driftBias'] = 'FLAT_NO_CONVICTION';
     const threshold = 1.5; // Lakhs
@@ -106,7 +136,7 @@ class NetDriftStreamTracker {
     const sec = Math.floor(nowMs / 1000);
     const minuteBucket = Math.floor(sec / 60) * 60;
 
-    let history = this.historyBySymbol.get(symbol) || [];
+    const history = [...existingHistory];
     const lastPt = history[history.length - 1];
 
     if (lastPt && lastPt.time === minuteBucket) {
@@ -133,6 +163,7 @@ class NetDriftStreamTracker {
     return {
       symbol,
       dateKey: todayKey,
+      hasRealFlow: true,
       currentCallFlow,
       currentPutFlow,
       netDrift,

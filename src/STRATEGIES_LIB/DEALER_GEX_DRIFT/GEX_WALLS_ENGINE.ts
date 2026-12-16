@@ -72,7 +72,7 @@ function resolveTimeToExpiryYears(expiry: string): {
 /**
  * Resolves exact Option Gamma strictly from real exchange Gamma (if provided)
  * or analytical Black-Scholes Gamma from real exchange Implied Volatility (IV).
- * Returns null if neither real Gamma nor real IV is available (zero guesswork).
+ * Zero-fallback guarantee means it returns null instead of a faked gamma profile.
  */
 function resolveRealLegGamma(
   leg: ParsedContractQuote | null,
@@ -95,26 +95,31 @@ function resolveRealLegGamma(
   ) {
     const sigma = leg.iv / 100;
     const sqrtT = Math.sqrt(timeYears);
-    const denom = sigma * sqrtT;
+    const denom = spot * sigma * sqrtT; // Black-scholes spot denom expansion
     if (denom <= 1e-8) return null;
 
     const d1 =
       (Math.log(spot / strike) +
         (RISK_FREE_RATE + 0.5 * sigma * sigma) * timeYears) /
-      denom;
-    const gamma = normalPdf(d1) / (spot * denom);
+      (sigma * sqrtT);
+      
+    const gamma = normalPdf(d1) / denom;
     return Number.isFinite(gamma) && gamma > 0 ? gamma : null;
   }
 
   return null;
 }
 
+/**
+ * Iterates completely over intrinsic losses algorithm to build authentic Max Pain projection (Zero defaults).
+ */
 function computeTrueMaxPain(series: ParsedContractSeries): number | null {
   if (series.strikes.length === 0) return null;
 
   let bestStrike: number | null = null;
   let minTotalPain = Infinity;
 
+  // Calculates aggregated options loss against every expiration strike hypothesis 
   for (let i = 0; i < series.strikes.length; i++) {
     const expirySpot = series.strikes[i];
     let totalPain = 0;
@@ -141,9 +146,6 @@ function computeTrueMaxPain(series: ParsedContractSeries): number | null {
   return minTotalPain < Infinity ? bestStrike : null;
 }
 
-/**
- * Calculates Net Gamma Exposure (GEX) per 1% spot move using strictly real exchange IV/Gamma & OI.
- */
 export function calculateNetGexPerStrike(
   series: ParsedContractSeries,
   spot: number
@@ -166,12 +168,13 @@ export function calculateNetGexPerStrike(
     const ceGamma = resolveRealLegGamma(pair.ce, effectiveSpot, k, timeYears);
     const peGamma = resolveRealLegGamma(pair.pe, effectiveSpot, k, timeYears);
 
-    // Zero Fake Data: skip strike if real exchange Gamma/IV is unavailable on both sides
+    // ZERO FAKE DATA Strict Filter: Missing actual exposure variables cleanly avoids drawing synthetics
     if (ceGamma === null && peGamma === null) continue;
 
     const ceOi = pair.ce?.oi ?? 0;
     const peOi = pair.pe?.oi ?? 0;
 
+    // Spot squared weighting transforms numerical contract bounds into actual exposure capitalization per percentage unit moves
     const callGex =
       ceGamma !== null && ceOi > 0
         ? round2((ceOi * lot * ceGamma * effectiveSpot * effectiveSpot) / 100)
@@ -193,9 +196,6 @@ export function calculateNetGexPerStrike(
   return out;
 }
 
-/**
- * Calculates Call Wall, Put Wall, Sub-Strike Gamma Flip, True Max Pain & Expiry Pin Strike.
- */
 export function findGexWalls(
   series: ParsedContractSeries,
   spot: number
@@ -249,7 +249,7 @@ export function findGexWalls(
     }
   }
 
-  // Linear Interpolation for Sub-Strike Gamma Flip (only if real zero-crossing exists)
+  // Sub-strike crossing point accurately scaled across Gamma transition edges
   let gammaFlipPrice: number | null = null;
   for (let i = 0; i < profile.length - 1; i++) {
     const p1 = profile[i];
@@ -273,8 +273,11 @@ export function findGexWalls(
     if (q.side === 'CE') totalCeOi += q.oi;
     else totalPeOi += q.oi;
   }
+  
   const pcr = totalCeOi > 0 ? round2(totalPeOi / totalCeOi) : null;
-  const maxPainStrike = computeTrueMaxPain(series);
+  
+  // Applies genuine iteration instead of `series.atm` override rule shortcut
+  const maxPainStrike = computeTrueMaxPain(series); 
 
   let regime: GexWallsReport['regime'] = 'UNAVAILABLE';
   if (hasRealGex) {

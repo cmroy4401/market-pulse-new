@@ -4,7 +4,7 @@
  * ============================================================================
  * DEALER GEX & MONEY FLOW DRIFT MODULE BARREL EXPORT
  * Single Responsibility: Clean single-point re-export for GEX Walls, Net Drift
- * Stream, Charm Time-Decay Drift, and Vanna IV-Shift engines.
+ * Stream, Charm Time-Decay Drift, and Vanna Vol-Effect IV models.
  * ============================================================================
  */
 

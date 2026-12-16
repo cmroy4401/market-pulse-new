@@ -1,8 +1,25 @@
 // src/STRATEGIES_LIB/CORE/STRATEGY_SELECTOR.ts
 
 import { buildFeatures, mirrorCandles, type LabCandle } from './FEATURE_BUILDER';
-import { runStrategyBacktest, type StrategyBacktestReport, type BacktestTrade, type ExitMode } from './BACKTESTER';
+import {
+  runStrategyBacktest,
+  type BacktestTrade,
+  type ExitMode,
+  type StrategyBacktestReport,
+} from './BACKTESTER';
 import { STRATEGY_REGISTRY } from './STRATEGY_REGISTRY';
+
+/**
+ * ============================================================================
+ * AUTO STRATEGY SELECTOR (THE ARBITER)
+ * Single Responsibility: Runs enabled Intraday / Swing strategies over a single
+ * shared FeatureFrame, ranks them by risk-adjusted Walk-Forward performance,
+ * selects ONLY #1 bestStrategy to drive the single clean Chart R:R Box, and
+ * surfaces secondaryActiveStrategies for HUD display & Journal logging.
+ * Benchmarked: QuantConnect Alpha Selection & Freqtrade Strategy Ranker.
+ * 100% Spot-Only. Zero Fake Data. Zero UI. Zero External Links.
+ * ============================================================================
+ */
 
 export interface AutoSelectionResult {
   symbol: string;
@@ -11,19 +28,38 @@ export interface AutoSelectionResult {
   passedCount: number;
   failedCount: number;
   activeTriggeredCount: number;
-  bestStrategy: StrategyBacktestReport | null; // Top #1 -> Controls Chart Box
+  bestStrategy: StrategyBacktestReport | null; // Top #1 -> Controls the Single Chart R:R Box
   activeTrade: BacktestTrade | null;
-  rankedReports: StrategyBacktestReport[];     // Full array -> Displays in HUD
+  secondaryActiveStrategies: StrategyBacktestReport[]; // Other active triggers -> HUD & Journal ONLY
+  rankedReports: StrategyBacktestReport[]; // Full sorted scorecard
 }
 
-function rankScore(r: StrategyBacktestReport, preferredSide?: 'CE' | 'PE' | null): number {
+function rankScore(
+  r: StrategyBacktestReport,
+  preferredSide?: 'CE' | 'PE' | null
+): number {
   const activeSideMatch = !preferredSide || r.latestActiveTrade?.side === preferredSide;
+  const daySideMatch = !preferredSide || r.latestDayTrade?.side === preferredSide;
+
   const activeBonus = r.latestActiveTrade ? (activeSideMatch ? 180 : 45) : 0;
+  const todayBonus = r.latestDayTrade ? (daySideMatch ? 110 : 30) : 0;
   const passBonus = r.passed ? 100 : 0;
   const wfBonus = r.walkForwardPassed * 20;
+  const pfBonus = Math.min(30, r.profitFactor * 10);
   const winBonus = r.winRate * 0.5;
   const netBonus = Math.max(-40, Math.min(80, r.totalR * 12));
-  return activeBonus + passBonus + wfBonus + winBonus + netBonus;
+  const ddPenalty = Math.min(25, r.maxDrawdownR * 3);
+
+  return (
+    activeBonus +
+    todayBonus +
+    passBonus +
+    wfBonus +
+    pfBonus +
+    winBonus +
+    netBonus -
+    ddPenalty
+  );
 }
 
 export function autoSelectBestStrategy(
@@ -37,18 +73,28 @@ export function autoSelectBestStrategy(
     preferredSide?: 'CE' | 'PE' | null;
   }
 ): AutoSelectionResult {
+  const cleanSym = symbol.toUpperCase().trim();
   const mode = options?.mode ?? 'intraday';
   const tfMin = options?.tfMin ?? (mode === 'swing' ? 1440 : 5);
   const exitMode: ExitMode = options?.exitMode ?? (mode === 'swing' ? 'rr3' : 'rr2');
   const preferredSide = options?.preferredSide ?? null;
+  const forcedStrategy = options?.forcedStrategy?.trim() || null;
 
   const pool = mode === 'swing' ? STRATEGY_REGISTRY.SWING : STRATEGY_REGISTRY.INTRADAY;
   const activeNames = Object.keys(pool).filter((name) => pool[name].enabled);
 
-  if (!candles || candles.length < 12) {
+  if (!candles || candles.length < 12 || activeNames.length === 0) {
     return {
-      symbol, mode, totalTested: activeNames.length, passedCount: 0, failedCount: activeNames.length,
-      activeTriggeredCount: 0, bestStrategy: null, activeTrade: null, rankedReports: [],
+      symbol: cleanSym,
+      mode,
+      totalTested: activeNames.length,
+      passedCount: 0,
+      failedCount: activeNames.length,
+      activeTriggeredCount: 0,
+      bestStrategy: null,
+      activeTrade: null,
+      secondaryActiveStrategies: [],
+      rankedReports: [],
     };
   }
 
@@ -56,9 +102,10 @@ export function autoSelectBestStrategy(
   const fBear = buildFeatures(mirrorCandles(candles), tfMin, -1);
   const reports: StrategyBacktestReport[] = [];
 
-  for (const name of activeNames) {
+  for (let i = 0; i < activeNames.length; i++) {
+    const name = activeNames[i];
     const fn = pool[name].fn;
-    const report = runStrategyBacktest(symbol, name, fn, fBull, fBear, {
+    const report = runStrategyBacktest(cleanSym, name, fn, fBull, fBear, {
       isIntraday: mode === 'intraday',
       exitMode,
       maxCostR: 0.25,
@@ -71,19 +118,46 @@ export function autoSelectBestStrategy(
 
   const passedCount = reports.filter((r) => r.passed).length;
   const failedCount = reports.length - passedCount;
-  const activeTriggeredCount = reports.filter((r) => r.latestActiveTrade !== null).length;
+  const activeReports = reports.filter((r) => r.latestActiveTrade !== null);
 
-  const bestStrategy = reports[0] ?? null;
+  let bestStrategy: StrategyBacktestReport | null = null;
+
+  if (forcedStrategy && pool[forcedStrategy]?.enabled) {
+    bestStrategy =
+      reports.find((r) => r.strategy === forcedStrategy) ?? reports[0] ?? null;
+  } else if (preferredSide) {
+    bestStrategy =
+      reports.find((r) => r.passed && r.latestActiveTrade?.side === preferredSide) ??
+      reports.find(
+        (r) => r.latestActiveTrade?.side === preferredSide && r.totalR >= -0.25
+      ) ??
+      reports.find((r) => r.passed && r.latestActiveTrade !== null) ??
+      reports.find((r) => r.passed) ??
+      reports[0] ??
+      null;
+  } else {
+    bestStrategy =
+      reports.find((r) => r.passed && r.latestActiveTrade !== null) ??
+      reports.find((r) => r.latestActiveTrade !== null && r.totalR >= -0.2) ??
+      reports.find((r) => r.passed) ??
+      reports[0] ??
+      null;
+  }
+
+  const secondaryActiveStrategies = activeReports.filter(
+    (r) => r.strategy !== bestStrategy?.strategy
+  );
 
   return {
-    symbol,
+    symbol: cleanSym,
     mode,
     totalTested: reports.length,
     passedCount,
     failedCount,
-    activeTriggeredCount,
+    activeTriggeredCount: activeReports.length,
     bestStrategy,
     activeTrade: bestStrategy?.latestActiveTrade ?? null,
+    secondaryActiveStrategies,
     rankedReports: reports,
   };
 }

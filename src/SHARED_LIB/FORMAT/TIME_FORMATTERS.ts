@@ -6,8 +6,8 @@ import { isMarketSessionTime } from '../SESSION';
  * ============================================================================
  * INSTITUTIONAL IST TIME & LATENCY FORMATTING ENGINE
  * Single Responsibility: Pure UTC+05:30 shifted, zero-allocation IST Date,
- * Clock, Date-Key, and Live Latency formatters independent of host OS timezone
- * or Daylight Saving Time.
+ * Clock, Date-Key, Relative Age, and Live Latency formatters independent of
+ * host OS timezone or Daylight Saving Time.
  * Zero DOM, Zero `Intl` GC overhead in hot loops, Zero Fake-Timestamp Fallbacks.
  * ============================================================================
  */
@@ -45,7 +45,7 @@ function padZero(num: number): string {
 }
 
 /**
- * Normalizes Unix seconds (1e9), Unix milliseconds (1e12), or Date instances
+ * Normalizes Unix seconds (< 1e12), Unix milliseconds (>= 1e12), or Date instances
  * into valid epoch milliseconds. Returns null for missing/invalid/non-positive values.
  */
 export function normalizeEpochMs(
@@ -65,6 +65,10 @@ export function normalizeEpochMs(
   return ts < 1e12 ? Math.round(ts * 1000) : Math.round(ts);
 }
 
+/**
+ * Distinguishes omitted calls `fn()` (uses live clock) from explicit `fn(undefined)`
+ * (returns null -> '—') so missing API timestamps never fabricate current time.
+ */
 function resolveOptionalEpochMs(
   argCount: number,
   ts: number | Date | null | undefined
@@ -90,7 +94,7 @@ export function getISTDateObject(ts?: number | Date): Date {
 
 /**
  * Full IST date-time header clock string.
- * Output: "Sunday, 13 Dec 2026 · 8:26:05 PM IST" (or '—' if invalid).
+ * Output: "Sunday, 13 Dec 2026 · 8:26:05 PM IST" (or '—' if explicit input is null/invalid).
  */
 export function getISTDateTime(ts?: number | Date | null): string {
   const epochMs = resolveOptionalEpochMs(arguments.length, ts);
@@ -229,6 +233,32 @@ export function formatLatency(
   if (diffSec < 60) return `${Math.floor(diffSec)}s`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
   return `${Math.floor(diffSec / 3600)}h`;
+}
+
+/**
+ * Relative elapsed-time formatter for Journal rows, Doctor logs, News & Alerts.
+ * Output: "just now" | "18s ago" | "5m ago" | "2h ago" | "3d ago" (or '—' if invalid).
+ */
+export function formatRelativeTime(
+  ts: number | Date | null | undefined,
+  nowMs: number = Date.now()
+): string {
+  const targetMs = normalizeEpochMs(ts);
+  const refMs = normalizeEpochMs(nowMs);
+  if (targetMs === null || refMs === null) return EM_DASH;
+
+  const diffSec = Math.max(0, Math.floor((refMs - targetMs) / 1000));
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
 }
 
 /**

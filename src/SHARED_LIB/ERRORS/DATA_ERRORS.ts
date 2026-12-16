@@ -5,7 +5,9 @@
  * CENTRAL TYPED DATA ERROR TAXONOMY & CLASSIFIER
  * Single Responsibility: Canonical DataErrorCode constants, DataError class,
  * retryability/severity metadata, automatic HTTP status & context extraction,
- * credential redaction, and unknown-error normalization.
+ * auth/rate-limit classifiers, error fingerprinting, credential redaction, and
+ * unknown-error normalization.
+ * Benchmarked: AWS SDK v3 + TanStack Query v5 Error Classifier.
  * Zero UI, Zero User-Facing Copy (lives in ERROR_MESSAGES.ts), Zero Secrets.
  * ============================================================================
  */
@@ -185,10 +187,7 @@ function redactSensitiveDetail(raw?: string): string | undefined {
     : scrubbed;
 }
 
-function readObjectProp(
-  obj: unknown,
-  key: string
-): unknown {
+function readObjectProp(obj: unknown, key: string): unknown {
   if (obj !== null && typeof obj === 'object' && key in obj) {
     return (obj as Record<string, unknown>)[key];
   }
@@ -200,7 +199,12 @@ function extractHttpStatus(err: unknown): number | undefined {
     readObjectProp(err, 'httpStatus') ??
     readObjectProp(err, 'status') ??
     readObjectProp(err, 'statusCode');
-  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 100 && raw <= 599) {
+  if (
+    typeof raw === 'number' &&
+    Number.isInteger(raw) &&
+    raw >= 100 &&
+    raw <= 599
+  ) {
     return raw;
   }
   return undefined;
@@ -312,10 +316,55 @@ export function isRetryableError(err: unknown): boolean {
  */
 export function isAbortDataError(err: unknown): boolean {
   if (isDataError(err)) return err.code === DATA_ERROR_CODES.ABORTED;
+  if (isDataErrorCode(err)) return err === DATA_ERROR_CODES.ABORTED;
   if (err instanceof DOMException || err instanceof Error) {
     return err.name === 'AbortError';
   }
   return false;
+}
+
+/**
+ * Returns true for broker authentication/token failures (NO_TOKEN or TOKEN_EXPIRED).
+ */
+export function isAuthDataError(err: unknown): boolean {
+  const code = isDataErrorCode(err)
+    ? err
+    : isDataError(err)
+      ? err.code
+      : normalizeDataError(err).code;
+  return (
+    code === DATA_ERROR_CODES.NO_TOKEN ||
+    code === DATA_ERROR_CODES.TOKEN_EXPIRED
+  );
+}
+
+/**
+ * Returns true for upstream HTTP 429 rate-limit responses.
+ */
+export function isRateLimitDataError(err: unknown): boolean {
+  const code = isDataErrorCode(err)
+    ? err
+    : isDataError(err)
+      ? err.code
+      : normalizeDataError(err).code;
+  return code === DATA_ERROR_CODES.RATE_LIMIT;
+}
+
+/**
+ * Generates a deterministic deduplication key ("CODE:SOURCE:SYMBOL") for
+ * Alert Bell and System Doctor cooldown throttling.
+ */
+export function getErrorFingerprint(
+  err: unknown,
+  context?: NormalizeDataErrorContext
+): string {
+  const normalized = isDataErrorCode(err)
+    ? new DataError(err, context)
+    : normalizeDataError(err, context);
+
+  const src = (normalized.source ?? 'app').trim().toLowerCase();
+  const sym = (normalized.symbol ?? '*').trim().toUpperCase();
+  return `${normalized.code}:${src}:${sym}`;
 }
 
 /**

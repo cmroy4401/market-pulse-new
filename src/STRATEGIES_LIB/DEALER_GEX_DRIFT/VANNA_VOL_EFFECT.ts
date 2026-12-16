@@ -4,11 +4,12 @@ import type { ParsedContractSeries } from '../../DATA_HUB';
 
 /**
  * ============================================================================
- * VANNA EXPOSURE & IV SHIFT EFFECT ENGINE (VIDEO 1 ENHANCEMENT)
- * Single Responsibility: Calculates Option Vanna (dDelta / dIV) per strike to track
- * how Implied Volatility drops/spikes force dealer delta hedging (Vanna Rallies).
+ * VANNA EXPOSURE & IV SHIFT EFFECT ENGINE
+ * Single Responsibility: Calculates Option Vanna (dDelta / dIV) per strike
+ * strictly from real exchange IV & OI to track how IV drops/spikes force
+ * dealer delta hedging (Zero Trade Boxes).
  * Benchmarked: EzOptions-Schwab & FlashAlpha-python Vex Engine.
- * 100% Real Exchange Data. Zero Fake Deltas. Zero UI.
+ * 100% Real Exchange Data. Zero Fake IVs/DTEs. Zero UI. Zero External Links.
  * ============================================================================
  */
 
@@ -23,46 +24,79 @@ export interface VannaReport {
   symbol: string;
   expiry: string;
   spot: number;
+  hasRealVanna: boolean;
   totalNetVanna: number;
-  vannaRegime: 'VANNA_BUYING_TAILWIND' | 'VANNA_SELLING_HEADWIND' | 'NEUTRAL';
+  vannaRegime:
+    | 'VANNA_BUYING_TAILWIND'
+    | 'VANNA_SELLING_HEADWIND'
+    | 'NEUTRAL'
+    | 'UNAVAILABLE';
   description: string;
   vannaProfile: VannaPoint[];
 }
 
 const SQRT_2PI = Math.sqrt(2 * Math.PI);
-const RISK_FREE_RATE = 0.065; // 6.5% Indian RBI Repo Rate baseline
+const RISK_FREE_RATE = 0.065; // 6.5% RBI Repo Rate baseline
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
 
 function normalPdf(x: number): number {
   return Math.exp(-0.5 * x * x) / SQRT_2PI;
 }
 
+function resolveDteDays(
+  expiry: string,
+  overrideDays?: number
+): number | null {
+  if (
+    typeof overrideDays === 'number' &&
+    Number.isFinite(overrideDays) &&
+    overrideDays > 0
+  ) {
+    return overrideDays;
+  }
+
+  const expMs = Date.parse(`${expiry}T15:30:00+05:30`);
+  if (!Number.isFinite(expMs)) return null;
+
+  const nowMs = Date.now();
+  if (expMs <= nowMs) return null;
+
+  return Math.max(0.02, (expMs - nowMs) / (86_400 * 1000));
+}
+
 /**
- * Analytical Black-Scholes Vanna (dDelta / dIV = dVega / dSpot).
+ * Analytical Black-Scholes Spot Vanna (dDelta / dIV).
  */
 function calculateOptionVanna(
   spot: number,
   strike: number,
   timeYears: number,
-  iv: number
+  ivFrac: number
 ): number {
-  if (spot <= 0 || strike <= 0 || timeYears <= 0.0001 || iv <= 0) return 0;
+  if (spot <= 0 || strike <= 0 || timeYears <= 0 || ivFrac <= 0) return 0;
 
-  const sigma = iv;
   const sqrtT = Math.sqrt(timeYears);
+  const denom = ivFrac * sqrtT;
+  if (denom <= 1e-8) return 0;
+
   const d1 =
-    (Math.log(spot / strike) + (RISK_FREE_RATE + 0.5 * sigma * sigma) * timeYears) /
-    (sigma * sqrtT);
-  const d2 = d1 - sigma * sqrtT;
+    (Math.log(spot / strike) +
+      (RISK_FREE_RATE + 0.5 * ivFrac * ivFrac) * timeYears) /
+    denom;
+  const d2 = d1 - denom;
 
   const pdfD1 = normalPdf(d1);
   if (pdfD1 <= 0) return 0;
 
-  // Vanna = -pdf(d1) * d2 / sigma
-  return -pdfD1 * (d2 / sigma);
+  const vanna = -pdfD1 * (d2 / ivFrac);
+  return Number.isFinite(vanna) ? vanna : 0;
 }
 
 /**
- * Calculates Vanna (dDelta / dIV) across all active strikes.
+ * Calculates Vanna (dDelta / dIV) across strikes strictly using real exchange IV.
  */
 export function calculateNetVannaProfile(
   series: ParsedContractSeries,
@@ -72,16 +106,10 @@ export function calculateNetVannaProfile(
   const effectiveSpot = spot > 0 ? spot : series.spot;
   if (!(effectiveSpot > 0) || series.strikes.length === 0) return [];
 
-  const nowMs = Date.now();
-  const expMs = Date.parse(`${series.expiry}T15:40:00+05:30`);
-  const calcDte =
-    daysToExpiry !== undefined && daysToExpiry >= 0
-      ? daysToExpiry
-      : Number.isFinite(expMs) && expMs > nowMs
-        ? Math.max(0.1, (expMs - nowMs) / (86_400 * 1000))
-        : 1.0;
+  const dteDays = resolveDteDays(series.expiry, daysToExpiry);
+  if (dteDays === null) return [];
 
-  const timeYears = Math.max(0.001, calcDte / 365);
+  const timeYears = dteDays / 365;
   const lot = series.lot || 1;
   const map = series.strikeMap;
   const out: VannaPoint[] = [];
@@ -94,18 +122,27 @@ export function calculateNetVannaProfile(
     const ce = pair.ce;
     const pe = pair.pe;
 
-    const ceIv = ce?.iv && ce.iv > 0 ? ce.iv / 100 : 0.18;
-    const peIv = pe?.iv && pe.iv > 0 ? pe.iv / 100 : 0.18;
+    const hasCeIv = ce?.iv != null && Number.isFinite(ce.iv) && ce.iv > 0;
+    const hasPeIv = pe?.iv != null && Number.isFinite(pe.iv) && pe.iv > 0;
 
-    const ceVanna = calculateOptionVanna(effectiveSpot, k, timeYears, ceIv);
-    const peVanna = calculateOptionVanna(effectiveSpot, k, timeYears, peIv);
+    // Zero Fake Data: skip strike if real exchange IV is unavailable on both legs
+    if (!hasCeIv && !hasPeIv) continue;
 
     const ceOi = ce?.oi ?? 0;
     const peOi = pe?.oi ?? 0;
 
-    const callVannaTotal = Number((ceVanna * ceOi * lot * 0.01).toFixed(2));
-    const putVannaTotal = Number((peVanna * peOi * lot * 0.01).toFixed(2));
-    const netVanna = Number((callVannaTotal - putVannaTotal).toFixed(2));
+    const ceVanna =
+      hasCeIv && ceOi > 0
+        ? calculateOptionVanna(effectiveSpot, k, timeYears, (ce!.iv as number) / 100)
+        : 0;
+    const peVanna =
+      hasPeIv && peOi > 0
+        ? calculateOptionVanna(effectiveSpot, k, timeYears, (pe!.iv as number) / 100)
+        : 0;
+
+    const callVannaTotal = round2(ceVanna * ceOi * lot * 0.01);
+    const putVannaTotal = round2(peVanna * peOi * lot * 0.01);
+    const netVanna = round2(callVannaTotal - putVannaTotal);
 
     out.push({
       strike: k,
@@ -119,7 +156,7 @@ export function calculateNetVannaProfile(
 }
 
 /**
- * Analyzes Vanna Effect: IV Drop/Crush creates dealer buying pressure.
+ * Analyzes Vanna Effect: IV Drop/Crush creates dealer buying tailwind when Net Vanna is positive.
  */
 export function analyzeVannaEffect(
   series: ParsedContractSeries,
@@ -129,11 +166,24 @@ export function analyzeVannaEffect(
   const effectiveSpot = spot > 0 ? spot : series.spot;
   const profile = calculateNetVannaProfile(series, effectiveSpot, daysToExpiry);
 
+  if (profile.length === 0) {
+    return {
+      symbol: series.symbol,
+      expiry: series.expiry,
+      spot: effectiveSpot,
+      hasRealVanna: false,
+      totalNetVanna: 0,
+      vannaRegime: 'UNAVAILABLE',
+      description: 'Vanna unavailable (real exchange Option Chain IV or expiry DTE missing)',
+      vannaProfile: [],
+    };
+  }
+
   let totalNetVanna = 0;
   for (let i = 0; i < profile.length; i++) {
     totalNetVanna += profile[i].netVanna;
   }
-  totalNetVanna = Number(totalNetVanna.toFixed(2));
+  totalNetVanna = round2(totalNetVanna);
 
   let vannaRegime: VannaReport['vannaRegime'] = 'NEUTRAL';
   let description = 'Vanna Effect neutral';
@@ -150,6 +200,7 @@ export function analyzeVannaEffect(
     symbol: series.symbol,
     expiry: series.expiry,
     spot: effectiveSpot,
+    hasRealVanna: true,
     totalNetVanna,
     vannaRegime,
     description,

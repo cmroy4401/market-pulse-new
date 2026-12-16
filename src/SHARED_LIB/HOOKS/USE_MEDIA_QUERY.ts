@@ -4,12 +4,12 @@ import { useCallback, useSyncExternalStore } from 'react';
 
 /**
  * ============================================================================
- * SHARED ZERO-REFLOW MEDIA QUERY HOOK
+ * SHARED ZERO-REFLOW MEDIA QUERY HOOK (REACT 19 CONCURRENT-SAFE)
  * Single Responsibility: Subscribes React components to CSS media queries via
- * a single LRU-cached MediaQueryList + single native listener per normalized
- * query, reading cached boolean state so render never triggers forced style
- * recalculations.
- * Benchmarked: React 19 `useSyncExternalStore` + Mantine / Chakra UI Breakpoints
+ * a single cached MediaQueryList + single native listener per normalized query.
+ * Strictly read-only `getSnapshot` (zero render-phase Map mutations) and
+ * render-to-commit missed-event sync inside `subscribe`.
+ * Benchmarked: React 19 `useSyncExternalStore` + Mantine / Chakra Breakpoints.
  * ============================================================================
  */
 
@@ -61,7 +61,22 @@ function evictIdleEntriesIfNeeded(): void {
   }
 }
 
-function getOrCreateEntry(rawQuery: string): CachedMediaEntry | null {
+function getExistingEntry(query: string): CachedMediaEntry | null {
+  if (
+    !query ||
+    typeof window === 'undefined' ||
+    typeof window.matchMedia !== 'function'
+  ) {
+    return null;
+  }
+  const existing = mediaCache.get(query);
+  if (!existing || existing.source !== window.matchMedia) {
+    return null;
+  }
+  return existing;
+}
+
+function ensureEntry(rawQuery: string, touchLru = false): CachedMediaEntry | null {
   const query = rawQuery ? rawQuery.trim() : '';
   if (
     !query ||
@@ -74,9 +89,10 @@ function getOrCreateEntry(rawQuery: string): CachedMediaEntry | null {
   const existing = mediaCache.get(query);
   if (existing) {
     if (existing.source === window.matchMedia) {
-      // True LRU promotion on hit
-      mediaCache.delete(query);
-      mediaCache.set(query, existing);
+      if (touchLru) {
+        mediaCache.delete(query);
+        mediaCache.set(query, existing);
+      }
       return existing;
     }
     detachEntry(query, existing);
@@ -116,16 +132,22 @@ function getOrCreateEntry(rawQuery: string): CachedMediaEntry | null {
 
 /**
  * Returns whether the given CSS media query currently matches.
- * Zero layout thrashing: reads cached boolean state updated asynchronously by
- * native `change` events instead of evaluating `.matches` inside render.
+ * Zero layout thrashing & React 19 concurrent-safe: `getSnapshot` reads
+ * cached state without mutating Map order during render.
  */
 export function useMediaQuery(query: string, serverFallback = false): boolean {
   const normalizedQuery = query ? query.trim() : '';
 
   const subscribe = useCallback(
     (onStoreChange: () => void): (() => void) => {
-      const entry = getOrCreateEntry(normalizedQuery);
+      const entry = ensureEntry(normalizedQuery, true);
       if (!entry) return () => {};
+
+      // Guard against media changes occurring between initial render and commit
+      if (entry.matches !== entry.list.matches) {
+        entry.matches = entry.list.matches;
+        onStoreChange();
+      }
 
       entry.listeners.add(onStoreChange);
       return () => {
@@ -136,8 +158,11 @@ export function useMediaQuery(query: string, serverFallback = false): boolean {
   );
 
   const getSnapshot = useCallback((): boolean => {
-    const entry = getOrCreateEntry(normalizedQuery);
-    return entry ? entry.matches : serverFallback;
+    const existing = getExistingEntry(normalizedQuery);
+    if (existing) return existing.matches;
+
+    const created = ensureEntry(normalizedQuery, false);
+    return created ? created.matches : serverFallback;
   }, [normalizedQuery, serverFallback]);
 
   return useSyncExternalStore(
@@ -165,4 +190,9 @@ export function usePrefersReducedMotion(): boolean {
 /** Semantic helper for coarse touch pointers. */
 export function useIsCoarsePointer(): boolean {
   return useMediaQuery(MEDIA_QUERIES.COARSE_POINTER);
+}
+
+/** Semantic helper for hover-capable pointers. */
+export function useIsHoverCapable(): boolean {
+  return useMediaQuery(MEDIA_QUERIES.HOVER_CAPABLE);
 }

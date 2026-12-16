@@ -4,12 +4,14 @@
  * ============================================================================
  * INSTITUTIONAL NUMBER FORMATTING ENGINE
  * Single Responsibility: High-frequency, zero-allocation number formatters for
- * Spot Prices, Strikes/Levels, Option OI, Implied Volatility, Percentages,
- * R-Multiples, and Indian Rupee (INR) Capital/Risk metrics.
- * Benchmarked: TradingView Lightweight Charts PriceFormatter + OpenBB
+ * Spot Prices, Tick-Snapped Prices, Option Greeks, Strikes/Levels, Option OI,
+ * Implied Volatility, Percentages, R-Multiples, and INR Capital/Risk metrics.
+ * Benchmarked: TradingView Lightweight Charts PriceFormatter + CCXT + OpenBB.
  * Zero DOM, Zero React, Zero Fake-Zero Fallbacks, Zero Negative-Zero Glitches.
  * ============================================================================
  */
+
+export type GreekKind = 'delta' | 'gamma' | 'theta' | 'vega' | 'rho' | 'iv';
 
 const EM_DASH = '—';
 const TRUE_MINUS = '−'; // U+2212 for crisp tabular column alignment
@@ -68,6 +70,15 @@ const INR_FORMATTERS: readonly Intl.NumberFormat[] = Object.freeze([
   }),
 ]);
 
+const GREEK_DECIMALS: Readonly<Record<Exclude<GreekKind, 'iv'>, number>> =
+  Object.freeze({
+    delta: 3,
+    gamma: 4,
+    theta: 2,
+    vega: 2,
+    rho: 2,
+  });
+
 function isValidNumber(val: number | undefined | null): val is number {
   return typeof val === 'number' && Number.isFinite(val);
 }
@@ -104,7 +115,6 @@ function trimTrailingZeros(fixedStr: string): string {
 /**
  * Universal Compact Formatter (Thousands as K, Lakhs as L, Crores as Cr).
  * Supports 0 to 4 decimal places for sub-1000 values (e.g. Option Greeks).
- * E.g. 150000 -> "1.5L", 9999600 -> "1.00Cr", -0.0001 -> "0".
  */
 export function fmtNum(
   num: number | undefined | null,
@@ -190,6 +200,19 @@ export function compactUnits(units: number | undefined | null): string {
 }
 
 /**
+ * Signed Compact Unit Formatter for OI Additions / Volume Deltas ("+1.25 L", "−40.5 K", "0").
+ * Uses true Unicode minus (U+2212) and returns '—' on missing/invalid inputs.
+ */
+export function signedCompactUnits(units: number | undefined | null): string {
+  if (!isValidNumber(units)) return EM_DASH;
+  if (units === 0) return '0';
+
+  const body = compactUnits(Math.abs(units));
+  if (body === EM_DASH || body === '0') return body;
+  return `${units < 0 ? TRUE_MINUS : '+'}${body}`;
+}
+
+/**
  * Strict 2-decimal formatter for Spot Prices, Option Premiums, Entry, SL, and Targets.
  * Eliminates negative-zero ("-0.00") output.
  */
@@ -198,6 +221,26 @@ export function fmtPrice(price: number | undefined | null): string {
   const rounded = roundFixedAbs(Math.abs(price), 2);
   const sign = price < 0 && rounded > 0 ? '-' : '';
   return `${sign}${FIXED_DP_FORMATTERS[2].format(rounded)}`;
+}
+
+/**
+ * TradingView / CCXT Tick-Size Precision Formatter:
+ * Snaps prices to exact exchange tick increments (default NSE ₹0.05) before formatting.
+ */
+export function fmtTickPrice(
+  price: number | undefined | null,
+  tickSize = 0.05,
+  decimals = 2
+): string {
+  if (!isValidNumber(price)) return EM_DASH;
+  const dp = clampDecimals(decimals, 4);
+  const safeTick =
+    isValidNumber(tickSize) && tickSize > 0 ? tickSize : 0.05;
+
+  const snapped = Math.round(price / safeTick) * safeTick;
+  const rounded = roundFixedAbs(Math.abs(snapped), dp);
+  const sign = snapped < 0 && rounded > 0 ? '-' : '';
+  return `${sign}${FIXED_DP_FORMATTERS[dp].format(rounded)}`;
 }
 
 /**
@@ -230,6 +273,30 @@ export function fmtIvChange(delta: number | undefined | null): string {
   const digits = FIXED_DP_FORMATTERS[2].format(rounded);
   if (rounded === 0) return `${digits} pts`;
   return `${delta < 0 ? TRUE_MINUS : '+'}${digits} pts`;
+}
+
+/**
+ * OpenBB / QuantConnect Option Greek Formatter:
+ * - delta: 3 decimals (e.g. "+0.524", "−0.480")
+ * - gamma: 4 decimals (e.g. "0.0018")
+ * - theta / vega / rho: 2 decimals (e.g. "−14.25", "+12.40")
+ * - iv: delegates to `fmtIv`
+ */
+export function fmtGreek(
+  value: number | undefined | null,
+  kind: GreekKind,
+  signed = kind === 'delta' || kind === 'theta'
+): string {
+  if (kind === 'iv') return fmtIv(value);
+  if (!isValidNumber(value)) return EM_DASH;
+
+  const dp = GREEK_DECIMALS[kind] ?? 2;
+  const rounded = roundFixedAbs(Math.abs(value), dp);
+  const digits = FIXED_DP_FORMATTERS[dp].format(rounded);
+
+  if (rounded === 0) return digits;
+  if (value < 0) return `${TRUE_MINUS}${digits}`;
+  return signed ? `+${digits}` : digits;
 }
 
 /**
@@ -287,7 +354,6 @@ export function fmtR(
 
 /**
  * Cached Indian Rupee (INR) Currency Formatter for Capital, Margin, P&L & Risk displays.
- * E.g. 125000 -> "₹1,25,000", -2500 -> "−₹2,500", signed +2500 -> "+₹2,500".
  */
 export function fmtInr(
   amount: number | undefined | null,
@@ -306,7 +372,6 @@ export function fmtInr(
 
 /**
  * Compact Indian Rupee (INR) Formatter ("₹1.25 Cr", "₹14.5 L", "₹25.0 K").
- * Ideal for dense option turnover, capital budget, and risk badges.
  */
 export function fmtInrCompact(
   amount: number | undefined | null,

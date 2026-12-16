@@ -1,19 +1,20 @@
 // src/SHARED_LIB/SESSION/MARKET_SESSION.ts
 
 import {
-  isTradingDay,
   getIstDateInt,
+  getMuhuratSessionBoundsMinutes,
   getPreviousTradingDay,
   isMuhuratTradingDay,
+  isTradingDay,
 } from './MARKET_CALENDAR';
 
 /**
  * ============================================================================
  * NSE MARKET SESSION & TIME BOUNDARY ENGINE
- * Single Responsibility: Intraday Open/Close Bounds, CAS Rules (15:40 Close),
- * Expiry Settlement Checks, Trading Days Until Expiry, Session Progress,
- * and IST Market Parts Decomposition.
- * Benchmarked: QuantConnect Lean (ExchangeHours) + OpenBB Trading Session
+ * Single Responsibility: Intraday Open/Close Bounds, Historical & Revised CAS
+ * Rules (Aug 2026 & Dec 7, 2026), Per-Date Muhurat Bounds, Expiry Settlement
+ * Checks, Trading Days Until Expiry, Session Progress, and IST Parts.
+ * Benchmarked: QuantConnect Lean (ExchangeHours) + OpenBB Trading Session.
  * Zero DOM, Zero `new Date()` Allocation in Hot Tick Paths, Pure Epoch Math.
  * ============================================================================
  */
@@ -23,20 +24,28 @@ const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 const EXPIRY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-export const MARKET_OPEN_MINUTE = 9 * 60 + 15;        // 555 (09:15 IST)
-export const CAS_START_MINUTE = 15 * 60 + 15;        // 915 (15:15 IST)
-export const CAS_END_MINUTE = 15 * 60 + 35;          // 935 (15:35 IST)
-export const LEGACY_CLOSE_MINUTE = 15 * 60 + 30;      // 930 (15:30 IST)
-export const DERIVATIVES_CLOSE_MINUTE = 15 * 60 + 40; // 940 (15:40 IST)
-export const MARKET_CLOSE_MINUTE = DERIVATIVES_CLOSE_MINUTE;
+export const MARKET_OPEN_MINUTE = 9 * 60 + 15;             // 555 (09:15 IST)
+export const LEGACY_CLOSE_MINUTE = 15 * 60 + 30;           // 930 (15:30 IST)
 
-/** Special 1-hour Muhurat Trading Session Bounds (18:15 to 19:15 IST) */
-export const MUHURAT_OPEN_MINUTE = 18 * 60 + 15;      // 1095 (18:15 IST)
-export const MUHURAT_CLOSE_MINUTE = 19 * 60 + 15;     // 1155 (19:15 IST)
-
-/** Effective date when NSE changed F&O close to 15:40 (3 August 2026) */
+// Phase 1 CAS (3 Aug 2026 – 6 Dec 2026)
 export const CAS_EFFECTIVE_DATE = '2026-08-03';
 export const CAS_EFFECTIVE_DATE_INT = 20260803;
+export const CAS_PHASE1_START_MINUTE = 15 * 60 + 15;       // 915 (15:15 IST)
+export const CAS_PHASE1_END_MINUTE = 15 * 60 + 35;         // 935 (15:35 IST)
+export const CAS_PHASE1_CLOSE_MINUTE = 15 * 60 + 40;       // 940 (15:40 IST)
+
+// Phase 2 Revised CAS (Effective 7 Dec 2026 onward)
+export const REVISED_CAS_EFFECTIVE_DATE = '2026-12-07';
+export const REVISED_CAS_EFFECTIVE_DATE_INT = 20261207;
+export const CAS_START_MINUTE = 15 * 60 + 30;              // 930 (15:30 IST)
+export const CAS_END_MINUTE = 15 * 60 + 40;                // 940 (15:40 IST)
+export const DERIVATIVES_CLOSE_MINUTE = 15 * 60 + 45;      // 945 (15:45 IST)
+export const INDEX_EXPIRY_CLOSE_MINUTE = 15 * 60 + 30;     // 930 (15:30 IST for expiring Index contracts)
+export const MARKET_CLOSE_MINUTE = DERIVATIVES_CLOSE_MINUTE;
+
+// Fallback Muhurat defaults (actual dates read per-date schedule from MARKET_CALENDAR)
+export const MUHURAT_OPEN_MINUTE = 18 * 60 + 15;
+export const MUHURAT_CLOSE_MINUTE = 19 * 60 + 15;
 
 export type MarketPhase =
   | 'closed'
@@ -57,6 +66,11 @@ export interface MarketTimeParts {
   readonly minuteOfDay: number;
 }
 
+export interface SessionCloseOptions {
+  /** Expiring Index derivatives settle at 15:30 IST on their expiry day (post 7 Dec 2026). */
+  readonly isIndex?: boolean;
+}
+
 /**
  * Normalizes Unix seconds (< 1e12), Unix milliseconds (>= 1e12), or Date objects
  * into validated epoch milliseconds. Throws RangeError on non-finite or <= 0 inputs.
@@ -72,8 +86,8 @@ export function normalizeSessionEpochMs(
 }
 
 /**
- * Parses a YYYY-MM-DD date string into a validated integer (YYYYMMDD) or null.
- * Prevents NaN fall-through on malformed expiry strings.
+ * Parses a YYYY-MM-DD date string into a calendar-verified integer (YYYYMMDD) or null.
+ * Rejects impossible dates like 2026-02-31.
  */
 function parseYmdToInt(dateStr: string): number | null {
   if (!dateStr || !EXPIRY_DATE_RE.test(dateStr)) return null;
@@ -88,6 +102,14 @@ function parseYmdToInt(dateStr: string): number | null {
     m > 12 ||
     d < 1 ||
     d > 31
+  ) {
+    return null;
+  }
+  const verify = new Date(Date.UTC(y, m - 1, d));
+  if (
+    verify.getUTCFullYear() !== y ||
+    verify.getUTCMonth() + 1 !== m ||
+    verify.getUTCDate() !== d
   ) {
     return null;
   }
@@ -132,29 +154,40 @@ export function getIstMinuteOfDay(time: number | Date = Date.now()): number {
 }
 
 /**
- * Accurately determines the option market close minute for a specific date.
- * Handles the historical shift from 15:30 to 15:40 CAS rules and Muhurat 19:15 close.
- */
-export function marketCloseMinuteFor(time: number | Date = Date.now()): number {
-  const safeMs = normalizeSessionEpochMs(time);
-  if (isMuhuratTradingDay(safeMs)) {
-    return MUHURAT_CLOSE_MINUTE;
-  }
-  const dateInt = getIstDateInt(safeMs);
-  return dateInt >= CAS_EFFECTIVE_DATE_INT
-    ? DERIVATIVES_CLOSE_MINUTE
-    : LEGACY_CLOSE_MINUTE;
-}
-
-/**
- * Returns the market open minute for a specific date (handles Muhurat 18:15 vs regular 09:15).
+ * Returns the market open minute for a specific date (handles per-date Muhurat vs regular 09:15 IST).
  */
 export function marketOpenMinuteFor(time: number | Date = Date.now()): number {
   const safeMs = normalizeSessionEpochMs(time);
-  if (isMuhuratTradingDay(safeMs)) {
-    return MUHURAT_OPEN_MINUTE;
-  }
+  const muhurat = getMuhuratSessionBoundsMinutes(safeMs);
+  if (muhurat) return muhurat.openMin;
   return MARKET_OPEN_MINUTE;
+}
+
+/**
+ * Accurately determines the market/derivatives close minute for a specific IST date:
+ * - Muhurat Day: exact annual Muhurat close minute from MARKET_CALENDAR
+ * - Pre 3 Aug 2026: 15:30 IST
+ * - 3 Aug 2026 – 6 Dec 2026: 15:40 IST (CAS Phase 1)
+ * - From 7 Dec 2026: 15:45 IST (Revised CAS; 15:30 IST if expiring Index option)
+ */
+export function marketCloseMinuteFor(
+  time: number | Date = Date.now(),
+  options?: SessionCloseOptions
+): number {
+  const safeMs = normalizeSessionEpochMs(time);
+  const muhurat = getMuhuratSessionBoundsMinutes(safeMs);
+  if (muhurat) return muhurat.closeMin;
+
+  const dateInt = getIstDateInt(safeMs);
+  if (dateInt >= REVISED_CAS_EFFECTIVE_DATE_INT) {
+    return options?.isIndex
+      ? INDEX_EXPIRY_CLOSE_MINUTE
+      : DERIVATIVES_CLOSE_MINUTE;
+  }
+  if (dateInt >= CAS_EFFECTIVE_DATE_INT) {
+    return CAS_PHASE1_CLOSE_MINUTE;
+  }
+  return LEGACY_CLOSE_MINUTE;
 }
 
 /**
@@ -176,14 +209,15 @@ export function isMarketSessionTime(time: number | Date = Date.now()): boolean {
  * of the session on a given date using zero-allocation integer math.
  */
 export function marketSessionBounds(
-  time: number | Date = Date.now()
+  time: number | Date = Date.now(),
+  options?: SessionCloseOptions
 ): { open: number; close: number } {
   const safeMs = normalizeSessionEpochMs(time);
   const istDayStartMs =
     Math.floor((safeMs + IST_OFFSET_MS) / DAY_MS) * DAY_MS;
   const midnightIstEpoch = istDayStartMs - IST_OFFSET_MS;
   const openMin = marketOpenMinuteFor(safeMs);
-  const closeMin = marketCloseMinuteFor(safeMs);
+  const closeMin = marketCloseMinuteFor(safeMs, options);
 
   return {
     open: midnightIstEpoch + openMin * MINUTE_MS,
@@ -193,12 +227,14 @@ export function marketSessionBounds(
 
 /**
  * Precise Expiry Settlement Check.
- * An expiry is settled only when its specific date's derivatives close minute has passed.
- * Malformed date strings safely return false (never misclassified as today's expiry).
+ * An expiry is settled only when its specific date's derivatives close minute has passed
+ * (15:30 IST for expiring Index contracts post 7 Dec 2026; 15:45 IST for stock F&O).
+ * Malformed date strings safely return false.
  */
 export function isExpirySettled(
   expiryDateStr: string,
-  time: number | Date = Date.now()
+  time: number | Date = Date.now(),
+  options?: SessionCloseOptions
 ): boolean {
   const expiryInt = parseYmdToInt(expiryDateStr);
   if (expiryInt === null) return false;
@@ -209,8 +245,7 @@ export function isExpirySettled(
   if (expiryInt < currentInt) return true;
   if (expiryInt > currentInt) return false;
 
-  // If expiry is TODAY, it settles strictly after today's derivatives close minute
-  return getIstMinuteOfDay(safeMs) > marketCloseMinuteFor(safeMs);
+  return getIstMinuteOfDay(safeMs) > marketCloseMinuteFor(safeMs, options);
 }
 
 /**
@@ -218,20 +253,22 @@ export function isExpirySettled(
  */
 export function filterLiveExpiries(
   expiries: readonly string[],
-  time: number | Date = Date.now()
+  time: number | Date = Date.now(),
+  options?: SessionCloseOptions
 ): string[] {
   const safeMs = normalizeSessionEpochMs(time);
   const unique = Array.from(new Set(expiries));
   return unique
     .filter(
-      (exp) => parseYmdToInt(exp) !== null && !isExpirySettled(exp, safeMs)
+      (exp) =>
+        parseYmdToInt(exp) !== null && !isExpirySettled(exp, safeMs, options)
     )
     .sort();
 }
 
 /**
- * Evaluates trader-facing market phase (pre-open, continuous, closing-auction,
- * derivatives-close, muhurat-session, closed).
+ * Evaluates trader-facing market phase across Pre-CAS, CAS Phase 1,
+ * Revised CAS (Dec 7, 2026+), and Muhurat special sessions.
  */
 export function getMarketPhase(time: number | Date = Date.now()): MarketPhase {
   const safeMs = normalizeSessionEpochMs(time);
@@ -240,29 +277,36 @@ export function getMarketPhase(time: number | Date = Date.now()): MarketPhase {
   const minOfDay = getIstMinuteOfDay(safeMs);
 
   if (isMuhuratTradingDay(safeMs)) {
-    return minOfDay >= MUHURAT_OPEN_MINUTE && minOfDay <= MUHURAT_CLOSE_MINUTE
-      ? 'muhurat-session'
-      : 'closed';
+    const muhurat = getMuhuratSessionBoundsMinutes(safeMs);
+    if (!muhurat) return 'closed';
+    if (minOfDay < muhurat.openMin) return 'pre-open';
+    return minOfDay <= muhurat.closeMin ? 'muhurat-session' : 'closed';
   }
 
   if (minOfDay < MARKET_OPEN_MINUTE) return 'pre-open';
 
   const dateInt = getIstDateInt(safeMs);
-  const casApplies = dateInt >= CAS_EFFECTIVE_DATE_INT;
 
-  if (!casApplies) {
-    return minOfDay <= LEGACY_CLOSE_MINUTE ? 'continuous' : 'closed';
+  if (dateInt >= REVISED_CAS_EFFECTIVE_DATE_INT) {
+    if (minOfDay < CAS_START_MINUTE) return 'continuous';
+    if (minOfDay < CAS_END_MINUTE) return 'closing-auction';
+    if (minOfDay <= DERIVATIVES_CLOSE_MINUTE) return 'derivatives-close';
+    return 'closed';
   }
 
-  if (minOfDay < CAS_START_MINUTE) return 'continuous';
-  if (minOfDay < CAS_END_MINUTE) return 'closing-auction';
-  if (minOfDay <= DERIVATIVES_CLOSE_MINUTE) return 'derivatives-close';
-  return 'closed';
+  if (dateInt >= CAS_EFFECTIVE_DATE_INT) {
+    if (minOfDay < CAS_PHASE1_START_MINUTE) return 'continuous';
+    if (minOfDay < CAS_PHASE1_END_MINUTE) return 'closing-auction';
+    if (minOfDay <= CAS_PHASE1_CLOSE_MINUTE) return 'derivatives-close';
+    return 'closed';
+  }
+
+  return minOfDay <= LEGACY_CLOSE_MINUTE ? 'continuous' : 'closed';
 }
 
 /**
  * Progress of the current market session (0.0 to 1.0).
- * Used for volume extrapolation and timeline rendering.
+ * Used for intraday volume pace & timeline normalization.
  */
 export function marketSessionProgress(time: number | Date = Date.now()): number {
   const safeMs = normalizeSessionEpochMs(time);

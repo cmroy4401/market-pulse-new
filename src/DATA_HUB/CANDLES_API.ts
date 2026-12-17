@@ -12,13 +12,14 @@ import { sharedFetchJson } from './REQUEST_CACHE';
 /**
  * ============================================================================
  * CANDLES REST API FETCHER
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: /api/candles/history & /api/candles/intraday fetchers.
  * Pure network boundary, strict interval validation, non-overlapping chunk
  * pagination, bounded 4-worker concurrency pool, early-abort on failure,
  * tuple sanitization, and guaranteed ascending chronological sort order.
- * Benchmarked Patterns:
- *   1. CCXT: Non-overlapping date pagination, 4-worker pool & ascending dedupe.
- *   2. TanStack Query v5: Tagged zero-copy micro-cache (`swrMs: 0`).
+ *
  * Zero state storage, zero UI, zero fake candles.
  * ============================================================================
  */

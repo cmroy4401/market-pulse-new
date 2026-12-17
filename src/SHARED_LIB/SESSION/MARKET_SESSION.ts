@@ -11,10 +11,12 @@ import {
 /**
  * ============================================================================
  * NSE MARKET SESSION & TIME BOUNDARY ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Intraday Open/Close Bounds, Historical & Revised CAS
  * Rules (Aug 2026 & Dec 7, 2026), Per-Date Muhurat Bounds, Expiry Settlement
  * Checks, Trading Days Until Expiry, Session Progress, and IST Parts.
- * Benchmarked: QuantConnect Lean (ExchangeHours) + OpenBB Trading Session.
  * Zero DOM, Zero `new Date()` Allocation in Hot Tick Paths, Pure Epoch Math.
  * ============================================================================
  */
@@ -367,7 +369,6 @@ export function getLatestTradingSessionDate(
 }
 
 /**
- * QuantConnect Lean Pattern:
  * Calculates exact trading sessions remaining until expiry (fractional).
  */
 export function tradingDaysUntil(

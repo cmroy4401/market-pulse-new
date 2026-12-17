@@ -3,10 +3,13 @@
 /**
  * ============================================================================
  * CENTRAL MARKET DOMAIN TYPE CONTRACTS
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Pure TypeScript interfaces & discriminated unions for
  * Spot Quotes, Master Instruments/Sectors, Connection Telemetry, Real Options,
  * and Session Clock Injection.
- * Benchmarked: OpenBB EquityQuote + QuantConnect Lean OptionContract
+ *
  * Zero runtime logic, zero UI, zero network fetch, zero `any`.
  * ============================================================================
  */
@@ -29,8 +32,7 @@ export type BuildupType =
 
 /**
  * Normalized Live Spot Quote Snapshot (100% Spot Price & Real Market Data).
- * Benchmarked against CCXT Ticker & OpenBB EquityQuote standards:
- * carries precomputed `changePts` (rupees delta) alongside `changePct`.
+ * Carries precomputed `changePts` (rupees delta) alongside `changePct`.
  */
 export interface Quote {
   symbol: string;
@@ -124,7 +126,7 @@ export type AtmOptionPremium = AtmOptionRecord;
 
 /**
  * Verified Real Option Leg Snapshot (Zero Guessed Premiums, Zero Fake Deltas).
- * Benchmarked: QuantConnect Lean & OpenBB (carries Delta, Gamma, Theta, Vega).
+ * Carries real Delta, Gamma, Theta, Vega and liquidity metadata:
  * - Index: 1-Step ITM (ITM1)
  * - Stock: Exact ATM (ATM)
  */

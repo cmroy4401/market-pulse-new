@@ -1,5 +1,4 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/FRESHNESS_TRACKER.ts
-
 import type { LabCandle } from '../CORE/FEATURE_BUILDER';
 import { marketParts } from '../../SHARED_LIB/SESSION';
 
@@ -9,11 +8,14 @@ import { marketParts } from '../../SHARED_LIB/SESSION';
  * Single Responsibility: Tracks intraday retest count for active levels (Call/Put
  * Wall, VAH, VAL, LVN), rating 1st Touch (Strongest) vs 3+ Retests (Weak/Breakdown)
  * without drawing trade boxes.
- * Benchmarked: ModFlow OrderFlow Analysis Suite Level Lifecycle Tracker.
- * 100% Real Candle Data. Zero Fake Counters. Zero UI. Zero External Links.
+ *
+ * Benchmarked Patterns:
+ *   1. Institutional Order Flow: Level lifecycle tracking for reaction probability.
+ *   2. Market Profile: Acceptance vs Rejection via touch frequency.
+ *
+ * Pure Math. Zero UI. Zero Fake Data.
  * ============================================================================
  */
-
 export type FreshnessRating =
   | 'UNTESTED_FRESH'
   | 'FIRST_TOUCH_STRONGEST'
@@ -69,8 +71,8 @@ export function evaluateLevelFreshness(
   }
 
   const sessionDateKey = resolveLatestSessionDateKey(candles);
-
-  // Filter candles belonging strictly to the latest active IST trading session in buffer
+  
+  // Filter candles belonging strictly to the latest active IST trading session
   const sessionCandles: Array<{ c: LabCandle; idx: number }> = [];
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
@@ -158,7 +160,6 @@ export function evaluateMultipleLevelsFreshness(
       : marketParts(Date.now()).dateKey;
 
   const trackedLevels: LevelFreshnessInfo[] = [];
-
   for (let i = 0; i < levels.length; i++) {
     const { price, label } = levels[i];
     if (price > 0 && Number.isFinite(price)) {

@@ -1,8 +1,10 @@
 /**
  * ============================================================================
  * FILE: server/NEWS_FEED.mjs
- * STEP 04/16 — ALL-IN-ONE FINANCIAL NEWS & NLP SENTIMENT AGGREGATOR
+ * ALL-IN-ONE FINANCIAL NEWS & NLP SENTIMENT AGGREGATOR
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Multi-source Indian & global financial RSS scraper
  * and entity matcher for the AI News & Macro Events Agent.
  * Zero external npm dependencies. Fast, parallel, fail-safe.
@@ -11,10 +13,6 @@
  *   1. Direct Finance RSS Pool (Moneycontrol, ET, LiveMint, FE, Bloomberg, etc.)
  *   2. Yahoo Finance RSS for specific NSE underlyings
  *   3. Google News India RSS (Finance-domain filtered)
- *
- * Benchmarked Patterns:
- *   1. Fastify / RSS-Streamer: Non-blocking parallel Promise.allSettled pipeline.
- *   2. Bounded In-Memory Cache: 15-min TTL with FIFO eviction (Max 300 symbols).
  * ============================================================================
  */
 
@@ -251,7 +249,7 @@ async function fetchGoogleGeneralNews(cleanSym, shortName) {
 }
 
 /**
- * Main news aggregator API called by `server/ROUTES/NEWS.mjs`.
+ * Main news aggregator API called by server router.
  */
 export async function fetchSymbolNews(sym, name = '', limit = 10) {
   const cleanSym = String(sym || '').toUpperCase().trim();

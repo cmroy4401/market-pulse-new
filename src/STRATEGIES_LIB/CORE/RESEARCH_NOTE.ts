@@ -6,11 +6,12 @@ import type { LabCandle } from './FEATURE_BUILDER';
 /**
  * ============================================================================
  * COMPANY RESEARCH NOTE & 5-PILLAR SCORE ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Builds 5-pillar technical/strength scorecard, sector
  * macro drivers, live same-sector peers, and dynamic SWOT report strictly from
  * real DATA_HUB quotes and historical candles.
- * Benchmarked: QuantConnect Tear-Sheet & Institutional Equity Research Model.
- * 100% Real Data. Zero Fake Fallbacks. Zero UI. Zero External Links.
  * ============================================================================
  */
 
@@ -61,71 +62,171 @@ const SECTOR_PROFILES: Readonly<
   pvt_bank: {
     what: 'Takes deposits and lends across retail, corporate and credit cards; earns the Net Interest Margin (NIM) spread.',
     drivers: [
-      { factor: 'Credit / Loan Growth', effect: 'positive', why: 'Stronger credit demand directly lifts interest income' },
-      { factor: 'RBI Interest Rates', effect: 'mixed', why: 'Rate cuts boost loan volume but compress NIM short-term' },
-      { factor: 'Asset Quality / Credit Cost', effect: 'negative', why: 'Higher unsecured NPAs increase provisioning and hurt profits' },
+      {
+        factor: 'Credit / Loan Growth',
+        effect: 'positive',
+        why: 'Stronger credit demand directly lifts interest income',
+      },
+      {
+        factor: 'RBI Interest Rates',
+        effect: 'mixed',
+        why: 'Rate cuts boost loan volume but compress NIM short-term',
+      },
+      {
+        factor: 'Asset Quality / Credit Cost',
+        effect: 'negative',
+        why: 'Higher unsecured NPAs increase provisioning and hurt profits',
+      },
     ],
   },
   psu_bank: {
     what: 'Public sector banking powerhouse focused on infrastructure, corporate, rural and sovereign-backed lending.',
     drivers: [
-      { factor: 'Treasury Bond Yields', effect: 'positive', why: 'Falling G-Sec yields generate mark-to-market treasury gains' },
-      { factor: 'PSU Capex Cycle', effect: 'positive', why: 'Government infra spending expands wholesale loan books' },
-      { factor: 'Net NPA Trajectory', effect: 'mixed', why: 'Recovery upgrades support ROE; slippages trigger sharp pullbacks' },
+      {
+        factor: 'Treasury Bond Yields',
+        effect: 'positive',
+        why: 'Falling G-Sec yields generate mark-to-market treasury gains',
+      },
+      {
+        factor: 'PSU Capex Cycle',
+        effect: 'positive',
+        why: 'Government infra spending expands wholesale loan books',
+      },
+      {
+        factor: 'Net NPA Trajectory',
+        effect: 'mixed',
+        why: 'Recovery upgrades support ROE; slippages trigger sharp pullbacks',
+      },
     ],
   },
   nbfc: {
     what: 'Non-banking financial lender providing consumer finance, vehicle loans, housing credit, or wealth management.',
     drivers: [
-      { factor: 'Cost of Borrowing', effect: 'mixed', why: 'Lower bond market rates expand lending spreads directly' },
-      { factor: 'Festive & Retail Demand', effect: 'positive', why: 'Higher consumer durable and auto sales lift AUM growth' },
-      { factor: 'RBI Liquidity Rules', effect: 'negative', why: 'Higher risk weights raise capital requirements' },
+      {
+        factor: 'Cost of Borrowing',
+        effect: 'mixed',
+        why: 'Lower bond market rates expand lending spreads directly',
+      },
+      {
+        factor: 'Festive & Retail Demand',
+        effect: 'positive',
+        why: 'Higher consumer durable and auto sales lift AUM growth',
+      },
+      {
+        factor: 'RBI Liquidity Rules',
+        effect: 'negative',
+        why: 'Higher risk weights raise capital requirements',
+      },
     ],
   },
   it: {
     what: 'Builds and maintains enterprise software, cloud & AI systems primarily for US and European clients.',
     drivers: [
-      { factor: 'US Tech Budgets', effect: 'positive', why: 'Higher US/EU IT spending drives large deal wins (TCV)' },
-      { factor: 'Rupee vs USD', effect: 'positive', why: 'Revenues are earned in USD while delivery costs are mostly INR' },
-      { factor: 'US Fed & Macro Slowdown', effect: 'negative', why: 'Delayed discretionary projects compress quarterly revenue growth' },
+      {
+        factor: 'US Tech Budgets',
+        effect: 'positive',
+        why: 'Higher US/EU IT spending drives large deal wins (TCV)',
+      },
+      {
+        factor: 'Rupee vs USD',
+        effect: 'positive',
+        why: 'Revenues are earned in USD while delivery costs are mostly INR',
+      },
+      {
+        factor: 'US Fed & Macro Slowdown',
+        effect: 'negative',
+        why: 'Delayed discretionary projects compress quarterly revenue growth',
+      },
     ],
   },
   auto: {
     what: 'Manufactures passenger vehicles, commercial trucks, two-wheelers or critical auto components.',
     drivers: [
-      { factor: 'Monthly Wholesale Volumes', effect: 'positive', why: 'Strong monthly dispatch data drives earnings upgrades' },
-      { factor: 'Steel & Aluminium Prices', effect: 'negative', why: 'Rising metal input costs squeeze EBITDA margins' },
-      { factor: 'Monsoon & Rural Income', effect: 'positive', why: 'Good monsoons lift tractor and entry-level two-wheeler demand' },
+      {
+        factor: 'Monthly Wholesale Volumes',
+        effect: 'positive',
+        why: 'Strong monthly dispatch data drives earnings upgrades',
+      },
+      {
+        factor: 'Steel & Aluminium Prices',
+        effect: 'negative',
+        why: 'Rising metal input costs squeeze EBITDA margins',
+      },
+      {
+        factor: 'Monsoon & Rural Income',
+        effect: 'positive',
+        why: 'Good monsoons lift tractor and entry-level two-wheeler demand',
+      },
     ],
   },
   pharma: {
     what: 'Develops generic formulations, specialty drugs, APIs and hospital/diagnostic services for India and US markets.',
     drivers: [
-      { factor: 'USFDA Plant Clearances', effect: 'positive', why: 'Clean inspections unlock high-margin US drug launches' },
-      { factor: 'US Generic Price Erosion', effect: 'negative', why: 'Intense generic competition pressures export margins' },
-      { factor: 'Domestic Chronic Mix', effect: 'positive', why: 'Steady Indian chronic therapy sales stabilize cash flows' },
+      {
+        factor: 'USFDA Plant Clearances',
+        effect: 'positive',
+        why: 'Clean inspections unlock high-margin US drug launches',
+      },
+      {
+        factor: 'US Generic Price Erosion',
+        effect: 'negative',
+        why: 'Intense generic competition pressures export margins',
+      },
+      {
+        factor: 'Domestic Chronic Mix',
+        effect: 'positive',
+        why: 'Steady Indian chronic therapy sales stabilize cash flows',
+      },
     ],
   },
   metal: {
     what: 'Produces ferrous (steel, iron ore) and non-ferrous (aluminium, copper, zinc) industrial commodities.',
     drivers: [
-      { factor: 'China Demand & Stimulus', effect: 'positive', why: 'Chinese infra stimulus boosts global LME metal prices' },
-      { factor: 'Coking Coal / Power Cost', effect: 'negative', why: 'Input energy spikes compress per-tonne EBITDA spreads' },
-      { factor: 'Domestic Infra Spend', effect: 'positive', why: 'Strong Indian construction keeps domestic steel demand firm' },
+      {
+        factor: 'China Demand & Stimulus',
+        effect: 'positive',
+        why: 'Chinese infra stimulus boosts global LME metal prices',
+      },
+      {
+        factor: 'Coking Coal / Power Cost',
+        effect: 'negative',
+        why: 'Input energy spikes compress per-tonne EBITDA spreads',
+      },
+      {
+        factor: 'Domestic Infra Spend',
+        effect: 'positive',
+        why: 'Strong Indian construction keeps domestic steel demand firm',
+      },
     ],
   },
   oil_gas: {
     what: 'Operates across upstream crude exploration, refining (GRM), city gas distribution, and petrochemical chains.',
     drivers: [
-      { factor: 'Brent Crude Price', effect: 'mixed', why: 'High crude helps upstream producers but hurts OMCs marketing margins' },
-      { factor: 'Singapore GRM Spreads', effect: 'positive', why: 'Stronger diesel/ATF cracks boost refinery profitability' },
+      {
+        factor: 'Brent Crude Price',
+        effect: 'mixed',
+        why: 'High crude helps upstream producers but hurts OMCs marketing margins',
+      },
+      {
+        factor: 'Singapore GRM Spreads',
+        effect: 'positive',
+        why: 'Stronger diesel/ATF cracks boost refinery profitability',
+      },
     ],
   },
   fmcg: {
     what: 'Sells everyday branded consumer staples, personal care, packaged foods and beverages across urban and rural India.',
     drivers: [
-      { factor: 'Rural Volume Recovery', effect: 'positive', why: 'Higher rural consumption lifts core staple volume growth' },
-      { factor: 'Palm Oil & Agri Inflation', effect: 'negative', why: 'Raw material spikes compress gross margins' },
+      {
+        factor: 'Rural Volume Recovery',
+        effect: 'positive',
+        why: 'Higher rural consumption lifts core staple volume growth',
+      },
+      {
+        factor: 'Palm Oil & Agri Inflation',
+        effect: 'negative',
+        why: 'Raw material spikes compress gross margins',
+      },
     ],
   },
 });
@@ -234,7 +335,12 @@ export function generateCompanyResearchNote(
   }
 
   // Same-sector peers directly from live allQuotes + universeStore
-  const peerList: Array<{ symbol: string; name: string; ltp: number; changePct: number }> = [];
+  const peerList: Array<{
+    symbol: string;
+    name: string;
+    ltp: number;
+    changePct: number;
+  }> = [];
   if (!isIndex) {
     const quoteKeys = Object.keys(allQuotes);
     for (let i = 0; i < quoteKeys.length; i++) {
@@ -307,14 +413,22 @@ export function generateCompanyResearchNote(
   const threats: string[] = [];
 
   if (lotSize > 0) strengths.push(`Liquid F&O contract (Lot size: ${lotSize})`);
-  if (aboveEma20 === true) strengths.push('Trading above 20-EMA short-term trend line');
-  if (aboveEma50 === true) strengths.push('Trading above 50-EMA medium-term baseline');
+  if (aboveEma20 === true) {
+    strengths.push('Trading above 20-EMA short-term trend line');
+  }
+  if (aboveEma50 === true) {
+    strengths.push('Trading above 50-EMA medium-term baseline');
+  }
   if (relVsNiftyPct !== null && relVsNiftyPct >= 0.4) {
     strengths.push(`Outperforming NIFTY 50 by +${relVsNiftyPct.toFixed(2)}%`);
   }
 
-  if (aboveEma20 === false) weaknesses.push('Below 20-EMA — short-term momentum weak');
-  if (aboveEma50 === false) weaknesses.push('Below 50-EMA — overhead supply pressure');
+  if (aboveEma20 === false) {
+    weaknesses.push('Below 20-EMA — short-term momentum weak');
+  }
+  if (aboveEma50 === false) {
+    weaknesses.push('Below 50-EMA — overhead supply pressure');
+  }
   if (relVsNiftyPct !== null && relVsNiftyPct <= -0.4) {
     weaknesses.push(`Underperforming NIFTY 50 by ${relVsNiftyPct.toFixed(2)}%`);
   }
@@ -323,7 +437,9 @@ export function generateCompanyResearchNote(
     opportunities.push('Consolidating near session/swing high — breakout watch');
   }
   if (volumePace !== null && volumePace >= 1.5) {
-    opportunities.push(`Strong volume participation (${volumePace}x vs recent bars)`);
+    opportunities.push(
+      `Strong volume participation (${volumePace}x vs recent bars)`
+    );
   }
 
   if (atrPct !== null && atrPct >= 2.2) {

@@ -33,10 +33,10 @@ export type { PageAction, PageExplanation, PageTerm };
 /**
  * ============================================================================
  * SHARED WORKSPACE EXPLANATION DIALOG & TRIGGER (ⓘ)
+ * ============================================================================
  * Single Responsibility: Portalled, accessible modal/bottom-sheet explaining
  * workspace metrics, controls, and searchable glossary terms (100% offline &
  * self-contained — zero dead external links or missing guide images).
- * Benchmarked: Radix UI Dialog + Mantine Modal Help Center.
  * ============================================================================
  */
 

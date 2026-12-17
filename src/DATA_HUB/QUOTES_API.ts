@@ -28,13 +28,13 @@ import {
 /**
  * ============================================================================
  * LIVE QUOTES & BACKEND HEALTH REST API
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: /api/quotes, /api/quotes/:symbol & /api/status
  * fetchers + Upstox v2/v3 Quote Sanitizer + Canonical Symbol Resolution
  * + SHARED_LIB/FORMAT Buildup Engine integration.
- * Benchmarked Patterns:
- *   1. OpenBB / CCXT: Canonical symbol/ISIN normalization, ISO+Epoch
- *      timestamp parsing (`readTimestampMs`), & zero-copy parsing.
- *   2. Sensibull / Quantsapp: Unit-safe noise-floor buildup anti-chop filtering.
+ *
  * 100% Spot & Real OI only. Precomputed `changePts` alongside `changePct`.
  * Zero UI, Zero Fake Data, Zero Synthetic Buildup.
  * ============================================================================
@@ -99,7 +99,7 @@ function readFinite(val: unknown): number | undefined {
 }
 
 /**
- * CCXT `parseTicker` timestamp normalizer:
+ * Universal timestamp normalizer:
  * Accepts numeric Unix seconds, Unix milliseconds, numeric strings,
  * or ISO-8601 date-time strings and returns epoch milliseconds.
  */

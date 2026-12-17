@@ -3,11 +3,13 @@
 /**
  * ============================================================================
  * CENTRAL TYPED DATA ERROR TAXONOMY & CLASSIFIER
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Canonical DataErrorCode constants, DataError class,
  * retryability/severity metadata, automatic HTTP status & context extraction,
  * auth/rate-limit classifiers, error fingerprinting, credential redaction, and
  * unknown-error normalization.
- * Benchmarked: AWS SDK v3 + TanStack Query v5 Error Classifier.
  * Zero UI, Zero User-Facing Copy (lives in ERROR_MESSAGES.ts), Zero Secrets.
  * ============================================================================
  */

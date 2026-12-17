@@ -3,6 +3,8 @@
  * FILE: server/PROVIDERS/UPSTOX.mjs
  * STEP 06/16 — UPSTOX V3 WEBSOCKET & REST DATA ENGINE (ZERO FUTURES)
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Upstox V3 Market Data Feed provider.
  *   - Upstox V3 WebSocket binary Protobuf live feed (100% Spot keys only).
  *   - REST market snapshots for 220 Spot stocks + 28 Spot indices.
@@ -12,11 +14,6 @@
  * Strict Rule #3 Compliance:
  *   - 100% SPOT PRICE + REAL OPTION CHAIN ONLY.
  *   - ZERO Futures data (No futures keys subscribed, no futures OI synthesis).
- *
- * Benchmarked Patterns:
- *   1. Token-Bucket Rate Limiter (Max 10 req/s to prevent Upstox 429).
- *   2. CCXT Pro Connection Lifecycle: Jittered reconnect + stale frame watchdog.
- *   3. Native Protobuf V3 binary frame decoding with 50ms batch tick coalescing.
  * ============================================================================
  */
 

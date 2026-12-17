@@ -10,3 +10,4 @@ export * from './EMA_CROSS_9_21';
 export * from './EMA20_PULLBACK';
 export * from './SUPERTREND_FLIP';
 export * from './MACD_CROSS';
+export * from './RSI_PULLBACK';

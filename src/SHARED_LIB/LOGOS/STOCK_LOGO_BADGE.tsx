@@ -20,12 +20,11 @@ import {
 /**
  * ============================================================================
  * SHARED STOCK & INDEX LOGO BADGE UI
+ * ============================================================================
  * Single Responsibility: Renders a zero-flash local brand logo from
  * LOGO_MANIFEST with synchronous cached-image detection, 0x0 naturalWidth
  * verification, polymorphic sizing (preset or exact px), instant deterministic
  * monogram fallback, and zero external CDN requests.
- * Benchmarked: Radix UI Avatar (`img.complete` + naturalWidth verification) &
- * React 19 `useSyncExternalStore` for 220+ stock rows.
  * ============================================================================
  */
 
@@ -168,7 +167,7 @@ export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
       setLoadedUrl(null);
     }, []);
 
-    // Radix Avatar pattern: immediately mark ready if browser already decoded image with valid >0 dimensions
+    // Immediately mark ready if browser already decoded image with valid >0 dimensions
     const handleImgRef = useCallback(
       (img: HTMLImageElement | null) => {
         if (!img || !logoUrl) return;

@@ -5,10 +5,10 @@ import { useEffect, useRef, type RefObject } from 'react';
 /**
  * ============================================================================
  * INSTITUTIONAL MODAL & DIALOG ACCESSIBILITY LIFECYCLE HOOK
+ * ============================================================================
  * Single Responsibility: LIFO Escape stacking, airtight Tab/Shift+Tab focus
  * trapping, safe initial/return focus management, and ref-counted scroll
  * locking with scrollbar-width layout-shift compensation.
- * Benchmarked: Radix UI Dialog & Headless UI Modal Lifecycle
  * Immune to parent re-render focus resets during high-frequency live ticks.
  * ============================================================================
  */

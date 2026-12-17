@@ -11,7 +11,7 @@ import type { LabCandle } from './FEATURE_BUILDER';
  *
  * Single Responsibility: Builds 5-pillar technical/strength scorecard, sector
  * macro drivers, live same-sector peers, and dynamic SWOT report strictly from
- * real DATA_HUB quotes and historical candles.
+ * real DATA_HUB quotes and historical candles across all 23 canonical sectors.
  * ============================================================================
  */
 
@@ -62,171 +62,165 @@ const SECTOR_PROFILES: Readonly<
   pvt_bank: {
     what: 'Takes deposits and lends across retail, corporate and credit cards; earns the Net Interest Margin (NIM) spread.',
     drivers: [
-      {
-        factor: 'Credit / Loan Growth',
-        effect: 'positive',
-        why: 'Stronger credit demand directly lifts interest income',
-      },
-      {
-        factor: 'RBI Interest Rates',
-        effect: 'mixed',
-        why: 'Rate cuts boost loan volume but compress NIM short-term',
-      },
-      {
-        factor: 'Asset Quality / Credit Cost',
-        effect: 'negative',
-        why: 'Higher unsecured NPAs increase provisioning and hurt profits',
-      },
+      { factor: 'Credit / Loan Growth', effect: 'positive', why: 'Stronger credit demand directly lifts interest income' },
+      { factor: 'RBI Interest Rates', effect: 'mixed', why: 'Rate cuts boost loan volume but compress NIM short-term' },
+      { factor: 'Asset Quality / Credit Cost', effect: 'negative', why: 'Higher unsecured NPAs increase provisioning and hurt profits' },
     ],
   },
   psu_bank: {
     what: 'Public sector banking powerhouse focused on infrastructure, corporate, rural and sovereign-backed lending.',
     drivers: [
-      {
-        factor: 'Treasury Bond Yields',
-        effect: 'positive',
-        why: 'Falling G-Sec yields generate mark-to-market treasury gains',
-      },
-      {
-        factor: 'PSU Capex Cycle',
-        effect: 'positive',
-        why: 'Government infra spending expands wholesale loan books',
-      },
-      {
-        factor: 'Net NPA Trajectory',
-        effect: 'mixed',
-        why: 'Recovery upgrades support ROE; slippages trigger sharp pullbacks',
-      },
+      { factor: 'Treasury Bond Yields', effect: 'positive', why: 'Falling G-Sec yields generate mark-to-market treasury gains' },
+      { factor: 'PSU Capex Cycle', effect: 'positive', why: 'Government infra spending expands wholesale loan books' },
+      { factor: 'Net NPA Trajectory', effect: 'mixed', why: 'Recovery upgrades support ROE; slippages trigger sharp pullbacks' },
     ],
   },
-  nbfc: {
-    what: 'Non-banking financial lender providing consumer finance, vehicle loans, housing credit, or wealth management.',
+  financial_services: {
+    what: 'Non-banking financial lender, AMC, exchange, or insurance provider earning spreads, fees, or market turnover.',
     drivers: [
-      {
-        factor: 'Cost of Borrowing',
-        effect: 'mixed',
-        why: 'Lower bond market rates expand lending spreads directly',
-      },
-      {
-        factor: 'Festive & Retail Demand',
-        effect: 'positive',
-        why: 'Higher consumer durable and auto sales lift AUM growth',
-      },
-      {
-        factor: 'RBI Liquidity Rules',
-        effect: 'negative',
-        why: 'Higher risk weights raise capital requirements',
-      },
+      { factor: 'Borrowing Costs', effect: 'mixed', why: 'Lower bond yields expand net interest margins and lending volume' },
+      { factor: 'Market Participation', effect: 'positive', why: 'Higher retail SIP & trading turnover boosts AMC and exchange revenues' },
+      { factor: 'RBI Liquidity Rules', effect: 'negative', why: 'Higher risk weights raise capital adequacy costs' },
     ],
   },
   it: {
     what: 'Builds and maintains enterprise software, cloud & AI systems primarily for US and European clients.',
     drivers: [
-      {
-        factor: 'US Tech Budgets',
-        effect: 'positive',
-        why: 'Higher US/EU IT spending drives large deal wins (TCV)',
-      },
-      {
-        factor: 'Rupee vs USD',
-        effect: 'positive',
-        why: 'Revenues are earned in USD while delivery costs are mostly INR',
-      },
-      {
-        factor: 'US Fed & Macro Slowdown',
-        effect: 'negative',
-        why: 'Delayed discretionary projects compress quarterly revenue growth',
-      },
+      { factor: 'US Tech Budgets', effect: 'positive', why: 'Higher US/EU IT spending drives large deal wins (TCV)' },
+      { factor: 'Rupee vs USD', effect: 'positive', why: 'Revenues are earned in USD while delivery costs are mostly INR' },
+      { factor: 'US Fed & Macro Slowdown', effect: 'negative', why: 'Delayed discretionary projects compress quarterly revenue growth' },
     ],
   },
   auto: {
     what: 'Manufactures passenger vehicles, commercial trucks, two-wheelers or critical auto components.',
     drivers: [
-      {
-        factor: 'Monthly Wholesale Volumes',
-        effect: 'positive',
-        why: 'Strong monthly dispatch data drives earnings upgrades',
-      },
-      {
-        factor: 'Steel & Aluminium Prices',
-        effect: 'negative',
-        why: 'Rising metal input costs squeeze EBITDA margins',
-      },
-      {
-        factor: 'Monsoon & Rural Income',
-        effect: 'positive',
-        why: 'Good monsoons lift tractor and entry-level two-wheeler demand',
-      },
+      { factor: 'Monthly Wholesale Volumes', effect: 'positive', why: 'Strong monthly dispatch data drives earnings upgrades' },
+      { factor: 'Steel & Aluminium Prices', effect: 'negative', why: 'Rising metal input costs squeeze EBITDA margins' },
+      { factor: 'Monsoon & Rural Income', effect: 'positive', why: 'Good monsoons lift tractor and entry-level two-wheeler demand' },
     ],
   },
   pharma: {
-    what: 'Develops generic formulations, specialty drugs, APIs and hospital/diagnostic services for India and US markets.',
+    what: 'Develops generic formulations, specialty drugs, APIs and diagnostic services for domestic and export markets.',
     drivers: [
-      {
-        factor: 'USFDA Plant Clearances',
-        effect: 'positive',
-        why: 'Clean inspections unlock high-margin US drug launches',
-      },
-      {
-        factor: 'US Generic Price Erosion',
-        effect: 'negative',
-        why: 'Intense generic competition pressures export margins',
-      },
-      {
-        factor: 'Domestic Chronic Mix',
-        effect: 'positive',
-        why: 'Steady Indian chronic therapy sales stabilize cash flows',
-      },
+      { factor: 'USFDA Plant Clearances', effect: 'positive', why: 'Clean inspections unlock high-margin US drug launches' },
+      { factor: 'US Generic Price Erosion', effect: 'negative', why: 'Intense generic competition pressures export margins' },
+      { factor: 'Domestic Chronic Mix', effect: 'positive', why: 'Steady Indian chronic therapy sales stabilize cash flows' },
+    ],
+  },
+  healthcare: {
+    what: 'Operates multi-specialty hospital chains and diagnostic networks across urban and tier-1 Indian centers.',
+    drivers: [
+      { factor: 'ARPOB & Occupancy', effect: 'positive', why: 'Higher surgical bed occupancy lifts average revenue per bed' },
+      { factor: 'Health Insurance Penetration', effect: 'positive', why: 'Expanded insurance coverage increases elective procedure volumes' },
     ],
   },
   metal: {
     what: 'Produces ferrous (steel, iron ore) and non-ferrous (aluminium, copper, zinc) industrial commodities.',
     drivers: [
-      {
-        factor: 'China Demand & Stimulus',
-        effect: 'positive',
-        why: 'Chinese infra stimulus boosts global LME metal prices',
-      },
-      {
-        factor: 'Coking Coal / Power Cost',
-        effect: 'negative',
-        why: 'Input energy spikes compress per-tonne EBITDA spreads',
-      },
-      {
-        factor: 'Domestic Infra Spend',
-        effect: 'positive',
-        why: 'Strong Indian construction keeps domestic steel demand firm',
-      },
+      { factor: 'China Demand & Stimulus', effect: 'positive', why: 'Chinese infra stimulus boosts global LME metal prices' },
+      { factor: 'Coking Coal / Power Cost', effect: 'negative', why: 'Input energy spikes compress per-tonne EBITDA spreads' },
+      { factor: 'Domestic Infra Spend', effect: 'positive', why: 'Strong Indian construction keeps domestic steel demand firm' },
     ],
   },
   oil_gas: {
     what: 'Operates across upstream crude exploration, refining (GRM), city gas distribution, and petrochemical chains.',
     drivers: [
-      {
-        factor: 'Brent Crude Price',
-        effect: 'mixed',
-        why: 'High crude helps upstream producers but hurts OMCs marketing margins',
-      },
-      {
-        factor: 'Singapore GRM Spreads',
-        effect: 'positive',
-        why: 'Stronger diesel/ATF cracks boost refinery profitability',
-      },
+      { factor: 'Brent Crude Price', effect: 'mixed', why: 'High crude helps upstream producers but hurts OMCs marketing margins' },
+      { factor: 'Singapore GRM Spreads', effect: 'positive', why: 'Stronger diesel/ATF cracks boost refinery profitability' },
+    ],
+  },
+  energy: {
+    what: 'Generates, transmits, or distributes thermal, hydro, solar, and wind power across national grids.',
+    drivers: [
+      { factor: 'Peak Power Demand', effect: 'positive', why: 'High peak demand lifts merchant power rates and plant load factor' },
+      { factor: 'Renewable Capex', effect: 'positive', why: 'Green energy capacity additions expand long-term PPA revenue' },
     ],
   },
   fmcg: {
-    what: 'Sells everyday branded consumer staples, personal care, packaged foods and beverages across urban and rural India.',
+    what: 'Sells everyday branded consumer staples, personal care, packaged foods and beverages across India.',
     drivers: [
-      {
-        factor: 'Rural Volume Recovery',
-        effect: 'positive',
-        why: 'Higher rural consumption lifts core staple volume growth',
-      },
-      {
-        factor: 'Palm Oil & Agri Inflation',
-        effect: 'negative',
-        why: 'Raw material spikes compress gross margins',
-      },
+      { factor: 'Rural Volume Recovery', effect: 'positive', why: 'Higher rural consumption lifts core staple volume growth' },
+      { factor: 'Palm Oil & Agri Inflation', effect: 'negative', why: 'Raw material spikes compress gross margins' },
+    ],
+  },
+  realty: {
+    what: 'Develops premium residential projects, commercial office parks, malls, and integrated townships.',
+    drivers: [
+      { factor: 'Home Loan Interest Rates', effect: 'positive', why: 'Lower mortgage rates accelerate pre-sales bookings and cash flows' },
+      { factor: 'Urban Housing Demand', effect: 'positive', why: 'Strong premium housing pre-sales drive revenue realization' },
+    ],
+  },
+  consumer_durables: {
+    what: 'Sells jewellery, appliances, electronic manufacturing services (EMS), quick service food, or fashion retail.',
+    drivers: [
+      { factor: 'Festive & Wedding Demand', effect: 'positive', why: 'Peak season sales boost revenues in jewellery, retail, and ACs' },
+      { factor: 'Gold & Component Input Costs', effect: 'negative', why: 'Input cost inflation squeezes gross margins' },
+    ],
+  },
+  consumption: {
+    what: 'Operates luxury hotels, resorts, travel networks, and consumer lifestyle services.',
+    drivers: [
+      { factor: 'RevPAR & Occupancy', effect: 'positive', why: 'Strong room rates and corporate travel boost hospitality EBITDA' },
+    ],
+  },
+  defence: {
+    what: 'Manufactures defence electronics, naval warships, aircraft, and missiles under indigenous defence orders.',
+    drivers: [
+      { factor: 'Defence Procurement Budget', effect: 'positive', why: 'Indigenization mandates expand order book visibility' },
+      { factor: 'Execution Timeline', effect: 'mixed', why: 'Faster delivery of backlogs converts order book into net profit' },
+    ],
+  },
+  new_age_internet: {
+    what: 'Operates digital platforms in food delivery, quick-commerce, online retail, and fintech.',
+    drivers: [
+      { factor: 'GOV & Take Rates', effect: 'positive', why: 'Gross order value growth accelerates path to net profitability' },
+      { factor: 'Dark-Store / User Acq Cost', effect: 'negative', why: 'Intense hyper-local competition increases cash burn' },
+    ],
+  },
+  transport_logistics: {
+    what: 'Operates container ports, airport concessions, commercial airlines, and express cargo logistics.',
+    drivers: [
+      { factor: 'Trade & Passenger Cargo', effect: 'positive', why: 'Container throughput and air passenger traffic drive revenues' },
+      { factor: 'Aviation Fuel / Diesel', effect: 'negative', why: 'Fuel cost spikes directly hit transport operating margins' },
+    ],
+  },
+  pse: {
+    what: 'Public sector engineering, railway infrastructure, and logistics enterprises executed for the state.',
+    drivers: [
+      { factor: 'Railway & Infra Capex', effect: 'positive', why: 'Government order allocation fuels revenue execution' },
+    ],
+  },
+  manufacturing: {
+    what: 'Engineers electrical equipment, industrial cables, capital goods, and heavy plant equipment.',
+    drivers: [
+      { factor: 'Industrial Capex Cycle', effect: 'positive', why: 'Private and public capex expansion drives order inflows' },
+      { factor: 'Copper & Metal Inflation', effect: 'negative', why: 'Raw material price increases affect fixed-price contracts' },
+    ],
+  },
+  commodities: {
+    what: 'Manufactures specialty chemicals, agrochemicals, fertilizers, or industrial inputs.',
+    drivers: [
+      { factor: 'Agro / Crop Season', effect: 'positive', why: 'Normal monsoons spur domestic crop protection demand' },
+      { factor: 'Global Dumping Pressure', effect: 'negative', why: 'Cheap overseas chemical dumping compresses margins' },
+    ],
+  },
+  infra: {
+    what: 'Produces cement, structural pipes, or executes civil construction and highway projects.',
+    drivers: [
+      { factor: 'Housing & Highway Infra', effect: 'positive', why: 'High construction activity boosts cement volumes' },
+      { factor: 'Petcoke & Coal Costs', effect: 'negative', why: 'Energy cost spikes erode per-tonne EBITDA' },
+    ],
+  },
+  services: {
+    what: 'Operates cellular telecom networks, fiber infrastructure, towers, and digital connectivity.',
+    drivers: [
+      { factor: 'ARPU & Tariff Revisions', effect: 'positive', why: 'Average Revenue Per User increases flow straight to cash flow' },
+    ],
+  },
+  finsrv_25_50: {
+    what: 'Diversified financial services holding company with cross-sector equity investments.',
+    drivers: [
+      { factor: 'Holding Company Subs NAV', effect: 'positive', why: 'Growth in subsidiary valuations lifts holding net asset value' },
     ],
   },
 });

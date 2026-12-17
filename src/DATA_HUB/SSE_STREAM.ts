@@ -17,17 +17,13 @@ import { isMarketSessionTime } from '../SHARED_LIB/SESSION';
 /**
  * ============================================================================
  * LIVE SSE STREAM SERVICE (/api/stream)
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: EventSource connection lifecycle, O(1) Map-backed
  * 300ms tick batching, dual socket + quote-staleness watchdog, mobile bfcache
  * (pageshow/pagehide) recovery, offline pause/resume, hidden-tab reconnect
  * deferral, 3-minute background tab pause/resume, and jittered backoff reconnect.
- *
- * Benchmarked Patterns:
- *   1. CCXT Pro: Dual heartbeat + real quote-staleness watchdog.
- *   2. TanStack Query v5: Offline-aware pause, hidden-tab reconnect deferral &
- *      visibility/bfcache recovery.
- *   3. SHARED_LIB Integration: Centralized zero-allocation IST session clock
- *      (CAS 15:40 + Muhurat + NSE holiday calendar).
  *
  * Zero store coupling, zero UI, zero legacy imports, zero fake data.
  * ============================================================================
@@ -458,7 +454,7 @@ class SseStreamService {
     }
     if (this.currentStatus === 'no-token') return;
 
-    // TanStack / CCXT Pro pattern: defer reconnect loops while tab is hidden
+    // Defer reconnect loops while tab is hidden
     if (!isTabVisible()) {
       this.clearBackgroundPauseTimer();
       this.isPausedForBackground = true;

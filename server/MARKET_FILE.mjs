@@ -3,15 +3,12 @@
  * FILE: server/MARKET_FILE.mjs
  * STEP 03/16 — MARKET DATA CACHE & ATOMIC DISK SNAPSHOT PERSISTER
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
  * Single Responsibility: In-memory quote & ATM option premium cache with
  * thread-safe, crash-resilient atomic disk persistence (tmp-file + rename).
  * Restores live state instantaneously on server boot while feeds reconnect.
  *
- * Benchmarked Patterns:
- *   1. LMAX Disruptor / LMDB: Atomic crash-safe file replacement (POSIX rename).
- *   2. SWR In-Memory Store: Garbage-free Map cache with O(1) reads & dirty flags.
- *
- * 100% Spot Price & Real Option Chain only. Zero Futures data. Zero fake data.
+ * 100% Spot Price & Real Option Chain only. Zero Futures data.
  * ============================================================================
  */
 

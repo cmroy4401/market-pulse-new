@@ -1,15 +1,16 @@
 // src/STRATEGIES_LIB/CORE/OPTION_CALC.ts
 
-import { getLotSize } from '../../DATA_HUB';
+import { universeStore } from '../../DATA_HUB';
 
 /**
  * ============================================================================
  * REAL OPTION BUYING PLAN CALCULATOR (ZERO FAKE DATA)
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Converts spot trade direction + real Option Chain /
  * ATM quote into exact Strike, Lot Size, Capital, Stop Loss, and T1/T2/T3
  * premium targets. Zero guessed premiums, zero delta-estimation fallbacks.
- * Benchmarked: QuantConnect LEAN Option Pricing & Risk Gate.
- * 100% Real Exchange Data. Zero UI. Zero External Links.
  * ============================================================================
  */
 
@@ -33,13 +34,20 @@ export interface OptionBuyingPlan {
   target1Premium: number;
   target2Premium: number;
   target3Premium: number;
-  capitalPerLot: number; 
-  maxRiskPerLot: number; 
+  capitalPerLot: number;
+  maxRiskPerLot: number;
   isLivePremium: boolean;
   unavailableReason: string | null;
 }
 
-const INDEX_SET = new Set(['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY', 'MIDCPNIFTY', 'BANKEX']);
+const INDEX_SET = new Set([
+  'NIFTY',
+  'BANKNIFTY',
+  'SENSEX',
+  'FINNIFTY',
+  'MIDCPNIFTY',
+  'BANKEX',
+]);
 
 const INDEX_STRIKE_STEP: Record<string, number> = {
   NIFTY: 50,
@@ -57,7 +65,7 @@ function round2(value: number): number {
 export function strikeStepFor(symbol: string, spotLtp: number): number {
   const sym = symbol.toUpperCase().trim();
   if (INDEX_STRIKE_STEP[sym]) return INDEX_STRIKE_STEP[sym];
-  
+
   if (spotLtp >= 10000) return 200;
   if (spotLtp >= 5000) return 100;
   if (spotLtp >= 2000) return 50;
@@ -74,7 +82,7 @@ export function calcAtmStrike(symbol: string, spotLtp: number): number {
 }
 
 /**
- * Builds standard plan structure exactly derived from live option chain premium values.
+ * Builds option buying plan strictly from live exchange option chain premium values.
  */
 export function buildOptionBuyingPlan(params: {
   symbol: string;
@@ -83,28 +91,32 @@ export function buildOptionBuyingPlan(params: {
   spotChangePct: number;
   spotRiskPts?: number;
   liveAtm: LiveAtmQuote | null;
-  lockedEntryPremium?: number; 
+  lockedEntryPremium?: number;
 }): OptionBuyingPlan {
   const sym = params.symbol.toUpperCase().trim();
   const isIndex = INDEX_SET.has(sym);
-  const lotSize = getLotSize(sym);
-  const strike = (params.liveAtm?.strike && params.liveAtm.strike > 0)
+  const lotSize = universeStore.getLotSize(sym);
+  const strike =
+    params.liveAtm?.strike && params.liveAtm.strike > 0
       ? params.liveAtm.strike
       : calcAtmStrike(sym, params.spotLtp);
 
-  const contractLabel = strike > 0 ? `${sym} ${strike} ${params.side}` : `${sym} ${params.side}`;
+  const contractLabel =
+    strike > 0 ? `${sym} ${strike} ${params.side}` : `${sym} ${params.side}`;
 
-  const livePrem = params.side === 'CE' ? params.liveAtm?.ceLtp ?? 0 : params.liveAtm?.peLtp ?? 0;
-  
+  const livePrem =
+    params.side === 'CE'
+      ? (params.liveAtm?.ceLtp ?? 0)
+      : (params.liveAtm?.peLtp ?? 0);
+
   const hasLockedPrem =
     typeof params.lockedEntryPremium === 'number' &&
     Number.isFinite(params.lockedEntryPremium) &&
     params.lockedEntryPremium > 0.05;
-    
+
   const isLivePremium = Number.isFinite(livePrem) && livePrem > 0.05;
 
-  // RULE 3 COMPLIANCE: ZERO SYNTHESIZED OPTION PREMIUMS.
-  // We NEVER fabricate prices with ".0185 index factors" when market data is down or API limits are hit.
+  // Zero synthetic option premiums when exchange LTP is unavailable
   if (!isLivePremium && !hasLockedPrem) {
     return {
       symbol: sym,
@@ -121,35 +133,48 @@ export function buildOptionBuyingPlan(params: {
       capitalPerLot: 0,
       maxRiskPerLot: 0,
       isLivePremium: false,
-      unavailableReason: 'Live premium missing from Exchange. Avoid synthetic estimates.',
+      unavailableReason:
+        'Live premium missing from Exchange. Avoid synthetic estimates.',
     };
   }
 
-  const entryPremium = round2(hasLockedPrem ? (params.lockedEntryPremium as number) : livePrem);
+  const entryPremium = round2(
+    hasLockedPrem ? (params.lockedEntryPremium as number) : livePrem
+  );
 
-  const rawRealDelta = params.side === 'CE' ? params.liveAtm?.ceDelta : params.liveAtm?.peDelta;
-  const hasRealDelta = typeof rawRealDelta === 'number' && Number.isFinite(rawRealDelta) && Math.abs(rawRealDelta) > 0.01;
+  const rawRealDelta =
+    params.side === 'CE' ? params.liveAtm?.ceDelta : params.liveAtm?.peDelta;
+  const hasRealDelta =
+    typeof rawRealDelta === 'number' &&
+    Number.isFinite(rawRealDelta) &&
+    Math.abs(rawRealDelta) > 0.01;
 
-  // Base 15%-25% static initial bounds mapping.
-  const defaultSlPct = isIndex ? 0.16 : 0.24; 
+  // Base static initial stop bounds
+  const defaultSlPct = isIndex ? 0.16 : 0.24;
   let optionRisk = entryPremium * defaultSlPct;
 
-  // Delta based Risk Alignment (used ONLY when actual backend-supplied live Greek is valid)
-  if (hasRealDelta && typeof params.spotRiskPts === 'number' && params.spotRiskPts > 0) {
+  // Delta-based risk alignment (used ONLY when real exchange Greek is valid)
+  if (
+    hasRealDelta &&
+    typeof params.spotRiskPts === 'number' &&
+    params.spotRiskPts > 0
+  ) {
     const absDelta = Math.abs(rawRealDelta as number);
     const calculatedDeltaRisk = params.spotRiskPts * absDelta;
-    // Safety caps applied between 10% and 30% absolute max stop.
-    optionRisk = Math.max(entryPremium * 0.1, Math.min(entryPremium * 0.3, calculatedDeltaRisk));
+    optionRisk = Math.max(
+      entryPremium * 0.1,
+      Math.min(entryPremium * 0.3, calculatedDeltaRisk)
+    );
   }
 
-  optionRisk = Math.max(0.05, optionRisk); 
+  optionRisk = Math.max(0.05, optionRisk);
 
   const stopLossPremium = round2(Math.max(0.05, entryPremium - optionRisk));
   const effectiveRisk = Math.max(0.05, entryPremium - stopLossPremium);
 
-  const target1Premium = round2(entryPremium + (effectiveRisk * 1.2));
-  const target2Premium = round2(entryPremium + (effectiveRisk * 2.2));
-  const target3Premium = round2(entryPremium + (effectiveRisk * 3.2));
+  const target1Premium = round2(entryPremium + effectiveRisk * 1.2);
+  const target2Premium = round2(entryPremium + effectiveRisk * 2.2);
+  const target3Premium = round2(entryPremium + effectiveRisk * 3.2);
 
   const capitalPerLot = lotSize > 0 ? Math.round(entryPremium * lotSize) : 0;
   const maxRiskPerLot = lotSize > 0 ? Math.round(effectiveRisk * lotSize) : 0;

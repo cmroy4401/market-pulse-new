@@ -9,3 +9,4 @@ export * from './GAP_AND_GO';
 export * from './OPENING_DRIVE';
 export * from './PDH_BREAKOUT';
 export * from './CPR_BREAKOUT';
+export * from './PIVOT_R1_BREAK';

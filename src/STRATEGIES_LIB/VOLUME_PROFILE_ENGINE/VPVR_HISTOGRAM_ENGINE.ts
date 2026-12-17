@@ -1,21 +1,20 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VPVR_HISTOGRAM_ENGINE.ts
+
 import type { LabCandle } from '../CORE/FEATURE_BUILDER';
 import { universeStore } from '../../DATA_HUB';
 
 /**
  * ============================================================================
  * VOLUME PROFILE (VPVR) HISTOGRAM & POC ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Calculates intraday price-binned volume distribution,
  * total session volume, and Point of Control (POC) strictly from real candle
- * volumes.
- *
- * Benchmarked Patterns:
- *   1. TradingView VPVR: Canonical volume histogram & POC calculation.
- *   2. Market Profile Standard: Institutional tick-size adaptive binning.
- *
- * Pure Math. Zero UI. Zero Fake Data.
+ * volumes using adaptive index/stock price-step binning.
  * ============================================================================
  */
+
 export interface VpvrBin {
   price: number;
   volume: number;
@@ -50,7 +49,7 @@ function calculateDynamicStep(
 ): number {
   const sym = symbol.toUpperCase().trim();
   const inst = universeStore.getInstrument(sym);
-  
+
   // Core Index Fixed Steps (Matches Exchange Tick/Lot Structure)
   if (inst?.isIndex) {
     if (sym === 'MIDCPNIFTY') return 5;
@@ -83,7 +82,6 @@ export function calculateVolumeProfile(
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
-    // Safety guard: skip invalid candles
     if (!(c.high > 0) || !(c.low > 0) || !(c.close > 0)) continue;
 
     if (c.high > maxP) maxP = c.high;
@@ -110,7 +108,6 @@ export function calculateVolumeProfile(
     if (!(c.volume > 0) || !Number.isFinite(c.volume)) continue;
     if (!(c.high > 0) || !(c.low > 0) || !(c.close > 0)) continue;
 
-    // Weighted Midpoint Allocation (Standard VPVR Method)
     const midPx = (c.high + c.low + c.close) / 3;
     const binKey = round2(Math.floor(midPx / step) * step);
     binMap.set(binKey, (binMap.get(binKey) ?? 0) + c.volume);

@@ -3,11 +3,13 @@
 /**
  * ============================================================================
  * INSTITUTIONAL BUILD-UP CLASSIFICATION ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Fail-safe Price + Open Interest buildup classification,
  * unit-safe multi-timeframe noise floors (% vs ₹ tick floor), self-healing
  * percentage derivation, thin-book starting-OI guards, and O(1) directional
  * & positioning predicates.
- * Benchmarked: OpenBB Option Chain Analytics + QuantConnect Lean
  * Zero DOM, Zero React, Zero Unit-Mismatch Bugs, Pure O(1) Branching.
  * ============================================================================
  */

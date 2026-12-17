@@ -3,15 +3,15 @@
 /**
  * ============================================================================
  * INSTITUTIONAL MULTI-FEATURE CANDLE FRAME BUILDER
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Constructs a vectorized time-series FeatureFrame from
- * raw OHLCAV candles. Supports 100% symmetric inverse mirroring (mirrorCandles)
+ * raw OHLCV candles. Supports 100% symmetric inverse mirroring (mirrorCandles)
  * for Bearish (BUY PE) setups and IST (+05:30) market session anchoring.
  *
- * Performance Upgrade: Strictly utilizes pre-allocated Typed Arrays 
- * (`Float64Array`, `Uint8Array`, `Int32Array`) to bypass V8 Engine GC pauses
- * (Python Numpy / C++ memory pattern) during 60fps continuous processing.
- *
- * Zero UI, Zero External Links, Zero Fake Data. Pure mathematical vector space.
+ * Zero-Copy Performance: Returns pre-allocated TypedArrays (`Float64Array`,
+ * `Uint8Array`, `Int32Array`, `Int8Array`) directly without heap array copies.
  * ============================================================================
  */
 
@@ -28,20 +28,20 @@ export interface FeatureFrame {
   readonly n: number;
   readonly tfMin: number;
   readonly sign: 1 | -1; // 1 = Bullish (BUY CE), -1 = Mirrored Bearish (BUY PE)
-  
+
   readonly ts: Float64Array;
   readonly day: Int32Array;
   readonly k: Int32Array; // Bar index within the day (0 = 09:15 bar)
   readonly mins: Int32Array; // IST minute of day (555 = 09:15)
   readonly first: Uint8Array; // 1 if first bar of session, else 0
-  readonly last: Uint8Array;  // 1 if last bar of session, else 0
-  
+  readonly last: Uint8Array; // 1 if last bar of session, else 0
+
   readonly o: Float64Array;
   readonly h: Float64Array;
   readonly l: Float64Array;
   readonly c: Float64Array;
   readonly v: Float64Array;
-  
+
   readonly body: Float64Array;
   readonly rng: Float64Array;
   readonly atr: Float64Array;
@@ -55,13 +55,13 @@ export interface FeatureFrame {
   readonly sma20: Float64Array;
   readonly sma50: Float64Array;
   readonly sma200: Float64Array;
-  
+
   readonly vwap: Float64Array;
   readonly rsi: Float64Array;
   readonly rsi2: Float64Array;
   readonly macd: Float64Array;
   readonly macds: Float64Array;
-  
+
   readonly bbu: Float64Array;
   readonly bbl: Float64Array;
   readonly bbm: Float64Array;
@@ -70,10 +70,10 @@ export interface FeatureFrame {
   readonly kcu: Float64Array;
   readonly kcl: Float64Array;
   readonly squeeze: Uint8Array;
-  
+
   readonly stDir: Int8Array;
   readonly stLine: Float64Array;
-  
+
   readonly pdi: Float64Array;
   readonly mdi: Float64Array;
   readonly adx: Float64Array;
@@ -85,12 +85,12 @@ export interface FeatureFrame {
   readonly hh252: Float64Array;
   readonly ll10: Float64Array;
   readonly ll20: Float64Array;
-  
+
   readonly haBull: Uint8Array;
   readonly haBear: Uint8Array;
   readonly haNowickBull: Uint8Array;
   readonly haBullPrev: Uint8Array;
-  
+
   readonly dopen: Float64Array;
   readonly hod: Float64Array;
   readonly lod: Float64Array;
@@ -103,17 +103,17 @@ export interface FeatureFrame {
   readonly pdh: Float64Array;
   readonly pdl: Float64Array;
   readonly pdc: Float64Array;
-  
+
   readonly cprTop: Float64Array;
   readonly cprBot: Float64Array;
   readonly r1: Float64Array;
   readonly s1: Float64Array;
   readonly gap: Float64Array;
   readonly chg: Float64Array;
-  
+
   readonly rvol: Float64Array;
   readonly vavg: Float64Array;
-  
+
   readonly bullEngulf: Uint8Array;
   readonly bearEngulf: Uint8Array;
   readonly hammer: Uint8Array;
@@ -126,14 +126,14 @@ export interface FeatureFrame {
   readonly crows: Uint8Array;
   readonly morningStar: Uint8Array;
   readonly eveningStar: Uint8Array;
-  
+
   readonly swh: Float64Array;
   readonly swl: Float64Array;
   readonly low3: Float64Array;
   readonly high3: Float64Array;
   readonly low6: Float64Array;
   readonly high6: Float64Array;
-  
+
   readonly nr7: Uint8Array;
   readonly roc63: Float64Array;
   readonly rs: Float64Array;
@@ -145,7 +145,7 @@ const IST_OFFSET_SEC = 19800; // +05:30 IST Offset in seconds
 export function shiftArr(x: Float64Array, k = 1, fill = NaN): Float64Array {
   const n = x.length;
   const out = new Float64Array(n);
-  out.fill(fill, 0, k);
+  out.fill(fill, 0, Math.min(k, n));
   for (let i = k; i < n; i++) {
     out[i] = x[i - k];
   }
@@ -165,7 +165,7 @@ export function crossUp(a: Float64Array, b: Float64Array | number): Uint8Array {
       Number.isFinite(a[i - 1]) &&
       Number.isFinite(bPrev)
     ) {
-      out[i] = (a[i] > bi && a[i - 1] <= bPrev) ? 1 : 0;
+      out[i] = a[i] > bi && a[i - 1] <= bPrev ? 1 : 0;
     }
   }
   return out;
@@ -250,7 +250,11 @@ export function rollingMin(x: Float64Array, window: number): Float64Array {
   return out;
 }
 
-function rollingStd(x: Float64Array, window: number, meanArr: Float64Array): Float64Array {
+function rollingStd(
+  x: Float64Array,
+  window: number,
+  meanArr: Float64Array
+): Float64Array {
   const n = x.length;
   const out = new Float64Array(n).fill(0);
   for (let i = 0; i < n; i++) {
@@ -269,8 +273,9 @@ function rollingStd(x: Float64Array, window: number, meanArr: Float64Array): Flo
 }
 
 /**
- * Upside-down copy of candles (QuantConnect / Market-Lab mirror pattern):
- * A Bearish (BUY PE) setup on normal candles is 100% identical to a Bullish (BUY CE) setup on mirrored candles!
+ * Symmetric inverted copy of candles:
+ * A Bearish (BUY PE) setup on normal candles is 100% identical to a Bullish
+ * (BUY CE) setup on mirrored candles.
  */
 export function mirrorCandles(candles: LabCandle[]): LabCandle[] {
   const len = candles.length;
@@ -321,7 +326,11 @@ function calcSupertrend(
   return { dir, line };
 }
 
-function calcSwings(h: Float64Array, l: Float64Array, k = 2): { swh: Float64Array; swl: Float64Array } {
+function calcSwings(
+  h: Float64Array,
+  l: Float64Array,
+  k = 2
+): { swh: Float64Array; swl: Float64Array } {
   const n = h.length;
   const swh = new Float64Array(n).fill(NaN);
   const swl = new Float64Array(n).fill(NaN);
@@ -359,15 +368,16 @@ export function buildFeatures(
   const day = new Int32Array(n);
   const k = new Int32Array(n);
   const mins = new Int32Array(n);
-  const first = new Uint8Array(n).fill(0);
-  const last = new Uint8Array(n).fill(0);
+  const first = new Uint8Array(n);
+  const last = new Uint8Array(n);
 
   let curDayId = -1;
   let lastDayNum = -1;
   let barInDay = 0;
 
   for (let i = 0; i < n; i++) {
-    const rawT = candles[i].time > 1e12 ? Math.floor(candles[i].time / 1000) : candles[i].time;
+    const rawT =
+      candles[i].time > 1e12 ? Math.floor(candles[i].time / 1000) : candles[i].time;
     ts[i] = rawT;
     o[i] = candles[i].open;
     h[i] = candles[i].high;
@@ -401,7 +411,11 @@ export function buildFeatures(
   for (let i = 0; i < n; i++) {
     body[i] = Math.abs(c[i] - o[i]);
     rng[i] = Math.max(h[i] - l[i], 1e-9);
-    tr[i] = Math.max(h[i] - l[i], Math.abs(h[i] - prevC[i]), Math.abs(l[i] - prevC[i]));
+    tr[i] = Math.max(
+      h[i] - l[i],
+      Math.abs(h[i] - prevC[i]),
+      Math.abs(l[i] - prevC[i])
+    );
   }
 
   const atr = rmaArr(tr, 14);
@@ -432,8 +446,8 @@ export function buildFeatures(
     vwap[i] = cumPV / Math.max(cumV, 1e-9);
   }
 
-  const upMove = new Float64Array(n).fill(0);
-  const dnMove = new Float64Array(n).fill(0);
+  const upMove = new Float64Array(n);
+  const dnMove = new Float64Array(n);
   for (let i = 1; i < n; i++) {
     const dff = c[i] - c[i - 1];
     upMove[i] = Math.max(dff, 0);
@@ -453,7 +467,7 @@ export function buildFeatures(
   const ema12 = emaArr(c, 12);
   const ema26 = emaArr(c, 26);
   const macd = new Float64Array(n);
-  for (let i=0; i<n; i++) macd[i] = ema12[i] - ema26[i];
+  for (let i = 0; i < n; i++) macd[i] = ema12[i] - ema26[i];
   const macds = emaArr(macd, 9);
 
   const sd20 = rollingStd(c, 20, sma20);
@@ -470,14 +484,20 @@ export function buildFeatures(
     bbw[i] = Math.abs((4 * sd20[i]) / (Math.abs(sma20[i]) || 1));
     kcu[i] = ema20[i] + 1.5 * atr[i];
     kcl[i] = ema20[i] - 1.5 * atr[i];
-    squeeze[i] = (bbu[i] < kcu[i] && bbl[i] > kcl[i]) ? 1 : 0;
+    squeeze[i] = bbu[i] < kcu[i] && bbl[i] > kcl[i] ? 1 : 0;
   }
   const bbwMin = rollingMin(bbw, 120);
 
-  const { dir: stDir, line: stLine } = calcSupertrend(h, l, c, rmaArr(tr, 10), 3.0);
+  const { dir: stDir, line: stLine } = calcSupertrend(
+    h,
+    l,
+    c,
+    rmaArr(tr, 10),
+    3.0
+  );
 
-  const pdm = new Float64Array(n).fill(0);
-  const mdm = new Float64Array(n).fill(0);
+  const pdm = new Float64Array(n);
+  const mdm = new Float64Array(n);
   for (let i = 1; i < n; i++) {
     const u = h[i] - h[i - 1];
     const d = l[i - 1] - l[i];
@@ -493,7 +513,8 @@ export function buildFeatures(
     const a14 = Math.max(atr[i], 1e-12);
     pdi[i] = (100 * rmaPdm[i]) / a14;
     mdi[i] = (100 * rmaMdm[i]) / a14;
-    dx[i] = (100 * Math.abs(pdi[i] - mdi[i])) / Math.max(pdi[i] + mdi[i], 1e-12);
+    dx[i] =
+      (100 * Math.abs(pdi[i] - mdi[i])) / Math.max(pdi[i] + mdi[i], 1e-12);
   }
   const adx = rmaArr(dx, 14);
 
@@ -513,7 +534,7 @@ export function buildFeatures(
   const haBull = new Uint8Array(n);
   const haBear = new Uint8Array(n);
   const haNowickBull = new Uint8Array(n);
-  const haBullPrev = new Uint8Array(n).fill(0);
+  const haBullPrev = new Uint8Array(n);
   let prevHao = o[0] ?? 0;
   let prevHac = c[0] ?? 0;
   for (let i = 0; i < n; i++) {
@@ -521,7 +542,7 @@ export function buildFeatures(
     const hao = i === 0 ? o[0] : (prevHao + prevHac) / 2;
     haBull[i] = hac > hao ? 1 : 0;
     haBear[i] = hac < hao ? 1 : 0;
-    haNowickBull[i] = (hac > hao && hao <= l[i] + 1e-9) ? 1 : 0;
+    haNowickBull[i] = hac > hao && hao <= l[i] + 1e-9 ? 1 : 0;
     if (i > 0) haBullPrev[i] = haBull[i - 1];
     prevHao = hao;
     prevHac = hac;
@@ -543,8 +564,8 @@ export function buildFeatures(
   const cprBot = new Float64Array(n).fill(NaN);
   const r1 = new Float64Array(n).fill(NaN);
   const s1 = new Float64Array(n).fill(NaN);
-  const gap = new Float64Array(n).fill(0);
-  const chg = new Float64Array(n).fill(0);
+  const gap = new Float64Array(n);
+  const chg = new Float64Array(n);
 
   const nb15 = Math.max(1, Math.floor(15 / tfMin));
   const nb30 = Math.max(1, Math.floor(30 / tfMin));
@@ -605,7 +626,11 @@ export function buildFeatures(
     pdl[i] = yestL;
     pdc[i] = yestC;
 
-    if (Number.isFinite(yestH) && Number.isFinite(yestL) && Number.isFinite(yestC)) {
+    if (
+      Number.isFinite(yestH) &&
+      Number.isFinite(yestL) &&
+      Number.isFinite(yestC)
+    ) {
       const P = (yestH + yestL + yestC) / 3;
       const BC = (yestH + yestL) / 2;
       const TC = 2 * P - BC;
@@ -638,51 +663,111 @@ export function buildFeatures(
   const c2 = shiftArr(c, 2);
   const atr2 = shiftArr(atr, 2);
 
-  const bullEngulf = new Uint8Array(n).fill(0);
-  const bearEngulf = new Uint8Array(n).fill(0);
-  const hammer = new Uint8Array(n).fill(0);
-  const star = new Uint8Array(n).fill(0);
-  const inside = new Uint8Array(n).fill(0);
-  const insidePrev = new Uint8Array(n).fill(0);
-  const marubozuBull = new Uint8Array(n).fill(0);
-  const marubozuBear = new Uint8Array(n).fill(0);
-  const soldiers = new Uint8Array(n).fill(0);
-  const crows = new Uint8Array(n).fill(0);
-  const morningStar = new Uint8Array(n).fill(0);
-  const eveningStar = new Uint8Array(n).fill(0);
+  const bullEngulf = new Uint8Array(n);
+  const bearEngulf = new Uint8Array(n);
+  const hammer = new Uint8Array(n);
+  const star = new Uint8Array(n);
+  const inside = new Uint8Array(n);
+  const insidePrev = new Uint8Array(n);
+  const marubozuBull = new Uint8Array(n);
+  const marubozuBear = new Uint8Array(n);
+  const soldiers = new Uint8Array(n);
+  const crows = new Uint8Array(n);
+  const morningStar = new Uint8Array(n);
+  const eveningStar = new Uint8Array(n);
 
   for (let i = 1; i < n; i++) {
     const uw = h[i] - Math.max(o[i], c[i]);
     const lw = Math.min(o[i], c[i]) - l[i];
 
-    if (c[i] > o[i] && pc[i] < po[i] && c[i] >= po[i] && o[i] <= pc[i] && body[i] > 0.5 * rng[i]) bullEngulf[i] = 1;
-    if (c[i] < o[i] && pc[i] > po[i] && c[i] <= po[i] && o[i] >= pc[i] && body[i] > 0.5 * rng[i]) bearEngulf[i] = 1;
-    if (lw >= 2 * body[i] && uw <= 0.25 * rng[i] && rng[i] > 0.5 * atr[i]) hammer[i] = 1;
-    if (uw >= 2 * body[i] && lw <= 0.25 * rng[i] && rng[i] > 0.5 * atr[i]) star[i] = 1;
-    if (h[i] < ph[i] && l[i] > pl[i]) inside[i] = 1;
+    if (
+      c[i] > o[i] &&
+      pc[i] < po[i] &&
+      c[i] >= po[i] &&
+      o[i] <= pc[i] &&
+      body[i] > 0.5 * rng[i]
+    ) {
+      bullEngulf[i] = 1;
+    }
+    if (
+      c[i] < o[i] &&
+      pc[i] > po[i] &&
+      c[i] <= po[i] &&
+      o[i] >= pc[i] &&
+      body[i] > 0.5 * rng[i]
+    ) {
+      bearEngulf[i] = 1;
+    }
+    if (lw >= 2 * body[i] && uw <= 0.25 * rng[i] && rng[i] > 0.5 * atr[i]) {
+      hammer[i] = 1;
+    }
+    if (uw >= 2 * body[i] && lw <= 0.25 * rng[i] && rng[i] > 0.5 * atr[i]) {
+      star[i] = 1;
+    }
+    if (h[i] < ph[i] && l[i] > pl[i]) {
+      inside[i] = 1;
+    }
     insidePrev[i] = inside[i - 1] ?? 0;
-    
-    if (c[i] > o[i] && body[i] >= 0.8 * rng[i] && rng[i] > 1.2 * atr[i]) marubozuBull[i] = 1;
-    if (c[i] < o[i] && body[i] >= 0.8 * rng[i] && rng[i] > 1.2 * atr[i]) marubozuBear[i] = 1;
+
+    if (c[i] > o[i] && body[i] >= 0.8 * rng[i] && rng[i] > 1.2 * atr[i]) {
+      marubozuBull[i] = 1;
+    }
+    if (c[i] < o[i] && body[i] >= 0.8 * rng[i] && rng[i] > 1.2 * atr[i]) {
+      marubozuBear[i] = 1;
+    }
 
     if (i >= 2) {
-      if (c[i] > o[i] && pc[i] > po[i] && c2[i] > o2[i] && c[i] > pc[i] && pc[i] > c2[i]) soldiers[i] = 1;
-      if (c[i] < o[i] && pc[i] < po[i] && c2[i] < o2[i] && c[i] < pc[i] && pc[i] < c2[i]) crows[i] = 1;
+      if (
+        c[i] > o[i] &&
+        pc[i] > po[i] &&
+        c2[i] > o2[i] &&
+        c[i] > pc[i] &&
+        pc[i] > c2[i]
+      ) {
+        soldiers[i] = 1;
+      }
+      if (
+        c[i] < o[i] &&
+        pc[i] < po[i] &&
+        c2[i] < o2[i] &&
+        c[i] < pc[i] &&
+        pc[i] < c2[i]
+      ) {
+        crows[i] = 1;
+      }
 
       const b2 = Math.abs(c2[i] - o2[i]);
       const b1 = Math.abs(pc[i] - po[i]);
-      if (c2[i] < o2[i] && b2 > 0.6 * atr2[i] && b1 < 0.4 * b2 && c[i] > o[i] && c[i] > (o2[i] + c2[i]) / 2) morningStar[i] = 1;
-      if (c2[i] > o2[i] && b2 > 0.6 * atr2[i] && b1 < 0.4 * b2 && c[i] < o[i] && c[i] < (o2[i] + c2[i]) / 2) eveningStar[i] = 1;
+      if (
+        c2[i] < o2[i] &&
+        b2 > 0.6 * atr2[i] &&
+        b1 < 0.4 * b2 &&
+        c[i] > o[i] &&
+        c[i] > (o2[i] + c2[i]) / 2
+      ) {
+        morningStar[i] = 1;
+      }
+      if (
+        c2[i] > o2[i] &&
+        b2 > 0.6 * atr2[i] &&
+        b1 < 0.4 * b2 &&
+        c[i] < o[i] &&
+        c[i] < (o2[i] + c2[i]) / 2
+      ) {
+        eveningStar[i] = 1;
+      }
     }
   }
 
   const minRng7 = rollingMin(rng, 7);
   const nr7 = new Uint8Array(n);
-  for (let i=0; i<n; i++) if (rng[i] <= minRng7[i]) nr7[i] = 1;
+  for (let i = 0; i < n; i++) {
+    if (rng[i] <= minRng7[i]) nr7[i] = 1;
+  }
 
-  const roc63 = new Float64Array(n).fill(0);
-  const rs = new Float64Array(n).fill(0);
-  const uptrend = new Uint8Array(n).fill(0);
+  const roc63 = new Float64Array(n);
+  const rs = new Float64Array(n);
+  const uptrend = new Uint8Array(n);
 
   for (let i = 0; i < n; i++) {
     if (i >= 63 && Math.abs(c[i - 63]) > 1e-9) {
@@ -700,101 +785,101 @@ export function buildFeatures(
     n,
     tfMin,
     sign,
-    ts: Array.from(ts),
-    day: Array.from(day),
-    k: Array.from(k),
-    mins: Array.from(mins),
-    first: Array.from(first).map(Boolean),
-    last: Array.from(last).map(Boolean),
-    o: Array.from(o),
-    h: Array.from(h),
-    l: Array.from(l),
-    c: Array.from(c),
-    v: Array.from(v),
-    body: Array.from(body),
-    rng: Array.from(rng),
-    atr: Array.from(atr),
-    ema9: Array.from(ema9),
-    ema10: Array.from(ema10),
-    ema20: Array.from(ema20),
-    ema21: Array.from(ema21),
-    ema50: Array.from(ema50),
-    ema200: Array.from(ema200),
-    sma5: Array.from(sma5),
-    sma20: Array.from(sma20),
-    sma50: Array.from(sma50),
-    sma200: Array.from(sma200),
-    vwap: Array.from(vwap),
-    rsi: Array.from(rsi),
-    rsi2: Array.from(rsi2),
-    macd: Array.from(macd),
-    macds: Array.from(macds),
-    bbu: Array.from(bbu),
-    bbl: Array.from(bbl),
-    bbm: Array.from(bbm),
-    bbw: Array.from(bbw),
-    bbwMin: Array.from(bbwMin),
-    kcu: Array.from(kcu),
-    kcl: Array.from(kcl),
-    squeeze: Array.from(squeeze).map(Boolean),
-    stDir: Array.from(stDir),
-    stLine: Array.from(stLine),
-    pdi: Array.from(pdi),
-    mdi: Array.from(mdi),
-    adx: Array.from(adx),
-    dch: Array.from(dch),
-    dcl: Array.from(dcl),
-    hh10: Array.from(hh10),
-    hh20: Array.from(hh20),
-    hh55: Array.from(hh55),
-    hh252: Array.from(hh252),
-    ll10: Array.from(ll10),
-    ll20: Array.from(ll20),
-    haBull: Array.from(haBull).map(Boolean),
-    haBear: Array.from(haBear).map(Boolean),
-    haNowickBull: Array.from(haNowickBull).map(Boolean),
-    haBullPrev: Array.from(haBullPrev).map(Boolean),
-    dopen: Array.from(dopen),
-    hod: Array.from(hod),
-    lod: Array.from(lod),
-    hodPrev: Array.from(hodPrev),
-    lodPrev: Array.from(lodPrev),
-    or15h: Array.from(or15h),
-    or15l: Array.from(or15l),
-    or30h: Array.from(or30h),
-    or30l: Array.from(or30l),
-    pdh: Array.from(pdh),
-    pdl: Array.from(pdl),
-    pdc: Array.from(pdc),
-    cprTop: Array.from(cprTop),
-    cprBot: Array.from(cprBot),
-    r1: Array.from(r1),
-    s1: Array.from(s1),
-    gap: Array.from(gap),
-    chg: Array.from(chg),
-    rvol: Array.from(rvol),
-    vavg: Array.from(vavg),
-    bullEngulf: Array.from(bullEngulf).map(Boolean),
-    bearEngulf: Array.from(bearEngulf).map(Boolean),
-    hammer: Array.from(hammer).map(Boolean),
-    star: Array.from(star).map(Boolean),
-    inside: Array.from(inside).map(Boolean),
-    insidePrev: Array.from(insidePrev).map(Boolean),
-    marubozuBull: Array.from(marubozuBull).map(Boolean),
-    marubozuBear: Array.from(marubozuBear).map(Boolean),
-    soldiers: Array.from(soldiers).map(Boolean),
-    crows: Array.from(crows).map(Boolean),
-    morningStar: Array.from(morningStar).map(Boolean),
-    eveningStar: Array.from(eveningStar).map(Boolean),
-    swh: Array.from(swh),
-    swl: Array.from(swl),
-    low3: Array.from(low3),
-    high3: Array.from(high3),
-    low6: Array.from(low6),
-    high6: Array.from(high6),
-    nr7: Array.from(nr7).map(Boolean),
-    roc63: Array.from(roc63),
-    rs: Array.from(rs),
-    uptrend: Array.from(uptrend).map(Boolean),
+    ts,
+    day,
+    k,
+    mins,
+    first,
+    last,
+    o,
+    h,
+    l,
+    c,
+    v,
+    body,
+    rng,
+    atr,
+    ema9,
+    ema10,
+    ema20,
+    ema21,
+    ema50,
+    ema200,
+    sma5,
+    sma20,
+    sma50,
+    sma200,
+    vwap,
+    rsi,
+    rsi2,
+    macd,
+    macds,
+    bbu,
+    bbl,
+    bbm,
+    bbw,
+    bbwMin,
+    kcu,
+    kcl,
+    squeeze,
+    stDir,
+    stLine,
+    pdi,
+    mdi,
+    adx,
+    dch,
+    dcl,
+    hh10,
+    hh20,
+    hh55,
+    hh252,
+    ll10,
+    ll20,
+    haBull,
+    haBear,
+    haNowickBull,
+    haBullPrev,
+    dopen,
+    hod,
+    lod,
+    hodPrev,
+    lodPrev,
+    or15h,
+    or15l,
+    or30h,
+    or30l,
+    pdh,
+    pdl,
+    pdc,
+    cprTop,
+    cprBot,
+    r1,
+    s1,
+    gap,
+    chg,
+    rvol,
+    vavg,
+    bullEngulf,
+    bearEngulf,
+    hammer,
+    star,
+    inside,
+    insidePrev,
+    marubozuBull,
+    marubozuBear,
+    soldiers,
+    crows,
+    morningStar,
+    eveningStar,
+    swh,
+    swl,
+    low3,
+    high3,
+    low6,
+    high6,
+    nr7,
+    roc63,
+    rs,
+    uptrend,
   };
 }

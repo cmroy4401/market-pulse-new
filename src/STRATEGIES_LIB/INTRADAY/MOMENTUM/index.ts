@@ -8,3 +8,4 @@ export * from './VWAP_PULLBACK';
 export * from './VWAP_RECLAIM';
 export * from './EMA_CROSS_9_21';
 export * from './EMA20_PULLBACK';
+export * from './SUPERTREND_FLIP';

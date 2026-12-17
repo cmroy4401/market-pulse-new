@@ -14,19 +14,15 @@ import {
 /**
  * ============================================================================
  * CENTRAL SHARED GET REQUEST DEDUPLICATION, TAGGED LRU CACHE & SWR ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Coalescing concurrent identical GET requests,
  * ref-counted AbortSignal cancellation, opt-in race-safe Stale-While-Revalidate
  * (SWR) with subscriber broadcast & monotonic sequence guard, memory-lean JSON
  * caching, invalid-JSON payload protection, recursive deep-clone isolation,
- * TanStack Query-style in-memory cache mutation, tag-based surgical eviction,
- * RFC 7231 Retry-After telemetry, and token-bucket retries.
- *
- * Benchmarked Patterns:
- *   1. TanStack Query v5: Query cache subscriber bus & setQueryData/getQueryData.
- *   2. Vercel SWR: Opt-in Stale-While-Revalidate + monotonic sequence guard.
- *   3. Next.js Cache: Tag-based surgical cache eviction (`invalidateSharedFetchByTags`).
- *   4. CCXT: URL query normalization & in-flight request coalescer.
- *   5. AWS SDK v3: Self-healing token-bucket retry budget + Retry-After header parsing.
+ * in-memory cache mutation, tag-based surgical eviction, RFC 7231 Retry-After
+ * telemetry, and token-bucket retries.
  *
  * Zero domain logic, zero UI, zero fake fallback data, zero external links.
  * ============================================================================
@@ -141,7 +137,7 @@ function notifyCacheUpdate(event: CacheUpdateEvent): void {
 }
 
 /**
- * Subscribes to cache updates (TanStack Query / SWR Pattern).
+ * Subscribes to cache updates.
  * Returns an unsubscription teardown function.
  */
 export function subscribeCacheUpdate(listener: CacheUpdateListener): () => void {
@@ -708,7 +704,7 @@ function getOrStartRequest(
               }
             })
             .catch(() => {
-              // Stale-if-Error (RFC 5861): keep serving valid stale entry until staleUntil
+              // RFC 5861 stale-if-error: keep serving valid stale entry until staleUntil
             })
             .finally(() => {
               if (existing.swrAbortController === swrAbort) {
@@ -860,7 +856,6 @@ export async function sharedFetchJson<T = unknown>(
 }
 
 /**
- * TanStack Query v5 Pattern (`setQueryData`):
  * Updates cached data directly in memory from WebSocket/SSE ticks without HTTP round-trips
  * and broadcasts the update to subscribers.
  */
@@ -971,7 +966,6 @@ export function setCachedData<T = unknown>(
 }
 
 /**
- * TanStack Query v5 Pattern (`getQueryData`):
  * Synchronous in-memory Cache Inspector.
  * Returns cloned cached payload if present and valid, or null if expired or missing.
  */
@@ -1026,7 +1020,6 @@ export function invalidateSharedFetchByPrefix(pathPrefix: string): number {
 }
 
 /**
- * Next.js / TanStack Pattern:
  * Selectively invalidates cached requests matching any of the specified cache tags.
  * Returns the count of evicted entries.
  */

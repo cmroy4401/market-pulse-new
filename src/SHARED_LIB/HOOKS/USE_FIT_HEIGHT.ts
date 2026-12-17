@@ -5,11 +5,11 @@ import { useEffect, useLayoutEffect, type RefObject } from 'react';
 /**
  * ============================================================================
  * SCROLL CONTAINER FIT-HEIGHT MEASUREMENT HOOK
+ * ============================================================================
  * Single Responsibility: Measures exact remaining viewport height inside a
  * host scroll container (`.dashboard-body` or `main.sp-scroll`) and writes a
  * CSS custom property (default `--ui-page-fit-h`) using single-rAF coalescing
  * and integer diffing to prevent layout thrashing.
- * Benchmarked: TanStack Virtual / TradingView Batched ResizeObserver Pattern
  * ============================================================================
  */
 

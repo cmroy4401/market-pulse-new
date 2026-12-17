@@ -5,12 +5,13 @@ import { marketParts, MARKET_OPEN_MINUTE } from '../../SHARED_LIB/SESSION';
 
 /**
  * ============================================================================
- * INITIAL BALANCE (IB) & RANGE EXTENSION ENGINE (MARKET PROFILE ENHANCEMENT)
+ * INITIAL BALANCE (IB) & RANGE EXTENSION ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Computes morning Initial Balance (IB High / IB Low),
  * 1.5x / 2.0x IB Range Extension levels, Narrow vs Wide IB Width regime, and
  * breakout/double-distribution extension status without drawing trade boxes.
- * Benchmarked: py-market-profile & awesome-institutional-trading.
- * 100% Real Candle Data. Zero Fake Fallbacks. Zero UI.
  * ============================================================================
  */
 

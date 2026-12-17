@@ -1,14 +1,15 @@
 /**
  * ============================================================================
  * FILE: server/CONFIG.mjs
- * STEP 01/16 — CENTRAL BACKEND CONFIGURATION & ENVIRONMENT VALIDATOR
+ * CENTRAL BACKEND CONFIGURATION & ENVIRONMENT VALIDATOR
  * ============================================================================
  * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Centralizes, normalizes, validates, and freezes all
  * backend environment variables, server ports, CORS policies, timeout limits,
- * and filesystem paths.
+ * and filesystem paths (including atomic cache directory).
  *
- * 100% Spot & Option Chain only. Zero Futures data. Zero external links/credits.
+ * 100% Spot & Option Chain only. Zero Futures data. Zero external credits.
  * ============================================================================
  */
 
@@ -82,7 +83,7 @@ export const CONFIG = Object.freeze({
 });
 
 /**
- * Startup sanity check and diagnostic logger called by `server/INDEX.mjs`.
+ * Startup sanity check and diagnostic logger called by server bootstrapper.
  */
 export function validateConfig() {
   console.log(`[Config] Starting server in ${CONFIG.ENV.toUpperCase()} mode.`);

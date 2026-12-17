@@ -6,7 +6,8 @@
  * Pure math. Zero UI. Zero fake data.
  *
  * Single Responsibility: Upstox V3 Market Data Feed provider.
- *   - Upstox V3 WebSocket binary Protobuf live feed (100% Spot keys only).
+ *   - Shared token-bucket rate limiter (`upstoxThrottle`) for all REST callers.
+ *   - Upstox V3 WebSocket binary Protobuf live feed (100% Spot keys only + ltt).
  *   - REST market snapshots for 220 Spot stocks + 28 Spot indices.
  *   - Real ATM & 1-Step ITM Option Chain premiums refresher (LTP, Bid, Ask, OI).
  *   - Spot historical and intraday candle fetchers for charts.
@@ -20,12 +21,43 @@
 import { gunzipSync } from 'node:zlib';
 import protobuf from 'protobufjs';
 import { CONFIG } from '../CONFIG.mjs';
+import {
+  resolveInstrumentKey as resolveMasterInstrumentKey,
+  resolveInstrumentSymbol as resolveMasterSymbol,
+} from '../INSTRUMENTS_DATA.mjs';
 
 const DAY_MS = 86_400_000;
 const OPT_MAP_TTL_MS = 12 * 60 * 60 * 1000;
 const INDEX_OPTION_UNDERLYINGS = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'BANKEX']);
 const VALID_HIST_INTERVALS = new Set(['1minute', '30minute', 'day', 'week', 'month']);
 const VALID_INTRA_INTERVALS = new Set(['1minute', '30minute']);
+
+/**
+ * Shared Module-Level Token-Bucket Throttler across UPSTOX.mjs + FLOW_ENGINE.mjs
+ * so concurrent workers never exceed Upstox REST rate limits.
+ */
+const sharedRateStamps = [];
+let throttleQueue = Promise.resolve();
+
+export function upstoxThrottle() {
+  const maxPerSec = Math.max(1, CONFIG.UPSTOX.MAX_REQUESTS_PER_SECOND || 10);
+  const next = throttleQueue.then(async () => {
+    for (;;) {
+      const now = Date.now();
+      while (sharedRateStamps.length && now - sharedRateStamps[0] >= 1000) {
+        sharedRateStamps.shift();
+      }
+      if (sharedRateStamps.length < maxPerSec) {
+        sharedRateStamps.push(now);
+        return;
+      }
+      const waitMs = Math.max(5, 1000 - (now - sharedRateStamps[0]) + 5);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  });
+  throttleQueue = next.catch(() => {});
+  return next;
+}
 
 /**
  * Official Upstox Market Data Feed V3 Protobuf Schema.
@@ -137,6 +169,16 @@ const FeedResponse = protoRoot.lookupType('com.upstox.marketdatafeeder.rpc.proto
 
 const round2 = (value) => Math.round(value * 100) / 100;
 
+function toEpochMs(raw) {
+  if (raw == null) return null;
+  const val =
+    typeof raw === 'object' && typeof raw.toNumber === 'function'
+      ? raw.toNumber()
+      : Number(raw);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+}
+
 export function isDomesticMarketOpen(nowMs = Date.now()) {
   const ist = new Date(nowMs + 330 * 60_000);
   const day = ist.getUTCDay();
@@ -183,24 +225,10 @@ export function createUpstoxProvider(universe = []) {
   let connectionError = getToken() ? null : 'Set UPSTOX_ACCESS_TOKEN in server environment.';
   let lastTickAt = null;
 
-  // Rate Limiting Token Bucket (10 req/s max)
-  const stamps = [];
-  async function throttle() {
-    for (;;) {
-      const now = Date.now();
-      while (stamps.length && now - stamps[0] >= 1000) stamps.shift();
-      if (stamps.length < CONFIG.UPSTOX.MAX_REQUESTS_PER_SECOND) {
-        stamps.push(now);
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000 - (now - stamps[0]) + 5));
-    }
-  }
-
   async function apiGet(reqPath, extraHeaders = {}) {
     const token = getToken();
     if (!token) throw new Error('UPSTOX_ACCESS_TOKEN is not set.');
-    await throttle();
+    await upstoxThrottle();
 
     const res = await fetch(`${CONFIG.UPSTOX.API_BASE}${reqPath}`, {
       headers: {
@@ -236,6 +264,9 @@ export function createUpstoxProvider(universe = []) {
       keyToSymbol.get(upper.replace('|', ':'));
     if (exact) return exact;
 
+    const canonical = resolveMasterSymbol(instrumentKey);
+    if (canonical) return canonical;
+
     if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) return 'NIFTY';
     if (upper === 'NSE_INDEX|NIFTY BANK' || upper === 'NSE_INDEX:NIFTY BANK') return 'BANKNIFTY';
     if (upper.includes('SENSEX')) return 'SENSEX';
@@ -256,7 +287,8 @@ export function createUpstoxProvider(universe = []) {
       .replace(/^BSE_INDEX\|/, '');
 
     const direct = bySymbol.get(clean);
-    return direct?.instrumentKey || null;
+    if (direct?.instrumentKey) return direct.instrumentKey;
+    return resolveMasterInstrumentKey(symbol);
   }
 
   /**
@@ -361,6 +393,7 @@ export function createUpstoxProvider(universe = []) {
     const decoded = FeedResponse.decode(uint8);
     if (!decoded) return;
 
+    const frameTs = toEpochMs(decoded.currentTs);
     const incoming = { ...(decoded.feeds || {}), ...(decoded.liveFeeds || {}) };
     if (Object.keys(incoming).length === 0) return;
 
@@ -376,6 +409,7 @@ export function createUpstoxProvider(universe = []) {
       let low = 0;
       let volume = 0;
       let atp = 0;
+      let lastTradeAt = null;
 
       const mff = feedData.fullFeed?.marketFF || feedData.ff?.marketFF;
       const iff = feedData.fullFeed?.indexFF || feedData.ff?.indexFF;
@@ -384,6 +418,7 @@ export function createUpstoxProvider(universe = []) {
       if (mff) {
         ltp = Number(mff.ltpc?.ltp) || 0;
         prevClose = Number(mff.ltpc?.cp) || 0;
+        lastTradeAt = toEpochMs(mff.ltpc?.ltt) ?? frameTs;
         atp = Number(mff.atp) || 0;
         const vtt = Number(mff.vtt) || 0;
         if (vtt > 0) volume = vtt;
@@ -405,6 +440,7 @@ export function createUpstoxProvider(universe = []) {
       } else if (iff) {
         ltp = Number(iff.ltpc?.ltp) || 0;
         prevClose = Number(iff.ltpc?.cp) || 0;
+        lastTradeAt = toEpochMs(iff.ltpc?.ltt) ?? frameTs;
         const ohlc = iff.marketOHLC?.ohlc?.[0];
         if (ohlc) {
           open = Number(ohlc.open) || 0;
@@ -414,6 +450,7 @@ export function createUpstoxProvider(universe = []) {
       } else if (directLtpc) {
         ltp = Number(directLtpc.ltp) || 0;
         prevClose = Number(directLtpc.cp) || 0;
+        lastTradeAt = toEpochMs(directLtpc.ltt) ?? frameTs;
       }
 
       if (ltp <= 0) continue;
@@ -437,6 +474,7 @@ export function createUpstoxProvider(universe = []) {
         volume: volume || old?.volume || 0,
         vwap: atp > 0 ? atp : old?.vwap,
         avgVolume: old?.avgVolume,
+        ...(lastTradeAt || old?.lastTradeAt ? { lastTradeAt: lastTradeAt ?? old?.lastTradeAt } : {}),
       };
 
       quotes.set(symbol, nextQuote);
@@ -749,6 +787,7 @@ export function createUpstoxProvider(universe = []) {
           const volume = Number(row.volume) || 0;
           const rawVwap = Number(row.average_price) || 0;
           const rawAvgVol = Number(row.average_volume) || Number(row.avg_volume) || 0;
+          const lastTradeAt = toEpochMs(row.last_trade_time);
 
           const old = quotes.get(symbol);
           const next = {
@@ -762,6 +801,7 @@ export function createUpstoxProvider(universe = []) {
             volume: volume || old?.volume || 0,
             vwap: rawVwap > 0 ? rawVwap : old?.vwap,
             avgVolume: rawAvgVol > 0 ? rawAvgVol : old?.avgVolume,
+            ...(lastTradeAt || old?.lastTradeAt ? { lastTradeAt: lastTradeAt ?? old?.lastTradeAt } : {}),
           };
           quotes.set(symbol, next);
           merged[symbol] = next;

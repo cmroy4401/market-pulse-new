@@ -3,8 +3,14 @@
 import { resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
 import {
+  getIstMinuteOfDay as getSessionIstMinuteOfDay,
+  isExpirySettled,
+  marketCloseMinuteFor,
+} from '../SHARED_LIB/SESSION';
+import {
   CONTRACT_TUPLE_INDEX,
   type ContractSide,
+  type InstrumentKind,
   type RawMarketFilePayload,
   type RawMarketSeriesPayload,
   type ParsedContractQuote,
@@ -15,16 +21,16 @@ import {
 /**
  * ============================================================================
  * OPTION CHAIN SCHEMA-1 PURE PARSER & TUPLE DECOMPRESSOR
- * Single Responsibility: Raw /api/market Schema-1 JSON -> Clean Sanitized Model.
- * Zero UI, Zero Network Fetch, Zero Fake Fallbacks, Strict TypeScript.
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
+ * Single Responsibility: Raw /api/market Schema-1 JSON -> Clean Sanitized Model
+ * using SHARED_LIB/SESSION for CAS Phase 1/Phase 2 & Index-vs-Stock expiry
+ * settlement rules. Zero UI, Zero Network Fetch, Zero Fake Fallbacks.
  * ============================================================================
  */
 
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-const IST_OFFSET_MS = 330 * 60_000;
-const CAS_EFFECTIVE_DATE = '2026-08-03';
-const LEGACY_CLOSE_MINUTES_IST = 15 * 60 + 30; // 15:30 IST
-const CAS_CLOSE_MINUTES_IST = 15 * 60 + 40; // 15:40 IST (NSE CAS derivatives close)
 
 function parseFiniteNumber(val: unknown): number | null {
   if (typeof val === 'number') {
@@ -62,30 +68,34 @@ function compareStrikeThenSide(
 }
 
 /**
- * Calculates minute of day in Indian Standard Time (UTC+05:30).
+ * Calculates minute of day in Indian Standard Time (UTC+05:30) via SHARED_LIB/SESSION.
  */
 export function getIstMinuteOfDay(epochMs: number): number {
-  const safeMs = epochMs > 1e12 ? epochMs : epochMs * 1000;
-  const istDate = new Date(safeMs + IST_OFFSET_MS);
-  return istDate.getUTCHours() * 60 + istDate.getUTCMinutes();
+  return getSessionIstMinuteOfDay(epochMs);
 }
 
 /**
- * CAS-Aware Expiry Settlement Guard:
- * Matches NSE's 15:40 IST derivatives close from 2026-08-03 onward (15:30 prior).
+ * CAS-Aware Expiry Settlement Guard delegated to SHARED_LIB/SESSION:
+ * - Pre 3 Aug 2026: 15:30 IST
+ * - 3 Aug 2026 – 6 Dec 2026: 15:40 IST (CAS Phase 1)
+ * - From 7 Dec 2026: 15:45 IST Stock F&O / 15:30 IST expiring Index options
  */
 export function isLiveExpiry(
   marketDate: string,
   expiry: string,
-  atMs: number
+  atMs: number,
+  kind?: InstrumentKind
 ): boolean {
+  if (!DATE_REGEX.test(expiry) || !DATE_REGEX.test(marketDate)) return false;
   if (expiry < marketDate) return false;
-  if (expiry > marketDate) return true;
-  const closeMinutes =
-    marketDate >= CAS_EFFECTIVE_DATE
-      ? CAS_CLOSE_MINUTES_IST
-      : LEGACY_CLOSE_MINUTES_IST;
-  return getIstMinuteOfDay(atMs) <= closeMinutes;
+
+  const isIndex = kind === 'index';
+  if (expiry > marketDate) {
+    return !isExpirySettled(expiry, atMs, { isIndex });
+  }
+
+  const closeMinutes = marketCloseMinuteFor(atMs, { isIndex });
+  return getSessionIstMinuteOfDay(atMs) <= closeMinutes;
 }
 
 /**
@@ -271,7 +281,7 @@ export function parseContractSeries(
   }
 
   const sortedStrikes = Array.from(strikeSet).sort((a, b) => a - b);
-  const isLive = isLiveExpiry(marketDate, expiry, at);
+  const isLive = isLiveExpiry(marketDate, expiry, at, kind);
   const prevClose = parseFiniteNumber(seriesPayload.pc);
   const atm = parseFiniteNumber(seriesPayload.atm);
   const tapeTime = normalizeEpochMs(parseFiniteNumber(seriesPayload.tp));

@@ -1,3 +1,4 @@
+// server/ROUTES/OPTIONS_ATM.mjs
 /**
  * ============================================================================
  * FILE: server/ROUTES/OPTIONS_ATM.mjs
@@ -6,6 +7,9 @@
  * Single Responsibility: Serves `GET /api/options/atm`.
  * Delivers real exchange ATM option premiums for all 220 F&O stocks and
  * 1-Step ITM option premiums for Core Indices (LTP, Bid, Ask, Real Option OI).
+ *
+ * Cold-Boot Guard: Falls back to restored disk `marketCache` if provider live map
+ * is still warming up.
  *
  * Strict Rule #3 Compliance:
  *   - 100% REAL OPTION CHAIN PREMIUMS ONLY.
@@ -37,8 +41,9 @@ function sendJson(res, statusCode, data) {
  * @param {import('node:http').ServerResponse} res
  * @param {Object} context
  * @param {Object} context.provider - Active Upstox provider instance
+ * @param {Object} [context.marketCache] - In-memory market cache with disk backup
  */
-export function handleOptionsAtmRoute(req, res, { provider }) {
+export function handleOptionsAtmRoute(req, res, { provider, marketCache }) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       ...SECURITY_HEADERS,
@@ -54,8 +59,17 @@ export function handleOptionsAtmRoute(req, res, { provider }) {
     });
   }
 
-  const premiums = provider?.getAtmPremiums ? provider.getAtmPremiums() : {};
-  const count = Object.keys(premiums).length;
+  let premiums = provider?.getAtmPremiums ? provider.getAtmPremiums() : {};
+  let count = Object.keys(premiums).length;
+
+  // Cold-Boot Guard: If provider live premiums map is warming up, fallback to restored disk cache
+  if (count === 0 && marketCache?.getAtmPremiumsMap) {
+    const cachedMap = marketCache.getAtmPremiumsMap();
+    if (cachedMap && cachedMap.size > 0) {
+      premiums = Object.fromEntries(cachedMap);
+      count = cachedMap.size;
+    }
+  }
 
   sendJson(res, 200, {
     success: true,

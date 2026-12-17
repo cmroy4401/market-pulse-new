@@ -21,19 +21,14 @@ import {
 /**
  * ============================================================================
  * CENTRAL SHARED CANDLE CACHE & DUAL-LANE SEED ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: 1m/5m Shared Candle Buffers (O(1) Ring Buffers),
  * O(1) Direct Forming Bar Accessor, O(1) Memoized IST Session-Anchored
  * Multi-Timeframe Resampler (1m/3m/5m/15m/30m/60m/1440m Daily), Real-Time Tick
  * Aggregator (with Muhurat session support & stale-trade guard), Abortable
  * Dual-Lane Priority Seed Queue, and Completeness-Verified ORB Range Lock.
- *
- * Benchmarked Patterns:
- *   1. LMAX Disruptor: O(1) Circular Ring Buffer avoiding GC pauses.
- *   2. CCXT Pro: Identity-safe async seed workers & timestamp-guarded live merge.
- *   3. TradingView Pine: Session-anchored multi-timeframe bar consolidation (09:15 IST).
- *   4. QuantConnect Lean: Dual-lane priority queue + completeness-verified ORB lock.
- *   5. SHARED_LIB Integration: Centralized session clock (`isMarketSessionTime`)
- *      and IST market time decomposition (`marketParts`).
  *
  * 100% Spot Candles Only. Zero UI, Zero Fake Candles, Zero Double-Counted Volume.
  * ============================================================================
@@ -89,7 +84,7 @@ const ORB_STORAGE_PREFIX = 'sp_orb_range_v2_';
 const EXPRESS_INDICES_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
 
 /**
- * High-Performance O(1) Circular Ring Buffer (LMAX Disruptor Pattern)
+ * High-Performance O(1) Circular Ring Buffer avoiding GC pauses.
  */
 class CandleRingBuffer {
   private buffer: CachedCandle[];
@@ -893,7 +888,6 @@ class SharedCandleCacheEngine {
   }
 
   /**
-   * CCXT Pro / TradingView Pattern:
    * High-Performance O(1) Direct Accessor for the active forming bar with volume integrity checks.
    */
   public getLatestBar(

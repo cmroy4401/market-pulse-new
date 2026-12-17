@@ -3,9 +3,11 @@
 /**
  * ============================================================================
  * NSE MARKET CALENDAR & HOLIDAY ENGINE
- * Single Responsibility: NSE Trading Holidays, Muhurat Special Sessions,
- * Weekend Checks, and Fast O(1) Trading Day Resolution.
- * Benchmarked: QuantConnect Lean (TradingCalendar) + CCXT Exchange Specs
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
+ * Single Responsibility: NSE Trading Holidays, Per-Date Muhurat Special Session
+ * Schedule, Weekend Checks, and Fast O(1) Trading Day Resolution.
  * Zero DOM, Zero String-Allocation in hot paths, Pure Epoch Arithmetic.
  * ============================================================================
  */
@@ -13,8 +15,13 @@
 const IST_OFFSET_MS = 330 * 60_000;
 const DAY_MS = 86_400_000;
 
+export interface MuhuratSessionBounds {
+  readonly openMin: number;
+  readonly closeMin: number;
+}
+
 /**
- * NSE trading holidays (Verified against official NSE circulars).
+ * NSE trading holidays (2025–2026 verified; 2027 tentative until NSE circular).
  * Format: YYYY-MM-DD.
  */
 const NSE_HOLIDAYS_RAW = [
@@ -29,12 +36,12 @@ const NSE_HOLIDAYS_RAW = [
   '2025-08-15', // Independence Day
   '2025-08-27', // Ganesh Chaturthi
   '2025-10-02', // Gandhi Jayanti / Dussehra
-  '2025-10-21', // Diwali Laxmi Pujan (Regular session closed; Muhurat session evening)
+  '2025-10-21', // Diwali Laxmi Pujan (Regular session closed; Muhurat session only)
   '2025-10-22', // Diwali Balipratipada
   '2025-11-05', // Guru Nanak Jayanti
   '2025-12-25', // Christmas
 
-  // 2026 Holidays
+  // 2026 NSE trading holidays
   '2026-01-15', // Municipal Corporation Election (Maharashtra)
   '2026-01-26', // Republic Day
   '2026-03-03', // Holi
@@ -52,19 +59,25 @@ const NSE_HOLIDAYS_RAW = [
   '2026-11-24', // Guru Nanak Jayanti
   '2026-12-25', // Christmas
 
-  // 2027 Holidays (Provisional / Projected)
-  '2027-01-26', // Republic Day
-  '2027-03-08', // Maha Shivaratri
-  '2027-03-22', // Holi
-  '2027-04-14', // Dr. Ambedkar Jayanti
-  '2027-04-16', // Ram Navami
-  '2027-04-20', // Mahavir Jayanti
-  '2027-08-15', // Independence Day
-  '2027-09-05', // Ganesh Chaturthi
-  '2027-10-02', // Mahatma Gandhi Jayanti
-  '2027-10-18', // Dussehra
-  '2027-10-29', // Diwali
-  '2027-12-25', // Christmas
+  // 2027 Holidays (Tentative until official NSE circular)
+  '2027-01-26', // Republic Day (Tue)
+  '2027-03-06', // Maha Shivaratri (Sat)
+  '2027-03-10', // Id-Ul-Fitr / Ramzan Eid (Wed, tentative lunar)
+  '2027-03-22', // Holi (Mon, tentative)
+  '2027-03-26', // Good Friday (Fri)
+  '2027-04-14', // Dr. Ambedkar Jayanti (Wed)
+  '2027-04-15', // Shri Ram Navami (Thu)
+  '2027-04-19', // Shri Mahavir Jayanti (Mon)
+  '2027-05-01', // Maharashtra Day (Sat)
+  '2027-05-17', // Bakri Id / Eid-ul-Zuha (Mon, tentative lunar)
+  '2027-06-16', // Muharram (Wed, tentative lunar)
+  '2027-08-15', // Independence Day (Sun)
+  '2027-09-04', // Ganesh Chaturthi (Sat)
+  '2027-10-02', // Mahatma Gandhi Jayanti (Sat)
+  '2027-10-09', // Dussehra (Sat)
+  '2027-10-29', // Diwali Laxmi Pujan (Fri; regular closed, Muhurat session only)
+  '2027-11-14', // Guru Nanak Jayanti (Sun)
+  '2027-12-25', // Christmas (Sat)
 ] as const;
 
 /**
@@ -75,12 +88,18 @@ const HOLIDAY_SET = new Set<number>(
   NSE_HOLIDAYS_RAW.map((dateStr) => parseInt(dateStr.replace(/-/g, ''), 10))
 );
 
-/** Special 1-hour Muhurat Trading Session Dates (Diwali Laxmi Pujan) */
-const MUHURAT_SESSION_INTS = new Set<number>([
-  20251021, // 2025 Diwali Muhurat
-  20261109, // 2026 Diwali Laxmi Pujan (Muhurat)
-  20271029, // 2027 Diwali Laxmi Pujan (Muhurat)
-]);
+/**
+ * Special Muhurat Trading Session Schedule (Diwali Laxmi Pujan) keyed by YYYYMMDD integer.
+ * - 2025-10-21: 13:45 – 14:45 IST
+ * - 2026-11-08: 14:20 – 15:40 IST
+ * - 2027-10-29: 18:15 – 19:15 IST (Provisional until NSE circular)
+ */
+const MUHURAT_SESSION_BOUNDS: ReadonlyMap<number, MuhuratSessionBounds> =
+  new Map<number, MuhuratSessionBounds>([
+    [20251021, Object.freeze({ openMin: 13 * 60 + 45, closeMin: 14 * 60 + 45 })],
+    [20261108, Object.freeze({ openMin: 14 * 60 + 20, closeMin: 15 * 60 + 40 })],
+    [20271029, Object.freeze({ openMin: 18 * 60 + 15, closeMin: 19 * 60 + 15 })],
+  ]);
 
 const MAX_MAPPED_HOLIDAY_YEAR = 2027;
 const warnedUnmappedYears = new Set<number>();
@@ -122,7 +141,9 @@ export function getIstWeekday(epochMs: number = Date.now()): number {
 export function isMarketHoliday(epochMs: number = Date.now()): boolean {
   const dateInt = getIstDateInt(epochMs);
 
-  if (import.meta.env.DEV) {
+  const isDev =
+    typeof import.meta !== 'undefined' && Boolean(import.meta.env?.DEV);
+  if (isDev) {
     const year = Math.floor(dateInt / 10000);
     if (year > MAX_MAPPED_HOLIDAY_YEAR && !warnedUnmappedYears.has(year)) {
       warnedUnmappedYears.add(year);
@@ -136,19 +157,28 @@ export function isMarketHoliday(epochMs: number = Date.now()): boolean {
 }
 
 /**
- * Checks if a specific date is designated for 1-hour special Muhurat Trading.
+ * Checks if a specific date is designated for special Muhurat Trading.
  */
 export function isMuhuratTradingDay(epochMs: number = Date.now()): boolean {
-  return MUHURAT_SESSION_INTS.has(getIstDateInt(epochMs));
+  return MUHURAT_SESSION_BOUNDS.has(getIstDateInt(epochMs));
+}
+
+/**
+ * Returns exact IST open/close minutes for a Muhurat Trading date, or null for regular days.
+ */
+export function getMuhuratSessionBoundsMinutes(
+  epochMs: number = Date.now()
+): MuhuratSessionBounds | null {
+  return MUHURAT_SESSION_BOUNDS.get(getIstDateInt(epochMs)) ?? null;
 }
 
 /**
  * Strict check if a specific epoch ms falls on an NSE Trading Day (IST).
- * Returns true for Muhurat Trading days even if marked as standard holidays.
+ * Returns true for Muhurat Trading days even if they fall on a weekend or regular holiday.
  */
 export function isTradingDay(epochMs: number = Date.now()): boolean {
   const dateInt = getIstDateInt(epochMs);
-  if (MUHURAT_SESSION_INTS.has(dateInt)) return true;
+  if (MUHURAT_SESSION_BOUNDS.has(dateInt)) return true;
 
   const weekday = getIstWeekday(epochMs);
   if (weekday === 0 || weekday === 6) return false;

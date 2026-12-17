@@ -31,13 +31,14 @@ import {
 /**
  * ============================================================================
  * CENTRAL DATA HUB LIFECYCLE COORDINATOR
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Deterministic Boot, Teardown, Reconnect Gap-Fill,
  * Focus Express Seeding, Proactive ATM Drift Revalidation, Window Focus
  * Revalidation (with no-token & offline guards), Cold-Start Seed Recovery,
  * Unified SHARED_LIB Session Predicate Wiring, and Read-Only Health Telemetry.
- * Benchmarked Patterns:
- *   1. TanStack Query v5: Visibility & online revalidation + surgical tag reset.
- *   2. QuantConnect Lean: Express-lane index seeding & clock injection.
+ *
  * Zero UI, Zero Fake Data, React StrictMode Safe.
  * ============================================================================
  */
@@ -260,7 +261,7 @@ class DataHubCoordinator {
   };
 
   /**
-   * TanStack Query v5 Window Focus Revalidation:
+   * Window Focus Revalidation:
    * When user returns after >30s away (and online with valid token), revalidates quotes & chain.
    */
   private handleVisibilityChange = (): void => {

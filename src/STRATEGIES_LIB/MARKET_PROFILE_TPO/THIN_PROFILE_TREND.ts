@@ -6,12 +6,13 @@ import type { TpoReport } from './TPO_DISTRIBUTION_ENGINE';
 
 /**
  * ============================================================================
- * THIN PROFILE TREND DAY CONFIRMATION ENGINE (MULTI-DAY OPEN BUG FIXED)
- * Single Responsibility: Detects Thin Profile (Elongated One-Timeframing Trend Day)
- * strictly mapping isolated session opening candles, bypassing cross-day bleeding, 
- * evaluating "Pullback to Last Node" trend continuation signals.
- * Benchmarked: py-market-profile & awesome-institutional-trading.
- * 100% Real Candle & TPO Data. Zero Fake Signals. Zero UI. Zero External Links.
+ * THIN PROFILE TREND DAY CONFIRMATION ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
+ * Single Responsibility: Detects Thin Profile (elongated one-timeframing trend
+ * day) strictly over isolated session candles (preventing multi-day bleeding),
+ * and evaluates pullback-to-last-node trend continuation confluence.
  * ============================================================================
  */
 
@@ -86,7 +87,7 @@ export function analyzeThinProfile(
     };
   }
 
-  // 1. Strict Date-Key Guarding (Fixed multi-day candle leakage)
+  // Strict Date-Key Guarding (prevents multi-day candle leakage)
   const sessionCandles: LabCandle[] = [];
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
@@ -112,7 +113,6 @@ export function analyzeThinProfile(
   const range = Math.max(maxP - minP, 1);
   const avgTpoCount = report.totalTpos / Math.max(1, report.bins.length);
 
-  // Now extracting open accurately against only this isolated trading day
   const firstOpen = sessionCandles[0].open;
   const lastClose = sessionCandles[sessionCandles.length - 1].close;
 
@@ -182,7 +182,8 @@ export function evaluateThinProfileTrendSignal(
   const atr = calcLocalAtr(candles, 14);
 
   if (analysis.trendDir === 'UP') {
-    const pulledToNode = last.low <= nodePx + atr * 0.4 && last.low >= nodePx - atr * 1.2;
+    const pulledToNode =
+      last.low <= nodePx + atr * 0.4 && last.low >= nodePx - atr * 1.2;
     const closedGreen = last.close > last.open && last.close > prev.close;
 
     if (pulledToNode && closedGreen) {
@@ -204,7 +205,8 @@ export function evaluateThinProfileTrendSignal(
   }
 
   if (analysis.trendDir === 'DOWN') {
-    const pulledToNode = last.high >= nodePx - atr * 0.4 && last.high <= nodePx + atr * 1.2;
+    const pulledToNode =
+      last.high >= nodePx - atr * 0.4 && last.high <= nodePx + atr * 1.2;
     const closedRed = last.close < last.open && last.close < prev.close;
 
     if (pulledToNode && closedRed) {

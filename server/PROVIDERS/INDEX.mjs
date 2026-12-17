@@ -3,12 +3,10 @@
  * FILE: server/PROVIDERS/INDEX.mjs
  * STEP 07/16 — PROVIDER REGISTRY & FACTORY BARREL
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Provider registry and factory layer.
  * Instantiates the active market data provider based on environment configuration.
- *
- * Benchmarked Patterns:
- *   1. CCXT Exchange Factory Pattern: Pluggable, decoupled provider registry.
- *   2. Immutable Provider Map: Sealed provider catalogue (Object.freeze).
  * ============================================================================
  */
 

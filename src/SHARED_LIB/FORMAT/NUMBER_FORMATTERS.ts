@@ -3,10 +3,12 @@
 /**
  * ============================================================================
  * INSTITUTIONAL NUMBER FORMATTING ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: High-frequency, zero-allocation number formatters for
  * Spot Prices, Tick-Snapped Prices, Option Greeks, Strikes/Levels, Option OI,
  * Implied Volatility, Percentages, R-Multiples, and INR Capital/Risk metrics.
- * Benchmarked: TradingView Lightweight Charts PriceFormatter + CCXT + OpenBB.
  * Zero DOM, Zero React, Zero Fake-Zero Fallbacks, Zero Negative-Zero Glitches.
  * ============================================================================
  */
@@ -224,7 +226,7 @@ export function fmtPrice(price: number | undefined | null): string {
 }
 
 /**
- * TradingView / CCXT Tick-Size Precision Formatter:
+ * Tick-Size Precision Formatter:
  * Snaps prices to exact exchange tick increments (default NSE ₹0.05) before formatting.
  */
 export function fmtTickPrice(
@@ -276,7 +278,7 @@ export function fmtIvChange(delta: number | undefined | null): string {
 }
 
 /**
- * OpenBB / QuantConnect Option Greek Formatter:
+ * Option Greek Formatter:
  * - delta: 3 decimals (e.g. "+0.524", "−0.480")
  * - gamma: 4 decimals (e.g. "0.0018")
  * - theta / vega / rho: 2 decimals (e.g. "−14.25", "+12.40")

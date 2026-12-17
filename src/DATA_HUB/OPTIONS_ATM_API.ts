@@ -23,17 +23,13 @@ export type { AtmOptionRecord };
 /**
  * ============================================================================
  * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
  * monotonic race-condition guard, shallow-diff listener guard, expiry-rollover
  * guard, HTTP status + Retry-After telemetry, and proactive ATM strike drift
  * detector with 20% hysteresis.
- *
- * Benchmarked Patterns:
- *   1. QuantConnect Lean: 20% hysteresis ATM drift + expiry-rollover guard.
- *   2. Polly.js / AWS SDK v3: Error-streak jittered exponential backoff + Retry-After.
- *   3. TanStack Query v5: Zero-copy fetch (`clonePayload: false`) + online sync.
- *   4. SHARED_LIB Integration: Centralized session clock (`isMarketSessionTime`)
- *      and CAS settlement verification (`isExpirySettled`).
  *
  * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
  * ============================================================================
@@ -272,7 +268,7 @@ class OptionsAtmApiService {
   }
 
   /**
-   * QuantConnect Lean Hysteresis Pattern:
+   * Hysteresis Drift Detector:
    * Requires spot to cross by >= 20% of the strike step beyond the boundary
    * before confirming an ATM strike drift, preventing boundary flicker polling.
    */

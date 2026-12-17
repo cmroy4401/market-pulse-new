@@ -6,11 +6,11 @@ import { getActiveDialogDepth } from './USE_DIALOG';
 /**
  * ============================================================================
  * POPOVER & ANCHORED PANEL OUTSIDE-DISMISS HOOK
+ * ============================================================================
  * Single Responsibility: Dismisses anchored popovers, dropdowns, and menus on
  * outside pointer, click, Escape, or optional focus-out interactions while
  * preserving trigger toggles, portalled aria-owned sub-menus, nested modal
  * dialogs, and browser scrollbar interactions.
- * Benchmarked: Radix UI DismissableLayer & Floating UI `useDismiss`
  * ============================================================================
  */
 

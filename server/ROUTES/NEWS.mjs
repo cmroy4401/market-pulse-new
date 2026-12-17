@@ -3,12 +3,12 @@
  * FILE: server/ROUTES/NEWS.mjs
  * STEP 15/16 — AI FINANCIAL NEWS & MACRO EVENTS ROUTE HANDLER
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Serves `GET /api/news`.
  * Handles query sanitization (`sym`, `symbol`, `name`, `limit`) and connects
  * directly to `server/NEWS_FEED.mjs` to deliver real financial news headlines
  * to the AI News & Sentiment Agent.
- *
- * Benchmarked: Fastify Route Handler pattern + Input Sanitization Guard.
  * ============================================================================
  */
 

@@ -5,11 +5,11 @@ import { useCallback, useSyncExternalStore } from 'react';
 /**
  * ============================================================================
  * SHARED ZERO-REFLOW MEDIA QUERY HOOK (REACT 19 CONCURRENT-SAFE)
+ * ============================================================================
  * Single Responsibility: Subscribes React components to CSS media queries via
  * a single cached MediaQueryList + single native listener per normalized query.
  * Strictly read-only `getSnapshot` (zero render-phase Map mutations) and
  * render-to-commit missed-event sync inside `subscribe`.
- * Benchmarked: React 19 `useSyncExternalStore` + Mantine / Chakra Breakpoints.
  * ============================================================================
  */
 

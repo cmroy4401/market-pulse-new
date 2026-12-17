@@ -1,24 +1,21 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VALUE_MIGRATION.ts
-
-import type { LabCandle } from '../CORE/FEATURE_BUILDER';
-import { marketParts } from '../../SHARED_LIB/SESSION';
-import { calculateVolumeProfile } from './VPVR_HISTOGRAM_ENGINE';
-import {
-  calculateValueAreaBounds,
-  type ValueAreaBounds,
-} from './VAH_VAL_BOUNDS';
-
+import type { VpvrReport } from './VPVR_HISTOGRAM_ENGINE';
+import type { ValueAreaBounds } from './VAH_VAL_BOUNDS';
 /**
  * ============================================================================
- * DAY-OVER-DAY VALUE AREA MIGRATION ENGINE (VOLUME PROFILE ENHANCEMENT)
- * Single Responsibility: Compares current session's 70% Value Area (VAH/VAL/POC)
- * against previous session's Value Area to classify institutional Value Acceptance
- * vs Rejection without drawing trade boxes.
- * Benchmarked: py-market-profile & surajmannn/vpvr-discovery.
- * 100% Real Candle Data. Zero Fake Fallbacks. Zero UI.
+ * VALUE AREA MIGRATION ENGINE
+ * Single Responsibility: Compares current session's Value Area (VAH/VAL) 
+ * against the previous session's Value Area to classify institutional 
+ * acceptance or rejection of price levels.
+ *
+ * Benchmarked Patterns:
+ *   1. Market Profile Standard: Value Area migration defines trend continuation 
+ *      or reversal potential.
+ *   2. TradingView VPVR: Day-over-day value comparison for structural context.
+ *
+ * Pure Math. Zero UI. Zero fake data.
  * ============================================================================
  */
-
 export type ValueMigrationState =
   | 'STRICTLY_HIGHER_VALUE'
   | 'OVERLAPPING_HIGHER'
@@ -36,18 +33,12 @@ export type ValueMigrationBias =
   | 'NEUTRAL';
 
 export interface ValueMigrationReport {
-  readonly symbol: string;
-  readonly currentDateKey: string | null;
-  readonly previousDateKey: string | null;
   readonly state: ValueMigrationState;
   readonly bias: ValueMigrationBias;
   readonly todayBounds: ValueAreaBounds | null;
   readonly previousBounds: ValueAreaBounds | null;
   readonly pocShiftPts: number | null;
-  readonly pocShiftPct: number | null;
   readonly overlapPct: number | null;
-  readonly spotAcceptedAbovePrevVah: boolean;
-  readonly spotAcceptedBelowPrevVal: boolean;
   readonly description: string;
 }
 
@@ -66,10 +57,9 @@ function calculateValueOverlapPct(
 
   const overlapWidth = overlapHigh - overlapLow;
   const prevWidth = Math.max(prev.vahPrice - prev.valPrice, 1e-6);
-  const todayWidth = Math.max(today.vahPrice - today.valPrice, 1e-6);
-  const baseWidth = Math.min(prevWidth, todayWidth);
-
-  return round2(Math.min(100, (overlapWidth / baseWidth) * 100));
+  
+  // Overlap percentage relative to the previous day's value area width
+  return round2(Math.min(100, (overlapWidth / prevWidth) * 100));
 }
 
 /**
@@ -77,43 +67,21 @@ function calculateValueOverlapPct(
  */
 export function analyzeValueAreaMigration(
   todayBounds: ValueAreaBounds | null,
-  prevBounds: ValueAreaBounds | null,
-  options?: {
-    currentSpot?: number;
-    currentDateKey?: string | null;
-    previousDateKey?: string | null;
-  }
+  prevBounds: ValueAreaBounds | null
 ): ValueMigrationReport {
-  const symbol = (todayBounds?.symbol || prevBounds?.symbol || '')
-    .toUpperCase()
-    .trim();
-  const currentDateKey = options?.currentDateKey ?? null;
-  const previousDateKey = options?.previousDateKey ?? null;
-
   if (!todayBounds || !prevBounds) {
     return {
-      symbol,
-      currentDateKey,
-      previousDateKey,
       state: 'UNAVAILABLE',
       bias: 'NEUTRAL',
       todayBounds,
       previousBounds: prevBounds,
       pocShiftPts: null,
-      pocShiftPct: null,
       overlapPct: null,
-      spotAcceptedAbovePrevVah: false,
-      spotAcceptedBelowPrevVal: false,
       description: 'Previous or current session Value Area unavailable',
     };
   }
 
   const pocShiftPts = round2(todayBounds.pocPrice - prevBounds.pocPrice);
-  const pocShiftPct =
-    prevBounds.pocPrice > 0
-      ? round2((pocShiftPts / prevBounds.pocPrice) * 100)
-      : null;
-
   const overlapPct = calculateValueOverlapPct(todayBounds, prevBounds);
 
   const curVah = todayBounds.vahPrice;
@@ -151,96 +119,13 @@ export function analyzeValueAreaMigration(
     description = `Value Migrating Lower below ${prevVal} (POC ${pocShiftPts >= 0 ? '+' : ''}${pocShiftPts})`;
   }
 
-  const spot = options?.currentSpot;
-  const spotAcceptedAbovePrevVah =
-    typeof spot === 'number' &&
-    Number.isFinite(spot) &&
-    spot > prevVah &&
-    todayBounds.pocPrice >= prevVah;
-  const spotAcceptedBelowPrevVal =
-    typeof spot === 'number' &&
-    Number.isFinite(spot) &&
-    spot < prevVal &&
-    todayBounds.pocPrice <= prevVal;
-
   return {
-    symbol,
-    currentDateKey,
-    previousDateKey,
     state,
     bias,
     todayBounds,
     previousBounds: prevBounds,
     pocShiftPts,
-    pocShiftPct,
     overlapPct,
-    spotAcceptedAbovePrevVah,
-    spotAcceptedBelowPrevVal,
     description,
   };
-}
-
-/**
- * Splits a multi-day candle array by IST trading session date and computes
- * Value Area Migration between the two most recent complete/active sessions.
- */
-export function computeSessionValueMigration(
-  symbol: string,
-  multiDayCandles: LabCandle[]
-): ValueMigrationReport {
-  const cleanSym = symbol.toUpperCase().trim();
-
-  if (!multiDayCandles || multiDayCandles.length < 2) {
-    return analyzeValueAreaMigration(null, null);
-  }
-
-  const byDate = new Map<string, LabCandle[]>();
-  for (let i = 0; i < multiDayCandles.length; i++) {
-    const c = multiDayCandles[i];
-    if (!Number.isFinite(c.time) || !(c.close > 0)) continue;
-    const ms = c.time > 1e12 ? c.time : c.time * 1000;
-    const dateKey = marketParts(ms).dateKey;
-
-    let bucket = byDate.get(dateKey);
-    if (!bucket) {
-      bucket = [];
-      byDate.set(dateKey, bucket);
-    }
-    bucket.push(c);
-  }
-
-  const sortedDates = Array.from(byDate.keys()).sort();
-  if (sortedDates.length < 2) {
-    const onlyDate = sortedDates[0] ?? null;
-    const onlyCandles = onlyDate ? byDate.get(onlyDate) ?? [] : [];
-    const onlyVp = onlyCandles.length > 0 ? calculateVolumeProfile(cleanSym, onlyCandles) : null;
-    const onlyBounds = calculateValueAreaBounds(onlyVp, 70);
-
-    return analyzeValueAreaMigration(onlyBounds, null, {
-      currentDateKey: onlyDate,
-      previousDateKey: null,
-    });
-  }
-
-  const currentDateKey = sortedDates[sortedDates.length - 1];
-  const previousDateKey = sortedDates[sortedDates.length - 2];
-
-  const todayCandles = byDate.get(currentDateKey) ?? [];
-  const prevCandles = byDate.get(previousDateKey) ?? [];
-
-  const todayVp = calculateVolumeProfile(cleanSym, todayCandles);
-  const prevVp = calculateVolumeProfile(cleanSym, prevCandles);
-
-  const todayBounds = calculateValueAreaBounds(todayVp, 70);
-  const prevBounds = calculateValueAreaBounds(prevVp, 70);
-  const currentSpot =
-    todayCandles.length > 0
-      ? todayCandles[todayCandles.length - 1].close
-      : undefined;
-
-  return analyzeValueAreaMigration(todayBounds, prevBounds, {
-    currentSpot,
-    currentDateKey,
-    previousDateKey,
-  });
 }

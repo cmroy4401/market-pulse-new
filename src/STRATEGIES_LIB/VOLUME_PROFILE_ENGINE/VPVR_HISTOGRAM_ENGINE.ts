@@ -1,22 +1,19 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VPVR_HISTOGRAM_ENGINE.ts
-
 import type { LabCandle } from '../CORE/FEATURE_BUILDER';
 import { universeStore } from '../../DATA_HUB';
-
 /**
  * ============================================================================
- * VOLUME PROFILE (VPVR) HISTOGRAM & POC ENGINE (Crash Fixed!)
+ * VOLUME PROFILE (VPVR) HISTOGRAM & POC ENGINE
  * Single Responsibility: Calculates intraday price-binned volume distribution,
  * total session volume, and Point of Control (POC) strictly from real candle
  * volumes (Zero Trade Boxes).
- * 
- * Safety Upgrade: Runtime types verified, explicitly tracking 
+ *
+ * Safety Upgrade: Runtime types verified, explicitly tracking
  * `.high` and `.low` of TS LabCandle definition. Zero fallback volume bypass.
- * Benchmarked: surajmannn/vpvr-discovery & srl-python-indicators.
+ * Benchmarked: Institutional Volume Profile Standards.
  * 100% Real Candle Volume Data. Zero Fake Volume Fallbacks. Zero UI.
  * ============================================================================
  */
-
 export interface VpvrBin {
   price: number;
   volume: number;
@@ -46,13 +43,11 @@ function calculateDynamicStep(
 ): number {
   const sym = symbol.toUpperCase().trim();
   const inst = universeStore.getInstrument(sym);
-
   if (inst?.isIndex) {
     if (sym === 'MIDCPNIFTY') return 5;
     if (sym === 'NIFTY' || sym === 'FINNIFTY') return 10;
     if (sym === 'BANKNIFTY' || sym === 'SENSEX' || sym === 'BANKEX') return 20;
   }
-
   if (range >= 500) return 10;
   if (range >= 200) return 5;
   if (range >= 50) return 2;
@@ -79,9 +74,10 @@ export function calculateVolumeProfile(
     const c = candles[i];
     // Safety guard & properties precisely aligned with the declared 'LabCandle' Type format
     if (!(c.high > 0) || !(c.low > 0) || !(c.close > 0)) continue;
-    
+
     if (c.high > maxP) maxP = c.high;
     if (c.low < minP) minP = c.low;
+
     if (c.volume > 0 && Number.isFinite(c.volume)) {
       totalVolume += c.volume;
     }
@@ -106,7 +102,6 @@ export function calculateVolumeProfile(
     // Weight allocation over typical central gravity logic mapped for Volume clustering.
     const midPx = (c.high + c.low + c.close) / 3;
     const binKey = round2(Math.floor(midPx / step) * step);
-    
     binMap.set(binKey, (binMap.get(binKey) ?? 0) + c.volume);
   }
 

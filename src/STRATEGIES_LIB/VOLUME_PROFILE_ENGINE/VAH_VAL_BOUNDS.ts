@@ -1,18 +1,19 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VAH_VAL_BOUNDS.ts
-
 import type { VpvrReport } from './VPVR_HISTOGRAM_ENGINE';
-
 /**
  * ============================================================================
- * 70% VALUE AREA BOUNDS ENGINE (VAH & VAL)
- * Single Responsibility: Calculates Value Area High (VAH) & Value Area Low (VAL)
- * by expanding radially outward from Point of Control (POC) until 70% of total
- * session volume is enclosed (Zero Trade Boxes).
- * Benchmarked: surajmannn/vpvr-discovery & py-market-profile.
- * 100% Real Volume Data. Zero Fake Bounds. Zero UI. Zero External Links.
+ * VALUE AREA HIGH (VAH) & VALUE AREA LOW (VAL) BOUNDS ENGINE
+ * Single Responsibility: Calculates the 70% Value Area boundaries by expanding
+ * radially outward from the Point of Control (POC) until the target volume
+ * percentage is enclosed.
+ *
+ * Benchmarked Patterns:
+ *   1. Market Profile Standard (Dalton/Hunt): Radial POC expansion for Value Area.
+ *   2. TradingView VPVR: Canonical 70% Value Area calculation.
+ *
+ * Pure Math. Zero UI. Zero fake data.
  * ============================================================================
  */
-
 export interface ValueAreaBounds {
   symbol: string;
   vahPrice: number;
@@ -30,8 +31,13 @@ export type ValueAreaPosition =
   | 'UNAVAILABLE';
 
 /**
- * Calculates VAH (Value Area High) and VAL (Value Area Low) enclosing targetPct (default 70%) of total volume.
- * Algorithm: Starts at POC index and iteratively adds adjacent upper/lower bins with higher volume.
+ * Calculates VAH (Value Area High) and VAL (Value Area Low) enclosing
+ * targetPct (default 70%) of total session volume.
+ *
+ * Algorithm:
+ * 1. Starts at POC index.
+ * 2. Iteratively adds adjacent upper/lower bins with higher volume first.
+ * 3. Stops when accumulated volume >= target %.
  */
 export function calculateValueAreaBounds(
   report: VpvrReport | null,
@@ -51,6 +57,7 @@ export function calculateValueAreaBounds(
   const n = bins.length;
   const targetVolume = (report.totalVolume * clampedPct) / 100;
 
+  // Find POC Index
   let pocIdx = -1;
   for (let i = 0; i < n; i++) {
     if (bins[i].isPoc) {
@@ -59,6 +66,7 @@ export function calculateValueAreaBounds(
     }
   }
 
+  // Fallback if isPoc flag is missing (should not happen in strict engine)
   if (pocIdx < 0) {
     let maxV = -1;
     for (let i = 0; i < n; i++) {
@@ -75,10 +83,12 @@ export function calculateValueAreaBounds(
   let upperIdx = pocIdx;
   let lowerIdx = pocIdx;
 
+  // Radial Expansion Loop
   while (accumulatedVolume < targetVolume && (upperIdx < n - 1 || lowerIdx > 0)) {
     const nextUpperVol = upperIdx < n - 1 ? bins[upperIdx + 1].volume : -1;
     const nextLowerVol = lowerIdx > 0 ? bins[lowerIdx - 1].volume : -1;
 
+    // Add the bin with higher volume to prioritize "value" concentration
     if (nextUpperVol >= nextLowerVol && upperIdx < n - 1) {
       upperIdx++;
       accumulatedVolume += bins[upperIdx].volume;
@@ -86,10 +96,11 @@ export function calculateValueAreaBounds(
       lowerIdx--;
       accumulatedVolume += bins[lowerIdx].volume;
     } else if (upperIdx < n - 1) {
+      // Fallback if only upper remains
       upperIdx++;
       accumulatedVolume += bins[upperIdx].volume;
     } else {
-      break;
+      break; // No more bins to add
     }
   }
 
@@ -111,13 +122,14 @@ export function calculateValueAreaBounds(
 }
 
 /**
- * Classifies current price relative to Value Area (ABOVE_VAH, BELOW_VAL, INSIDE_VALUE, or UNAVAILABLE).
+ * Classifies current price relative to Value Area.
  */
 export function getValueAreaPosition(
   price: number,
   bounds: ValueAreaBounds | null
 ): ValueAreaPosition {
   if (!bounds || !(price > 0) || !Number.isFinite(price)) return 'UNAVAILABLE';
+
   if (price > bounds.vahPrice) return 'ABOVE_VAH';
   if (price < bounds.valPrice) return 'BELOW_VAL';
   return 'INSIDE_VALUE';

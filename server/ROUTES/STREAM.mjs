@@ -3,14 +3,11 @@
  * FILE: server/ROUTES/STREAM.mjs
  * STEP 10/16 — REAL-TIME SERVER-SENT EVENTS (SSE) STREAM ROUTE HANDLER
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Serves `GET /api/stream` for real-time live Spot ticks.
  * Manages active subscriber lifecycle, provides TCP half-open dead client
  * pruners, immediate snapshot seeding on connect, and safe batch broadcasting.
- *
- * Benchmarked Patterns:
- *   1. LMAX Disruptor / Push Emitter: High-throughput, non-blocking string buffer.
- *   2. Dead Client Watchdog: Automatic garbage collection on socket errors/closes
- *      preventing V8 event-listener memory leaks.
  * ============================================================================
  */
 

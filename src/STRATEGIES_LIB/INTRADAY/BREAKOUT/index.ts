@@ -1,5 +1,6 @@
 /**
  * ============================================================================
+ * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/index.ts
  * INTRADAY BREAKOUT STRATEGIES SUB-BARREL EXPORT
  * ============================================================================
  */
@@ -16,3 +17,4 @@ export * from './BB_SQUEEZE';
 export * from './NR7_ORB';
 export * from './BULL_FLAG';
 export * from './INSIDE_BAR_BREAK';
+export * from './AFTERNOON_HOD';

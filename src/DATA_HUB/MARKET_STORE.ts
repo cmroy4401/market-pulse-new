@@ -20,18 +20,14 @@ export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
 
 /**
  * ============================================================================
- * CENTRAL REACTIVE MARKET STORE (ZUSTAND v5)
+ * CENTRAL REACTIVE MARKET STORE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: High-frequency Live Quotes State, Connection Status,
  * Telemetry, Focus Symbol, and Chart Popup Launcher.
  * Zero Network Fetch, Zero Secret Storage, Canonical Key Normalization,
  * and Atomic + Shallow-Diff Selectors (including primitive `useQuoteChangePts`).
- *
- * Benchmarked Repos:
- *   1. Zustand v5: Primitive + shallow-diff atomic selectors and React 19
- *      `useSyncExternalStore` optimization.
- *   2. Redux Toolkit: Immutable normalized slice updates.
- *   3. OpenBB: Ticker key canonicalization and rupees/percentage change
- *      precomputations.
  * ============================================================================
  */
 

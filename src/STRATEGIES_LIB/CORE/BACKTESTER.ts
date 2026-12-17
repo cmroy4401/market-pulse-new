@@ -104,7 +104,7 @@ function computeSessionExitIndex(
     }
 
     const ms = toEpochMs(f.ts[i]);
-    if (!isMarketSessionTime(ms)) continue;
+    if (!Number.isFinite(ms) || ms <= 0 || !isMarketSessionTime(ms)) continue;
 
     // Square off 15 minutes prior to derivatives close (aligned with CAS / session bounds)
     const squareOffMin = marketCloseMinuteFor(ms) - 15;
@@ -215,7 +215,7 @@ export function runStrategyBacktest(
 
       const ms = toEpochMs(g.ts[i]);
       if (isIntraday) {
-        if (!isMarketSessionTime(ms)) continue;
+        if (!Number.isFinite(ms) || ms <= 0 || !isMarketSessionTime(ms)) continue;
         const entryCutoffMin = marketCloseMinuteFor(ms) - 45;
         if (
           g.mins[i] < MARKET_OPEN_MINUTE + g.tfMin ||

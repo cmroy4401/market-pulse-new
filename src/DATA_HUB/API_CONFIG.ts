@@ -3,13 +3,14 @@
 /**
  * ============================================================================
  * CENTRAL BACKEND API CONFIGURATION, ENDPOINT REGISTRY & TIMEOUT CONTROLLER
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Base URL resolution, deterministic URL building,
  * typed endpoint/timeout registries, retryability predicates, self-healing
  * time-replenished token-bucket retry budget, and leak-free AbortSignal
  * composition.
- * Benchmarked Patterns:
- *   1. CCXT: Deterministic URL query parameter & array serialization.
- *   2. AWS SDK v3: Full Jitter Backoff & Time-Replenished Token-Bucket Budget.
+ *
  * Zero state side-effects, zero UI, zero network execution.
  * ============================================================================
  */
@@ -311,7 +312,7 @@ export function isBrowserOnline(): boolean {
 }
 
 /**
- * Full Jitter Exponential Backoff Calculation (AWS SDK v3 / CCXT Pattern).
+ * Full Jitter Exponential Backoff Calculation.
  * Spreads concurrent retry waves to avoid thundering-herd spikes on the server.
  */
 export function calculateBackoffWithJitter(
@@ -324,7 +325,7 @@ export function calculateBackoffWithJitter(
 }
 
 /**
- * Self-Healing Time-Replenished Token-Bucket Retry Budget (AWS SDK v3 Pattern).
+ * Self-Healing Time-Replenished Token-Bucket Retry Budget.
  * - Prevents client-side retry storms during degraded backend periods.
  * - Lazily refills 1 token every 2,000ms (zero background timer leak), ensuring
  *   the budget never deadlocks permanently after an extended outage.

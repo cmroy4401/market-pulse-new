@@ -14,3 +14,4 @@ export * from './DONCHIAN_20';
 export * from './KELTNER_BREAKOUT';
 export * from './BB_SQUEEZE';
 export * from './NR7_ORB';
+export * from './BULL_FLAG';

@@ -3,6 +3,8 @@
  * FILE: server/FLOW_ENGINE.mjs
  * STEP 05/16 — OPTION CHAIN PROCESSOR & SCHEMA-1 ENCODER (ZERO FUTURES)
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Downloads and unzips official NSE/BSE instrument masters,
  * maps option expiry dates per underlying, polls real Upstox Option Chains,
  * and encodes Schema-1 compressed series for `/api/market`.
@@ -10,11 +12,6 @@
  * Strict Rule #3 Compliance:
  *   - 100% SPOT PRICE + REAL OPTION CHAIN ONLY.
  *   - ZERO Futures data (No futures keys, no futures contracts, no futures candles).
- *
- * Benchmarked Patterns:
- *   1. Token-Bucket Rate Limiter (Max 10 req/s to prevent Upstox 429).
- *   2. Schema-1 Tuple Compression: Highly optimized bandwidth for mobile & desktop.
- *   3. LMAX Disruptor memory efficiency: Non-blocking parallel worker pool (6 lanes).
  * ============================================================================
  */
 

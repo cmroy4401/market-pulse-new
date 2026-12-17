@@ -51,18 +51,13 @@ export interface OptionChainServiceDiagnostics extends OptionChainDiagnostics {
 /**
  * ============================================================================
  * OPTION CHAIN CENTRAL SERVICE & MULTI-EXPIRY LEG SELECTOR
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Central Option Chain Cache, 35s Adaptive Poller,
  * Monotonic Race-Guard, WeakMap OI Walls Cache with Expected Move & Straddle
  * Premium, Live-Expiry Rollover Filtering, Structural Sharing, Session-Aware
  * Depth Liquidity Guard, and Verified 1-ITM (Index) / ATM (Stock) Leg Selector.
- *
- * Benchmarked Patterns:
- *   1. QuantConnect Lean: Multi-expiry option chain snapshot, live-expiry
- *      rollover filtering, & liquid strike selection.
- *   2. Vercel SWR: Structural sharing on nested quote arrays.
- *   3. OpenBB: Session-aware bid-ask depth guard & straddle expected move.
- *   4. SHARED_LIB Integration: Centralized session clock & CAS settlement
- *      verification (`isMarketSessionTime` + `isExpirySettled`).
  *
  * 100% Spot & Real Option Chain Only. Zero Fake Data, Zero Guessed Deltas.
  * ============================================================================

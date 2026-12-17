@@ -19,17 +19,12 @@ import { getSectorById, resolveCanonicalSectorId } from './MASTER_SECTORS';
 /**
  * ============================================================================
  * DAILY F&O UNIVERSE & LOT-SIZE DELTA STORE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Daily 09:00 IST F&O lot-size overrides & catalogue
  * synchronization on top of MASTER_INDICES + MASTER_STOCKS + MASTER_SECTORS.
- * 
- * Benchmarked Repos:
- *   1. localForage (localForage/localForage): Quota-exhaustion safe storage tiering
- *      ('local-storage' | 'in-memory') with zero silent unhandled rejections.
- *   2. TanStack Query v5 (TanStack/query): Snapshot versioning (`getVersion()`)
- *      and immutability for React 19 `useSyncExternalStore`.
- *   3. Redux Toolkit (reduxjs/redux-toolkit): Immutable frozen array projections in DEV.
- *   4. CCXT (ccxt/ccxt): Exchange catalogue delta synchronization with upstream overrides.
- * 
+ *
  * Zero UI, zero fabricated Upstox keys, offline-poisoning guard, single-flight
  * sync, and frozen memoized snapshots for React 19 `useSyncExternalStore`.
  * ============================================================================
@@ -217,7 +212,7 @@ class UniverseStore {
         }
       }
     } catch {
-      // LocalForage Resilient Storage Fallback: Switch gracefully to in-memory mode
+      // Resilient Storage Fallback: Switch gracefully to in-memory mode
       this.storageTier = 'in-memory';
       try {
         localStorage.removeItem(STORAGE_KEY);
@@ -310,7 +305,7 @@ class UniverseStore {
   }
 
   /**
-   * O(1) Pre-Indexed Instrument Resolver (CCXT Pattern):
+   * O(1) Pre-Indexed Instrument Resolver:
    * Reuses stable frozen references per symbol instead of recreating objects on every lookup.
    */
   public getInstrument(symbolOrKey: string): MasterInstrument | undefined {

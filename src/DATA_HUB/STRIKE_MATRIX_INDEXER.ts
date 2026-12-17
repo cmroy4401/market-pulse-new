@@ -10,11 +10,12 @@ import type {
 /**
  * ============================================================================
  * STRIKE MATRIX INDEXER & O(1) / O(log K) LOOKUP ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Strike-indexed Call/Put Matrix Building, Bisect Lookups,
  * Liquid ATM / 1-Step ITM Selection, Max Pain, and OI Wall Pure Math.
- * Benchmarked Patterns:
- *   1. QuantConnect Lean: O(log K) bisect lookups & liquid strike resolution.
- *   2. OpenBB: Symmetric proximity tie-breaking for Call & Put OI Walls.
+ *
  * Pure Math & Memory Indexing. Zero UI, Zero Network Fetch, Zero Fake Strikes.
  * ============================================================================
  */

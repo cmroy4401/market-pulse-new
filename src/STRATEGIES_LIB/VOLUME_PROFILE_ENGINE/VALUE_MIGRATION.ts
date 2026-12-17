@@ -1,6 +1,6 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VALUE_MIGRATION.ts
-import type { VpvrReport } from './VPVR_HISTOGRAM_ENGINE';
 import type { ValueAreaBounds } from './VAH_VAL_BOUNDS';
+
 /**
  * ============================================================================
  * VALUE AREA MIGRATION ENGINE
@@ -13,7 +13,7 @@ import type { ValueAreaBounds } from './VAH_VAL_BOUNDS';
  *      or reversal potential.
  *   2. TradingView VPVR: Day-over-day value comparison for structural context.
  *
- * Pure Math. Zero UI. Zero fake data.
+ * Pure Math. Zero UI. Zero Fake Data.
  * ============================================================================
  */
 export type ValueMigrationState =
@@ -58,7 +58,6 @@ function calculateValueOverlapPct(
   const overlapWidth = overlapHigh - overlapLow;
   const prevWidth = Math.max(prev.vahPrice - prev.valPrice, 1e-6);
   
-  // Overlap percentage relative to the previous day's value area width
   return round2(Math.min(100, (overlapWidth / prevWidth) * 100));
 }
 

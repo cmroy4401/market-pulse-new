@@ -1,21 +1,19 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VALUE_MIGRATION.ts
+
 import type { ValueAreaBounds } from './VAH_VAL_BOUNDS';
 
 /**
  * ============================================================================
  * VALUE AREA MIGRATION ENGINE
- * Single Responsibility: Compares current session's Value Area (VAH/VAL) 
- * against the previous session's Value Area to classify institutional 
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
+ * Single Responsibility: Compares current session's Value Area (VAH/VAL)
+ * against the previous session's Value Area to classify institutional
  * acceptance or rejection of price levels.
- *
- * Benchmarked Patterns:
- *   1. Market Profile Standard: Value Area migration defines trend continuation 
- *      or reversal potential.
- *   2. TradingView VPVR: Day-over-day value comparison for structural context.
- *
- * Pure Math. Zero UI. Zero Fake Data.
  * ============================================================================
  */
+
 export type ValueMigrationState =
   | 'STRICTLY_HIGHER_VALUE'
   | 'OVERLAPPING_HIGHER'
@@ -57,7 +55,7 @@ function calculateValueOverlapPct(
 
   const overlapWidth = overlapHigh - overlapLow;
   const prevWidth = Math.max(prev.vahPrice - prev.valPrice, 1e-6);
-  
+
   return round2(Math.min(100, (overlapWidth / prevWidth) * 100));
 }
 

@@ -1,5 +1,4 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/index.ts
-
 /**
  * ============================================================================
  * VOLUME PROFILE & VALUE AREA ENGINE BARREL EXPORT
@@ -8,7 +7,6 @@
  * Day-over-Day Value Migration engines.
  * ============================================================================
  */
-
 export * from './VPVR_HISTOGRAM_ENGINE';
 export * from './VAH_VAL_BOUNDS';
 export * from './LVN_NODE_DETECTOR';

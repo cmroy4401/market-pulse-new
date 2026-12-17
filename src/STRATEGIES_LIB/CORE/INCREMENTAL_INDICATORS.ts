@@ -3,9 +3,12 @@
 /**
  * ============================================================================
  * INCREMENTAL O(1) LATENCY-FREE INDICATOR ENGINE
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Real-time per-bar O(1) stateful tracker for EMA9,
- * EMA21, ATR14, ATR10, RSI14, VWAP, and SuperTrend.
- * Benchmarked: LMAX Disruptor Zero-Allocation State Engine.
+ * EMA21, ATR14, ATR10, RSI14, VWAP, and SuperTrend with isolated closed vs
+ * forming-bar evaluation.
  * ============================================================================
  */
 
@@ -171,8 +174,10 @@ function advanceState(
   const hl2 = (h + l) / 2;
   const rawUp = hl2 - 3.0 * atr10;
   const rawDn = hl2 + 3.0 * atr10;
-  const stFinalUp = prev.prevClose > prev.stFinalUp ? Math.max(rawUp, prev.stFinalUp) : rawUp;
-  const stFinalDn = prev.prevClose < prev.stFinalDn ? Math.min(rawDn, prev.stFinalDn) : rawDn;
+  const stFinalUp =
+    prev.prevClose > prev.stFinalUp ? Math.max(rawUp, prev.stFinalUp) : rawUp;
+  const stFinalDn =
+    prev.prevClose < prev.stFinalDn ? Math.min(rawDn, prev.stFinalDn) : rawDn;
   const stDir: 1 | -1 =
     c > prev.stFinalDn ? 1 : c < prev.stFinalUp ? -1 : prev.stDir;
   const supertrendLine = stDir > 0 ? stFinalUp : stFinalDn;
@@ -225,7 +230,9 @@ export class SymbolIndicatorStream {
 
     if (!bars || bars.length === 0) return null;
 
-    const sorted = [...bars].sort((a, b) => toUnixSec(a.time) - toUnixSec(b.time));
+    const sorted = [...bars].sort(
+      (a, b) => toUnixSec(a.time) - toUnixSec(b.time)
+    );
     for (let i = 0; i < sorted.length - 1; i++) {
       const res = advanceState(this.committed, sorted[i]);
       this.committed = res.next;
@@ -252,7 +259,10 @@ export class SymbolIndicatorStream {
     } else if (sec === formingSec) {
       this.formingBar = { ...bar, time: sec };
     } else {
-      return this.latestSnapshot ?? advanceState(this.committed, this.formingBar).snap;
+      return (
+        this.latestSnapshot ??
+        advanceState(this.committed, this.formingBar).snap
+      );
     }
 
     this.latestSnapshot = advanceState(this.committed, this.formingBar).snap;
@@ -267,7 +277,10 @@ export class SymbolIndicatorStream {
 export class IncrementalIndicatorRegistry {
   private streams = new Map<string, SymbolIndicatorStream>();
 
-  public seedSymbol(symbol: string, bars: IndicatorBar[]): IndicatorSnapshot | null {
+  public seedSymbol(
+    symbol: string,
+    bars: IndicatorBar[]
+  ): IndicatorSnapshot | null {
     const key = symbol.toUpperCase().trim();
     let stream = this.streams.get(key);
     if (!stream) {

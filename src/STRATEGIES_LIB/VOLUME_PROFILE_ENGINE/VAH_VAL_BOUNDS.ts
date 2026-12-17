@@ -1,5 +1,6 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VAH_VAL_BOUNDS.ts
 import type { VpvrReport } from './VPVR_HISTOGRAM_ENGINE';
+
 /**
  * ============================================================================
  * VALUE AREA HIGH (VAH) & VALUE AREA LOW (VAL) BOUNDS ENGINE
@@ -11,7 +12,7 @@ import type { VpvrReport } from './VPVR_HISTOGRAM_ENGINE';
  *   1. Market Profile Standard (Dalton/Hunt): Radial POC expansion for Value Area.
  *   2. TradingView VPVR: Canonical 70% Value Area calculation.
  *
- * Pure Math. Zero UI. Zero fake data.
+ * Pure Math. Zero UI. Zero Fake Data.
  * ============================================================================
  */
 export interface ValueAreaBounds {
@@ -33,11 +34,6 @@ export type ValueAreaPosition =
 /**
  * Calculates VAH (Value Area High) and VAL (Value Area Low) enclosing
  * targetPct (default 70%) of total session volume.
- *
- * Algorithm:
- * 1. Starts at POC index.
- * 2. Iteratively adds adjacent upper/lower bins with higher volume first.
- * 3. Stops when accumulated volume >= target %.
  */
 export function calculateValueAreaBounds(
   report: VpvrReport | null,
@@ -66,7 +62,7 @@ export function calculateValueAreaBounds(
     }
   }
 
-  // Fallback if isPoc flag is missing (should not happen in strict engine)
+  // Fallback if isPoc flag is missing
   if (pocIdx < 0) {
     let maxV = -1;
     for (let i = 0; i < n; i++) {
@@ -96,11 +92,10 @@ export function calculateValueAreaBounds(
       lowerIdx--;
       accumulatedVolume += bins[lowerIdx].volume;
     } else if (upperIdx < n - 1) {
-      // Fallback if only upper remains
       upperIdx++;
       accumulatedVolume += bins[upperIdx].volume;
     } else {
-      break; // No more bins to add
+      break; 
     }
   }
 

@@ -12,3 +12,4 @@ export * from './CPR_BREAKOUT';
 export * from './PIVOT_R1_BREAK';
 export * from './DONCHIAN_20';
 export * from './KELTNER_BREAKOUT';
+export * from './BB_SQUEEZE';

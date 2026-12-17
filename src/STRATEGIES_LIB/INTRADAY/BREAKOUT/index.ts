@@ -15,3 +15,4 @@ export * from './KELTNER_BREAKOUT';
 export * from './BB_SQUEEZE';
 export * from './NR7_ORB';
 export * from './BULL_FLAG';
+export * from './INSIDE_BAR_BREAK';

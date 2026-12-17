@@ -3,13 +3,11 @@
  * FILE: server/ROUTES/STATUS.mjs
  * STEP 08/16 — SYSTEM HEALTH & PROVIDER STATUS ROUTE HANDLER
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
  * Single Responsibility: Serves `GET /api/status` and `GET /api/health`.
  * Provides health telemetry, Upstox WebSocket state, tracked universe count,
  * in-memory quote cache volume, and active client stream subscriptions.
- *
- * Benchmarked Patterns:
- *   1. Kubernetes / Liveness & Readiness Probes standard format.
- *   2. Strict HTTP caching semantics (`no-store`, `no-cache`, `must-revalidate`).
  * ============================================================================
  */
 

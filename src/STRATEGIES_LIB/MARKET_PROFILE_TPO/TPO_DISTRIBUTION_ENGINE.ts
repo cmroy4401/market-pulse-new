@@ -7,11 +7,12 @@ import { universeStore } from '../../DATA_HUB';
 /**
  * ============================================================================
  * TPO (TIME PRICE OPPORTUNITY) DISTRIBUTION ENGINE
- * Single Responsibility: Calculates Market Profile TPO distribution across 30-min
- * bracket time slots (A-M), Initial Balance (IB High/Low), TPO POC, and Single
- * Print Tails without drawing trade boxes.
- * Benchmarked: py-market-profile & awesome-institutional-trading.
- * 100% Real Candle Data. Zero Fake IB Fallbacks. Zero UI. Zero External Links.
+ * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
+ *
+ * Single Responsibility: Calculates Market Profile TPO distribution across
+ * 30-min bracket time slots (A-M), Initial Balance (IB High/Low), TPO POC,
+ * and Single Print Tails without drawing trade boxes.
  * ============================================================================
  */
 

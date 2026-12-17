@@ -3,14 +3,10 @@
  * FILE: server/CONFIG.mjs
  * STEP 01/16 — CENTRAL BACKEND CONFIGURATION & ENVIRONMENT VALIDATOR
  * ============================================================================
+ * Pure math. Zero UI. Zero fake data.
  * Single Responsibility: Centralizes, normalizes, validates, and freezes all
  * backend environment variables, server ports, CORS policies, timeout limits,
  * and filesystem paths.
- *
- * Benchmarked Patterns:
- *   1. 12-Factor App Methodology: Strict config-code isolation.
- *   2. AWS SDK v3 Client Config: Deep immutable freeze (Object.freeze) and
- *      isolated credential boundaries.
  *
  * 100% Spot & Option Chain only. Zero Futures data. Zero external links/credits.
  * ============================================================================
@@ -51,6 +47,7 @@ export const CONFIG = Object.freeze({
   PATHS: Object.freeze({
     ROOT: ROOT_DIR,
     PUBLIC: path.join(ROOT_DIR, 'public'),
+    CACHE_DIR: path.join(ROOT_DIR, 'server', 'data'),
     UNDERLYINGS_JSON: path.join(ROOT_DIR, 'public', 'underlyings.json'),
     BRAND_MANIFEST_JSON: path.join(ROOT_DIR, 'public', 'brand', 'underlyings', 'manifest.json'),
   }),

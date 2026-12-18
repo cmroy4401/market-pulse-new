@@ -8,3 +8,4 @@ export * from './ENGULFE_EMA';
 export * from './HAMMER_VWAP';
 export * from './THREE_SOLDIERS';
 export * from './MORNING_STAR';
+export * from './MARUBOZU_HOD';

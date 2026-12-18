@@ -14,3 +14,4 @@ export * from './RSI_PULLBACK';
 export * from './RSI2_DIP';
 export * from './ADX_TREND';
 export * from './HEIKIN_ASHI_IMPULSE';
+export * from './VWAP_EMA_RSI_COMBO';

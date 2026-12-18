@@ -15,3 +15,4 @@ export * from './RSI2_DIP';
 export * from './ADX_TREND';
 export * from './HEIKIN_ASHI_IMPULSE';
 export * from './VWAP_EMA_RSI_COMBO';
+export * from './ORB_VWAP_RVOL';

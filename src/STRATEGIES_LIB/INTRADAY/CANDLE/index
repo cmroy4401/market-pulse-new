@@ -6,3 +6,4 @@
  */
 export * from './ENGULFE_EMA';
 export * from './HAMMER_VWAP';
+export * from './THREE_SOLDIERS';

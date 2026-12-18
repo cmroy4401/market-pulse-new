@@ -12,3 +12,4 @@ export * from './SUPERTREND_FLIP';
 export * from './MACD_CROSS';
 export * from './RSI_PULLBACK';
 export * from './RSI2_DIP';
+export * from './ADX_TREND';

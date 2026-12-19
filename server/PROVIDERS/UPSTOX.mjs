@@ -1,95 +1,166 @@
 /**
- * ============================================================================
- * FILE: server/PROVIDERS/UPSTOX.mjs
- * STEP 06/16 — UPSTOX V3 WEBSOCKET & REST DATA ENGINE (ZERO FUTURES)
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * FILE: server/PROVIDERS/UPSTOX.mjs — Step 06/16
  *
- * Single Responsibility: Upstox V3 Market Data Feed provider.
- *   - Shared token-bucket rate limiter (`upstoxThrottle`) for all REST callers.
- *   - Upstox V3 WebSocket binary Protobuf live feed (100% Spot keys only + ltt).
- *   - REST market snapshots for 220 Spot stocks + 28 Spot indices.
- *   - Real ATM & 1-Step ITM Option Chain premiums refresher (LTP, Bid, Ask, OI).
- *   - Spot historical and intraday candle fetchers for charts.
+ * Upstox V3 spot stream and REST spot/options provider.
  *
- * Strict Rule #3 Compliance:
- *   - 100% SPOT PRICE + REAL OPTION CHAIN ONLY.
- *   - ZERO Futures data (No futures keys subscribed, no futures OI synthesis).
- * ============================================================================
+ * Credentials remain on the server.
+ * No futures feed or synthetic prices.
+ *
+ * Upstox API availability, permissions and final integration
+ * need live tests.
  */
 
 import { gunzipSync } from 'node:zlib';
 import protobuf from 'protobufjs';
+
 import { CONFIG } from '../CONFIG.mjs';
+
 import {
-  resolveInstrumentKey as resolveMasterInstrumentKey,
   resolveInstrumentSymbol as resolveMasterSymbol,
 } from '../INSTRUMENTS_DATA.mjs';
 
-const DAY_MS = 86_400_000;
-const OPT_MAP_TTL_MS = 12 * 60 * 60 * 1000;
-const INDEX_OPTION_UNDERLYINGS = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'BANKEX']);
-const VALID_HIST_INTERVALS = new Set(['1minute', '30minute', 'day', 'week', 'month']);
-const VALID_INTRA_INTERVALS = new Set(['1minute', '30minute']);
+const INDEX_OPTIONS = new Set([
+  'NIFTY',
+  'BANKNIFTY',
+  'FINNIFTY',
+  'MIDCPNIFTY',
+  'SENSEX',
+  'BANKEX',
+]);
+
+const HIST_INTERVALS = new Set([
+  '1minute',
+  '30minute',
+  'day',
+  'week',
+  'month',
+]);
+
+const INTRA_INTERVALS = new Set([
+  '1minute',
+  '30minute',
+]);
+
+const MASTER_TTL = 6 * 60 * 60_000;
+
+const ymd = (ms = Date.now()) =>
+  new Date(ms + 330 * 60_000)
+    .toISOString()
+    .slice(0, 10);
+
+const numeric = (value) => {
+  if (value == null || value === '') {
+    return null;
+  }
+
+  const n = Number(value);
+
+  return Number.isFinite(n) ? n : null;
+};
+
+const pos = (value) => {
+  const n = numeric(value);
+
+  return n !== null && n > 0
+    ? n
+    : null;
+};
+
+const nn = (value) => {
+  const n = numeric(value);
+
+  return n !== null && n >= 0
+    ? n
+    : null;
+};
+
+const r2 = (n) =>
+  n === null
+    ? null
+    : Math.round(n * 100) / 100;
+
+const epoch = (value) => {
+  const n = pos(value);
+
+  return n === null
+    ? null
+    : Math.round(
+        n < 1e12 ? n * 1000 : n
+      );
+};
+
+const spotKey = (key) =>
+  /^(NSE_EQ|BSE_EQ|NSE_INDEX|BSE_INDEX)\|[^|]+$/i.test(
+    String(key || '')
+  );
 
 /**
- * Shared Module-Level Token-Bucket Throttler across UPSTOX.mjs + FLOW_ENGINE.mjs
- * so concurrent workers never exceed Upstox REST rate limits.
+ * Shared per-second limiter.
+ *
+ * Other Upstox rate-limit windows still require verification.
  */
-const sharedRateStamps = [];
-let throttleQueue = Promise.resolve();
+const stamps = [];
+
+let queue = Promise.resolve();
 
 export function upstoxThrottle() {
-  const maxPerSec = Math.max(1, CONFIG.UPSTOX.MAX_REQUESTS_PER_SECOND || 10);
-  const next = throttleQueue.then(async () => {
+  const max = Math.max(
+    1,
+    CONFIG.UPSTOX.MAX_REQUESTS_PER_SECOND || 10
+  );
+
+  const next = queue.then(async () => {
     for (;;) {
       const now = Date.now();
-      while (sharedRateStamps.length && now - sharedRateStamps[0] >= 1000) {
-        sharedRateStamps.shift();
+
+      while (
+        stamps.length &&
+        now - stamps[0] >= 1000
+      ) {
+        stamps.shift();
       }
-      if (sharedRateStamps.length < maxPerSec) {
-        sharedRateStamps.push(now);
+
+      if (stamps.length < max) {
+        stamps.push(now);
         return;
       }
-      const waitMs = Math.max(5, 1000 - (now - sharedRateStamps[0]) + 5);
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+
+      await new Promise((resolve) =>
+        setTimeout(
+          resolve,
+          Math.max(
+            5,
+            1005 - (now - stamps[0])
+          )
+        )
+      );
     }
   });
-  throttleQueue = next.catch(() => {});
+
+  queue = next.catch(() => {});
+
   return next;
 }
 
 /**
- * Official Upstox Market Data Feed V3 Protobuf Schema.
+ * Minimal field-compatible subset of the official Upstox V3 schema.
+ *
+ * Unknown protobuf fields are skipped. In particular,
+ * FeedResponse field 4 is marketInfo in the official schema;
+ * it is not interpreted here as a quote map.
+ *
+ * The fields used below retain the official V3 field numbers.
  */
-const UPSTOX_PROTO_SCHEMA = `
+const PROTO = `
 syntax = "proto3";
-package com.upstox.marketdatafeeder.rpc.proto;
+
+package mp;
 
 message LTPC {
   double ltp = 1;
   int64 ltt = 2;
   int64 ltq = 3;
   double cp = 4;
-}
-
-message Quote {
-  int64 bidQ = 1;
-  double bidP = 2;
-  int64 askQ = 3;
-  double askP = 4;
-}
-
-message MarketLevel {
-  repeated Quote bidAskQuote = 1;
-}
-
-message OptionGreeks {
-  double delta = 1;
-  double theta = 2;
-  double gamma = 3;
-  double vega = 4;
-  double rho = 5;
 }
 
 message OHLC {
@@ -100,37 +171,17 @@ message OHLC {
   double close = 5;
   int64 vol = 6;
   int64 ts = 7;
-  int32 volume = 8;
 }
 
 message MarketOHLC {
   repeated OHLC ohlc = 1;
 }
 
-message ExtendedFeedDetails {
-  double atp = 1;
-  double cp = 2;
-  int64 vtt = 3;
-  double oi = 4;
-  double changeOi = 5;
-  double lastClose = 6;
-  double tbq = 7;
-  double tsq = 8;
-  double poi = 22;
-}
-
 message MarketFullFeed {
   LTPC ltpc = 1;
-  MarketLevel marketLevel = 2;
-  OptionGreeks optionGreeks = 3;
   MarketOHLC marketOHLC = 4;
   double atp = 5;
   int64 vtt = 6;
-  double oi = 7;
-  double iv = 8;
-  double tbq = 9;
-  double tsq = 10;
-  ExtendedFeedDetails eFeedDetails = 20;
 }
 
 message IndexFullFeed {
@@ -153,357 +204,639 @@ message Feed {
 }
 
 message FeedResponse {
-  enum Type {
-    initial_feed = 0;
-    live_feed = 1;
-  }
-  Type type = 1;
+  int32 type = 1;
   map<string, Feed> feeds = 2;
   int64 currentTs = 3;
-  map<string, Feed> liveFeeds = 4;
 }
 `;
 
-const protoRoot = protobuf.parse(UPSTOX_PROTO_SCHEMA).root;
-const FeedResponse = protoRoot.lookupType('com.upstox.marketdatafeeder.rpc.proto.FeedResponse');
+const FeedResponse = protobuf
+  .parse(PROTO)
+  .root.lookupType('mp.FeedResponse');
 
-const round2 = (value) => Math.round(value * 100) / 100;
+/**
+ * Weekday clock approximation only.
+ *
+ * This is not an exchange-holiday calendar.
+ */
+export function isDomesticMarketOpen(
+  nowMs = Date.now()
+) {
+  const ist = new Date(
+    nowMs + 330 * 60_000
+  );
 
-function toEpochMs(raw) {
-  if (raw == null) return null;
-  const val =
-    typeof raw === 'object' && typeof raw.toNumber === 'function'
-      ? raw.toNumber()
-      : Number(raw);
-  if (!Number.isFinite(val) || val <= 0) return null;
-  return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
-}
-
-export function isDomesticMarketOpen(nowMs = Date.now()) {
-  const ist = new Date(nowMs + 330 * 60_000);
   const day = ist.getUTCDay();
-  if (day < 1 || day > 5) return false;
-  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  return mins >= 555 && mins <= 930;
+
+  const minutes =
+    ist.getUTCHours() * 60 +
+    ist.getUTCMinutes();
+
+  return (
+    day >= 1 &&
+    day <= 5 &&
+    minutes >= 555 &&
+    minutes <= 930
+  );
 }
 
 /**
- * Creates the Upstox Provider instance for the given Spot instrument universe.
- * @param {Array<{ symbol: string, name: string, instrumentKey: string, isIndex?: boolean }>} universe
+ * Create one Upstox provider.
+ *
+ * @param {Array} initialUniverse
  */
-export function createUpstoxProvider(universe = []) {
-  const getToken = () => CONFIG.UPSTOX.ACCESS_TOKEN;
+export function createUpstoxProvider(
+  initialUniverse = []
+) {
+  let universe = [];
 
-  const bySymbol = new Map();
-  const keyToSymbol = new Map();
+  let bySymbol = new Map();
+  let byKey = new Map();
 
-  for (const item of universe) {
-    if (!item?.symbol || !item?.instrumentKey) continue;
-    const sym = item.symbol.toUpperCase().trim();
-    bySymbol.set(sym, item);
-    keyToSymbol.set(item.instrumentKey, sym);
-    keyToSymbol.set(item.instrumentKey.toUpperCase(), sym);
-    keyToSymbol.set(item.instrumentKey.replace('|', ':').toUpperCase(), sym);
-  }
-
-  // Pure Option Chain mappings — ZERO futures keys
-  const optionChainBySymbol = new Map();
-  let instrumentsLoadedAt = 0;
-  let instrumentsLoading = null;
+  let optionMap = new Map();
+  let masterAt = 0;
+  let masterDay = '';
+  let loading = null;
 
   const quotes = new Map();
-  const atmPremiums = new Map();
+  const premiums = new Map();
 
   let ws = null;
-  let destroyed = false;
-  let reconnectTimer = null;
-  let subTimers = [];
-  let flushTimer = null;
-  let tickBuffer = {};
-  let onQuotesHandler = null;
-  let connectionStatus = getToken() ? 'disconnected' : 'no-token';
-  let connectionError = getToken() ? null : 'Set UPSTOX_ACCESS_TOKEN in server environment.';
-  let lastTickAt = null;
 
-  async function apiGet(reqPath, extraHeaders = {}) {
-    const token = getToken();
-    if (!token) throw new Error('UPSTOX_ACCESS_TOKEN is not set.');
+  let reconnectTimer = null;
+  let flushTimer = null;
+  let subscriptionTimers = [];
+
+  let stopped = true;
+  let generation = 0;
+
+  let callback = null;
+  let buffer = {};
+
+  let connectionStatus =
+    CONFIG.UPSTOX.ACCESS_TOKEN
+      ? 'disconnected'
+      : 'no-token';
+
+  let connectionError =
+    CONFIG.UPSTOX.ACCESS_TOKEN
+      ? null
+      : 'Set UPSTOX_ACCESS_TOKEN in server environment.';
+
+  let lastTickAt = null;
+  let quoteDay = ymd();
+
+  /**
+   * Replace the provider's spot universe.
+   *
+   * This method is available for the future refresh coordinator.
+   * The coordinator must call it after validating a new universe.
+   */
+  function setUniverse(items) {
+    if (!Array.isArray(items)) {
+      throw new Error(
+        'Instrument universe must be an array'
+      );
+    }
+
+    const syms = new Map();
+    const keys = new Map();
+    const next = [];
+
+    for (const item of items) {
+      if (
+        !item?.symbol ||
+        !spotKey(item.instrumentKey)
+      ) {
+        continue;
+      }
+
+      const resolved = resolveMasterSymbol(
+        item.symbol
+      );
+
+      const sym = String(
+        resolved || item.symbol
+      )
+        .trim()
+        .toUpperCase();
+
+      const key =
+        item.instrumentKey.toUpperCase();
+
+      // Shared index roles use one actual subscription.
+      if (keys.has(key)) {
+        continue;
+      }
+
+      if (syms.has(sym)) {
+        throw new Error(
+          `Duplicate spot symbol: ${sym}`
+        );
+      }
+
+      const record = {
+        ...item,
+        symbol: sym,
+      };
+
+      syms.set(sym, record);
+      keys.set(key, sym);
+      next.push(record);
+    }
+
+    if (!next.length) {
+      throw new Error(
+        'No valid spot instruments in universe'
+      );
+    }
+
+    generation++;
+
+    universe = next;
+    bySymbol = syms;
+    byKey = keys;
+
+    optionMap = new Map();
+    masterAt = 0;
+    masterDay = '';
+
+    quotes.clear();
+    premiums.clear();
+
+    buffer = {};
+    quoteDay = ymd();
+
+    /*
+     * A new subscription set needs a clean reconnect.
+     */
+    if (!stopped) {
+      clearTimers();
+
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors during replacement.
+        }
+
+        ws = null;
+      }
+
+      void connect();
+    }
+  }
+
+  setUniverse(initialUniverse);
+
+  /**
+   * Clear reconnect, subscription and flush timers.
+   */
+  function clearTimers() {
+    for (const timer of subscriptionTimers) {
+      clearTimeout(timer);
+    }
+
+    subscriptionTimers = [];
+
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+    }
+
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+    }
+
+    reconnectTimer = null;
+    flushTimer = null;
+  }
+
+  /**
+   * Clear prior calendar-day values before accepting a new day.
+   */
+  function rollDay() {
+    const day = ymd();
+
+    if (day !== quoteDay) {
+      quotes.clear();
+      premiums.clear();
+
+      buffer = {};
+      quoteDay = day;
+    }
+  }
+
+  /**
+   * Resolve only symbols and keys present in this provider universe.
+   */
+  function resolveSymbol(input) {
+    const s = String(input || '').trim();
+    const upper = s.toUpperCase();
+
+    const directKey = byKey.get(
+      upper.replace(':', '|')
+    );
+
+    if (directKey) {
+      return directKey;
+    }
+
+    const directSymbol =
+      bySymbol.get(upper)?.symbol;
+
+    if (directSymbol) {
+      return directSymbol;
+    }
+
+    const master = resolveMasterSymbol(s);
+
+    return master && bySymbol.has(master)
+      ? master
+      : null;
+  }
+
+  function resolveInstrumentKey(input) {
+    const sym = resolveSymbol(input);
+
+    return sym
+      ? bySymbol.get(sym)?.instrumentKey || null
+      : null;
+  }
+
+  /**
+   * Server-side authenticated Upstox GET.
+   */
+  async function apiGet(path) {
+    const token =
+      CONFIG.UPSTOX.ACCESS_TOKEN;
+
+    if (!token) {
+      throw new Error(
+        'UPSTOX_ACCESS_TOKEN is not set'
+      );
+    }
+
     await upstoxThrottle();
 
-    const res = await fetch(`${CONFIG.UPSTOX.API_BASE}${reqPath}`, {
-      headers: {
-        Accept: 'application/json',
-        'Api-Version': '2.0',
-        Authorization: `Bearer ${token}`,
-        ...extraHeaders,
-      },
-      signal: AbortSignal.timeout(CONFIG.UPSTOX.REQUEST_TIMEOUT_MS),
-    });
+    const res = await fetch(
+      `${CONFIG.UPSTOX.API_BASE}${path}`,
+      {
+        headers: {
+          Accept: 'application/json',
+          'Api-Version': '2.0',
+          Authorization: `Bearer ${token}`,
+        },
+
+        signal: AbortSignal.timeout(
+          CONFIG.UPSTOX.REQUEST_TIMEOUT_MS
+        ),
+      }
+    );
 
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      const err = new Error(`Upstox HTTP ${res.status} on ${reqPath}: ${text.slice(0, 200)}`);
+      const err = new Error(
+        `Upstox HTTP ${res.status}`
+      );
+
       err.status = res.status;
+
       throw err;
     }
 
     const body = await res.json();
-    if (body.status && body.status !== 'success') {
-      throw new Error(`Upstox API error on ${reqPath}: ${JSON.stringify(body.errors || body).slice(0, 200)}`);
+
+    if (
+      body.status &&
+      body.status !== 'success'
+    ) {
+      throw new Error(
+        'Upstox API response failed'
+      );
     }
+
     return body.data;
   }
 
-  function resolveSymbol(instrumentKey) {
-    if (!instrumentKey) return null;
-    const upper = String(instrumentKey).toUpperCase();
-
-    const exact =
-      keyToSymbol.get(instrumentKey) ||
-      keyToSymbol.get(upper) ||
-      keyToSymbol.get(upper.replace('|', ':'));
-    if (exact) return exact;
-
-    const canonical = resolveMasterSymbol(instrumentKey);
-    if (canonical) return canonical;
-
-    if (upper.includes('NIFTY 50') || upper.includes('NIFTY_50')) return 'NIFTY';
-    if (upper === 'NSE_INDEX|NIFTY BANK' || upper === 'NSE_INDEX:NIFTY BANK') return 'BANKNIFTY';
-    if (upper.includes('SENSEX')) return 'SENSEX';
-    if (upper.includes('MID SELECT') || upper.includes('MIDCPNIFTY')) return 'MIDCPNIFTY';
-    if (upper.includes('FIN SERVICE') || upper.includes('FINNIFTY')) return 'FINNIFTY';
-    if (upper.includes('INDIA VIX')) return 'INDIAVIX';
-
-    return null;
-  }
-
-  function resolveInstrumentKey(symbol) {
-    const clean = String(symbol || '')
-      .toUpperCase()
-      .trim()
-      .replace(/^(NSE|BSE):/, '')
-      .replace(/^NSE_EQ\|/, '')
-      .replace(/^NSE_INDEX\|/, '')
-      .replace(/^BSE_INDEX\|/, '');
-
-    const direct = bySymbol.get(clean);
-    if (direct?.instrumentKey) return direct.instrumentKey;
-    return resolveMasterInstrumentKey(symbol);
-  }
-
   /**
-   * Downloads official NSE/BSE instrument masters and maps option strikes (CE / PE).
-   * 100% Spot & Real Option Chain only: ZERO Futures mapping.
+   * Map current CE/PE expiry dates from official instrument masters.
+   *
+   * Build in a temporary map first and replace only after the
+   * configured master downloads succeed.
    */
-  async function ensureInstrumentMaps(force = false) {
-    if (instrumentsLoading) return instrumentsLoading;
-    if (!force && optionChainBySymbol.size > 0 && Date.now() - instrumentsLoadedAt < OPT_MAP_TTL_MS) {
+  async function ensureInstrumentMaps(
+    force = false
+  ) {
+    if (loading) {
+      return loading;
+    }
+
+    const fresh =
+      masterDay === ymd() &&
+      optionMap.size > 0 &&
+      Date.now() - masterAt < MASTER_TTL;
+
+    if (!force && fresh) {
       return;
     }
 
-    instrumentsLoading = (async () => {
-      const trackedStocks = new Set(
-        universe.filter((u) => !u.isIndex).map((u) => u.symbol.toUpperCase().trim())
-      );
-      const trackedOptions = new Set([...trackedStocks, ...INDEX_OPTION_UNDERLYINGS]);
-      const now = Date.now();
-      const optRaw = new Map();
+    const startGeneration = generation;
 
-      for (const url of CONFIG.UPSTOX.INSTRUMENTS_URLS) {
+    loading = (async () => {
+      const next = new Map();
+      const today = ymd();
+
+      const urls =
+        CONFIG.UPSTOX.INSTRUMENTS_URLS;
+
+      if (
+        !Array.isArray(urls) ||
+        !urls.length
+      ) {
+        throw new Error(
+          'No instrument master URLs'
+        );
+      }
+
+      for (const url of urls) {
         const res = await fetch(url, {
-          signal: AbortSignal.timeout(CONFIG.UPSTOX.INSTRUMENTS_DOWNLOAD_TIMEOUT_MS),
+          signal: AbortSignal.timeout(
+            CONFIG.UPSTOX
+              .INSTRUMENTS_DOWNLOAD_TIMEOUT_MS
+          ),
         });
-        if (!res.ok) throw new Error(`Upstox instruments HTTP ${res.status}: ${url}`);
 
-        const rows = JSON.parse(gunzipSync(Buffer.from(await res.arrayBuffer())).toString('utf8'));
+        if (!res.ok) {
+          throw new Error(
+            `Instrument master HTTP ${res.status}`
+          );
+        }
+
+        const compressed = Buffer.from(
+          await res.arrayBuffer()
+        );
+
+        const rows = JSON.parse(
+          gunzipSync(compressed).toString('utf8')
+        );
+
+        if (
+          !Array.isArray(rows) ||
+          !rows.length
+        ) {
+          throw new Error(
+            'Invalid instrument master'
+          );
+        }
 
         for (const row of rows) {
-          // Strictly Option contracts (CE / PE) — ZERO Futures
-          if (row.segment !== 'NSE_FO' && row.segment !== 'BSE_FO') continue;
-          const sym = String(row.underlying_symbol || row.asset_symbol || '').toUpperCase().trim();
-          if (!sym || !trackedOptions.has(sym)) continue;
+          const segmentAllowed =
+            ['NSE_FO', 'BSE_FO'].includes(
+              row.segment
+            );
 
-          const expiry = Number(row.expiry) || 0;
-          const ik = String(row.instrument_key || '');
-          const itype = String(row.instrument_type || '').toUpperCase();
-          if (!ik || !(expiry > 0)) continue;
+          const instrumentType = String(
+            row.instrument_type
+          ).toUpperCase();
 
-          if (itype === 'CE' || itype === 'PE') {
-            const strike = Number(row.strike_price) || 0;
-            if (!(strike > 0)) continue;
+          const typeAllowed =
+            ['CE', 'PE'].includes(
+              instrumentType
+            );
 
-            if (!optRaw.has(sym)) optRaw.set(sym, new Map());
-            const byExp = optRaw.get(sym);
-            if (!byExp.has(expiry)) byExp.set(expiry, new Map());
-            const byStrike = byExp.get(expiry);
-            if (!byStrike.has(strike)) byStrike.set(strike, {});
-            const cell = byStrike.get(strike);
-
-            if (itype === 'CE') cell.ceKey = ik;
-            else cell.peKey = ik;
+          if (!segmentAllowed || !typeAllowed) {
+            continue;
           }
+
+          const key = String(
+            row.underlying_key || ''
+          ).toUpperCase();
+
+          const sym = byKey.get(key);
+          const ms = pos(row.expiry);
+
+          if (
+            !sym ||
+            !ms ||
+            ymd(ms) < today
+          ) {
+            continue;
+          }
+
+          let dates = next.get(sym);
+
+          if (!dates) {
+            dates = new Set();
+            next.set(sym, dates);
+          }
+
+          dates.add(ymd(ms));
         }
       }
 
-      optionChainBySymbol.clear();
-      for (const [sym, byExp] of optRaw.entries()) {
-        const expiries = Array.from(byExp.keys()).sort((a, b) => a - b);
-        const nearest = expiries.find((e) => e >= now - DAY_MS) || expiries[0];
-        if (nearest != null) {
-          optionChainBySymbol.set(sym, { expiry: nearest, strikes: byExp.get(nearest) });
-        }
+      if (!next.size) {
+        throw new Error(
+          'No current option contracts matched the spot universe'
+        );
       }
 
-      instrumentsLoadedAt = Date.now();
-      console.log(`[UpstoxProvider] Mapped active option chains for ${optionChainBySymbol.size} underlyings.`);
+      if (startGeneration !== generation) {
+        throw new Error(
+          'Universe changed during master refresh'
+        );
+      }
+
+      optionMap = next;
+      masterDay = today;
+      masterAt = Date.now();
     })().finally(() => {
-      instrumentsLoading = null;
+      loading = null;
     });
 
-    return instrumentsLoading;
+    return loading;
   }
 
-  function clearSubTimers() {
-    for (const id of subTimers) clearTimeout(id);
-    subTimers = [];
+  /**
+   * Store a quote without inventing missing previous-close or OHLC.
+   */
+  function storeQuote(sym, raw) {
+    rollDay();
+
+    const previous =
+      quotes.get(sym) || {};
+
+    const ltp =
+      pos(raw.ltp) ??
+      pos(previous.ltp);
+
+    if (ltp === null) {
+      return null;
+    }
+
+    const prevClose =
+      pos(raw.prevClose) ??
+      pos(previous.prevClose);
+
+    const next = {
+      symbol: sym,
+
+      ltp: r2(ltp),
+
+      prevClose: r2(prevClose),
+
+      changePct:
+        prevClose === null
+          ? null
+          : r2(
+              ((ltp - prevClose) / prevClose) *
+                100
+            ),
+
+      open: r2(
+        pos(raw.open) ??
+        pos(previous.open)
+      ),
+
+      high: r2(
+        pos(raw.high) ??
+        pos(previous.high)
+      ),
+
+      low: r2(
+        pos(raw.low) ??
+        pos(previous.low)
+      ),
+
+      volume:
+        nn(raw.volume) ??
+        nn(previous.volume),
+
+      vwap:
+        pos(raw.vwap) ??
+        pos(previous.vwap),
+
+      lastTradeAt:
+        epoch(raw.lastTradeAt) ??
+        previous.lastTradeAt ??
+        null,
+    };
+
+    quotes.set(sym, next);
+
+    return next;
   }
 
-  function sendSub(payload) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(new TextEncoder().encode(JSON.stringify(payload)));
-  }
-
+  /**
+   * Batch quote callbacks instead of sending one callback per frame.
+   */
   function scheduleFlush() {
-    if (flushTimer !== null) return;
+    if (flushTimer) {
+      return;
+    }
+
     flushTimer = setTimeout(() => {
       flushTimer = null;
-      const batch = tickBuffer;
-      tickBuffer = {};
-      if (Object.keys(batch).length > 0) {
+
+      const batch = buffer;
+      buffer = {};
+
+      if (Object.keys(batch).length) {
         lastTickAt = Date.now();
-        onQuotesHandler?.(batch);
+        callback?.(batch);
       }
     }, CONFIG.STREAM.TICK_BATCH_FLUSH_MS);
   }
 
   /**
-   * Decodes binary Protobuf V3 frames strictly for Spot instruments (100% Spot).
+   * Decode supported V3 spot-feed fields.
    */
-  function decodeBinaryFrame(uint8) {
-    const decoded = FeedResponse.decode(uint8);
-    if (!decoded) return;
+  function decodeFrame(bytes) {
+    const frame = FeedResponse.decode(bytes);
 
-    const frameTs = toEpochMs(decoded.currentTs);
-    const incoming = { ...(decoded.feeds || {}), ...(decoded.liveFeeds || {}) };
-    if (Object.keys(incoming).length === 0) return;
+    for (
+      const [key, feed] of
+      Object.entries(frame.feeds || {})
+    ) {
+      const sym = resolveSymbol(key);
 
-    for (const [instrumentKey, feedData] of Object.entries(incoming)) {
-      if (!feedData) continue;
-      const symbol = resolveSymbol(instrumentKey);
-      if (!symbol) continue;
-
-      let ltp = 0;
-      let prevClose = 0;
-      let open = 0;
-      let high = 0;
-      let low = 0;
-      let volume = 0;
-      let atp = 0;
-      let lastTradeAt = null;
-
-      const mff = feedData.fullFeed?.marketFF || feedData.ff?.marketFF;
-      const iff = feedData.fullFeed?.indexFF || feedData.ff?.indexFF;
-      const directLtpc = feedData.ltpc;
-
-      if (mff) {
-        ltp = Number(mff.ltpc?.ltp) || 0;
-        prevClose = Number(mff.ltpc?.cp) || 0;
-        lastTradeAt = toEpochMs(mff.ltpc?.ltt) ?? frameTs;
-        atp = Number(mff.atp) || 0;
-        const vtt = Number(mff.vtt) || 0;
-        if (vtt > 0) volume = vtt;
-
-        const ext = mff.eFeedDetails;
-        if (ext) {
-          if (!atp) atp = Number(ext.atp) || 0;
-          if (!volume && ext.vtt) volume = Number(ext.vtt) || 0;
-        }
-
-        const ohlc = Array.isArray(mff.marketOHLC?.ohlc) ? mff.marketOHLC.ohlc[0] : null;
-        if (ohlc) {
-          open = Number(ohlc.open) || 0;
-          high = Number(ohlc.high) || 0;
-          low = Number(ohlc.low) || 0;
-          const ohlcVol = Number(ohlc.vol) || Number(ohlc.volume) || 0;
-          if (ohlcVol > 0 && !volume) volume = ohlcVol;
-        }
-      } else if (iff) {
-        ltp = Number(iff.ltpc?.ltp) || 0;
-        prevClose = Number(iff.ltpc?.cp) || 0;
-        lastTradeAt = toEpochMs(iff.ltpc?.ltt) ?? frameTs;
-        const ohlc = iff.marketOHLC?.ohlc?.[0];
-        if (ohlc) {
-          open = Number(ohlc.open) || 0;
-          high = Number(ohlc.high) || 0;
-          low = Number(ohlc.low) || 0;
-        }
-      } else if (directLtpc) {
-        ltp = Number(directLtpc.ltp) || 0;
-        prevClose = Number(directLtpc.cp) || 0;
-        lastTradeAt = toEpochMs(directLtpc.ltt) ?? frameTs;
+      if (!sym) {
+        continue;
       }
 
-      if (ltp <= 0) continue;
+      const full =
+        feed.fullFeed?.marketFF ||
+        feed.fullFeed?.indexFF;
 
-      const old = tickBuffer[symbol] || quotes.get(symbol);
-      const effectivePrevClose = prevClose > 0 ? prevClose : old?.prevClose || ltp || old?.ltp || 0;
-      const effectiveLtp = ltp > 0 ? ltp : old?.ltp || 0;
-      const changePct =
-        effectivePrevClose > 0 && effectiveLtp > 0
-          ? round2(((effectiveLtp - effectivePrevClose) / effectivePrevClose) * 100)
-          : old?.changePct || 0;
+      const ltpc =
+        full?.ltpc ||
+        feed.ltpc;
 
-      const nextQuote = {
-        symbol,
-        ltp: effectiveLtp,
-        open: open || old?.open || effectiveLtp,
-        high: Math.max(high || old?.high || effectiveLtp, effectiveLtp),
-        low: Math.min(low || old?.low || effectiveLtp, effectiveLtp),
-        prevClose: effectivePrevClose,
-        changePct,
-        volume: volume || old?.volume || 0,
-        vwap: atp > 0 ? atp : old?.vwap,
-        avgVolume: old?.avgVolume,
-        ...(lastTradeAt || old?.lastTradeAt ? { lastTradeAt: lastTradeAt ?? old?.lastTradeAt } : {}),
-      };
+      if (
+        !ltpc ||
+        !pos(ltpc.ltp)
+      ) {
+        continue;
+      }
 
-      quotes.set(symbol, nextQuote);
-      tickBuffer[symbol] = nextQuote;
+      /*
+       * Use only daily OHLC for daily open/high/low.
+       */
+      const daily =
+        full?.marketOHLC?.ohlc?.find(
+          (item) => item.interval === '1d'
+        );
+
+      const quote = storeQuote(sym, {
+        ltp: ltpc.ltp,
+        prevClose: ltpc.cp,
+        lastTradeAt: ltpc.ltt,
+
+        open: daily?.open,
+        high: daily?.high,
+        low: daily?.low,
+
+        volume: full?.vtt,
+        vwap: full?.atp,
+      });
+
+      if (quote) {
+        buffer[sym] = quote;
+      }
     }
 
-    scheduleFlush();
-  }
-
-  function scheduleReconnect() {
-    if (destroyed || reconnectTimer !== null) return;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      void connectWebSocket();
-    }, 5_000);
+    if (Object.keys(buffer).length) {
+      scheduleFlush();
+    }
   }
 
   /**
-   * Connects to Upstox V3 Market Data Feed WebSocket.
-   * Subscribes strictly to SPOT instrument keys (220 stocks + 28 indices).
+   * Schedule a reconnect after a connection failure.
    */
-  async function connectWebSocket() {
-    if (destroyed) return;
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  function reconnect() {
+    if (
+      stopped ||
+      reconnectTimer
+    ) {
+      return;
+    }
 
-    const token = getToken();
-    if (!token) {
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, 5000);
+  }
+
+  /**
+   * Authorize and connect to the Upstox V3 WebSocket.
+   */
+  async function connect() {
+    if (stopped || ws) {
+      return;
+    }
+
+    const id = generation;
+
+    if (!CONFIG.UPSTOX.ACCESS_TOKEN) {
       connectionStatus = 'no-token';
-      connectionError = 'UPSTOX_ACCESS_TOKEN is not set.';
       return;
     }
 
@@ -511,333 +844,577 @@ export function createUpstoxProvider(universe = []) {
     connectionError = null;
 
     try {
-      const authData = await apiGet('/v3/feed/market-data-feed/authorize');
-      const wsUrl = authData?.authorized_redirect_uri || authData?.authorizedRedirectUri;
-      if (!wsUrl) throw new Error('Authorized WebSocket redirect URL missing from Upstox.');
+      const auth = await apiGet(
+        '/v3/feed/market-data-feed/authorize'
+      );
 
-      clearSubTimers();
-      ws = new WebSocket(wsUrl);
-      ws.binaryType = 'arraybuffer';
+      const url =
+        auth?.authorized_redirect_uri ||
+        auth?.authorizedRedirectUri;
 
-      ws.onopen = () => {
-        connectionStatus = 'connected';
-        connectionError = null;
-        console.log('[UpstoxProvider] WebSocket connected. Subscribing to Spot instruments...');
+      if (
+        !url ||
+        !/^wss:\/\//i.test(url)
+      ) {
+        throw new Error(
+          'Invalid authorized WebSocket URL'
+        );
+      }
 
-        // 1. Subscribe to all 28 Spot Indices
-        const indexKeys = universe.filter((u) => u.isIndex).map((u) => u.instrumentKey).filter(Boolean);
-        if (indexKeys.length) {
-          sendSub({ guid: 'mp_spot_indices', method: 'sub', data: { mode: 'full', instrumentKeys: indexKeys } });
+      if (
+        stopped ||
+        id !== generation
+      ) {
+        return;
+      }
+
+      const socket = new WebSocket(url);
+
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
+
+      socket.onopen = () => {
+        if (
+          stopped ||
+          id !== generation
+        ) {
+          socket.close();
+          return;
         }
 
-        // 2. Subscribe to all 220 Spot Stocks in chunks of 50
-        const stockKeys = universe
-          .filter((u) => !u.isIndex && u.instrumentKey?.includes('|'))
-          .map((u) => u.instrumentKey);
+        connectionStatus = 'connected';
+        connectionError = null;
 
-        const CHUNK = 50;
-        for (let i = 0; i < stockKeys.length; i += CHUNK) {
-          const chunk = stockKeys.slice(i, i + CHUNK);
-          const idx = i / CHUNK;
-          subTimers.push(
+        const keys = universe.map(
+          (item) => item.instrumentKey
+        );
+
+        for (
+          let i = 0;
+          i < keys.length;
+          i += 50
+        ) {
+          const chunk = keys.slice(
+            i,
+            i + 50
+          );
+
+          subscriptionTimers.push(
             setTimeout(() => {
-              sendSub({ guid: `mp_spot_chunk_${idx}`, method: 'sub', data: { mode: 'full', instrumentKeys: chunk } });
-            }, (idx + 1) * 350)
+              if (
+                socket.readyState ===
+                WebSocket.OPEN
+              ) {
+                const payload = {
+                  guid: `spot_${id}_${i}`,
+                  method: 'sub',
+
+                  data: {
+                    mode: 'full',
+                    instrumentKeys: chunk,
+                  },
+                };
+
+                /*
+                 * Upstox V3 expects binary subscription messages.
+                 */
+                socket.send(
+                  new TextEncoder().encode(
+                    JSON.stringify(payload)
+                  )
+                );
+              }
+            }, Math.floor(i / 50) * 350)
           );
         }
       };
 
-      ws.onmessage = async (event) => {
+      socket.onmessage = async (event) => {
         try {
           let bytes;
-          if (event.data instanceof ArrayBuffer) bytes = new Uint8Array(event.data);
-          else if (ArrayBuffer.isView(event.data)) {
-            bytes = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength);
-          } else if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
-            bytes = new Uint8Array(await event.data.arrayBuffer());
-          } else return;
 
-          decodeBinaryFrame(bytes);
+          if (
+            event.data instanceof ArrayBuffer
+          ) {
+            bytes = new Uint8Array(
+              event.data
+            );
+          } else if (
+            ArrayBuffer.isView(event.data)
+          ) {
+            bytes = new Uint8Array(
+              event.data.buffer,
+              event.data.byteOffset,
+              event.data.byteLength
+            );
+          } else if (
+            typeof Blob !== 'undefined' &&
+            event.data instanceof Blob
+          ) {
+            bytes = new Uint8Array(
+              await event.data.arrayBuffer()
+            );
+          }
+
+          if (
+            bytes &&
+            id === generation &&
+            !stopped
+          ) {
+            decodeFrame(bytes);
+          }
         } catch (err) {
-          console.error('[UpstoxProvider] Protobuf frame decode failed:', err?.message || err);
+          console.warn(
+            '[UpstoxProvider] Frame decode failed:',
+            err?.message || err
+          );
         }
       };
 
-      ws.onerror = () => {
+      socket.onerror = () => {
         connectionStatus = 'error';
-        connectionError = 'Upstox WebSocket error.';
+        connectionError =
+          'Upstox WebSocket error';
       };
 
-      ws.onclose = (event) => {
-        clearSubTimers();
-        if (!destroyed) {
-          connectionStatus = 'disconnected';
-          connectionError = event.reason || `WebSocket closed (${event.code})`;
-          scheduleReconnect();
+      socket.onclose = (event) => {
+        if (ws === socket) {
+          ws = null;
         }
+
+        if (
+          id !== generation ||
+          stopped
+        ) {
+          return;
+        }
+
+        connectionStatus = 'disconnected';
+
+        connectionError =
+          event.reason ||
+          `WebSocket closed (${event.code})`;
+
+        reconnect();
       };
     } catch (err) {
-      connectionStatus = 'error';
-      connectionError = err?.message || String(err);
-      scheduleReconnect();
+      if (
+        id === generation &&
+        !stopped
+      ) {
+        connectionStatus = 'error';
+
+        connectionError = String(
+          err?.message || err
+        );
+
+        reconnect();
+      }
     }
   }
 
   /**
-   * Refreshes real ATM Option Premiums (and 1-Step ITM for Core Indices).
-   * 100% Real quotes only: zero synthetic math.
+   * Fetch spot quote snapshots for the current universe.
    */
-  async function refreshAtmOptionPremiums() {
-    await ensureInstrumentMaps();
-    if (optionChainBySymbol.size === 0) return {};
+  async function fetchSnapshotQuotes() {
+    const output = {};
 
-    const keyToMeta = [];
+    for (
+      let i = 0;
+      i < universe.length;
+      i += 300
+    ) {
+      const keys = universe
+        .slice(i, i + 300)
+        .map(
+          (item) =>
+            encodeURIComponent(
+              item.instrumentKey
+            )
+        )
+        .join(',');
 
-    for (const [symbol, chain] of optionChainBySymbol.entries()) {
-      const spot = quotes.get(symbol)?.ltp || 0;
-      if (!(spot > 0)) continue;
-
-      const strikes = Array.from(chain.strikes.keys()).sort((a, b) => a - b);
-      if (!strikes.length) continue;
-
-      // Find exact ATM strike
-      let atm = strikes[0];
-      let best = Math.abs(strikes[0] - spot);
-      for (const s of strikes) {
-        const d = Math.abs(s - spot);
-        if (d < best) {
-          best = d;
-          atm = s;
-        }
-      }
-
-      const cell = chain.strikes.get(atm);
-      if (cell) {
-        if (cell.ceKey) keyToMeta.push({ symbol, role: 'ATM_CE', key: cell.ceKey, strike: atm, expiry: chain.expiry });
-        if (cell.peKey) keyToMeta.push({ symbol, role: 'ATM_PE', key: cell.peKey, strike: atm, expiry: chain.expiry });
-      }
-
-      // For core Indices, also fetch 1-Step ITM CE & PE (higher Delta & lower Theta decay)
-      if (INDEX_OPTION_UNDERLYINGS.has(symbol)) {
-        const itmCeStrike = [...strikes].reverse().find((s) => s < spot && chain.strikes.get(s)?.ceKey) ?? atm;
-        const itmPeStrike = strikes.find((s) => s > spot && chain.strikes.get(s)?.peKey) ?? atm;
-        const itmCeCell = chain.strikes.get(itmCeStrike);
-        const itmPeCell = chain.strikes.get(itmPeStrike);
-
-        if (itmCeCell?.ceKey) {
-          keyToMeta.push({ symbol, role: 'ITM_CE', key: itmCeCell.ceKey, strike: itmCeStrike, expiry: chain.expiry });
-        }
-        if (itmPeCell?.peKey) {
-          keyToMeta.push({ symbol, role: 'ITM_PE', key: itmPeCell.peKey, strike: itmPeStrike, expiry: chain.expiry });
-        }
-      }
-    }
-
-    if (!keyToMeta.length) return Object.fromEntries(atmPremiums);
-
-    const byKey = new Map();
-    const addKeyMeta = (k, m) => {
-      if (!k) return;
-      const list = byKey.get(k) || [];
-      list.push(m);
-      byKey.set(k, list);
-    };
-
-    for (const m of keyToMeta) {
-      addKeyMeta(m.key, m);
-      addKeyMeta(m.key.toUpperCase(), m);
-      addKeyMeta(m.key.replace('|', ':').toUpperCase(), m);
-    }
-
-    const uniqueKeys = Array.from(new Set(keyToMeta.map((m) => m.key)));
-    const accMap = new Map();
-    const CHUNK = 80;
-
-    for (let i = 0; i < uniqueKeys.length; i += CHUNK) {
-      const chunk = uniqueKeys.slice(i, i + CHUNK);
-      const qs = chunk.map(encodeURIComponent).join(',');
       try {
-        const data = await apiGet(`/v2/market-quote/quotes?instrument_key=${qs}`);
-        for (const [dataKey, row] of Object.entries(data || {})) {
-          if (!row) continue;
-          const ltp = Number(row.last_price) || 0;
-          if (!(ltp > 0)) continue;
+        const data = await apiGet(
+          `/v2/market-quote/quotes?instrument_key=${keys}`
+        );
 
-          const ik = row.instrument_token || row.instrumentKey || row.instrument_key || '';
-          const metas =
-            (ik && (byKey.get(ik) || byKey.get(String(ik).toUpperCase()))) ||
-            byKey.get(String(dataKey).toUpperCase());
-          if (!metas || metas.length === 0) continue;
+        for (
+          const [key, row] of
+          Object.entries(data || {})
+        ) {
+          const sym =
+            resolveSymbol(
+              row?.instrument_token ||
+              row?.instrument_key ||
+              key
+            ) ||
+            resolveSymbol(key);
 
-          const bid = Number(row.depth?.buy?.[0]?.price) || 0;
-          const ask = Number(row.depth?.sell?.[0]?.price) || 0;
-          const oi = Number(row.oi) || 0;
+          if (
+            !sym ||
+            !pos(row?.last_price)
+          ) {
+            continue;
+          }
 
-          for (const meta of metas) {
-            const acc = accMap.get(meta.symbol) ?? {
-              strike: meta.strike,
-              expiry: meta.expiry,
-              ceKey: '',
-              peKey: '',
-              ceLtp: 0,
-              peLtp: 0,
-              ceBid: 0,
-              ceAsk: 0,
-              peBid: 0,
-              peAsk: 0,
-              ceOi: 0,
-              peOi: 0,
-              itmCeStrike: 0,
-              itmCeKey: '',
-              itmCeLtp: 0,
-              itmCeBid: 0,
-              itmCeAsk: 0,
-              itmCeOi: 0,
-              itmPeStrike: 0,
-              itmPeKey: '',
-              itmPeLtp: 0,
-              itmPeBid: 0,
-              itmPeAsk: 0,
-              itmPeOi: 0,
-            };
+          const ltp = pos(row.last_price);
+          const net = numeric(row.net_change);
 
-            if (meta.role === 'ATM_CE') {
-              acc.strike = meta.strike;
-              acc.ceKey = meta.key;
-              acc.ceLtp = round2(ltp);
-              acc.ceBid = round2(bid);
-              acc.ceAsk = round2(ask);
-              acc.ceOi = Math.round(oi);
-            } else if (meta.role === 'ATM_PE') {
-              acc.strike = meta.strike;
-              acc.peKey = meta.key;
-              acc.peLtp = round2(ltp);
-              acc.peBid = round2(bid);
-              acc.peAsk = round2(ask);
-              acc.peOi = Math.round(oi);
-            } else if (meta.role === 'ITM_CE') {
-              acc.itmCeStrike = meta.strike;
-              acc.itmCeKey = meta.key;
-              acc.itmCeLtp = round2(ltp);
-              acc.itmCeBid = round2(bid);
-              acc.itmCeAsk = round2(ask);
-              acc.itmCeOi = Math.round(oi);
-            } else if (meta.role === 'ITM_PE') {
-              acc.itmPeStrike = meta.strike;
-              acc.itmPeKey = meta.key;
-              acc.itmPeLtp = round2(ltp);
-              acc.itmPeBid = round2(bid);
-              acc.itmPeAsk = round2(ask);
-              acc.itmPeOi = Math.round(oi);
-            }
-            accMap.set(meta.symbol, acc);
+          const prev =
+            pos(row.prev_close_price) ??
+            (
+              net !== null
+                ? pos(ltp - net)
+                : null
+            ) ??
+            pos(row.ohlc?.close);
+
+          const quote = storeQuote(sym, {
+            ltp,
+            prevClose: prev,
+
+            open: row.ohlc?.open,
+            high: row.ohlc?.high,
+            low: row.ohlc?.low,
+
+            volume: row.volume,
+            vwap: row.average_price,
+
+            lastTradeAt:
+              row.last_trade_time,
+          });
+
+          if (quote) {
+            output[sym] = quote;
           }
         }
       } catch (err) {
-        console.warn('[UpstoxProvider] ATM/ITM premium chunk failed:', err?.message || err);
+        console.warn(
+          '[UpstoxProvider] Spot snapshot chunk failed:',
+          err?.message || err
+        );
       }
     }
 
-    const now = Date.now();
-    for (const [symbol, acc] of accMap.entries()) {
-      if (!(acc.ceLtp > 0) && !(acc.peLtp > 0) && !(acc.itmCeLtp > 0) && !(acc.itmPeLtp > 0)) continue;
-      const cell = optionChainBySymbol.get(symbol)?.strikes.get(acc.strike);
-      atmPremiums.set(symbol, {
-        ...acc,
-        ceKey: acc.ceKey || cell?.ceKey || '',
-        peKey: acc.peKey || cell?.peKey || '',
-        updatedAt: now,
-      });
+    if (Object.keys(output).length) {
+      lastTickAt = Date.now();
+      callback?.(output);
     }
 
-    return Object.fromEntries(atmPremiums);
+    return output;
   }
 
   /**
-   * Fetches initial full Spot quotes snapshot across all 248 instruments.
+   * Refresh real ATM CE/PE and index ITM CE/PE from option chains.
+   *
+   * No ATM leg is substituted when a suitable ITM leg is missing.
    */
-  async function fetchSnapshotQuotes() {
-    const allKeys = universe.map((u) => u.instrumentKey).filter(Boolean);
-    const merged = {};
-    const CHUNK = 300;
+  async function refreshAtmOptionPremiums() {
+    rollDay();
 
-    for (let i = 0; i < allKeys.length; i += CHUNK) {
-      const chunk = allKeys.slice(i, i + CHUNK);
-      const qs = chunk.map(encodeURIComponent).join(',');
-      try {
-        const data = await apiGet(`/v2/market-quote/quotes?instrument_key=${qs}`);
-        for (const [dataKey, row] of Object.entries(data || {})) {
-          if (!row) continue;
-          const ik = row.instrument_token || row.instrumentKey || dataKey;
-          const ltp = Number(row.last_price) || 0;
-          if (!(ltp > 0) || !ik) continue;
+    await ensureInstrumentMaps();
 
-          const symbol = resolveSymbol(ik) || resolveSymbol(dataKey);
-          if (!symbol) continue;
+    const next = new Map();
+    const today = ymd();
 
-          const ohlc = row.ohlc || {};
-          const open = Number(ohlc.open) || 0;
-          const high = Number(ohlc.high) || 0;
-          const low = Number(ohlc.low) || 0;
-          const close = Number(ohlc.close) || 0;
-          const netChange = Number(row.net_change);
-          const prevClose =
-            Number.isFinite(netChange) && netChange !== 0 ? ltp - netChange : close > 0 ? close : ltp;
-          const changePct = prevClose > 0 ? round2(((ltp - prevClose) / prevClose) * 100) : 0;
-          const volume = Number(row.volume) || 0;
-          const rawVwap = Number(row.average_price) || 0;
-          const rawAvgVol = Number(row.average_volume) || Number(row.avg_volume) || 0;
-          const lastTradeAt = toEpochMs(row.last_trade_time);
+    let cursor = 0;
+    let success = 0;
 
-          const old = quotes.get(symbol);
-          const next = {
-            symbol,
-            ltp,
-            open: open || old?.open || ltp,
-            high: Math.max(high || old?.high || ltp, ltp),
-            low: Math.min(low || old?.low || ltp, ltp),
-            prevClose,
-            changePct,
-            volume: volume || old?.volume || 0,
-            vwap: rawVwap > 0 ? rawVwap : old?.vwap,
-            avgVolume: rawAvgVol > 0 ? rawAvgVol : old?.avgVolume,
-            ...(lastTradeAt || old?.lastTradeAt ? { lastTradeAt: lastTradeAt ?? old?.lastTradeAt } : {}),
-          };
-          quotes.set(symbol, next);
-          merged[symbol] = next;
+    const items = universe.filter(
+      (item) => optionMap.has(item.symbol)
+    );
+
+    async function worker() {
+      while (cursor < items.length) {
+        const underlying =
+          items[cursor++];
+
+        const spot = pos(
+          quotes.get(
+            underlying.symbol
+          )?.ltp
+        );
+
+        const expiry = [
+          ...optionMap.get(
+            underlying.symbol
+          ),
+        ]
+          .filter(
+            (date) => date >= today
+          )
+          .sort()[0];
+
+        if (!spot || !expiry) {
+          continue;
         }
-      } catch (err) {
-        console.warn('[UpstoxProvider] Spot equity snapshot chunk failed:', err?.message || err);
+
+        try {
+          const path =
+            '/v2/option/chain' +
+            `?instrument_key=${encodeURIComponent(
+              underlying.instrumentKey
+            )}` +
+            `&expiry_date=${encodeURIComponent(expiry)}`;
+
+          const rows = await apiGet(path);
+
+          if (
+            !Array.isArray(rows) ||
+            !rows.length
+          ) {
+            continue;
+          }
+
+          const sorted = rows
+            .filter(
+              (row) =>
+                pos(row.strike_price)
+            )
+            .sort(
+              (a, b) =>
+                a.strike_price -
+                b.strike_price
+            );
+
+          if (!sorted.length) {
+            continue;
+          }
+
+          const atm = sorted.reduce(
+            (best, item) =>
+              Math.abs(
+                item.strike_price - spot
+              ) <
+              Math.abs(
+                best.strike_price - spot
+              )
+                ? item
+                : best
+          );
+
+          const ce = atm.call_options;
+          const pe = atm.put_options;
+
+          const itmCe =
+            INDEX_OPTIONS.has(
+              underlying.symbol
+            )
+              ? [...sorted]
+                  .reverse()
+                  .find(
+                    (item) =>
+                      item.strike_price < spot &&
+                      item.call_options
+                        ?.instrument_key
+                  )
+              : null;
+
+          const itmPe =
+            INDEX_OPTIONS.has(
+              underlying.symbol
+            )
+              ? sorted.find(
+                  (item) =>
+                    item.strike_price > spot &&
+                    item.put_options
+                      ?.instrument_key
+                )
+              : null;
+
+          const c =
+            ce?.market_data || {};
+
+          const p =
+            pe?.market_data || {};
+
+          const ic =
+            itmCe?.call_options
+              ?.market_data || {};
+
+          const ip =
+            itmPe?.put_options
+              ?.market_data || {};
+
+          const hasPremium = [
+            c.ltp,
+            p.ltp,
+            ic.ltp,
+            ip.ltp,
+          ].some(
+            (value) => pos(value)
+          );
+
+          if (!hasPremium) {
+            continue;
+          }
+
+          next.set(
+            underlying.symbol,
+            {
+              strike: Number(
+                atm.strike_price
+              ),
+
+              expiry: Date.parse(
+                `${expiry}T00:00:00+05:30`
+              ),
+
+              ceKey:
+                ce?.instrument_key || '',
+
+              peKey:
+                pe?.instrument_key || '',
+
+              ceLtp: nn(c.ltp),
+              peLtp: nn(p.ltp),
+
+              ceBid: nn(c.bid_price),
+              ceAsk: nn(c.ask_price),
+              ceOi: nn(c.oi),
+
+              peBid: nn(p.bid_price),
+              peAsk: nn(p.ask_price),
+              peOi: nn(p.oi),
+
+              itmCeStrike: itmCe
+                ? Number(itmCe.strike_price)
+                : null,
+
+              itmCeKey:
+                itmCe?.call_options
+                  ?.instrument_key || '',
+
+              itmCeLtp: nn(ic.ltp),
+              itmCeBid: nn(ic.bid_price),
+              itmCeAsk: nn(ic.ask_price),
+              itmCeOi: nn(ic.oi),
+
+              itmPeStrike: itmPe
+                ? Number(itmPe.strike_price)
+                : null,
+
+              itmPeKey:
+                itmPe?.put_options
+                  ?.instrument_key || '',
+
+              itmPeLtp: nn(ip.ltp),
+              itmPeBid: nn(ip.bid_price),
+              itmPeAsk: nn(ip.ask_price),
+              itmPeOi: nn(ip.oi),
+
+              updatedAt: Date.now(),
+            }
+          );
+
+          success++;
+        } catch (err) {
+          console.warn(
+            `[UpstoxProvider] Option chain failed for ${underlying.symbol}:`,
+            err?.message || err
+          );
+        }
       }
     }
 
-    if (Object.keys(merged).length > 0) {
-      lastTickAt = Date.now();
-      onQuotesHandler?.(merged);
+    await Promise.all(
+      Array.from(
+        { length: 6 },
+        worker
+      )
+    );
+
+    /*
+     * Replace the current premium map.
+     * Do not silently retain symbols absent from this refresh.
+     */
+    premiums.clear();
+
+    for (const entry of next) {
+      premiums.set(...entry);
     }
 
-    return merged;
+    if (!success && items.length) {
+      console.warn(
+        '[UpstoxProvider] No current option premiums were returned.'
+      );
+    }
+
+    return Object.fromEntries(premiums);
   }
 
-  async function historicalCandles(symbolOrKey, interval, toDate, fromDate) {
-    if (!VALID_HIST_INTERVALS.has(interval)) {
-      throw new Error(`Invalid historical interval "${interval}".`);
+  /**
+   * Historical spot candles only.
+   */
+  async function historicalCandles(
+    symbolOrKey,
+    interval,
+    toDate,
+    fromDate
+  ) {
+    if (!HIST_INTERVALS.has(interval)) {
+      throw new Error(
+        'Invalid historical interval'
+      );
     }
-    const key = symbolOrKey.includes('|') ? symbolOrKey : resolveInstrumentKey(symbolOrKey);
-    if (!key) throw new Error(`Unknown instrument "${symbolOrKey}".`);
-    const q = encodeURIComponent(key);
-    const data = await apiGet(`/v2/historical-candle/${q}/${interval}/${toDate}/${fromDate}`);
+
+    const key = resolveInstrumentKey(
+      symbolOrKey
+    );
+
+    if (!key || !spotKey(key)) {
+      throw new Error(
+        'Unknown or non-spot instrument'
+      );
+    }
+
+    const datePattern =
+      /^\d{4}-\d{2}-\d{2}$/;
+
+    if (
+      !datePattern.test(String(toDate)) ||
+      !datePattern.test(String(fromDate))
+    ) {
+      throw new Error(
+        'Invalid candle dates'
+      );
+    }
+
+    const data = await apiGet(
+      `/v2/historical-candle/${encodeURIComponent(key)}/${interval}/${toDate}/${fromDate}`
+    );
+
     return data?.candles ?? [];
   }
 
-  async function intradayCandles(symbolOrKey, interval) {
-    if (!VALID_INTRA_INTERVALS.has(interval)) {
-      throw new Error(`Invalid intraday interval "${interval}".`);
+  /**
+   * Intraday spot candles only.
+   */
+  async function intradayCandles(
+    symbolOrKey,
+    interval
+  ) {
+    if (!INTRA_INTERVALS.has(interval)) {
+      throw new Error(
+        'Invalid intraday interval'
+      );
     }
-    const key = symbolOrKey.includes('|') ? symbolOrKey : resolveInstrumentKey(symbolOrKey);
-    if (!key) throw new Error(`Unknown instrument "${symbolOrKey}".`);
-    const q = encodeURIComponent(key);
-    const data = await apiGet(`/v2/historical-candle/intraday/${q}/${interval}`);
+
+    const key = resolveInstrumentKey(
+      symbolOrKey
+    );
+
+    if (!key || !spotKey(key)) {
+      throw new Error(
+        'Unknown or non-spot instrument'
+      );
+    }
+
+    const data = await apiGet(
+      `/v2/historical-candle/intraday/${encodeURIComponent(key)}/${interval}`
+    );
+
     return data?.candles ?? [];
   }
 
@@ -846,60 +1423,89 @@ export function createUpstoxProvider(universe = []) {
     label: 'Upstox',
 
     async init() {
-      if (!getToken()) throw new Error('Set UPSTOX_ACCESS_TOKEN in your environment.');
+      if (!CONFIG.UPSTOX.ACCESS_TOKEN) {
+        throw new Error(
+          'Set UPSTOX_ACCESS_TOKEN in your environment'
+        );
+      }
+
       await ensureInstrumentMaps(true);
     },
 
     startFeed(onQuotes) {
-      onQuotesHandler = onQuotes || null;
-      destroyed = false;
-      void connectWebSocket();
+      callback = onQuotes || null;
+
+      if (!stopped) {
+        return;
+      }
+
+      stopped = false;
+      generation++;
+
+      void connect();
     },
 
     stopFeed() {
-      destroyed = true;
-      clearSubTimers();
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (flushTimer !== null) {
-        clearTimeout(flushTimer);
-        flushTimer = null;
-      }
+      stopped = true;
+      generation++;
+
+      clearTimers();
+      buffer = {};
+
       if (ws) {
         try {
           ws.close();
-        } catch {}
+        } catch {
+          // Ignore shutdown close errors.
+        }
+
         ws = null;
       }
+
       connectionStatus = 'disconnected';
     },
 
+    setUniverse,
+
     fetchSnapshotQuotes,
     refreshAtmOptionPremiums,
+
     historicalCandles,
     intradayCandles,
+
     resolveInstrumentKey,
 
     getQuotes() {
+      rollDay();
+
       return Object.fromEntries(quotes);
     },
 
     getAtmPremiums() {
-      return Object.fromEntries(atmPremiums);
+      rollDay();
+
+      return Object.fromEntries(premiums);
     },
 
     getStatus() {
       return {
         id: 'upstox',
         label: 'Upstox',
+
         connectionStatus,
         connectionError,
         lastTickAt,
+
         quotesCount: quotes.size,
-        optionChainsMapped: optionChainBySymbol.size,
-        atmPremiumsCount: atmPremiums.size,
+
+        optionChainsMapped:
+          optionMap.size,
+
+        atmPremiumsCount:
+          premiums.size,
+
+        instrumentsLoadedAt:
+          masterAt || null,
       };
     },
   };

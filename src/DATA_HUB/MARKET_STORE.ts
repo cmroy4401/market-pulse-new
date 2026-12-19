@@ -212,6 +212,9 @@ function isQuoteUnchanged(
     prev.low === next.low &&
     prev.prevClose === next.prevClose &&
     prev.changePct === next.changePct &&
+    // A validity transition matters even when both numeric values are zero.
+    prev.changePctAvailable === next.changePctAvailable &&
+    prev.prevCloseAvailable === next.prevCloseAvailable &&
     prev.changePts === next.changePts &&
     prev.volume === next.volume &&
     prev.oi === next.oi &&
@@ -261,12 +264,12 @@ function launchChartPopup(
       : '';
 
   const prevCloseParam =
-    quote && quote.prevClose > 0
+    quote && quote.prevCloseAvailable !== false && quote.prevClose > 0
       ? `&prevClose=${encodeURIComponent(String(quote.prevClose))}`
       : '';
 
   const changeParam =
-    quote && Number.isFinite(quote.changePct)
+    quote && quote.changePctAvailable !== false && Number.isFinite(quote.changePct)
       ? `&chg=${encodeURIComponent(String(quote.changePct))}`
       : '';
 
@@ -554,7 +557,13 @@ export const useQuoteChangePct = (
   const key = canonicalSymbol(symbol);
 
   return useMarketStore(
-    (state) => state.quotes[key]?.changePct ?? null
+    (state) => {
+      const quote = state.quotes[key];
+      // False marks a legacy zero fallback, not a real market percentage.
+      return quote && quote.changePctAvailable !== false && Number.isFinite(quote.changePct)
+        ? quote.changePct
+        : null;
+    }
   );
 };
 
@@ -577,7 +586,8 @@ export const useQuoteChangePts = (
       return quote.changePts;
     }
 
-    return quote.prevClose > 0
+    // Do not derive points from a value explicitly marked unavailable.
+    return quote.prevCloseAvailable !== false && quote.prevClose > 0
       ? Number((quote.ltp - quote.prevClose).toFixed(2))
       : null;
   });

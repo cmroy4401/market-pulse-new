@@ -1,436 +1,751 @@
 /**
- * ============================================================================
- * FILE: server/FLOW_ENGINE.mjs
- * STEP 05/16 — OPTION CHAIN PROCESSOR & SCHEMA-1 ENCODER (ZERO FUTURES)
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * FILE: server/FLOW_ENGINE.mjs — Step 05/16
  *
- * Single Responsibility: Builds optionable universe strictly from
- * `INSTRUMENTS_DATA.mjs` (all 220 F&O stocks + Core Benchmark Indices),
- * downloads official NSE/BSE BOD instrument masters to map option expiries &
- * live `lot_size`, polls Upstox Option Chains via shared `upstoxThrottle`,
- * and encodes Schema-1 compressed series for `/api/market`.
+ * Real Upstox option chains encoded in the existing Schema-1 format.
+ * Only spot underlying keys and CE/PE contract metadata are used.
  *
- * Strict Rule #3 Compliance:
- *   - 100% SPOT PRICE + REAL OPTION CHAIN ONLY.
- *   - ZERO Futures data (No futures keys, no futures contracts, no futures candles).
- * ============================================================================
+ * A missing expiry, lot, spot, or chain never becomes fabricated data.
+ *
+ * Universe refresh must be invoked by the server coordinator; this file
+ * does not download or replace the F&O stock catalogue by itself.
  */
 
-import fs from 'node:fs';
 import { gunzipSync } from 'node:zlib';
+
 import { CONFIG } from './CONFIG.mjs';
-import { TRACKED_INDICES, TRACKED_STOCKS } from './INSTRUMENTS_DATA.mjs';
-import { upstoxThrottle } from './PROVIDERS/INDEX.mjs';
 
-const INDEX_NAME = Object.freeze({
-  NIFTY: 'NIFTY',
-  BANKNIFTY: 'BANKNIFTY',
-  FINNIFTY: 'FINNIFTY',
-  MIDCPNIFTY: 'MIDCPNIFTY',
-  NIFTYNXT50: 'NIFTYNXT50',
-  SENSEX: 'SENSEX',
-  BANKEX: 'BANKEX',
-  SENSEX50: 'SENSEX50',
-});
+import {
+  TRACKED_INDICES,
+  TRACKED_STOCKS,
+} from './INSTRUMENTS_DATA.mjs';
 
-const DEFAULT_INDEX_LOTS = Object.freeze({
-  NIFTY: 65,
-  BANKNIFTY: 30,
-  FINNIFTY: 60,
-  MIDCPNIFTY: 120,
-  SENSEX: 20,
-  BANKEX: 30,
-});
-
-const ymdIst = (ms = Date.now()) =>
-  new Date(ms + 330 * 60_000).toISOString().slice(0, 10);
-
-const finite = (v) => typeof v === 'number' && Number.isFinite(v);
-const num = (v) => (finite(v) ? v : 0);
-const orNull = (v) => (finite(v) ? v : null);
-const posOrNull = (v) => (finite(v) && v > 0 ? v : null);
-const round2 = (v) => Math.round(v * 100) / 100;
+import {
+  upstoxThrottle,
+} from './PROVIDERS/INDEX.mjs';
 
 /**
- * Encodes a single Option leg into the canonical Schema-1 tuple format:
- * [0] strike, [1] side (0 = CE | 1 = PE), [2] ltp, [3] prevClose,
- * [4] oi, [5] prevOi, [6] volume, [7] prevVolume, [8] avgPrice,
- * [9] iv, [10] bid, [11] ask, [12] bidQty, [13] askQty,
- * [14] dayHigh, [15] dayLow, [16] lastTradeAt, [17] delta
+ * Indian calendar date in YYYY-MM-DD format.
  */
-function legRow(strike, side, leg, keepIdle = false) {
-  const oi = num(leg.oi);
-  const volume = num(leg.volume);
-  if (!keepIdle && !(oi > 0) && !(volume > 0)) return null;
+const dateIST = (ms = Date.now()) => {
+  return new Date(ms + 330 * 60_000)
+    .toISOString()
+    .slice(0, 10);
+};
+
+/**
+ * Convert a supplied value to a finite number.
+ * Missing values stay null.
+ */
+const num = (value) => {
+  if (
+    value === null ||
+    value === undefined ||
+    value === ''
+  ) {
+    return null;
+  }
+
+  const n = Number(value);
+
+  return Number.isFinite(n)
+    ? n
+    : null;
+};
+
+const positive = (value) => {
+  const n = num(value);
+
+  return n !== null && n > 0
+    ? n
+    : null;
+};
+
+const round2 = (value) => {
+  return value === null
+    ? null
+    : Math.round(value * 100) / 100;
+};
+
+const compareRows = (a, b) => {
+  return (
+    a[0] - b[0] ||
+    a[1] - b[1]
+  );
+};
+
+/**
+ * Read the current catalogue when building a market snapshot.
+ *
+ * India VIX is an indicator, not an option-chain underlying here.
+ * Futures keys are not accepted as underlying keys.
+ */
+function currentUniverse() {
+  return [
+    ...TRACKED_INDICES
+      .filter(
+        (item) => item.symbol !== 'INDIAVIX'
+      )
+      .map(
+        (item) => ({
+          ...item,
+          kind: 'index',
+        })
+      ),
+
+    ...TRACKED_STOCKS.map(
+      (item) => ({
+        ...item,
+        kind: 'stock',
+      })
+    ),
+  ].filter(
+    (item) =>
+      typeof item.instrumentKey === 'string' &&
+      /^(NSE_EQ|NSE_INDEX|BSE_INDEX)\|/.test(
+        item.instrumentKey
+      )
+  );
+}
+
+/**
+ * Encode one real option leg.
+ *
+ * Schema-1 tuple order:
+ *
+ *  0 strike
+ *  1 side: 0 = CE, 1 = PE
+ *  2 LTP
+ *  3 previous close
+ *  4 open interest
+ *  5 previous open interest
+ *  6 volume
+ *  7 previous volume
+ *  8 average price
+ *  9 implied volatility
+ * 10 bid price
+ * 11 ask price
+ * 12 bid quantity
+ * 13 ask quantity
+ * 14 day high
+ * 15 day low
+ * 16 last trade time
+ * 17 delta
+ *
+ * Fields not supplied by the option-chain response remain null.
+ */
+function tuple(
+  strike,
+  side,
+  leg
+) {
+  const md = leg?.market_data;
+
+  if (
+    !md ||
+    typeof md !== 'object'
+  ) {
+    return null;
+  }
+
+  const greeks =
+    leg.option_greeks || {};
 
   return [
     strike,
     side,
-    round2(num(leg.ltp)),
-    posOrNull(leg.prevClose),
-    oi,
-    orNull(leg.prevOi),
-    volume,
-    orNull(leg.prevVolume),
-    round2(num(leg.avgPrice) || num(leg.ltp)),
-    finite(leg.iv) ? round2(leg.iv) : null,
-    round2(num(leg.bid)),
-    round2(num(leg.ask)),
-    num(leg.bidQty),
-    num(leg.askQty),
-    posOrNull(leg.dayHigh),
-    posOrNull(leg.dayLow),
-    orNull(leg.lastTradeAt),
-    orNull(leg.delta),
+
+    round2(num(md.ltp)),
+    positive(md.close_price),
+
+    num(md.oi),
+    num(md.prev_oi),
+
+    num(md.volume),
+    null,
+
+    num(md.average_price),
+    round2(num(greeks.iv)),
+
+    num(md.bid_price),
+    num(md.ask_price),
+
+    num(md.bid_qty),
+    num(md.ask_qty),
+
+    null,
+    null,
+    null,
+
+    num(greeks.delta),
   ];
 }
 
-const byStrikeThenSide = (a, b) => a[0] - b[0] || a[1] - b[1];
-
 /**
- * Encodes full Option Chain for an underlying into compressed Schema-1 wire payload.
+ * Encode one underlying's real chain.
+ *
+ * If spot, lot, or valid option legs are missing, do not create
+ * a fake substitute series.
  */
-function encodeSeries(underlying, chain, readAt, lotOverride, lotSource) {
-  const spot = num(chain?.spot);
-  if (!(spot > 0)) return null;
+function encodeSeries(
+  underlying,
+  expiry,
+  lot,
+  rows,
+  quote,
+  now
+) {
+  const chainSpot = rows
+    .map(
+      (row) =>
+        positive(row?.underlying_spot_price)
+    )
+    .find(
+      (value) => value !== null
+    );
 
-  const rows = [];
-  const idle = [];
-  const ladder = [];
+  const spot =
+    chainSpot ??
+    positive(quote?.ltp);
 
-  for (const row of chain.strikes ?? []) {
-    const strike = num(row?.strike);
-    if (!(strike > 0)) continue;
-
-    let listed = false;
-    for (const [side, leg] of [[0, row.call], [1, row.put]]) {
-      if (!leg) continue;
-      listed = true;
-      const encoded = legRow(strike, side, leg);
-      if (encoded) rows.push(encoded);
-      else idle.push(legRow(strike, side, leg, true));
-    }
-    if (listed) ladder.push(strike);
+  if (spot === null || !lot) {
+    return null;
   }
 
-  ladder.sort((a, b) => a - b);
-  const atm =
-    posOrNull(chain.atm) ??
-    (ladder.length
-      ? ladder.reduce((best, k) => (Math.abs(k - spot) < Math.abs(best - spot) ? k : best))
-      : null);
+  const active = [];
+  const idle = [];
+  const strikes = new Set();
 
-  const effectiveLot = lotOverride && lotOverride > 0 ? lotOverride : underlying.lot;
+  for (const row of rows) {
+    const strike = positive(
+      row?.strike_price
+    );
+
+    if (strike === null) {
+      continue;
+    }
+
+    const legs = [
+      [0, row.call_options],
+      [1, row.put_options],
+    ];
+
+    for (const [side, leg] of legs) {
+      const encoded = tuple(
+        strike,
+        side,
+        leg
+      );
+
+      if (!encoded) {
+        continue;
+      }
+
+      strikes.add(strike);
+
+      const oi = encoded[4] ?? 0;
+      const volume = encoded[6] ?? 0;
+
+      if (oi > 0 || volume > 0) {
+        active.push(encoded);
+      } else {
+        idle.push(encoded);
+      }
+    }
+  }
+
+  if (!strikes.size) {
+    return null;
+  }
+
+  const ladder = [...strikes].sort(
+    (a, b) => a - b
+  );
+
+  const atm = ladder.reduce(
+    (best, strike) =>
+      Math.abs(strike - spot) <
+      Math.abs(best - spot)
+        ? strike
+        : best
+  );
 
   return {
     s: underlying.symbol,
-    k: underlying.kind === 'index' ? 'index' : 'stock',
-    e: chain.expiry,
-    lot: effectiveLot,
-    ls: lotSource || 'catalogue',
-    t: Math.round(readAt),
-    tp: posOrNull(chain.at),
+    k: underlying.kind,
+
+    e: expiry,
+
+    lot,
+    ls: 'api',
+
+    t: now,
+
+    // The response does not supply a verified tape timestamp here.
+    tp: null,
+
     sp: round2(spot),
-    pc: posOrNull(chain.prevClose),
+    pc: positive(quote?.prevClose),
+
     atm,
-    r: rows.sort(byStrikeThenSide),
+
+    r: active.sort(compareRows),
     ks: ladder,
-    z: idle.sort(byStrikeThenSide),
+    z: idle.sort(compareRows),
   };
 }
 
 /**
- * Reads optional initial lot-size lookup from public/underlyings.json,
- * while driving the full universe strictly from INSTRUMENTS_DATA.mjs (CAPITAL file).
+ * Create one Flow Engine instance.
+ *
+ * Master and chain caches are local to this server process.
  */
-function loadBaseLotOverrides() {
-  const lots = new Map();
-  try {
-    if (fs.existsSync(CONFIG.PATHS.UNDERLYINGS_JSON)) {
-      const payload = JSON.parse(fs.readFileSync(CONFIG.PATHS.UNDERLYINGS_JSON, 'utf8'));
-      const list = Array.isArray(payload?.underlyings) ? payload.underlyings : [];
-      for (const u of list) {
-        if (u && typeof u.symbol === 'string' && Number.isFinite(u.lot) && u.lot > 0) {
-          lots.set(u.symbol.toUpperCase().trim(), Math.round(u.lot));
-        }
-      }
-    }
-  } catch {
-    // Optional enrichment only — official Upstox BOD master supplies live lot_size
-  }
-  return lots;
-}
+export function createFlowEngine({
+  getQuoteCache,
+} = {}) {
+  let master = new Map();
 
-function buildCapitalUniverse() {
-  const baseLots = loadBaseLotOverrides();
-  const list = [];
-
-  for (const idx of TRACKED_INDICES) {
-    if (idx.symbol === 'INDIAVIX') continue;
-    const sym = idx.symbol.toUpperCase().trim();
-    list.push({
-      symbol: sym,
-      kind: 'index',
-      lot: baseLots.get(sym) || DEFAULT_INDEX_LOTS[sym] || 1,
-      instrumentKey: idx.instrumentKey,
-    });
-  }
-
-  for (const st of TRACKED_STOCKS) {
-    const sym = st.symbol.toUpperCase().trim();
-    list.push({
-      symbol: sym,
-      kind: 'stock',
-      lot: baseLots.get(sym) || 1,
-      instrumentKey: st.instrumentKey,
-    });
-  }
-
-  return list;
-}
-
-/**
- * Creates the Flow Engine instance for building real Option Chains.
- */
-export function createFlowEngine({ getQuoteCache } = {}) {
-  const map = new Map();
-  let universe = [];
-  let initialized = false;
-  let initPromise = null;
+  let masterDay = '';
+  let masterAt = 0;
+  let refreshPromise = null;
 
   let cachedMarket = null;
   let marketAt = 0;
   let marketBuilding = null;
 
+  let lastStatus = {
+    ready: false,
+    error: null,
+    refreshedAt: null,
+    mapped: 0,
+  };
+
   /**
-   * Shared Token-Bucket throttled GET fetcher respecting Upstox global API limits.
+   * Make an authenticated Upstox request using the shared throttle.
+   *
+   * The access token stays on the backend.
    */
   async function apiGet(reqPath) {
-    const token = CONFIG.UPSTOX.ACCESS_TOKEN;
-    if (!token) throw new Error('UPSTOX_ACCESS_TOKEN is not set.');
+    const token =
+      CONFIG.UPSTOX.ACCESS_TOKEN;
+
+    if (!token) {
+      throw new Error(
+        'UPSTOX_ACCESS_TOKEN is not set.'
+      );
+    }
 
     await upstoxThrottle();
 
-    const res = await fetch(`${CONFIG.UPSTOX.API_BASE}${reqPath}`, {
-      headers: {
-        Accept: 'application/json',
-        'Api-Version': '2.0',
-        Authorization: `Bearer ${token}`,
-      },
-      signal: AbortSignal.timeout(CONFIG.UPSTOX.REQUEST_TIMEOUT_MS),
-    });
+    const response = await fetch(
+      `${CONFIG.UPSTOX.API_BASE}${reqPath}`,
+      {
+        headers: {
+          Accept: 'application/json',
+          'Api-Version': '2.0',
+          Authorization: `Bearer ${token}`,
+        },
 
-    if (!res.ok) throw new Error(`Upstox HTTP ${res.status} on ${reqPath}`);
-    const body = await res.json();
-    if (body.status && body.status !== 'success') {
-      throw new Error(`Upstox error on ${reqPath}: ${JSON.stringify(body.errors || body)}`);
+        signal: AbortSignal.timeout(
+          CONFIG.UPSTOX.REQUEST_TIMEOUT_MS
+        ),
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(
+        `Upstox HTTP ${response.status}`
+      );
     }
+
+    const body = await response.json();
+
+    if (
+      body.status &&
+      body.status !== 'success'
+    ) {
+      throw new Error(
+        'Upstox option-chain request failed'
+      );
+    }
+
     return body.data;
   }
 
   /**
-   * Initializes universe from INSTRUMENTS_DATA.mjs and maps official NSE/BSE
-   * option expiries & live `lot_size` from Upstox BOD files.
-   * 100% Spot & Option Chain only: No futures keys or futures contracts collected.
+   * Download configured instrument masters and build option metadata.
+   *
+   * Only CE/PE rows are considered. Metadata is first built in a new
+   * map and published only after all configured downloads succeed.
+   *
+   * A failed refresh leaves the previous map in memory, but reports
+   * failure instead of presenting the failed refresh as successful.
    */
-  async function init() {
-    if (initialized) return;
-    if (initPromise) return initPromise;
+  async function refreshMaster(force = false) {
+    const today = dateIST();
 
-    initPromise = (async () => {
-      try {
-        console.log('[FlowEngine] Loading canonical universe from INSTRUMENTS_DATA...');
-        universe = buildCapitalUniverse();
-        const wanted = new Map(universe.map((u) => [INDEX_NAME[u.symbol] ?? u.symbol, u.symbol]));
+    const masterIsFresh =
+      masterDay === today &&
+      master.size > 0 &&
+      Date.now() - masterAt < 6 * 60 * 60_000;
 
-        console.log('[FlowEngine] Downloading official NSE/BSE instrument masters...');
-        for (const url of CONFIG.UPSTOX.INSTRUMENTS_URLS) {
-          const res = await fetch(url, {
-            signal: AbortSignal.timeout(CONFIG.UPSTOX.INSTRUMENTS_DOWNLOAD_TIMEOUT_MS),
-          });
-          if (!res.ok) continue;
-
-          const rows = JSON.parse(gunzipSync(Buffer.from(await res.arrayBuffer())).toString('utf8'));
-          for (const row of rows) {
-            // Strictly real Option contracts (CE / PE) — ZERO Futures
-            if (row.segment !== 'NSE_FO' && row.segment !== 'BSE_FO') continue;
-            const symbol = wanted.get(row.underlying_symbol);
-            if (!symbol) continue;
-
-            const itype = String(row.instrument_type || '').toUpperCase();
-            if (itype !== 'CE' && itype !== 'PE') continue;
-
-            const expMs = Number(row.expiry);
-            if (!Number.isFinite(expMs) || expMs <= 0) continue;
-
-            const held = map.get(symbol) ?? {
-              key: row.underlying_key,
-              expiries: new Set(),
-              lotSize: 0,
-            };
-
-            if (!held.key && row.underlying_key) {
-              held.key = row.underlying_key;
-            }
-
-            const rawLot = Number(row.lot_size);
-            if (Number.isFinite(rawLot) && rawLot > 0 && !held.lotSize) {
-              held.lotSize = Math.round(rawLot);
-            }
-
-            held.expiries.add(ymdIst(expMs));
-            map.set(symbol, held);
-          }
-        }
-
-        initialized = true;
-        console.log(`[FlowEngine] Initialized. Mapped option chains for ${map.size}/${universe.length} underlyings.`);
-      } catch (err) {
-        console.warn('[FlowEngine] Init warning:', err?.message || err);
-      }
-    })().finally(() => {
-      initPromise = null;
-    });
-
-    return initPromise;
-  }
-
-  /**
-   * Fetches real Option Chain with Greeks (Delta, IV) from Upstox for an underlying & expiry.
-   */
-  async function fetchOptionChain(u, expiry) {
-    const held = map.get(u.symbol);
-    const underlyingKey = held?.key || u.instrumentKey;
-    if (!underlyingKey) return null;
-
-    const q = encodeURIComponent(underlyingKey);
-    const liveQ = getQuoteCache?.().get(u.symbol);
-    const rows = await apiGet(`/v2/option/chain?instrument_key=${q}&expiry_date=${expiry}`).catch(() => null);
-
-    if (!rows || !Array.isArray(rows) || rows.length === 0) {
-      if (liveQ?.ltp > 0) {
-        return {
-          expiry,
-          at: Date.now(),
-          spot: liveQ.ltp,
-          prevClose: liveQ.prevClose || null,
-          atm: null,
-          strikes: [],
-        };
-      }
-      return null;
+    if (!force && masterIsFresh) {
+      return;
     }
 
-    const spot = Number(rows[0]?.underlying_spot_price ?? liveQ?.ltp) || 0;
-    const prevClose = liveQ?.prevClose > 0 ? liveQ.prevClose : null;
+    if (refreshPromise) {
+      return refreshPromise;
+    }
 
-    const parseLeg = (side) => {
-      if (!side?.market_data) return undefined;
-      const m = side.market_data;
-      const g = side.option_greeks ?? {};
-      return {
-        ltp: Number(m.ltp) || 0,
-        prevClose: Number(m.close_price) || null,
-        oi: Number(m.oi) || 0,
-        prevOi: Number.isFinite(m.prev_oi) ? Number(m.prev_oi) : null,
-        volume: Number(m.volume) || 0,
-        prevVolume: null,
-        avgPrice: Number(m.ltp) || 0,
-        iv: Number.isFinite(g.iv) ? Number(g.iv) : null,
-        bid: Number(m.bid_price) || 0,
-        ask: Number(m.ask_price) || 0,
-        bidQty: Number(m.bid_qty) || 0,
-        askQty: Number(m.ask_qty) || 0,
-        dayHigh: null,
-        dayLow: null,
-        lastTradeAt: null,
-        delta: Number.isFinite(g.delta) ? Number(g.delta) : null,
-      };
-    };
+    refreshPromise = (async () => {
+      const universe = currentUniverse();
 
-    return {
-      expiry,
-      at: Date.now(),
-      spot,
-      prevClose,
-      atm: null,
-      strikes: rows.map((row) => ({
-        strike: Number(row.strike_price),
-        call: parseLeg(row.call_options),
-        put: parseLeg(row.put_options),
-      })),
-    };
-  }
+      const wanted = new Map(
+        universe.map((item) => [
+          item.instrumentKey.toUpperCase(),
+          item.symbol,
+        ])
+      );
 
-  /**
-   * Pre-warms and builds Schema-1 compressed market option chain across all underlyings.
-   */
-  async function buildMarket() {
-    if (marketBuilding) return marketBuilding;
+      const next = new Map();
 
-    marketBuilding = (async () => {
-      await init();
-      const now = Date.now();
-      const date = ymdIst(now);
-      const series = [];
-      const ladders = {};
-      const liveMap = getQuoteCache?.() ?? new Map();
+      try {
+        const urls =
+          CONFIG.UPSTOX.INSTRUMENTS_URLS;
 
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < universe.length) {
-          const u = universe[cursor++];
-          const held = map.get(u.symbol);
-          const allExp = [...(held?.expiries ?? [])].filter((e) => e >= date).sort();
-          if (allExp.length) ladders[u.symbol] = allExp;
+        if (
+          !Array.isArray(urls) ||
+          urls.length === 0
+        ) {
+          throw new Error(
+            'Instrument master URLs missing'
+          );
+        }
 
-          const nearest = allExp.length > 0 ? allExp[0] : date;
-          const chain = await fetchOptionChain(u, nearest);
-          const liveLot = held?.lotSize > 0 ? held.lotSize : u.lot;
-          const lotSource = held?.lotSize > 0 ? 'api' : 'catalogue';
+        for (const url of urls) {
+          const response = await fetch(url, {
+            signal: AbortSignal.timeout(
+              CONFIG.UPSTOX
+                .INSTRUMENTS_DOWNLOAD_TIMEOUT_MS
+            ),
+          });
 
-          if (chain) {
-            const encoded = encodeSeries(u, chain, Date.now(), liveLot, lotSource);
-            if (encoded) series.push(encoded);
-          } else {
-            const q = liveMap.get(u.symbol);
-            if (q?.ltp > 0) {
-              series.push({
-                s: u.symbol,
-                k: u.kind === 'index' ? 'index' : 'stock',
-                e: nearest,
-                lot: liveLot,
-                ls: lotSource,
-                t: now,
-                sp: q.ltp,
-                pc: q.prevClose || null,
-                atm: null,
-                r: [],
-              });
+          if (!response.ok) {
+            throw new Error(
+              `Instrument master HTTP ${response.status}`
+            );
+          }
+
+          const buffer = Buffer.from(
+            await response.arrayBuffer()
+          );
+
+          const rows = JSON.parse(
+            gunzipSync(buffer).toString('utf8')
+          );
+
+          if (
+            !Array.isArray(rows) ||
+            rows.length === 0
+          ) {
+            throw new Error(
+              'Instrument master is empty or invalid'
+            );
+          }
+
+          for (const row of rows) {
+            const allowedSegment =
+              row.segment === 'NSE_FO' ||
+              row.segment === 'BSE_FO';
+
+            if (!allowedSegment) {
+              continue;
+            }
+
+            const instrumentType = String(
+              row.instrument_type || ''
+            ).toUpperCase();
+
+            // No futures contracts.
+            if (
+              instrumentType !== 'CE' &&
+              instrumentType !== 'PE'
+            ) {
+              continue;
+            }
+
+            const key = String(
+              row.underlying_key || ''
+            ).toUpperCase();
+
+            const symbol = wanted.get(key);
+
+            const expiryMs = positive(
+              row.expiry
+            );
+
+            const lot = positive(
+              row.lot_size
+            );
+
+            if (
+              !symbol ||
+              !expiryMs ||
+              !lot ||
+              !Number.isInteger(lot)
+            ) {
+              continue;
+            }
+
+            const expiry = dateIST(expiryMs);
+
+            if (expiry < today) {
+              continue;
+            }
+
+            let held = next.get(symbol);
+
+            if (!held) {
+              held = new Map();
+              next.set(symbol, held);
+            }
+
+            const prior = held.get(expiry);
+
+            /*
+             * Conflicting lots for the same expiry are unsafe.
+             * Keep that expiry unavailable instead of guessing.
+             */
+            if (prior === undefined) {
+              held.set(expiry, lot);
+            } else if (prior !== lot) {
+              held.set(expiry, null);
             }
           }
         }
-      };
 
-      // 6 concurrent workers pipeline (bounded safely by shared upstoxThrottle)
-      await Promise.all(Array.from({ length: 6 }, worker));
+        if (!next.size) {
+          throw new Error(
+            'No matching current option contracts found'
+          );
+        }
 
-      const hhmm = new Date(now + 330 * 60_000)
+        // Atomic in-memory swap after validation.
+        master = next;
+        masterDay = today;
+        masterAt = Date.now();
+
+        // A fresh master invalidates the old market snapshot.
+        cachedMarket = null;
+        marketAt = 0;
+
+        lastStatus = {
+          ready: true,
+          error: null,
+          refreshedAt: masterAt,
+          mapped: master.size,
+        };
+      } catch (err) {
+        lastStatus = {
+          ready: false,
+
+          error: String(
+            err?.message || err
+          ),
+
+          refreshedAt: masterAt || null,
+          mapped: master.size,
+        };
+
+        throw new Error(
+          `Option instrument master unavailable: ${lastStatus.error}`
+        );
+      }
+    })().finally(() => {
+      refreshPromise = null;
+    });
+
+    return refreshPromise;
+  }
+
+  /**
+   * Fetch an actual option chain for one underlying and expiry.
+   */
+  async function fetchChain(
+    underlying,
+    expiry
+  ) {
+    const query =
+      '/v2/option/chain' +
+      `?instrument_key=${encodeURIComponent(
+        underlying.instrumentKey
+      )}` +
+      `&expiry_date=${encodeURIComponent(expiry)}`;
+
+    const data = await apiGet(query);
+
+    if (
+      !Array.isArray(data) ||
+      data.length === 0
+    ) {
+      throw new Error(
+        'Empty option chain'
+      );
+    }
+
+    return data;
+  }
+
+  /**
+   * Build one Schema-1 market snapshot.
+   *
+   * Missing chains are omitted and counted.
+   * If every chain fails, the request fails rather than returning
+   * an empty snapshot as if it contained real chains.
+   */
+  async function buildMarket() {
+    if (marketBuilding) {
+      return marketBuilding;
+    }
+
+    marketBuilding = (async () => {
+      await refreshMaster();
+
+      const now = Date.now();
+      const date = dateIST(now);
+
+      const universe = currentUniverse();
+
+      const series = [];
+      const ladders = {};
+      const failures = [];
+
+      const quotes =
+        getQuoteCache?.() ??
+        new Map();
+
+      let cursor = 0;
+
+      async function worker() {
+        while (cursor < universe.length) {
+          const underlying =
+            universe[cursor++];
+
+          const held = master.get(
+            underlying.symbol
+          );
+
+          const expiries = held
+            ? [...held.keys()]
+                .filter(
+                  (expiry) =>
+                    expiry >= date &&
+                    held.get(expiry) > 0
+                )
+                .sort()
+            : [];
+
+          if (!expiries.length) {
+            failures.push(
+              underlying.symbol
+            );
+
+            continue;
+          }
+
+          ladders[underlying.symbol] =
+            expiries;
+
+          const expiry = expiries[0];
+
+          const lot = held.get(expiry);
+
+          try {
+            const rows = await fetchChain(
+              underlying,
+              expiry
+            );
+
+            const quote = quotes.get(
+              underlying.symbol
+            );
+
+            const encoded = encodeSeries(
+              underlying,
+              expiry,
+              lot,
+              rows,
+              quote,
+              Date.now()
+            );
+
+            if (encoded) {
+              series.push(encoded);
+            } else {
+              failures.push(
+                underlying.symbol
+              );
+            }
+          } catch {
+            failures.push(
+              underlying.symbol
+            );
+          }
+        }
+      }
+
+      /*
+       * Six workers issue requests through the shared Upstox throttle.
+       * End-to-end API rate-limit compliance still needs verification.
+       */
+      await Promise.all(
+        Array.from(
+          { length: 6 },
+          worker
+        )
+      );
+
+      if (!series.length) {
+        throw new Error(
+          'No real option-chain data available'
+        );
+      }
+
+      series.sort(
+        (a, b) =>
+          a.s.localeCompare(b.s)
+      );
+
+      const hhmm = new Date(
+        now + 330 * 60_000
+      )
         .toISOString()
         .slice(11, 16)
         .replace(':', '');
 
       cachedMarket = {
         schema: 1,
+
         t: now,
         date,
+
         series,
-        minutes: [[hhmm, now]],
+
+        minutes: [
+          [hhmm, now],
+        ],
+
         ladders,
+
+        // Additional information for consumers that support it.
+        status: failures.length
+          ? 'partial'
+          : 'complete',
+
+        missingCount: failures.length,
       };
 
-      marketAt = now;
+      marketAt = Date.now();
+
       return cachedMarket;
     })().finally(() => {
       marketBuilding = null;
@@ -439,10 +754,44 @@ export function createFlowEngine({ getQuoteCache } = {}) {
     return marketBuilding;
   }
 
+  /**
+   * Initialize the option metadata master.
+   */
+  async function init() {
+    return refreshMaster();
+  }
+
+  /**
+   * Return a recent same-day snapshot or build a new one.
+   */
   async function getMarket() {
-    if (cachedMarket && Date.now() - marketAt < 55_000) return cachedMarket;
+    const sameDay =
+      cachedMarket &&
+      dateIST() === cachedMarket.date;
+
+    const recent =
+      Date.now() - marketAt < 55_000;
+
+    if (sameDay && recent) {
+      return cachedMarket;
+    }
+
     return buildMarket();
   }
 
-  return { init, getMarket };
+  /**
+   * Metadata refresh status for future status-route integration.
+   */
+  function getStatus() {
+    return {
+      ...lastStatus,
+    };
+  }
+
+  return {
+    init,
+    getMarket,
+    refreshMaster,
+    getStatus,
+  };
 }

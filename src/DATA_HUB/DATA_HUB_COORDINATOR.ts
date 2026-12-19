@@ -1,15 +1,20 @@
-// src/DATA_HUB/DATA_HUB_COORDINATOR.ts
+import {
+  isAbortError,
+  isBrowserOnline,
+  isTabVisible,
+} from './API_CONFIG';
 
-import { isAbortError, isBrowserOnline, isTabVisible } from './API_CONFIG';
 import {
   getRequestCacheStats,
   invalidateSharedFetchByTags,
   type RequestCacheStats,
 } from './REQUEST_CACHE';
+
 import {
   ALL_MASTER_INDICES,
   CORE_EXPRESS_INDEX_SYMBOLS,
 } from './MASTER_INDICES';
+
 import { MASTER_STOCKS } from './MASTER_STOCKS';
 import { universeStore } from './UNIVERSE_STORE';
 import { fetchBackendStatus, fetchLiveQuotes } from './QUOTES_API';
@@ -18,30 +23,14 @@ import { optionsAtmApi } from './OPTIONS_ATM_API';
 import { optionChainService } from './OPTION_CHAIN_SERVICE';
 import { candleCache, type CandleCacheStats } from './CANDLE_CACHE';
 import { useMarketStore } from './MARKET_STORE';
+
 import type {
   ConnectionStatus,
   Quote,
   SessionActivePredicate,
 } from './MARKET_TYPES';
-import {
-  isMarketSessionTime,
-  getIstMinuteOfDay,
-} from '../SHARED_LIB/SESSION';
 
-/**
- * ============================================================================
- * CENTRAL DATA HUB LIFECYCLE COORDINATOR
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
- *
- * Single Responsibility: Deterministic Boot, Teardown, Reconnect Gap-Fill,
- * Focus Express Seeding, Proactive ATM Drift Revalidation, Window Focus
- * Revalidation (with no-token & offline guards), Cold-Start Seed Recovery,
- * Unified SHARED_LIB Session Predicate Wiring, and Read-Only Health Telemetry.
- *
- * Zero UI, Zero Fake Data, React StrictMode Safe.
- * ============================================================================
- */
+import { isMarketSessionTime } from '../SHARED_LIB/SESSION';
 
 export interface DataHubHealthSnapshot {
   readonly isRunning: boolean;
@@ -72,9 +61,6 @@ type HealthListener = (snapshot: DataHubHealthSnapshot) => void;
 type HubEventListener = (event: 'ready' | 'sync' | 'stale') => void;
 
 const CORE_EXPRESS_SET = new Set<string>(CORE_EXPRESS_INDEX_SYMBOLS);
-
-const PRE_OPEN_START_MIN = 9 * 60; // 09:00 IST
-const PRE_OPEN_END_MIN = 9 * 60 + 15; // 09:15 IST
 const UNIVERSE_CHECK_MS = 120_000;
 const MOVER_SEED_COOLDOWN_MS = 30_000;
 const RECONNECT_SYNC_COOLDOWN_MS = 5_000;
@@ -82,6 +68,10 @@ const VISIBILITY_STALE_THRESHOLD_MS = 30_000;
 
 class DataHubCoordinator {
   private running = false;
+
+  private sessionPredicate: SessionActivePredicate =
+    isMarketSessionTime;
+
   private bootedAt: number | null = null;
   private bootGeneration = 0;
   private bootAbortController: AbortController | null = null;
@@ -92,10 +82,15 @@ class DataHubCoordinator {
   private unsubscribers: Array<() => void> = [];
   private healthListeners = new Set<HealthListener>();
   private hubEventListeners = new Set<HubEventListener>();
-  private universeTimer: ReturnType<typeof globalThis.setInterval> | null =
-    null;
-  private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null =
-    null;
+
+  private universeTimer:
+    | ReturnType<typeof globalThis.setInterval>
+    | null = null;
+
+  private reconnectTimer:
+    | ReturnType<typeof globalThis.setTimeout>
+    | null = null;
+
   private lastMoverSeedAt = 0;
   private lastReconnectSyncAt = 0;
   private lastVisibleAt = Date.now();
@@ -105,15 +100,13 @@ class DataHubCoordinator {
   private visibilityListenerAttached = false;
 
   constructor() {
-    // Automatically inject SHARED_LIB/SESSION unified session predicate on creation
     this.configureSessionPredicate(isMarketSessionTime);
   }
 
-  /**
-   * Wires a single external session-active predicate (defaults to SHARED_LIB `isMarketSessionTime`)
-   * across SSE Stream, Options ATM Poller, Option Chain Poller, and Candle Cache in one call.
-   */
-  public configureSessionPredicate(predicate: SessionActivePredicate): void {
+  public configureSessionPredicate(
+    predicate: SessionActivePredicate
+  ): void {
+    this.sessionPredicate = predicate;
     sseStream.setSessionActivePredicate(predicate);
     optionsAtmApi.setSessionActivePredicate(predicate);
     optionChainService.setSessionActivePredicate(predicate);
@@ -122,11 +115,13 @@ class DataHubCoordinator {
 
   public subscribeHealth(listener: HealthListener): () => void {
     this.healthListeners.add(listener);
+
     try {
       listener(this.getHealth());
     } catch {
-      // Isolate subscriber error
+      // Isolate subscriber failures.
     }
+
     return () => {
       this.healthListeners.delete(listener);
     };
@@ -134,6 +129,7 @@ class DataHubCoordinator {
 
   public subscribeEvents(listener: HubEventListener): () => void {
     this.hubEventListeners.add(listener);
+
     return () => {
       this.hubEventListeners.delete(listener);
     };
@@ -144,19 +140,21 @@ class DataHubCoordinator {
       try {
         fn(event);
       } catch {
-        // Isolate subscriber error
+        // Isolate subscriber failures.
       }
     });
   }
 
   private notifyHealthListeners(): void {
     if (this.healthListeners.size === 0) return;
+
     const snap = this.getHealth();
+
     this.healthListeners.forEach((fn) => {
       try {
         fn(snap);
       } catch {
-        // Isolate subscriber error
+        // Isolate subscriber failures.
       }
     });
   }
@@ -167,64 +165,136 @@ class DataHubCoordinator {
       candleCache.registerInstrumentKeys(MASTER_STOCKS);
       this.keysRegistered = true;
     }
-    candleCache.registerInstrumentKeys(universeStore.getAllStocks());
+
+    candleCache.registerInstrumentKeys(
+      universeStore.getAllStocks()
+    );
   }
 
   private seedCoreExpressAndFocus(): void {
     if (this.initialExpressSeeded || !isBrowserOnline()) return;
+
     this.initialExpressSeeded = true;
+
     const focusSym = useMarketStore.getState().focus;
+
     const expressTargets = Array.from(
-      new Set([...CORE_EXPRESS_INDEX_SYMBOLS, ...(focusSym ? [focusSym] : [])])
+      new Set([
+        ...CORE_EXPRESS_INDEX_SYMBOLS,
+        ...(focusSym ? [focusSym] : []),
+      ])
     );
+
     void candleCache.seedBatch(expressTargets, true);
   }
 
-  private checkAtmDriftOnBatch(batch: Record<string, Quote>): void {
+  private activeBatch(
+    batch: Record<string, Quote>
+  ): Record<string, Quote> {
+    const filtered: Record<string, Quote> = {};
+
+    for (const [key, quote] of Object.entries(batch)) {
+      if (
+        quote &&
+        (
+          universeStore.getInstrument(quote.symbol) ||
+          universeStore.getInstrument(key)
+        )
+      ) {
+        filtered[key] = quote;
+      }
+    }
+
+    return filtered;
+  }
+
+  private checkAtmDriftOnBatch(
+    batch: Record<string, Quote>
+  ): void {
     const focusSym = useMarketStore.getState().focus;
     const entries = Object.entries(batch);
+
     for (let i = 0; i < entries.length; i++) {
-      const [sym, q] = entries[i];
-      if (!q || !(q.ltp > 0)) continue;
+      const [sym, quote] = entries[i];
+
+      if (!quote || !(quote.ltp > 0)) continue;
+
       if (CORE_EXPRESS_SET.has(sym) || sym === focusSym) {
-        optionsAtmApi.refreshIfAtmDrifted(sym, q.ltp);
+        optionsAtmApi.refreshIfAtmDrifted(sym, quote.ltp);
       }
     }
   }
 
-  private scheduleTopMoverCandleSeeds(quotes: Record<string, Quote>): void {
-    if (!this.running || !isTabVisible() || !isBrowserOnline()) return;
+  private scheduleTopMoverCandleSeeds(
+    quotes: Record<string, Quote>
+  ): void {
+    if (!this.running || !isTabVisible() || !isBrowserOnline()) {
+      return;
+    }
+
     const now = Date.now();
-    if (now - this.lastMoverSeedAt < MOVER_SEED_COOLDOWN_MS) return;
+
+    if (now - this.lastMoverSeedAt < MOVER_SEED_COOLDOWN_MS) {
+      return;
+    }
+
     this.lastMoverSeedAt = now;
 
     const active = Object.values(quotes).filter(
-      (q) => q && q.ltp > 0 && candleCache.getInstrumentKey(q.symbol) !== null
+      (quote) =>
+        quote &&
+        quote.ltp > 0 &&
+        (
+          quote as Quote & {
+            changePctAvailable?: boolean;
+          }
+        ).changePctAvailable === true &&
+        candleCache.getInstrumentKey(quote.symbol) !== null
     );
+
     if (active.length === 0) return;
 
     const topGainers = active
-      .filter((q) => (q.changePct ?? 0) >= 0)
-      .sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))
+      .filter((quote) => (quote.changePct ?? 0) >= 0)
+      .sort(
+        (a, b) => (b.changePct ?? 0) - (a.changePct ?? 0)
+      )
       .slice(0, 10)
-      .map((q) => q.symbol);
+      .map((quote) => quote.symbol);
 
     const topLosers = active
-      .filter((q) => (q.changePct ?? 0) < 0)
-      .sort((a, b) => (a.changePct ?? 0) - (b.changePct ?? 0))
+      .filter((quote) => (quote.changePct ?? 0) < 0)
+      .sort(
+        (a, b) => (a.changePct ?? 0) - (b.changePct ?? 0)
+      )
       .slice(0, 10)
-      .map((q) => q.symbol);
+      .map((quote) => quote.symbol);
 
     const targets = Array.from(
-      new Set([...CORE_EXPRESS_INDEX_SYMBOLS, ...topGainers, ...topLosers])
+      new Set([
+        ...CORE_EXPRESS_INDEX_SYMBOLS,
+        ...topGainers,
+        ...topLosers,
+      ])
     );
+
     void candleCache.seedBatch(targets, false);
   }
 
-  private async recoverMissedQuotesSnapshot(gen: number): Promise<void> {
+  private async recoverMissedQuotesSnapshot(
+    gen: number
+  ): Promise<void> {
     if (!isBrowserOnline()) return;
+
     const now = Date.now();
-    if (now - this.lastReconnectSyncAt < RECONNECT_SYNC_COOLDOWN_MS) return;
+
+    if (
+      now - this.lastReconnectSyncAt <
+      RECONNECT_SYNC_COOLDOWN_MS
+    ) {
+      return;
+    }
+
     this.lastReconnectSyncAt = now;
 
     try {
@@ -232,25 +302,31 @@ class DataHubCoordinator {
         this.bootAbortController?.signal,
         true
       );
-      if (!this.running || this.bootGeneration !== gen) return;
-      if (Object.keys(snapshot).length > 0) {
-        useMarketStore.getState().updateBatchQuotes(snapshot, true);
-        candleCache.ingestQuoteBatch(snapshot);
+
+      if (!this.running || this.bootGeneration !== gen) {
+        return;
+      }
+
+      const active = this.activeBatch(snapshot);
+
+      if (Object.keys(active).length > 0) {
+        useMarketStore.getState().updateBatchQuotes(active, true);
+        candleCache.ingestQuoteBatch(active);
         this.emitEvent('sync');
       }
     } catch {
-      // Abort or transient error — SSE continues updating
+      // Abort or transient failure; SSE may continue updating.
     }
   }
 
   private handleBrowserOnline = (): void => {
     if (!this.running) return;
+
     const status = useMarketStore.getState().connectionStatus;
+
     if (status === 'no-token') return;
 
-    if (!universeStore.isSyncedToday()) {
-      void universeStore.syncFromCatalogue(true);
-    }
+    void universeStore.syncFromCatalogue(true);
 
     if (status === 'disconnected' || status === 'error') {
       void this.recoverMissedQuotesSnapshot(this.bootGeneration);
@@ -260,28 +336,33 @@ class DataHubCoordinator {
     }
   };
 
-  /**
-   * Window Focus Revalidation:
-   * When user returns after >30s away (and online with valid token), revalidates quotes & chain.
-   */
   private handleVisibilityChange = (): void => {
-    if (!this.running || typeof document === 'undefined') return;
+    if (!this.running || typeof document === 'undefined') {
+      return;
+    }
 
     if (document.visibilityState === 'visible') {
       const now = Date.now();
       const elapsed = now - this.lastVisibleAt;
+
       this.lastVisibleAt = now;
 
       const status = useMarketStore.getState().connectionStatus;
+
       if (status === 'no-token' || !isBrowserOnline()) {
         return;
       }
 
       if (elapsed >= VISIBILITY_STALE_THRESHOLD_MS) {
         this.emitEvent('stale');
-        void this.recoverMissedQuotesSnapshot(this.bootGeneration);
+
+        void this.recoverMissedQuotesSnapshot(
+          this.bootGeneration
+        );
+
         void optionsAtmApi.fetchAtmQuotes(true);
         void optionChainService.refreshMarket(true);
+
         if (!sseStream.isConnected()) {
           void sseStream.connect();
         }
@@ -294,53 +375,90 @@ class DataHubCoordinator {
   private attachBindings(gen: number): void {
     const unsubQuotes = sseStream.onQuotes((batch) => {
       if (!this.running || this.bootGeneration !== gen) return;
-      useMarketStore.getState().updateBatchQuotes(batch, true);
-      candleCache.ingestQuoteBatch(batch);
-      this.checkAtmDriftOnBatch(batch);
-      this.scheduleTopMoverCandleSeeds(useMarketStore.getState().quotes);
+
+      const active = this.activeBatch(batch);
+
+      useMarketStore.getState().updateBatchQuotes(active, true);
+      candleCache.ingestQuoteBatch(active);
+      this.checkAtmDriftOnBatch(active);
+
+      this.scheduleTopMoverCandleSeeds(
+        useMarketStore.getState().quotes
+      );
     });
 
-    const unsubStatus = sseStream.onStatusChange((status, error) => {
-      if (!this.running || this.bootGeneration !== gen) return;
-      const previous = this.prevSseStatus;
-      this.prevSseStatus = status;
-
-      useMarketStore.getState().setConnectionStatus(status, error);
-      this.notifyHealthListeners();
-
-      if (status === 'connected') {
-        if (!this.initialExpressSeeded) {
-          this.seedCoreExpressAndFocus();
+    const unsubStatus = sseStream.onStatusChange(
+      (status, error) => {
+        if (!this.running || this.bootGeneration !== gen) {
+          return;
         }
-        if (
-          (this.hasConnectedOnce &&
-            (previous === 'disconnected' || previous === 'error')) ||
-          useMarketStore.getState().liveQuoteCount === 0
-        ) {
-          void this.recoverMissedQuotesSnapshot(gen);
-          void optionsAtmApi.fetchAtmQuotes(true);
-          void optionChainService.refreshMarket(true);
+
+        const previous = this.prevSseStatus;
+        this.prevSseStatus = status;
+
+        useMarketStore
+          .getState()
+          .setConnectionStatus(status, error);
+
+        this.notifyHealthListeners();
+
+        if (status === 'connected') {
+          if (!this.initialExpressSeeded) {
+            this.seedCoreExpressAndFocus();
+          }
+
+          if (
+            (
+              this.hasConnectedOnce &&
+              (
+                previous === 'disconnected' ||
+                previous === 'error'
+              )
+            ) ||
+            useMarketStore.getState().liveQuoteCount === 0
+          ) {
+            void this.recoverMissedQuotesSnapshot(gen);
+            void optionsAtmApi.fetchAtmQuotes(true);
+            void optionChainService.refreshMarket(true);
+          }
+
+          this.hasConnectedOnce = true;
+          this.emitEvent('ready');
         }
-        this.hasConnectedOnce = true;
-        this.emitEvent('ready');
       }
-    });
+    );
 
     const unsubTick = sseStream.onTick((ts) => {
       if (!this.running || this.bootGeneration !== gen) return;
+
       useMarketStore.getState().setLastTickAt(ts);
     });
 
-    const unsubFocus = useMarketStore.subscribe((state, prevState) => {
-      if (!this.running || this.bootGeneration !== gen) return;
-      if (state.focus && state.focus !== prevState.focus) {
-        void candleCache.seedSymbol(state.focus, undefined, true);
+    const unsubFocus = useMarketStore.subscribe(
+      (state, prevState) => {
+        if (!this.running || this.bootGeneration !== gen) {
+          return;
+        }
+
+        if (state.focus && state.focus !== prevState.focus) {
+          void candleCache.seedSymbol(
+            state.focus,
+            undefined,
+            true
+          );
+        }
       }
-    });
+    );
 
     const unsubUniverse = universeStore.subscribe(() => {
       if (!this.running || this.bootGeneration !== gen) return;
-      candleCache.registerInstrumentKeys(universeStore.getAllStocks());
+
+      candleCache.registerInstrumentKeys(
+        universeStore.getAllStocks()
+      );
+
+      useMarketStore.getState().retainUniverseQuotes();
+
       this.notifyHealthListeners();
       this.emitEvent('sync');
     });
@@ -353,27 +471,42 @@ class DataHubCoordinator {
       unsubUniverse
     );
 
-    if (typeof window !== 'undefined' && !this.onlineListenerAttached) {
-      window.addEventListener('online', this.handleBrowserOnline);
+    if (
+      typeof window !== 'undefined' &&
+      !this.onlineListenerAttached
+    ) {
+      window.addEventListener(
+        'online',
+        this.handleBrowserOnline
+      );
+
       this.onlineListenerAttached = true;
     }
 
-    if (typeof document !== 'undefined' && !this.visibilityListenerAttached) {
-      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    if (
+      typeof document !== 'undefined' &&
+      !this.visibilityListenerAttached
+    ) {
+      document.addEventListener(
+        'visibilitychange',
+        this.handleVisibilityChange
+      );
+
       this.visibilityListenerAttached = true;
     }
   }
 
   private startUniverseSyncScheduler(gen: number): void {
     this.stopUniverseSyncScheduler();
+
     void universeStore.syncFromCatalogue(false);
 
     this.universeTimer = globalThis.setInterval(() => {
-      if (!this.running || this.bootGeneration !== gen) return;
-      const min = getIstMinuteOfDay();
-      const inPreOpenWindow =
-        min >= PRE_OPEN_START_MIN && min <= PRE_OPEN_END_MIN;
-      if (inPreOpenWindow && !universeStore.isSyncedToday()) {
+      if (!this.running || this.bootGeneration !== gen) {
+        return;
+      }
+
+      if (isBrowserOnline()) {
         void universeStore.syncFromCatalogue(true);
       }
     }, UNIVERSE_CHECK_MS);
@@ -391,6 +524,7 @@ class DataHubCoordinator {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+
     if (this.running) return;
 
     this.running = true;
@@ -405,19 +539,25 @@ class DataHubCoordinator {
 
     const gen = this.bootGeneration;
     const ac = new AbortController();
+
     this.bootAbortController = ac;
 
-    // Ensure session clock is verified on start
-    this.configureSessionPredicate(isMarketSessionTime);
-
+    this.configureSessionPredicate(this.sessionPredicate);
     this.ensureInstrumentKeysRegistered();
-    useMarketStore.getState().setConnectionStatus('connecting', null);
+
+    useMarketStore
+      .getState()
+      .setConnectionStatus('connecting', null);
 
     this.attachBindings(gen);
     this.startUniverseSyncScheduler(gen);
     this.notifyHealthListeners();
 
-    void this.runOrderedBootSequence(gen, ac.signal, forceFresh);
+    void this.runOrderedBootSequence(
+      gen,
+      ac.signal,
+      forceFresh
+    );
   }
 
   private async runOrderedBootSequence(
@@ -427,7 +567,12 @@ class DataHubCoordinator {
   ): Promise<void> {
     try {
       const statusRes = await fetchBackendStatus(signal, true);
-      if (!this.running || this.bootGeneration !== gen || signal.aborted) {
+
+      if (
+        !this.running ||
+        this.bootGeneration !== gen ||
+        signal.aborted
+      ) {
         return;
       }
 
@@ -436,22 +581,37 @@ class DataHubCoordinator {
           .getState()
           .setConnectionStatus(
             'no-token',
-            statusRes.message || 'Upstox access token missing on backend'
+            statusRes.message ||
+              'Upstox access token missing on backend'
           );
+
         this.notifyHealthListeners();
         return;
       }
 
       if (statusRes.ok) {
-        const initialQuotes = await fetchLiveQuotes(signal, forceFresh);
-        if (!this.running || this.bootGeneration !== gen || signal.aborted) {
+        const initialQuotes = await fetchLiveQuotes(
+          signal,
+          forceFresh
+        );
+
+        if (
+          !this.running ||
+          this.bootGeneration !== gen ||
+          signal.aborted
+        ) {
           return;
         }
 
-        if (Object.keys(initialQuotes).length > 0) {
-          useMarketStore.getState().updateBatchQuotes(initialQuotes, false);
-          candleCache.ingestQuoteBatch(initialQuotes);
-          this.scheduleTopMoverCandleSeeds(initialQuotes);
+        const active = this.activeBatch(initialQuotes);
+
+        if (Object.keys(active).length > 0) {
+          useMarketStore
+            .getState()
+            .updateBatchQuotes(active, false);
+
+          candleCache.ingestQuoteBatch(active);
+          this.scheduleTopMoverCandleSeeds(active);
           this.emitEvent('sync');
         }
       }
@@ -468,8 +628,8 @@ class DataHubCoordinator {
       if (statusRes.ok) {
         this.seedCoreExpressAndFocus();
       }
+
       this.notifyHealthListeners();
-      this.emitEvent('ready');
     } catch (err: unknown) {
       if (isAbortError(err)) return;
       if (!this.running || this.bootGeneration !== gen) return;
@@ -477,6 +637,7 @@ class DataHubCoordinator {
       sseStream.start();
       optionsAtmApi.startAtmPolling();
       optionChainService.startPolling();
+
       this.notifyHealthListeners();
     }
   }
@@ -486,6 +647,7 @@ class DataHubCoordinator {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+
     if (!this.running) return;
 
     this.running = false;
@@ -500,36 +662,50 @@ class DataHubCoordinator {
     this.stopUniverseSyncScheduler();
     candleCache.abortPendingSeeds();
 
-    if (typeof window !== 'undefined' && this.onlineListenerAttached) {
-      window.removeEventListener('online', this.handleBrowserOnline);
+    if (
+      typeof window !== 'undefined' &&
+      this.onlineListenerAttached
+    ) {
+      window.removeEventListener(
+        'online',
+        this.handleBrowserOnline
+      );
+
       this.onlineListenerAttached = false;
     }
 
-    if (typeof document !== 'undefined' && this.visibilityListenerAttached) {
+    if (
+      typeof document !== 'undefined' &&
+      this.visibilityListenerAttached
+    ) {
       document.removeEventListener(
         'visibilitychange',
         this.handleVisibilityChange
       );
+
       this.visibilityListenerAttached = false;
     }
 
-    for (let i = 0; i < this.unsubscribers.length; i++) {
+    for (const unsubscribe of this.unsubscribers) {
       try {
-        this.unsubscribers[i]();
+        unsubscribe();
       } catch {
-        // Isolate cleanup failures
+        // Isolate cleanup failures.
       }
     }
+
     this.unsubscribers = [];
 
     sseStream.disconnect();
     optionsAtmApi.stopAtmPolling();
     optionChainService.stopPolling();
+
     this.notifyHealthListeners();
   }
 
   public reconnect(): void {
     this.stop();
+
     invalidateSharedFetchByTags([
       'quotes',
       'options',
@@ -537,7 +713,9 @@ class DataHubCoordinator {
       'market',
       'chain',
     ]);
+
     this.forceNextBoot = true;
+
     this.reconnectTimer = globalThis.setTimeout(() => {
       this.reconnectTimer = null;
       this.start();
@@ -579,17 +757,26 @@ class DataHubCoordinator {
 
 export const dataHubCoordinator = new DataHubCoordinator();
 
-export const startDataHub = (): void => dataHubCoordinator.start();
-export const stopDataHub = (): void => dataHubCoordinator.stop();
-export const reconnectDataHub = (): void => dataHubCoordinator.reconnect();
+export const startDataHub = (): void =>
+  dataHubCoordinator.start();
+
+export const stopDataHub = (): void =>
+  dataHubCoordinator.stop();
+
+export const reconnectDataHub = (): void =>
+  dataHubCoordinator.reconnect();
+
 export const getDataHubHealth = (): DataHubHealthSnapshot =>
   dataHubCoordinator.getHealth();
+
 export const subscribeDataHubHealth = (
   listener: HealthListener
 ): (() => void) => dataHubCoordinator.subscribeHealth(listener);
+
 export const subscribeDataHubEvents = (
   listener: HubEventListener
 ): (() => void) => dataHubCoordinator.subscribeEvents(listener);
+
 export const configureDataHubSessionPredicate = (
   predicate: SessionActivePredicate
 ): void => dataHubCoordinator.configureSessionPredicate(predicate);

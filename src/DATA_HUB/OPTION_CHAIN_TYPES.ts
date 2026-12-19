@@ -109,19 +109,21 @@ export interface RawMarketFilePayload {
 }
 
 /**
- * Existing normalized contract quote. Runtime parser determines validity.
- * Some numeric defaults in that parser still require null-handling review.
+ * Normalized contract quote. Runtime parser determines validity.
+ * Consumers must handle missing LTP, OI and volume as null.
+ * Other numeric defaults in the parser still require null-handling review.
  */
 export interface ParsedContractQuote {
   strike: number;
   side: ContractSide;
-  ltp: number;
+  // Null means the exchange did not supply a usable value.
+  ltp: number | null;
   prevClose: number | null;
-  oi: number;
+  oi: number | null;
   prevOi: number | null;
   oiChange?: number | null;
   oiChangePct?: number | null;
-  volume: number;
+  volume: number | null;
   prevVolumeLots: number | null;
   avgPrice: number;
   iv: number | null;

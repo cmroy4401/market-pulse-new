@@ -206,7 +206,8 @@ function computePureOiWalls(
 
   for (let i = 0; i < series.quotes.length; i++) {
     const q = series.quotes[i];
-    if (!(q.oi > 0)) continue;
+    // Missing OI is unavailable, not an observed zero.
+    if (q.oi === null || !(q.oi > 0)) continue;
 
     if (q.side === 'CE' && q.strike >= effectiveSpot) {
       if (
@@ -283,36 +284,53 @@ export function findGexWalls(
     }
   }
 
+  // Incomplete OI cannot support a complete max-pain or PCR calculation.
+  // Genuine zero OI remains distinct from a missing value.
+  const hasMissingOi = series.quotes.some((q) => q.oi === null);
+  const hasUsableOi = series.quotes.some((q) => q.oi !== null && q.oi > 0);
+
   // Max Pain Calculation
   let minPain = Infinity;
   let maxPainStrike: number | null = null;
-  for (let sIdx = 0; sIdx < series.strikes.length; sIdx++) {
-    const testStrike = series.strikes[sIdx];
-    let pain = 0;
-    for (let qIdx = 0; qIdx < series.quotes.length; qIdx++) {
-      const q = series.quotes[qIdx];
-      if (q.oi <= 0) continue;
-      if (q.side === 'CE' && testStrike > q.strike) {
-        pain += (testStrike - q.strike) * q.oi;
-      } else if (q.side === 'PE' && testStrike < q.strike) {
-        pain += (q.strike - testStrike) * q.oi;
+  if (!hasMissingOi && hasUsableOi) {
+    for (let sIdx = 0; sIdx < series.strikes.length; sIdx++) {
+      const testStrike = series.strikes[sIdx];
+      let pain = 0;
+      for (let qIdx = 0; qIdx < series.quotes.length; qIdx++) {
+        const q = series.quotes[qIdx];
+        if (q.oi === null || q.oi <= 0) continue;
+        if (q.side === 'CE' && testStrike > q.strike) {
+          pain += (testStrike - q.strike) * q.oi;
+        } else if (q.side === 'PE' && testStrike < q.strike) {
+          pain += (q.strike - testStrike) * q.oi;
+        }
       }
-    }
-    if (pain < minPain) {
-      minPain = pain;
-      maxPainStrike = testStrike;
+      if (pain < minPain) {
+        minPain = pain;
+        maxPainStrike = testStrike;
+      }
     }
   }
 
-  // PCR
+  // PCR requires reported OI on both sides, not just an absent put side.
   let totalCeOi = 0;
   let totalPeOi = 0;
+  let hasCe = false;
+  let hasPe = false;
   for (let i = 0; i < series.quotes.length; i++) {
     const q = series.quotes[i];
-    if (q.side === 'CE') totalCeOi += q.oi;
-    else totalPeOi += q.oi;
+    if (q.oi === null) continue;
+    if (q.side === 'CE') {
+      hasCe = true;
+      totalCeOi += q.oi;
+    } else if (q.side === 'PE') {
+      hasPe = true;
+      totalPeOi += q.oi;
+    }
   }
-  const pcr = totalCeOi > 0 ? round2(totalPeOi / totalCeOi) : null;
+  const pcr = !hasMissingOi && hasCe && hasPe && totalCeOi > 0
+    ? round2(totalPeOi / totalCeOi)
+    : null;
 
   let regime: GexWallsReport['regime'] = 'UNAVAILABLE';
   let greekSource: GexGreekSource = 'unavailable';

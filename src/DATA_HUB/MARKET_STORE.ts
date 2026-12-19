@@ -7,8 +7,11 @@ import {
   type StateStorage,
 } from 'zustand/middleware';
 import { useShallow } from 'zustand/react/shallow';
+
 import { resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
+import { universeStore } from './UNIVERSE_STORE';
+
 import type {
   ActiveChartItem,
   BuildupType,
@@ -16,20 +19,12 @@ import type {
   Quote,
 } from './MARKET_TYPES';
 
-export type { Quote, BuildupType, ConnectionStatus, ActiveChartItem };
-
-/**
- * ============================================================================
- * CENTRAL REACTIVE MARKET STORE
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
- *
- * Single Responsibility: High-frequency Live Quotes State, Connection Status,
- * Telemetry, Focus Symbol, and Chart Popup Launcher.
- * Zero Network Fetch, Zero Secret Storage, Canonical Key Normalization,
- * and Atomic + Shallow-Diff Selectors (including primitive `useQuoteChangePts`).
- * ============================================================================
- */
+export type {
+  Quote,
+  BuildupType,
+  ConnectionStatus,
+  ActiveChartItem,
+};
 
 export type MarketSourceMode = 'live' | 'disconnected';
 
@@ -47,20 +42,29 @@ interface MarketStoreState {
 
   setFocus: (symbol: string) => void;
   updateQuote: (symbol: string, quote: Quote) => void;
+
   updateBatchQuotes: (
     batch: Record<string, Quote>,
     updateTickTimer?: boolean
   ) => void;
+
   setConnectionStatus: (
     status: ConnectionStatus,
     error?: string | null
   ) => void;
+
   setLastTickAt: (epochMs: number) => void;
   setActiveChart: (item: ActiveChartItem | null) => void;
   openChartTab: (item: ActiveChartItem) => void;
   openChart: (item: ActiveChartItem) => void;
   closeChart: () => void;
   resetQuotes: () => void;
+
+  /**
+   * Explicitly remove quotes outside the current universe.
+   * The coordinator must call this after a successful universe refresh.
+   */
+  retainUniverseQuotes: () => void;
 }
 
 const PERSIST_KEY = 'stockpulse-hub-prefs-v2';
@@ -68,6 +72,7 @@ const LEGACY_PERSIST_KEY = 'stockpulse-market-settings';
 const WRITE_DEBOUNCE_MS = 2_000;
 
 const pendingWrites = new Map<string, string>();
+
 let writeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
 function flushPendingWrites(): void {
@@ -75,75 +80,109 @@ function flushPendingWrites(): void {
     globalThis.clearTimeout(writeTimer);
     writeTimer = null;
   }
-  if (typeof window === 'undefined' || pendingWrites.size === 0) return;
+
+  if (
+    typeof window === 'undefined' ||
+    pendingWrites.size === 0
+  ) {
+    return;
+  }
 
   pendingWrites.forEach((value, key) => {
     try {
       localStorage.setItem(key, value);
     } catch {
-      // ignore quota / private mode errors
+      // Ignore quota and private-mode errors.
     }
   });
+
   pendingWrites.clear();
 }
 
 const debouncedSafeStorage: StateStorage = {
   getItem: (name: string): string | null => {
     if (typeof window === 'undefined') return null;
+
     try {
       return pendingWrites.get(name) ?? localStorage.getItem(name);
     } catch {
       return null;
     }
   },
+
   setItem: (name: string, value: string): void => {
     if (typeof window === 'undefined') return;
+
     pendingWrites.set(name, value);
+
     if (writeTimer === null) {
-      writeTimer = globalThis.setTimeout(flushPendingWrites, WRITE_DEBOUNCE_MS);
+      writeTimer = globalThis.setTimeout(
+        flushPendingWrites,
+        WRITE_DEBOUNCE_MS
+      );
     }
   },
+
   removeItem: (name: string): void => {
     pendingWrites.delete(name);
+
     if (typeof window === 'undefined') return;
+
     try {
       localStorage.removeItem(name);
     } catch {
-      // ignore
+      // Ignore storage errors.
     }
   },
 };
 
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', flushPendingWrites);
+
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushPendingWrites();
+    if (document.visibilityState === 'hidden') {
+      flushPendingWrites();
+    }
   });
 
   try {
     const legacy = localStorage.getItem(LEGACY_PERSIST_KEY);
+
     if (legacy && legacy.length > 4_000) {
       localStorage.removeItem(LEGACY_PERSIST_KEY);
     }
   } catch {
-    // ignore
+    // Ignore storage errors.
   }
 }
 
 /**
- * Normalizes Index aliases ('NIFTY 50' -> 'NIFTY'), Stock demerger aliases
- * ('TATAMOTORS' -> 'TMPV', 'ZOMATO' -> 'ETERNAL'), and broker key prefixes
- * identically to QUOTES_API.ts so store reads and writes never split keys.
+ * Resolve active universe instruments first, then known static aliases.
  */
 export function canonicalSymbol(raw: string): string {
   const trimmed = (raw || '').trim();
-  if (!trimmed) return '';
 
-  const directIdx = resolveIndexSymbol(trimmed);
-  if (directIdx) return directIdx;
+  if (!trimmed) {
+    return '';
+  }
+
+  const active = universeStore.getInstrument(trimmed);
+
+  if (active) {
+    return active.symbol;
+  }
+
+  const directIndex = resolveIndexSymbol(trimmed);
+
+  if (directIndex) {
+    return directIndex;
+  }
 
   const directStock = resolveStockSymbol(trimmed);
-  if (directStock) return directStock;
+
+  if (directStock) {
+    return directStock;
+  }
 
   const stripped = trimmed
     .toUpperCase()
@@ -154,16 +193,18 @@ export function canonicalSymbol(raw: string): string {
     .trim();
 
   return (
-    resolveIndexSymbol(stripped) ?? resolveStockSymbol(stripped) ?? stripped
+    resolveIndexSymbol(stripped) ??
+    resolveStockSymbol(stripped) ??
+    stripped
   );
 }
 
-/**
- * Full shallow equality check across all reactive Quote fields to eliminate
- * wasted React re-renders while never dropping partial updates or points changes.
- */
-function isQuoteUnchanged(prev: Quote | undefined, next: Quote): boolean {
+function isQuoteUnchanged(
+  prev: Quote | undefined,
+  next: Quote
+): boolean {
   if (!prev) return false;
+
   return (
     prev.ltp === next.ltp &&
     prev.open === next.open &&
@@ -191,29 +232,52 @@ function launchChartPopup(
   quotes: Record<string, Quote>
 ): void {
   if (typeof window === 'undefined') return;
+
   const now = Date.now();
-  if (now - lastChartPopupAt < 400) return;
+
+  if (now - lastChartPopupAt < 400) {
+    return;
+  }
+
   lastChartPopupAt = now;
 
   const clean = canonicalSymbol(item.symbol || '');
-  const sym = encodeURIComponent(clean || item.symbol);
-  const nm = encodeURIComponent(item.name || clean || item.symbol);
-  const q =
-    quotes[clean] ?? quotes[(item.symbol || '').toUpperCase().trim()];
+
+  const symbol = encodeURIComponent(
+    clean || item.symbol
+  );
+
+  const name = encodeURIComponent(
+    item.name || clean || item.symbol
+  );
+
+  const quote =
+    quotes[clean] ??
+    quotes[(item.symbol || '').toUpperCase().trim()];
 
   const ltpParam =
-    q && q.ltp > 0 ? `&ltp=${encodeURIComponent(String(q.ltp))}` : '';
-  const pcParam =
-    q && q.prevClose > 0
-      ? `&prevClose=${encodeURIComponent(String(q.prevClose))}`
-      : '';
-  const chgParam =
-    q && Number.isFinite(q.changePct)
-      ? `&chg=${encodeURIComponent(String(q.changePct))}`
+    quote && quote.ltp > 0
+      ? `&ltp=${encodeURIComponent(String(quote.ltp))}`
       : '';
 
-  const url = `?chart=${sym}&name=${nm}${ltpParam}${pcParam}${chgParam}`;
+  const prevCloseParam =
+    quote && quote.prevClose > 0
+      ? `&prevClose=${encodeURIComponent(String(quote.prevClose))}`
+      : '';
+
+  const changeParam =
+    quote && Number.isFinite(quote.changePct)
+      ? `&chg=${encodeURIComponent(String(quote.changePct))}`
+      : '';
+
+  const url =
+    `?chart=${symbol}&name=${name}` +
+    ltpParam +
+    prevCloseParam +
+    changeParam;
+
   const popup = window.open(url, '_blank');
+
   if (popup) {
     popup.opener = null;
   } else {
@@ -237,53 +301,22 @@ export const useMarketStore = create<MarketStoreState>()(
 
       setFocus: (symbol: string) => {
         const clean = canonicalSymbol(symbol);
-        if (!clean || get().focus === clean) return;
+
+        if (!clean || get().focus === clean) {
+          return;
+        }
+
         set({ focus: clean });
       },
 
       updateQuote: (symbol: string, quote: Quote) => {
-        if (!quote || !Number.isFinite(quote.ltp) || !(quote.ltp > 0)) return;
-        const key = canonicalSymbol(symbol || quote.symbol);
+        if (!quote) return;
+
+        const key = symbol || quote.symbol;
+
         if (!key) return;
 
-        const normalized: Quote =
-          quote.symbol === key ? quote : { ...quote, symbol: key };
-        const prev = get().quotes[key];
-        if (isQuoteUnchanged(prev, normalized)) return;
-
-        set((state) => {
-          const nextQuotes: Record<string, Quote> = {
-            ...state.quotes,
-            [key]: normalized,
-          };
-          let addedCount = prev ? 0 : 1;
-
-          // Shared Upstox key mirror between FINNIFTY & NIFTY_FIN_SERVICE
-          if (key === 'NIFTY_FIN_SERVICE') {
-            const finQuote: Quote = { ...normalized, symbol: 'FINNIFTY' };
-            if (!isQuoteUnchanged(state.quotes['FINNIFTY'], finQuote)) {
-              if (!state.quotes['FINNIFTY']) addedCount += 1;
-              nextQuotes['FINNIFTY'] = finQuote;
-            }
-          } else if (key === 'FINNIFTY') {
-            const secQuote: Quote = {
-              ...normalized,
-              symbol: 'NIFTY_FIN_SERVICE',
-            };
-            if (
-              !isQuoteUnchanged(state.quotes['NIFTY_FIN_SERVICE'], secQuote)
-            ) {
-              if (!state.quotes['NIFTY_FIN_SERVICE']) addedCount += 1;
-              nextQuotes['NIFTY_FIN_SERVICE'] = secQuote;
-            }
-          }
-
-          return {
-            quotes: nextQuotes,
-            lastTickAt: Date.now(),
-            liveQuoteCount: state.liveQuoteCount + addedCount,
-          };
-        });
+        get().updateBatchQuotes({ [key]: quote }, true);
       },
 
       updateBatchQuotes: (
@@ -291,33 +324,46 @@ export const useMarketStore = create<MarketStoreState>()(
         updateTickTimer = true
       ) => {
         if (!batch) return;
+
         const entries = Object.entries(batch);
-        if (entries.length === 0) return;
+
+        if (entries.length === 0) {
+          return;
+        }
 
         set((state) => {
           let mutated = false;
           let addedCount = 0;
           let nextQuotes = state.quotes;
 
-          const applySingle = (key: string, incoming: Quote): void => {
+          const applySingle = (
+            key: string,
+            incoming: Quote
+          ): void => {
             const normalized: Quote =
               incoming.symbol === key
                 ? incoming
                 : { ...incoming, symbol: key };
+
             const existing = nextQuotes[key];
-            if (isQuoteUnchanged(existing, normalized)) return;
+
+            if (isQuoteUnchanged(existing, normalized)) {
+              return;
+            }
 
             if (!mutated) {
               nextQuotes = { ...state.quotes };
               mutated = true;
             }
-            if (!existing) addedCount += 1;
+
+            if (!existing) {
+              addedCount += 1;
+            }
+
             nextQuotes[key] = normalized;
           };
 
-          for (let i = 0; i < entries.length; i++) {
-            const rawKey = entries[i][0];
-            const incoming = entries[i][1];
+          for (const [rawKey, incoming] of entries) {
             if (
               !incoming ||
               !Number.isFinite(incoming.ltp) ||
@@ -326,26 +372,33 @@ export const useMarketStore = create<MarketStoreState>()(
               continue;
             }
 
-            const key = canonicalSymbol(rawKey || incoming.symbol);
-            if (!key) continue;
+            const key = canonicalSymbol(
+              rawKey || incoming.symbol
+            );
+
+            if (!key) {
+              continue;
+            }
 
             applySingle(key, incoming);
 
-            if (key === 'NIFTY_FIN_SERVICE' && !batch['FINNIFTY']) {
+            // Both display roles refer to the same actual index.
+            if (key === 'NIFTY_FIN_SERVICE') {
               applySingle('FINNIFTY', incoming);
-            } else if (
-              key === 'FINNIFTY' &&
-              !batch['NIFTY_FIN_SERVICE']
-            ) {
+            } else if (key === 'FINNIFTY') {
               applySingle('NIFTY_FIN_SERVICE', incoming);
             }
           }
 
-          if (!mutated) return state;
+          if (!mutated) {
+            return state;
+          }
 
           return {
             quotes: nextQuotes,
-            lastTickAt: updateTickTimer ? Date.now() : state.lastTickAt,
+            lastTickAt: updateTickTimer
+              ? Date.now()
+              : state.lastTickAt,
             liveQuoteCount: state.liveQuoteCount + addedCount,
           };
         });
@@ -355,17 +408,22 @@ export const useMarketStore = create<MarketStoreState>()(
         status: ConnectionStatus,
         error: string | null = null
       ) => {
-        const cur = get();
+        const current = get();
+
         if (
-          cur.connectionStatus === status &&
-          cur.connectionError === error
+          current.connectionStatus === status &&
+          current.connectionError === error
         ) {
           return;
         }
+
         set({
           connectionStatus: status,
           connectionError: error,
-          source: status === 'connected' ? 'live' : 'disconnected',
+          source:
+            status === 'connected'
+              ? 'live'
+              : 'disconnected',
         });
       },
 
@@ -375,8 +433,9 @@ export const useMarketStore = create<MarketStoreState>()(
         }
       },
 
-      setActiveChart: (item: ActiveChartItem | null) =>
-        set({ activeChart: item }),
+      setActiveChart: (item: ActiveChartItem | null) => {
+        set({ activeChart: item });
+      },
 
       openChartTab: (item: ActiveChartItem) => {
         launchChartPopup(item, get().quotes);
@@ -386,27 +445,62 @@ export const useMarketStore = create<MarketStoreState>()(
         launchChartPopup(item, get().quotes);
       },
 
-      closeChart: () => set({ activeChart: null }),
+      closeChart: () => {
+        set({ activeChart: null });
+      },
 
-      resetQuotes: () =>
+      retainUniverseQuotes: () => {
+        const allowed = new Set(
+          universeStore
+            .getAllInstruments()
+            .map((item) => item.symbol)
+        );
+
+        set((state) => {
+          const entries = Object.entries(state.quotes).filter(
+            ([key]) => allowed.has(key)
+          );
+
+          if (entries.length === Object.keys(state.quotes).length) {
+            return state;
+          }
+
+          return {
+            quotes: Object.fromEntries(entries),
+            liveQuoteCount: entries.length,
+          };
+        });
+      },
+
+      resetQuotes: () => {
         set({
           quotes: {},
           liveQuoteCount: 0,
           lastTickAt: null,
-        }),
+        });
+      },
     }),
     {
       name: PERSIST_KEY,
-      storage: createJSONStorage(() => debouncedSafeStorage),
+
+      storage: createJSONStorage(
+        () => debouncedSafeStorage
+      ),
+
       partialize: (state) => ({
         focus: state.focus,
       }),
+
       merge: (persisted, current) => {
-        const p = (persisted ?? {}) as Partial<MarketStoreState>;
+        const saved =
+          (persisted ?? {}) as Partial<MarketStoreState>;
+
         const restoredFocus =
-          typeof p.focus === 'string' && p.focus.trim()
-            ? canonicalSymbol(p.focus)
+          typeof saved.focus === 'string' &&
+          saved.focus.trim()
+            ? canonicalSymbol(saved.focus)
             : '';
+
         return {
           ...current,
           focus: restoredFocus || current.focus,
@@ -420,63 +514,90 @@ export const useMarketStore = create<MarketStoreState>()(
 );
 
 /**
- * Synchronous non-hook reader for engines, callbacks, and event handlers.
+ * Synchronous non-hook reader.
  */
-export function getQuote(symbol: string): Quote | undefined {
+export function getQuote(
+  symbol: string
+): Quote | undefined {
   const key = canonicalSymbol(symbol);
-  if (!key) return undefined;
+
+  if (!key) {
+    return undefined;
+  }
+
   return useMarketStore.getState().quotes[key];
 }
 
-/**
- * Granular Atomic Selectors:
- * Ensures only the specific card/badge subscribed to a symbol or primitive metric re-renders.
- */
-export const useQuote = (symbol: string): Quote | undefined => {
+export const useQuote = (
+  symbol: string
+): Quote | undefined => {
   const key = canonicalSymbol(symbol);
-  return useMarketStore((state) => state.quotes[key]);
+
+  return useMarketStore(
+    (state) => state.quotes[key]
+  );
 };
 
-export const useQuoteLtp = (symbol: string): number => {
+export const useQuoteLtp = (
+  symbol: string
+): number | null => {
   const key = canonicalSymbol(symbol);
-  return useMarketStore((state) => state.quotes[key]?.ltp ?? 0);
+
+  return useMarketStore(
+    (state) => state.quotes[key]?.ltp ?? null
+  );
 };
 
-export const useQuoteChangePct = (symbol: string): number => {
+export const useQuoteChangePct = (
+  symbol: string
+): number | null => {
   const key = canonicalSymbol(symbol);
-  return useMarketStore((state) => state.quotes[key]?.changePct ?? 0);
+
+  return useMarketStore(
+    (state) => state.quotes[key]?.changePct ?? null
+  );
 };
 
-/**
- * Primitive `number` selector: computes points delta inside Zustand selector
- * so volume/OI updates trigger zero unnecessary React re-renders.
- */
-export const useQuoteChangePts = (symbol: string): number => {
+export const useQuoteChangePts = (
+  symbol: string
+): number | null => {
   const key = canonicalSymbol(symbol);
+
   return useMarketStore((state) => {
-    const q = state.quotes[key];
-    if (!q) return 0;
-    if (q.changePts !== undefined) return q.changePts;
-    return q.prevClose > 0 ? Number((q.ltp - q.prevClose).toFixed(2)) : 0;
+    const quote = state.quotes[key];
+
+    if (!quote) {
+      return null;
+    }
+
+    if (
+      typeof quote.changePts === 'number' &&
+      Number.isFinite(quote.changePts)
+    ) {
+      return quote.changePts;
+    }
+
+    return quote.prevClose > 0
+      ? Number((quote.ltp - quote.prevClose).toFixed(2))
+      : null;
   });
 };
 
-/**
- * Shallow-compared multi-symbol selector:
- * Re-renders ONLY when at least one of the requested `symbols` changes its Quote reference.
- */
 export const useQuotesBySymbols = (
   symbols: readonly string[]
 ): Record<string, Quote | undefined> => {
   return useMarketStore(
     useShallow((state) => {
       const picked: Record<string, Quote | undefined> = {};
-      for (let i = 0; i < symbols.length; i++) {
-        const sym = canonicalSymbol(symbols[i]);
-        if (sym) {
-          picked[sym] = state.quotes[sym];
+
+      for (const symbol of symbols) {
+        const key = canonicalSymbol(symbol);
+
+        if (key) {
+          picked[key] = state.quotes[key];
         }
       }
+
       return picked;
     })
   );

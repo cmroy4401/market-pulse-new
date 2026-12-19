@@ -165,9 +165,9 @@ export function computeSpreadPct(
 /**
  * Parse one schema-1 contract tuple.
  *
- * The current ParsedContractQuote type requires numeric LTP, OI and volume.
- * Until that type and consumers are migrated to nullable values, rows
- * missing any of those required values are rejected rather than fabricated.
+ * Preserve a valid strike and side even when LTP, OI or volume is missing.
+ * Missing or invalid market values remain null; a genuine zero stays zero.
+ * Consumers must handle the nullable contract before this parser is deployed.
  */
 export function parseContractTuple(
   row: unknown
@@ -187,34 +187,28 @@ export function parseContractTuple(
     row[CONTRACT_TUPLE_INDEX.SIDE]
   );
 
-  const ltp = parseFiniteNumber(
+  const rawLtp = parseFiniteNumber(
     row[CONTRACT_TUPLE_INDEX.LTP]
   );
 
-  const oi = parseFiniteNumber(
+  const rawOi = parseFiniteNumber(
     row[CONTRACT_TUPLE_INDEX.OI]
   );
 
-  const volume = parseFiniteNumber(
+  const rawVolume = parseFiniteNumber(
     row[CONTRACT_TUPLE_INDEX.VOLUME]
   );
+
+  // A negative or missing field is unavailable, not a fabricated zero.
+  const ltp = rawLtp !== null && rawLtp >= 0 ? rawLtp : null;
+  const oi = rawOi !== null && rawOi >= 0 ? rawOi : null;
+  const volume = rawVolume !== null && rawVolume >= 0 ? rawVolume : null;
 
   if (strike === null || !(strike > 0)) {
     return null;
   }
 
   if (sideFlag !== 0 && sideFlag !== 1) {
-    return null;
-  }
-
-  if (
-    ltp === null ||
-    ltp < 0 ||
-    oi === null ||
-    oi < 0 ||
-    volume === null ||
-    volume < 0
-  ) {
     return null;
   }
 
@@ -232,7 +226,7 @@ export function parseContractTuple(
       : null;
 
   const oiChange =
-    prevOi !== null
+    oi !== null && prevOi !== null
       ? oi - prevOi
       : null;
 
@@ -368,7 +362,7 @@ export function parseContractTuple(
 
     lastTradeAt,
     delta: realDelta,
-    isTradeable: volume > 0 && ltp > 0,
+    isTradeable: volume !== null && volume > 0 && ltp !== null && ltp > 0,
   };
 }
 

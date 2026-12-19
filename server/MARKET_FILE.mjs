@@ -1,147 +1,292 @@
 /**
- * ============================================================================
- * FILE: server/MARKET_FILE.mjs
- * STEP 03/16 — MARKET DATA CACHE & ATOMIC DISK SNAPSHOT PERSISTER
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
- * Single Responsibility: In-memory quote & ATM option premium cache with
- * thread-safe, crash-resilient atomic disk persistence (tmp-file + rename).
- * Restores live state instantaneously on server boot while feeds reconnect.
+ * FILE: server/MARKET_FILE.mjs — Step 03/16
  *
- * 100% Spot Price & Real Option Chain only. Zero Futures data.
- * ============================================================================
+ * Spot quote and real option-premium cache with disk snapshots.
+ * Missing market values remain null; this module does not create prices.
+ *
+ * Daily universe refresh and live-feed verification belong to other modules.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveInstrumentSymbol } from './INSTRUMENTS_DATA.mjs';
+
+import {
+  resolveInstrumentSymbol,
+} from './INSTRUMENTS_DATA.mjs';
 
 const IST_OFFSET_MS = 330 * 60_000;
 
-const isFiniteNum = (val) => typeof val === 'number' && Number.isFinite(val);
-const round2 = (val) => Math.round(val * 100) / 100;
-const posOr = (val, fallback = 0) => (isFiniteNum(val) && val > 0 ? val : fallback);
-const nonNegOr = (val, fallback = 0) => (isFiniteNum(val) && val >= 0 ? val : fallback);
+const round2 = (n) => Math.round(n * 100) / 100;
 
-/**
- * Returns current Indian Standard Time (IST) calendar date key as YYYY-MM-DD.
- */
-export function istDateKey(ms = Date.now()) {
-  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
-}
-
-/**
- * Normalizes a live Spot quote into the canonical shape expected by DATA_HUB/MARKET_STORE.
- * 100% Spot-only data: No Futures price/OI synthesization.
- */
-export function normalizeQuote(symbol, raw, prev = null) {
-  if (!raw || typeof raw !== 'object') return null;
-
-  const rawSym = String(symbol || raw.symbol || '').trim();
-  const sym = resolveInstrumentSymbol(rawSym) || rawSym.toUpperCase();
-  if (!sym) return null;
-
-  const ltp = posOr(Number(raw.ltp ?? raw.last_price), prev?.ltp || 0);
-  if (!(ltp > 0)) return null;
-
-  const rawPrevClose = posOr(Number(raw.prevClose ?? raw.prev_close_price ?? raw.cp), prev?.prevClose || 0);
-  const prevClose = rawPrevClose > 0 ? rawPrevClose : ltp;
-
-  const open = posOr(Number(raw.open ?? raw.ohlc?.open), prev?.open || ltp);
-  const high = posOr(Number(raw.high ?? raw.ohlc?.high), prev?.high || Math.max(open, ltp));
-  const low = posOr(Number(raw.low ?? raw.ohlc?.low), prev?.low || Math.min(open, ltp));
-
-  let changePct = 0;
-  if (isFiniteNum(Number(raw.changePct))) {
-    changePct = round2(Number(raw.changePct));
-  } else if (prevClose > 0) {
-    changePct = round2(((ltp - prevClose) / prevClose) * 100);
+const number = (value) => {
+  if (
+    value === null ||
+    value === undefined ||
+    value === ''
+  ) {
+    return null;
   }
 
-  const changePts = prevClose > 0 ? round2(ltp - prevClose) : 0;
-  const volume = nonNegOr(Number(raw.volume ?? raw.ohlc?.volume), prev?.volume ?? 0);
-  const vwap = posOr(Number(raw.vwap ?? raw.average_price), prev?.vwap || 0);
-  const avgVolume = posOr(Number(raw.avgVolume ?? raw.average_volume), prev?.avgVolume || 0);
+  const n = Number(value);
 
-  const lastTradeAt = isFiniteNum(Number(raw.lastTradeAt ?? raw.last_trade_time))
-    ? Math.round(Number(raw.lastTradeAt ?? raw.last_trade_time))
-    : prev?.lastTradeAt || null;
+  return Number.isFinite(n) ? n : null;
+};
 
-  const normalized = {
-    symbol: sym,
-    ltp: round2(ltp),
-    open: round2(open),
-    high: round2(Math.max(high, ltp)),
-    low: round2(Math.min(low, ltp)),
-    prevClose: round2(prevClose),
-    changePct,
-    changePts,
-    volume: Math.round(volume),
-  };
+const positive = (value) => {
+  const n = number(value);
 
-  if (vwap > 0) normalized.vwap = round2(vwap);
-  if (avgVolume > 0) normalized.avgVolume = Math.round(avgVolume);
-  if (lastTradeAt) normalized.lastTradeAt = lastTradeAt;
+  return n !== null && n > 0
+    ? n
+    : null;
+};
 
-  return normalized;
+const nonNegative = (value) => {
+  const n = number(value);
+
+  return n !== null && n >= 0
+    ? n
+    : null;
+};
+
+const rounded = (value) => {
+  return value === null
+    ? null
+    : round2(value);
+};
+
+const canonical = (symbol) => {
+  return (
+    resolveInstrumentSymbol(symbol) ||
+    String(symbol || '')
+      .trim()
+      .toUpperCase()
+  );
+};
+
+/**
+ * Returns Indian calendar date independently of server timezone.
+ */
+export function istDateKey(ms = Date.now()) {
+  return new Date(ms + IST_OFFSET_MS)
+    .toISOString()
+    .slice(0, 10);
 }
 
 /**
- * Normalizes an ATM & 1-Step ITM real Option Chain premium record.
- * Supports exact real bids, asks, open interest, and ITM strikes without guessing.
+ * Normalize one spot quote.
+ *
+ * Previous cached values may be reused only within the same session.
+ * The cache clears previous-session values when the IST date changes.
+ */
+export function normalizeQuote(
+  symbol,
+  raw,
+  prev = null
+) {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+
+  const sym = canonical(symbol || raw.symbol);
+
+  if (!sym) {
+    return null;
+  }
+
+  const ltp =
+    positive(raw.ltp ?? raw.last_price) ??
+    positive(prev?.ltp);
+
+  if (ltp === null) {
+    return null;
+  }
+
+  const prevClose =
+    positive(
+      raw.prevClose ??
+      raw.prev_close_price ??
+      raw.cp
+    ) ??
+    positive(prev?.prevClose);
+
+  const open =
+    positive(raw.open ?? raw.ohlc?.open) ??
+    positive(prev?.open);
+
+  const high =
+    positive(raw.high ?? raw.ohlc?.high) ??
+    positive(prev?.high);
+
+  const low =
+    positive(raw.low ?? raw.ohlc?.low) ??
+    positive(prev?.low);
+
+  const volume =
+    nonNegative(
+      raw.volume ??
+      raw.ohlc?.volume
+    ) ??
+    nonNegative(prev?.volume);
+
+  const vwap =
+    positive(
+      raw.vwap ??
+      raw.average_price
+    ) ??
+    positive(prev?.vwap);
+
+  const avgVolume =
+    positive(
+      raw.avgVolume ??
+      raw.average_volume
+    ) ??
+    positive(prev?.avgVolume);
+
+  const tradeAt =
+    positive(
+      raw.lastTradeAt ??
+      raw.last_trade_time
+    ) ??
+    positive(prev?.lastTradeAt);
+
+  /*
+   * Do not infer previous close or OHLC from LTP.
+   *
+   * Percentage is calculated only when a real previous close
+   * is available, using unrounded input values.
+   */
+  const result = {
+    symbol: sym,
+
+    ltp: round2(ltp),
+
+    open: rounded(open),
+    high: rounded(high),
+    low: rounded(low),
+
+    prevClose: rounded(prevClose),
+
+    changePct:
+      prevClose === null
+        ? null
+        : round2(
+            ((ltp - prevClose) / prevClose) * 100
+          ),
+
+    changePts:
+      prevClose === null
+        ? null
+        : round2(ltp - prevClose),
+
+    volume:
+      volume === null
+        ? null
+        : Math.round(volume),
+  };
+
+  if (vwap !== null) {
+    result.vwap = round2(vwap);
+  }
+
+  if (avgVolume !== null) {
+    result.avgVolume = Math.round(avgVolume);
+  }
+
+  if (tradeAt !== null) {
+    result.lastTradeAt = Math.round(tradeAt);
+  }
+
+  return result;
+}
+
+/**
+ * Normalize actual option-chain fields without inventing missing legs.
+ *
+ * Decimal strikes are preserved exactly as supplied.
  */
 export function normalizeAtmPremium(raw) {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
 
-  const strike = Number(raw.strike);
-  if (!isFiniteNum(strike) || !(strike > 0)) return null;
+  const strike = positive(raw.strike);
 
-  const ceLtp = nonNegOr(Number(raw.ceLtp), 0);
-  const peLtp = nonNegOr(Number(raw.peLtp), 0);
-  const itmCeLtp = nonNegOr(Number(raw.itmCeLtp), 0);
-  const itmPeLtp = nonNegOr(Number(raw.itmPeLtp), 0);
+  if (strike === null) {
+    return null;
+  }
 
-  // Must have at least one valid quoted option leg
-  if (!(ceLtp > 0) && !(peLtp > 0) && !(itmCeLtp > 0) && !(itmPeLtp > 0)) {
+  const ceLtp = nonNegative(raw.ceLtp);
+  const peLtp = nonNegative(raw.peLtp);
+
+  const itmCeLtp = nonNegative(raw.itmCeLtp);
+  const itmPeLtp = nonNegative(raw.itmPeLtp);
+
+  const hasQuotedLeg = [
+    ceLtp,
+    peLtp,
+    itmCeLtp,
+    itmPeLtp,
+  ].some(
+    (n) => n !== null && n > 0
+  );
+
+  if (!hasQuotedLeg) {
     return null;
   }
 
   return {
-    strike: Math.round(strike),
-    expiry: Number(raw.expiry) || 0,
+    // Preserve decimal strikes such as 152.5.
+    strike,
+
+    expiry: positive(raw.expiry),
+
     ceKey: String(raw.ceKey || ''),
     peKey: String(raw.peKey || ''),
-    ceLtp: round2(ceLtp),
-    peLtp: round2(peLtp),
-    ceBid: nonNegOr(Number(raw.ceBid), 0),
-    ceAsk: nonNegOr(Number(raw.ceAsk), 0),
-    ceOi: nonNegOr(Number(raw.ceOi), 0),
-    peBid: nonNegOr(Number(raw.peBid), 0),
-    peAsk: nonNegOr(Number(raw.peAsk), 0),
-    peOi: nonNegOr(Number(raw.peOi), 0),
-    itmCeStrike: posOr(Number(raw.itmCeStrike), 0),
+
+    ceLtp: rounded(ceLtp),
+    peLtp: rounded(peLtp),
+
+    ceBid: nonNegative(raw.ceBid),
+    ceAsk: nonNegative(raw.ceAsk),
+    ceOi: nonNegative(raw.ceOi),
+
+    peBid: nonNegative(raw.peBid),
+    peAsk: nonNegative(raw.peAsk),
+    peOi: nonNegative(raw.peOi),
+
+    itmCeStrike: positive(raw.itmCeStrike),
     itmCeKey: String(raw.itmCeKey || ''),
-    itmCeLtp: round2(itmCeLtp),
-    itmCeBid: nonNegOr(Number(raw.itmCeBid), 0),
-    itmCeAsk: nonNegOr(Number(raw.itmCeAsk), 0),
-    itmCeOi: nonNegOr(Number(raw.itmCeOi), 0),
-    itmPeStrike: posOr(Number(raw.itmPeStrike), 0),
+    itmCeLtp: rounded(itmCeLtp),
+    itmCeBid: nonNegative(raw.itmCeBid),
+    itmCeAsk: nonNegative(raw.itmCeAsk),
+    itmCeOi: nonNegative(raw.itmCeOi),
+
+    itmPeStrike: positive(raw.itmPeStrike),
     itmPeKey: String(raw.itmPeKey || ''),
-    itmPeLtp: round2(itmPeLtp),
-    itmPeBid: nonNegOr(Number(raw.itmPeBid), 0),
-    itmPeAsk: nonNegOr(Number(raw.itmPeAsk), 0),
-    itmPeOi: nonNegOr(Number(raw.itmPeOi), 0),
-    updatedAt: isFiniteNum(Number(raw.updatedAt)) ? Math.round(Number(raw.updatedAt)) : Date.now(),
+    itmPeLtp: rounded(itmPeLtp),
+    itmPeBid: nonNegative(raw.itmPeBid),
+    itmPeAsk: nonNegative(raw.itmPeAsk),
+    itmPeOi: nonNegative(raw.itmPeOi),
+
+    updatedAt: positive(raw.updatedAt),
   };
 }
 
 /**
- * Builds the canonical wire snapshot payload served by /api/quotes.
+ * Existing schema-1 wire snapshot.
+ *
+ * `at` means last cache update. It is not proof that every
+ * individual quote is live or equally fresh.
  */
-export function marketSnapshot({ at, date, quotes, atmPremiums }) {
+export function marketSnapshot({
+  at,
+  date,
+  quotes,
+  atmPremiums,
+}) {
   return {
     schema: 1,
-    at: Math.round(at),
+    at: Math.round(at || 0),
     date,
     quotes,
     atmPremiums,
@@ -149,102 +294,206 @@ export function marketSnapshot({ at, date, quotes, atmPremiums }) {
 }
 
 /**
- * Creates the high-performance in-memory market cache with atomic disk persistence.
+ * Create one in-memory market cache per server process.
  */
-export function createMarketCache({ dataDir = '' } = {}) {
+export function createMarketCache({
+  dataDir = '',
+} = {}) {
   const quotes = new Map();
   const atmPremiums = new Map();
 
+  const latestPath = dataDir
+    ? path.join(dataDir, 'latest.json')
+    : '';
+
   let updatedAt = 0;
   let sessionDate = istDateKey();
+
   let dirty = true;
   let cachedPayload = null;
   let cachedJson = '';
 
-  const latestPath = dataDir ? path.join(dataDir, 'latest.json') : '';
+  /**
+   * Clear cached values when the IST calendar date changes.
+   *
+   * This prevents previous-day values from being treated as
+   * current-session values.
+   */
+  function rollSession(at) {
+    const day = istDateKey(at);
 
-  function markDirty(at = Date.now()) {
+    if (day !== sessionDate) {
+      quotes.clear();
+      atmPremiums.clear();
+
+      sessionDate = day;
+      updatedAt = 0;
+      dirty = true;
+    }
+  }
+
+  function markDirty(at) {
     updatedAt = at;
-    sessionDate = istDateKey(at);
     dirty = true;
   }
 
-  function mergeQuotes(batch, at = Date.now()) {
-    if (!batch || typeof batch !== 'object') return 0;
-    let changed = 0;
-
-    for (const [symbol, raw] of Object.entries(batch)) {
-      const canonical = resolveInstrumentSymbol(symbol) || String(symbol || '').toUpperCase().trim();
-      if (!canonical) continue;
-
-      const next = normalizeQuote(canonical, raw, quotes.get(canonical) || null);
-      if (!next) continue;
-
-      quotes.set(canonical, next);
-      changed += 1;
+  /**
+   * Merge a batch of spot quotes into the current-session cache.
+   */
+  function mergeQuotes(
+    batch,
+    at = Date.now()
+  ) {
+    if (
+      !batch ||
+      typeof batch !== 'object' ||
+      !Number.isFinite(at) ||
+      at <= 0
+    ) {
+      return 0;
     }
 
-    if (changed > 0) markDirty(at);
+    rollSession(at);
+
+    let changed = 0;
+
+    for (
+      const [symbol, raw] of Object.entries(batch)
+    ) {
+      const sym = canonical(symbol);
+
+      if (!sym) {
+        continue;
+      }
+
+      const next = normalizeQuote(
+        sym,
+        raw,
+        quotes.get(sym)
+      );
+
+      if (next) {
+        quotes.set(sym, next);
+        changed += 1;
+      }
+    }
+
+    if (changed > 0) {
+      markDirty(at);
+    }
+
     return changed;
   }
 
-  function setAtmPremiums(mapObj, at = Date.now()) {
-    if (!mapObj || typeof mapObj !== 'object') return 0;
-    let changed = 0;
-
-    for (const [symbol, raw] of Object.entries(mapObj)) {
-      const canonical = resolveInstrumentSymbol(symbol) || String(symbol || '').toUpperCase().trim();
-      if (!canonical) continue;
-
-      const next = normalizeAtmPremium(raw);
-      if (!next) continue;
-
-      atmPremiums.set(canonical, next);
-      changed += 1;
+  /**
+   * Merge available real ATM / ITM premium records.
+   *
+   * A partial batch does not delete symbols missing from that batch.
+   * Individual premium freshness must be handled by the provider
+   * and consuming route.
+   */
+  function setAtmPremiums(
+    batch,
+    at = Date.now()
+  ) {
+    if (
+      !batch ||
+      typeof batch !== 'object' ||
+      !Number.isFinite(at) ||
+      at <= 0
+    ) {
+      return 0;
     }
 
-    if (changed > 0) markDirty(at);
+    rollSession(at);
+
+    let changed = 0;
+
+    for (
+      const [symbol, raw] of Object.entries(batch)
+    ) {
+      const sym = canonical(symbol);
+
+      const next = sym
+        ? normalizeAtmPremium(raw)
+        : null;
+
+      if (next) {
+        atmPremiums.set(sym, next);
+        changed += 1;
+      }
+    }
+
+    if (changed > 0) {
+      markDirty(at);
+    }
+
     return changed;
   }
 
-  function rebuildIfDirty() {
-    if (!dirty && cachedPayload) return;
+  /**
+   * Rebuild cached JSON only when data changes.
+   */
+  function rebuild() {
+    // Clear yesterday's data even if no new update has arrived.
+    rollSession(Date.now());
+
+    if (!dirty && cachedPayload) {
+      return;
+    }
 
     cachedPayload = marketSnapshot({
-      at: updatedAt || Date.now(),
+      at: updatedAt,
       date: sessionDate,
+
       quotes: Object.fromEntries(quotes),
-      atmPremiums: Object.fromEntries(atmPremiums),
+
+      atmPremiums: Object.fromEntries(
+        atmPremiums
+      ),
     });
 
     cachedJson = JSON.stringify(cachedPayload);
+
     dirty = false;
   }
 
   function getSnapshot() {
-    rebuildIfDirty();
+    rebuild();
     return cachedPayload;
   }
 
   function getSnapshotJson() {
-    rebuildIfDirty();
+    rebuild();
     return cachedJson;
   }
 
   function getQuote(symbol) {
-    const canonical = resolveInstrumentSymbol(symbol) || String(symbol || '').toUpperCase().trim();
-    return quotes.get(canonical) || null;
+    rollSession(Date.now());
+
+    return (
+      quotes.get(canonical(symbol)) ||
+      null
+    );
   }
 
+  /*
+   * Existing routes expect Map objects.
+   * Treat these maps as read-only outside this module.
+   */
   function getQuotesMap() {
+    rollSession(Date.now());
     return quotes;
   }
 
   function getAtmPremiumsMap() {
+    rollSession(Date.now());
     return atmPremiums;
   }
 
   function getSummary() {
+    rollSession(Date.now());
+
     return {
       at: updatedAt || null,
       date: sessionDate,
@@ -254,55 +503,176 @@ export function createMarketCache({ dataDir = '' } = {}) {
   }
 
   /**
-   * Atomic crash-proof disk write: writes to `.tmp` file and replaces via POSIX atomic rename.
+   * Save snapshot using a temporary file in the same directory
+   * followed by rename.
+   *
+   * This helps prevent readers from seeing a partially written file.
+   * It does not guarantee survival of every power-loss scenario.
    */
   function saveToDisk() {
-    if (!latestPath || quotes.size === 0) return false;
+    rollSession(Date.now());
+
+    if (!latestPath || quotes.size === 0) {
+      return false;
+    }
+
+    let tmp = '';
 
     try {
-      const json = getSnapshotJson();
-      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(dataDir, {
+        recursive: true,
+      });
 
-      const tmpPath = `${latestPath}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-      fs.writeFileSync(tmpPath, json, 'utf8');
-      fs.renameSync(tmpPath, latestPath);
+      tmp =
+        `${latestPath}.` +
+        `${process.pid}.` +
+        `${Date.now()}.` +
+        `${Math.random().toString(36).slice(2)}.tmp`;
+
+      /*
+       * Marker prevents restoring older snapshots that may
+       * contain fabricated previous-close or OHLC values.
+       */
+      const payload = {
+        ...getSnapshot(),
+        cacheFormat: 'market-file-v2',
+      };
+
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify(payload),
+        {
+          encoding: 'utf8',
+          flag: 'wx',
+        }
+      );
+
+      fs.renameSync(tmp, latestPath);
+
       return true;
     } catch (err) {
-      console.warn('[MarketFile] saveToDisk skipped:', err?.message || err);
+      if (tmp) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // Ignore temporary-file cleanup errors.
+        }
+      }
+
+      console.warn(
+        '[MarketFile] saveToDisk failed:',
+        err?.message || err
+      );
+
       return false;
     }
   }
 
   /**
-   * Restores latest saved state from disk on server boot.
+   * Restore only a current-day snapshot written by this version.
+   *
+   * Old snapshots are deliberately rejected because the previous
+   * implementation could fabricate missing market values.
    */
   function loadFromDisk() {
-    if (!latestPath || !fs.existsSync(latestPath)) return false;
+    if (!latestPath) {
+      return false;
+    }
 
     try {
-      const raw = fs.readFileSync(latestPath, 'utf8');
-      const parsed = JSON.parse(raw);
+      const content = fs.readFileSync(
+        latestPath,
+        'utf8'
+      );
 
-      if (!parsed || parsed.schema !== 1 || typeof parsed.quotes !== 'object') {
+      const parsed = JSON.parse(content);
+
+      if (
+        !parsed ||
+        parsed.schema !== 1 ||
+        parsed.cacheFormat !== 'market-file-v2' ||
+        parsed.date !== istDateKey() ||
+        !Number.isFinite(parsed.at) ||
+        parsed.at <= 0 ||
+        istDateKey(parsed.at) !== parsed.date ||
+        !parsed.quotes ||
+        typeof parsed.quotes !== 'object' ||
+        Array.isArray(parsed.quotes)
+      ) {
         return false;
       }
 
-      const at = isFiniteNum(parsed.at) ? parsed.at : Date.now();
-      mergeQuotes(parsed.quotes, at);
+      /*
+       * Build temporary maps first.
+       * Invalid or empty snapshots must not erase current state.
+       */
+      const nextQuotes = new Map();
+      const nextPremiums = new Map();
 
-      if (parsed.atmPremiums && typeof parsed.atmPremiums === 'object') {
-        setAtmPremiums(parsed.atmPremiums, at);
+      for (
+        const [symbol, raw] of
+        Object.entries(parsed.quotes)
+      ) {
+        const sym = canonical(symbol);
+
+        const next = sym
+          ? normalizeQuote(sym, raw)
+          : null;
+
+        if (next) {
+          nextQuotes.set(sym, next);
+        }
       }
 
-      if (typeof parsed.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)) {
-        sessionDate = parsed.date;
+      if (nextQuotes.size === 0) {
+        return false;
       }
 
+      if (
+        parsed.atmPremiums &&
+        typeof parsed.atmPremiums === 'object'
+      ) {
+        for (
+          const [symbol, raw] of
+          Object.entries(parsed.atmPremiums)
+        ) {
+          const sym = canonical(symbol);
+
+          const next = sym
+            ? normalizeAtmPremium(raw)
+            : null;
+
+          if (next) {
+            nextPremiums.set(sym, next);
+          }
+        }
+      }
+
+      quotes.clear();
+      atmPremiums.clear();
+
+      for (const entry of nextQuotes) {
+        quotes.set(...entry);
+      }
+
+      for (const entry of nextPremiums) {
+        atmPremiums.set(...entry);
+      }
+
+      sessionDate = parsed.date;
+      updatedAt = parsed.at;
       dirty = true;
-      console.log(`[MarketFile] Restored ${quotes.size} quotes and ${atmPremiums.size} ATM premiums from snapshot.`);
-      return quotes.size > 0;
+
+      return true;
     } catch (err) {
-      console.warn('[MarketFile] loadFromDisk ignored corrupted snapshot:', err?.message || err);
+      // Missing snapshot on first boot is expected.
+      if (err?.code !== 'ENOENT') {
+        console.warn(
+          '[MarketFile] loadFromDisk failed:',
+          err?.message || err
+        );
+      }
+
       return false;
     }
   }
@@ -310,12 +680,15 @@ export function createMarketCache({ dataDir = '' } = {}) {
   return {
     mergeQuotes,
     setAtmPremiums,
+
     getSnapshot,
     getSnapshotJson,
+
     getQuote,
     getQuotesMap,
     getAtmPremiumsMap,
     getSummary,
+
     saveToDisk,
     loadFromDisk,
   };

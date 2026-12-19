@@ -1,81 +1,35 @@
 /**
- * ============================================================================
  * FILE: server/INSTRUMENTS_DATA.mjs
- * STEP 02/16 — SPOT INSTRUMENT CATALOGUE & CANONICAL LOOKUPS
- * ============================================================================
- * Single Responsibility: In-memory spot instrument catalogue and atomic
- * snapshot replacement with grouped indices and canonical symbol/key lookups.
+ * Spot catalogue: six core indices, sector roles and F&O stock snapshot.
  *
- * Stock snapshot: 19 December 2026, taken from exchange instrument metadata.
- * It requires a separate refresh mechanism; it is not a live eligibility feed.
- * Contract metadata was used only to identify eligible stock underlyings.
- * No derivative prices or open-interest data are included in this catalogue.
+ * Stock list is a dated bootstrap snapshot, NOT a live eligibility feed.
+ * A separate refresh module must fetch and validate official sources and
+ * synchronize the provider, Flow Engine, caches and DATA_HUB after replacement.
  *
- * FINNIFTY and NIFTY_FIN_SERVICE are two display roles for the same spot key.
- * Only the core record enters ALL_INSTRUMENTS; sector metadata remains available.
- * Lookup by either role resolves to FINNIFTY. Consumers must map that canonical
- * quote back to the sector role where needed.
- * ============================================================================
+ * FINNIFTY and NIFTY_FIN_SERVICE are display roles for one spot key.
+ * Sector is optional business classification supplied by the caller; index
+ * membership is not a substitute. Missing classification is never guessed.
  */
-
-function defineInstrument(
-  symbol,
-  name,
-  instrumentKey,
-  isIndex = false
-) {
-  return Object.freeze({
-    symbol,
-    name,
-    instrumentKey,
-    isIndex,
-  });
+function defineInstrument(symbol, name, instrumentKey, isIndex = false, sector) {
+  const item = { symbol, name, instrumentKey, isIndex };
+  if (sector !== undefined) item.sector = sector;
+  return Object.freeze(item);
 }
 
 // 1. CORE BENCHMARK INDICES (6)
 
 export const TRACKED_INDICES = Object.freeze([
-  defineInstrument(
-    'NIFTY',
-    'Nifty 50',
-    'NSE_INDEX|Nifty 50',
-    true
-  ),
+  defineInstrument('NIFTY', 'Nifty 50', 'NSE_INDEX|Nifty 50', true),
 
-  defineInstrument(
-    'BANKNIFTY',
-    'Bank Nifty',
-    'NSE_INDEX|Nifty Bank',
-    true
-  ),
+  defineInstrument('BANKNIFTY', 'Bank Nifty', 'NSE_INDEX|Nifty Bank', true),
 
-  defineInstrument(
-    'FINNIFTY',
-    'Nifty Financial Services',
-    'NSE_INDEX|Nifty Fin Service',
-    true
-  ),
+  defineInstrument('FINNIFTY', 'Nifty Financial Services', 'NSE_INDEX|Nifty Fin Service', true),
 
-  defineInstrument(
-    'MIDCPNIFTY',
-    'Nifty Midcap Select',
-    'NSE_INDEX|NIFTY MID SELECT',
-    true
-  ),
+  defineInstrument('MIDCPNIFTY', 'Nifty Midcap Select', 'NSE_INDEX|NIFTY MID SELECT', true),
 
-  defineInstrument(
-    'SENSEX',
-    'Sensex',
-    'BSE_INDEX|SENSEX',
-    true
-  ),
+  defineInstrument('SENSEX', 'Sensex', 'BSE_INDEX|SENSEX', true),
 
-  defineInstrument(
-    'INDIAVIX',
-    'India VIX',
-    'NSE_INDEX|India VIX',
-    true
-  ),
+  defineInstrument('INDIAVIX', 'India VIX', 'NSE_INDEX|India VIX', true),
 ]);
 
 // 2. SECTOR AND THEMATIC INDICES CURRENTLY USED BY THIS PROJECT (22)
@@ -331,287 +285,160 @@ export let TRACKED_STOCKS = Object.freeze([
   defineInstrument('ZYDUSLIFE', 'ZYDUS LIFESCIENCES LTD', 'NSE_EQ|INE010B01027'),
 ]);
 
-// 4. ATOMICALLY REPLACEABLE CATALOGUE STATE
-//
-// Static records are a dated bootstrap snapshot, not a live data source.
-// A separate refresh coordinator must validate official downloads, call
-// replaceStockUniverse, update subscriptions, and publish freshness to clients.
-
+// Catalogue bindings are live exports. Consumers storing old array references
+// must replace their own snapshots after a successful refresh.
 let BY_SYMBOL_MAP = new Map();
 let BY_KEY_MAP = new Map();
-
 let catalogueMeta = Object.freeze({
   source: 'bundled-snapshot',
   sourceDate: '2026-12-19',
   updatedAt: null,
   revision: 0,
 });
-
 export let ALL_INSTRUMENTS = Object.freeze([]);
 
 function buildCatalogue(stocks) {
   const records = [];
   const bySymbol = new Map();
   const byKey = new Map();
-
-  for (
-    const item of [
-      ...TRACKED_INDICES,
-      ...TRACKED_SECTOR_INDICES,
-      ...stocks,
-    ]
-  ) {
+  for (const item of [...TRACKED_INDICES, ...TRACKED_SECTOR_INDICES, ...stocks]) {
     const symbol = item.symbol.toUpperCase().trim();
     const key = item.instrumentKey.toUpperCase();
     const existing = byKey.get(key);
-
-    // Same official index has core and sector display roles.
-    if (
-      existing &&
-      existing.symbol === 'FINNIFTY' &&
-      symbol === 'NIFTY_FIN_SERVICE'
-    ) {
-      continue;
-    }
-
+    // Both roles reference the same real index. Subscribe once.
+    if (existing && existing.symbol === 'FINNIFTY' && symbol === 'NIFTY_FIN_SERVICE') continue;
     if (bySymbol.has(symbol) || existing) {
-      throw new Error(
-        `[Instruments] Duplicate symbol or key: ${symbol}`
-      );
+      throw new Error(`[Instruments] Duplicate symbol or key: ${symbol}`);
     }
-
     records.push(item);
     bySymbol.set(symbol, item);
     byKey.set(key, item);
     byKey.set(key.replace('|', ':'), item);
   }
-
-  return {
-    records: Object.freeze(records),
-    bySymbol,
-    byKey,
-  };
+  return { records: Object.freeze(records), bySymbol, byKey };
 }
 
 function publishCatalogue(stocks, meta) {
-  // Build first: failed validation leaves current state untouched.
+  // Build everything first. Any error leaves the published state untouched.
   const next = buildCatalogue(stocks);
-
   TRACKED_STOCKS = stocks;
   ALL_INSTRUMENTS = next.records;
   BY_SYMBOL_MAP = next.bySymbol;
   BY_KEY_MAP = next.byKey;
   catalogueMeta = Object.freeze(meta);
 }
-
 publishCatalogue(TRACKED_STOCKS, catalogueMeta);
 
 /**
- * Apply a previously validated official F&O stock-underlying snapshot.
- *
- * This function does not download data or verify the caller's source.
- * Consumers retaining old array references must explicitly refresh them.
- *
- * @param {Array<{symbol: string, name: string, instrumentKey: string}>} rows
- * @param {{sourceDate: string, updatedAt: number}} meta
+ * Atomically publish a caller-validated stock snapshot.
+ * rows: {symbol, name, instrumentKey, sector?}[]
+ * meta: {sourceDate: 'YYYY-MM-DD', updatedAt: epochMilliseconds}
+ * `sector`, when provided, must be a caller-validated business-sector ID
+ * understood by DATA_HUB. Omit it when classification is unknown.
+ * This function does not verify the source, completeness, freshness or sector
+ * authority and does not notify or update other modules.
  */
 export function replaceStockUniverse(rows, meta) {
   if (!Array.isArray(rows) || rows.length === 0) {
-    throw new Error(
-      '[Instruments] A non-empty stock snapshot is required.'
-    );
+    throw new Error('[Instruments] A non-empty stock snapshot is required.');
   }
-
-  if (
-    !meta ||
-    typeof meta.sourceDate !== 'string' ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(meta.sourceDate) ||
-    !Number.isFinite(meta.updatedAt) ||
-    meta.updatedAt <= 0
-  ) {
-    throw new Error(
-      '[Instruments] Snapshot date and update timestamp are required.'
-    );
+  if (!meta || typeof meta.sourceDate !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(meta.sourceDate) ||
+      !Number.isFinite(meta.updatedAt) || meta.updatedAt <= 0) {
+    throw new Error('[Instruments] Snapshot date and update timestamp are required.');
   }
-
-  const parsedDate = new Date(
-    `${meta.sourceDate}T00:00:00Z`
-  );
-
-  if (
-    !Number.isFinite(parsedDate.getTime()) ||
-    parsedDate.toISOString().slice(0, 10) !== meta.sourceDate
-  ) {
-    throw new Error(
-      '[Instruments] Invalid snapshot date.'
-    );
+  const parsedDate = new Date(`${meta.sourceDate}T00:00:00Z`);
+  if (!Number.isFinite(parsedDate.getTime()) ||
+      parsedDate.toISOString().slice(0, 10) !== meta.sourceDate) {
+    throw new Error('[Instruments] Invalid snapshot date.');
   }
-
   if (meta.sourceDate < catalogueMeta.sourceDate) {
-    throw new Error(
-      '[Instruments] Older snapshot rejected.'
-    );
+    throw new Error('[Instruments] Older snapshot rejected.');
   }
-
-  const nextStocks = Object.freeze(
-    rows.map((row) => {
-      if (
-        !row ||
-        typeof row.symbol !== 'string' ||
-        typeof row.name !== 'string' ||
-        typeof row.instrumentKey !== 'string'
-      ) {
-        throw new Error(
-          '[Instruments] Invalid stock record.'
-        );
+  // Same-date refreshes must not overwrite a newer publication.
+  if (meta.sourceDate === catalogueMeta.sourceDate &&
+      catalogueMeta.updatedAt !== null && meta.updatedAt < catalogueMeta.updatedAt) {
+    throw new Error('[Instruments] Older update timestamp rejected.');
+  }
+  const nextStocks = Object.freeze(rows.map((row) => {
+    if (!row || typeof row.symbol !== 'string' || typeof row.name !== 'string' ||
+        typeof row.instrumentKey !== 'string') {
+      throw new Error('[Instruments] Invalid stock record.');
+    }
+    const symbol = row.symbol.trim().toUpperCase();
+    const name = row.name.trim();
+    const key = row.instrumentKey.trim();
+    if (!/^[A-Z0-9][A-Z0-9&._-]*$/.test(symbol) || !name ||
+        !/^NSE_EQ\|[A-Z0-9]+$/.test(key)) {
+      throw new Error(`[Instruments] Invalid spot stock record: ${symbol}`);
+    }
+    let sector;
+    if (row.sector !== undefined && row.sector !== null) {
+      if (typeof row.sector !== 'string' || !row.sector.trim() || row.sector.length > 100) {
+        throw new Error(`[Instruments] Invalid sector: ${symbol}`);
       }
-
-      const symbol = row.symbol.trim().toUpperCase();
-      const name = row.name.trim();
-      const key = row.instrumentKey.trim();
-
-      if (
-        !/^[A-Z0-9][A-Z0-9&._-]*$/.test(symbol) ||
-        !name ||
-        !/^NSE_EQ\|[A-Z0-9]+$/.test(key)
-      ) {
-        throw new Error(
-          `[Instruments] Invalid spot stock record: ${symbol}`
-        );
-      }
-
-      return defineInstrument(
-        symbol,
-        name,
-        key
-      );
-    })
-  );
-
+      sector = row.sector.trim();
+    }
+    return defineInstrument(symbol, name, key, false, sector);
+  }));
   publishCatalogue(nextStocks, {
-    source: 'validated-refresh',
+    source: 'validated-refresh', // Caller asserts validation; not independently verified here.
     sourceDate: meta.sourceDate,
     updatedAt: meta.updatedAt,
     revision: catalogueMeta.revision + 1,
   });
-
   return catalogueMeta;
 }
 
-/**
- * Returns metadata only.
- * Age and market-session freshness are caller policy.
- */
+/** Catalogue timestamp is source metadata, not a freshness guarantee. */
 export function getInstrumentCatalogueStatus() {
   return catalogueMeta;
 }
 
-// Common Display / Demerger Aliases
-
+// Aliases are resolved only when the target exists in the current catalogue.
 const ALIAS_MAP = Object.freeze({
-  'NIFTY 50': 'NIFTY',
-  NIFTY50: 'NIFTY',
-  'BANK NIFTY': 'BANKNIFTY',
-  'NIFTY BANK': 'BANKNIFTY',
-  'FIN NIFTY': 'FINNIFTY',
-  'NIFTY FIN SERVICE': 'FINNIFTY',
-  'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
-  NIFTY_FIN_SERVICE: 'FINNIFTY',
-  'MIDCAP NIFTY': 'MIDCPNIFTY',
-  'NIFTY MID SELECT': 'MIDCPNIFTY',
-  'BSE SENSEX': 'SENSEX',
-  'INDIA VIX': 'INDIAVIX',
-  TATAMOTORS: 'TMPV',
-  ZOMATO: 'ETERNAL',
-  LTIM: 'LTM',
-  'MCDOWELL-N': 'UNITDSPR',
-  MOTHERSUMI: 'MOTHERSON',
+  'NIFTY 50': 'NIFTY', NIFTY50: 'NIFTY',
+  'BANK NIFTY': 'BANKNIFTY', 'NIFTY BANK': 'BANKNIFTY',
+  'FIN NIFTY': 'FINNIFTY', 'NIFTY FIN SERVICE': 'FINNIFTY',
+  'NIFTY FINANCIAL SERVICES': 'FINNIFTY', NIFTY_FIN_SERVICE: 'FINNIFTY',
+  'MIDCAP NIFTY': 'MIDCPNIFTY', 'NIFTY MID SELECT': 'MIDCPNIFTY',
+  'BSE SENSEX': 'SENSEX', 'INDIA VIX': 'INDIAVIX',
+  TATAMOTORS: 'TMPV', ZOMATO: 'ETERNAL', LTIM: 'LTM',
+  'MCDOWELL-N': 'UNITDSPR', MOTHERSUMI: 'MOTHERSON',
 });
 
-/**
- * Resolves a query, alias, or instrument key to its canonical symbol.
- */
+function currentAlias(value) {
+  if (!Object.hasOwn(ALIAS_MAP, value)) return null;
+  const target = ALIAS_MAP[value];
+  return BY_SYMBOL_MAP.has(target) ? target : null;
+}
+
+/** Resolve a symbol, supported alias, or spot instrument key. */
 export function resolveInstrumentSymbol(query) {
-  if (!query || typeof query !== 'string') {
-    return null;
-  }
-
-  const trimmed = query.trim();
-
-  if (!trimmed) {
-    return null;
-  }
-
-  const upper = trimmed.toUpperCase();
-
-  if (BY_SYMBOL_MAP.has(upper)) {
-    return upper;
-  }
-
-  if (ALIAS_MAP[upper]) {
-    return ALIAS_MAP[upper];
-  }
-
-  const byKey =
-    BY_KEY_MAP.get(trimmed) ||
-    BY_KEY_MAP.get(upper);
-
-  if (byKey) {
-    return byKey.symbol;
-  }
-
+  if (typeof query !== 'string' || !query.trim()) return null;
+  const upper = query.trim().toUpperCase();
+  if (BY_SYMBOL_MAP.has(upper)) return upper;
+  const alias = currentAlias(upper);
+  if (alias) return alias;
+  const byKey = BY_KEY_MAP.get(upper);
+  if (byKey) return byKey.symbol;
   const cleaned = upper
     .replace(/^(NSE|BSE):/, '')
     .replace(/^(NSE_EQ|BSE_EQ|NSE_INDEX|BSE_INDEX)[|:]/, '')
     .replace(/\.(NS|BO)$/, '')
     .replace(/-(EQ|BE|BL|SM)$/, '')
     .trim();
-
-  if (BY_SYMBOL_MAP.has(cleaned)) {
-    return cleaned;
-  }
-
-  if (ALIAS_MAP[cleaned]) {
-    return ALIAS_MAP[cleaned];
-  }
-
-  return null;
+  if (BY_SYMBOL_MAP.has(cleaned)) return cleaned;
+  return currentAlias(cleaned);
 }
 
-/**
- * Returns the catalogue instrument definition when found.
- */
 export function getInstrument(symbolOrKey) {
-  const sym = resolveInstrumentSymbol(symbolOrKey);
-
-  if (sym) {
-    return BY_SYMBOL_MAP.get(sym);
-  }
-
-  const trimmed =
-    typeof symbolOrKey === 'string'
-      ? symbolOrKey.trim()
-      : '';
-
-  return (
-    BY_KEY_MAP.get(trimmed) ||
-    BY_KEY_MAP.get(trimmed.toUpperCase())
-  );
+  const symbol = resolveInstrumentSymbol(symbolOrKey);
+  return symbol ? BY_SYMBOL_MAP.get(symbol) : undefined;
 }
-
-/**
- * Resolves a catalogue instrument key.
- * Catalogue freshness is handled separately.
- */
 export function resolveInstrumentKey(symbolOrKey) {
   return getInstrument(symbolOrKey)?.instrumentKey || null;
 }
-
-/**
- * Checks whether a symbol belongs to the tracked indices.
- */
 export function isIndexSymbol(symbol) {
-  return Boolean(
-    getInstrument(symbol)?.isIndex
-  );
+  return Boolean(getInstrument(symbol)?.isIndex);
 }

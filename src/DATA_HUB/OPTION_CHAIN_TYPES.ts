@@ -5,13 +5,15 @@
  * OPTION CHAIN & SCHEMA-1 CONTRACT TYPE SYSTEM
  * Single Responsibility: Pure TypeScript Type Definitions, Wire Contracts,
  * and Schema-1 Tuple Index Constants.
- * Zero UI, Zero Network Fetch, Zero `any`.
+ * No UI or network fetch; tuple index constants exist at runtime.
+ * Raw wire types describe expected values, not runtime validation.
  * ============================================================================
  */
 
 export type ContractSide = 'CE' | 'PE';
 export type InstrumentKind = 'index' | 'stock';
 export type ExpiryMoneyness = 'all' | 'itm' | 'otm';
+
 export type OptionChainServiceStatus =
   | 'idle'
   | 'loading'
@@ -20,7 +22,8 @@ export type OptionChainServiceStatus =
   | 'error';
 
 /**
- * Canonical Schema-1 Tuple Slot Indices (eliminates magic array indices in parsers).
+ * Canonical Schema-1 Tuple Slot Indices
+ * (eliminates magic array indices in parsers).
  */
 export const CONTRACT_TUPLE_INDEX = Object.freeze({
   STRIKE: 0,
@@ -41,7 +44,7 @@ export const CONTRACT_TUPLE_INDEX = Object.freeze({
   DAY_LOW: 15,
   LAST_TRADE_AT: 16,
   DELTA: 17,
-  MIN_LENGTH: 17,
+  MIN_LENGTH: 17, // 17 base slots; delta at index 17 is optional.
 } as const);
 
 /**
@@ -55,22 +58,22 @@ export const CONTRACT_TUPLE_INDEX = Object.freeze({
 export type RawContractTuple = [
   number,                    // 0: strike
   0 | 1,                     // 1: side (0 = CE, 1 = PE)
-  number,                    // 2: ltp
+  number | null,             // 2: ltp
   number | null,             // 3: prevClose
-  number,                    // 4: oi
+  number | null,             // 4: oi
   number | null,             // 5: prevOi
-  number,                    // 6: volume
+  number | null,             // 6: volume
   number | null,             // 7: prevVolumeLots
-  number,                    // 8: avgPrice
+  number | null,             // 8: avgPrice
   number | null,             // 9: iv
-  number,                    // 10: bid
-  number,                    // 11: ask
-  number,                    // 12: bidQty
-  number,                    // 13: askQty
+  number | null,             // 10: bid
+  number | null,             // 11: ask
+  number | null,             // 12: bidQty
+  number | null,             // 13: askQty
   number | null,             // 14: dayHigh
   number | null,             // 15: dayLow
   number | null,             // 16: lastTradeAt
-  number | null | undefined  // 17: delta (optional)
+  (number | null)?           // 17: delta (optional)
 ];
 
 /**
@@ -99,10 +102,15 @@ export interface RawMarketFilePayload {
   series: RawMarketSeriesPayload[];
   minutes?: Array<[string, number]>;
   ladders?: Record<string, string[]>;
+
+  // Server may report partial data when some chains are unavailable.
+  status?: 'partial' | 'complete';
+  missingCount?: number;
 }
 
 /**
- * Sanitized & Strongly-Typed Option Contract Quote.
+ * Existing normalized contract quote. Runtime parser determines validity.
+ * Some numeric defaults in that parser still require null-handling review.
  */
 export interface ParsedContractQuote {
   strike: number;
@@ -196,7 +204,7 @@ export interface OptionLegFilterOptions {
 }
 
 /**
- * Canonical Read-Only Option Chain Diagnostics for Alert Bell & System Doctor Agent.
+ * Canonical Read-Only Option Chain Diagnostics for Alert Bell & System Doctor.
  */
 export interface OptionChainDiagnostics {
   readonly isPolling: boolean;

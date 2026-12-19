@@ -1,166 +1,472 @@
 /**
- * ============================================================================
  * FILE: server/ROUTES/CANDLES.mjs
- * STEP 13/16 — SPOT CANDLES (HISTORICAL & INTRADAY) ROUTE HANDLER
- * ============================================================================
- * Single Responsibility: Serves `GET /api/candles/history` and
- * `GET /api/candles/intraday` strictly for Spot instruments (stocks and indices).
- * Includes bounded LRU in-memory caching and concurrent in-flight deduplication
- * to prevent upstream rate-limit exhaustion.
+ * STEP 13/16 — SPOT CANDLES ROUTE
  *
- * Strict Rule #3 Compliance:
- *   - 100% SPOT CANDLES ONLY.
- *   - ZERO Futures candles.
- * ============================================================================
+ * Serves:
+ *   GET /api/candles/history
+ *   GET /api/candles/intraday
+ *
+ * Spot-only historical and intraday candle route with a bounded,
+ * per-provider cache and concurrent request deduplication.
+ *
+ * No synthetic candles are created here.
+ * Actual API availability and market data need live tests.
  */
 
 import { CONFIG } from '../CONFIG.mjs';
 
-const SECURITY_HEADERS = Object.freeze({
-  'Content-Type': 'application/json; charset=utf-8',
-  'Cache-Control': 'no-store, no-cache, must-revalidate',
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer',
-  'Access-Control-Allow-Origin': CONFIG.SERVER.CORS_ORIGIN,
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+const HEADERS = Object.freeze({
+  'Content-Type':
+    'application/json; charset=utf-8',
+
+  'Cache-Control':
+    'no-store, no-cache, must-revalidate',
+
+  'X-Content-Type-Options':
+    'nosniff',
+
+  'Referrer-Policy':
+    'no-referrer',
+
+  'Access-Control-Allow-Origin':
+    CONFIG.SERVER.CORS_ORIGIN,
+
+  'Access-Control-Allow-Methods':
+    'GET, HEAD, OPTIONS',
+
+  'Access-Control-Allow-Headers':
+    'Content-Type, Authorization',
 });
 
-function sendJson(res, statusCode, data) {
-  res.writeHead(statusCode, SECURITY_HEADERS);
-  res.end(JSON.stringify(data));
-}
+const HISTORY_INTERVALS = new Set([
+  '1minute',
+  '30minute',
+  'day',
+  'week',
+  'month',
+]);
 
-const upstreamStatus = (err) => ([401, 403, 429].includes(err?.status) ? err.status : 502);
+const INTRADAY_INTERVALS = new Set([
+  '1minute',
+  '30minute',
+]);
 
-// LRU In-memory candle cache & promise coalescer
-const candleCache = new Map();
-const candleInflight = new Map();
+/**
+ * Only cash-equity and index spot keys are accepted.
+ * Derivative segments such as NSE_FO are rejected.
+ */
+const SPOT_KEY =
+  /^(NSE_EQ|BSE_EQ|NSE_INDEX|BSE_INDEX)\|[^|/]+$/i;
 
-async function getCachedCandles(key, ttlMs, loader) {
-  const hit = candleCache.get(key);
-  if (hit && Date.now() - hit.at < ttlMs) {
-    return hit.value;
-  }
+const MAX_CACHE = 400;
+const MAX_INFLIGHT = 200;
 
-  if (candleInflight.has(key)) {
-    return candleInflight.get(key);
-  }
+/**
+ * Separate cache and in-flight requests per provider instance.
+ *
+ * This prevents results from one provider instance being reused
+ * for a different provider instance.
+ */
+const states = new WeakMap();
 
-  const promise = (async () => {
-    const value = await loader();
-    candleCache.set(key, { at: Date.now(), value });
+/**
+ * HEAD returns status and headers without a response body.
+ */
+function respond(
+  req,
+  res,
+  code,
+  data
+) {
+  res.writeHead(code, HEADERS);
 
-    // Bounded LRU eviction
-    if (candleCache.size > 400) {
-      const oldest = [...candleCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 100);
-      for (const [k] of oldest) candleCache.delete(k);
-    }
-    return value;
-  })().finally(() => {
-    candleInflight.delete(key);
-  });
-
-  candleInflight.set(key, promise);
-  return promise;
+  return res.end(
+    req.method === 'HEAD'
+      ? undefined
+      : JSON.stringify(data)
+  );
 }
 
 /**
- * Route handler for `GET /api/candles/history` and `GET /api/candles/intraday`.
- *
- * @param {import('node:http').IncomingMessage} req
- * @param {import('node:http').ServerResponse} res
- * @param {URL} url
- * @param {string} pathname
- * @param {Object} context
- * @param {Object} context.provider - Active Upstox provider instance
+ * Check both YYYY-MM-DD format and actual calendar validity.
  */
-export async function handleCandlesRoute(req, res, url, pathname, { provider }) {
+function validDate(value) {
+  if (
+    typeof value !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(value)
+  ) {
+    return false;
+  }
+
+  const date = new Date(
+    `${value}T00:00:00Z`
+  );
+
+  return (
+    Number.isFinite(date.getTime()) &&
+    date.toISOString().slice(0, 10) === value
+  );
+}
+
+/**
+ * Get or create one provider's cache state.
+ */
+function getState(provider) {
+  let state = states.get(provider);
+
+  if (!state) {
+    state = {
+      cache: new Map(),
+      inflight: new Map(),
+    };
+
+    states.set(provider, state);
+  }
+
+  return state;
+}
+
+/**
+ * Load candles from cache or provider.
+ *
+ * - Same concurrent request shares one upstream promise.
+ * - Cache hits refresh LRU order.
+ * - Only array-shaped provider results are cached.
+ * - Empty arrays are allowed as valid empty candle results.
+ */
+async function getCached(
+  provider,
+  key,
+  ttl,
+  loader
+) {
+  const {
+    cache,
+    inflight,
+  } = getState(provider);
+
+  const hit = cache.get(key);
+
+  if (
+    hit &&
+    Date.now() - hit.at < ttl
+  ) {
+    // Refresh actual LRU recency on hit.
+    cache.delete(key);
+    cache.set(key, hit);
+
+    return hit.value;
+  }
+
+  if (hit) {
+    cache.delete(key);
+  }
+
+  if (inflight.has(key)) {
+    return inflight.get(key);
+  }
+
+  if (inflight.size >= MAX_INFLIGHT) {
+    const error = new Error(
+      'Candle request capacity reached'
+    );
+
+    error.status = 503;
+
+    throw error;
+  }
+
+  const pending = (async () => {
+    const value = await loader();
+
+    if (!Array.isArray(value)) {
+      throw new Error(
+        'Invalid candle response'
+      );
+    }
+
+    cache.set(key, {
+      at: Date.now(),
+      value,
+    });
+
+    while (cache.size > MAX_CACHE) {
+      const oldestKey =
+        cache.keys().next().value;
+
+      cache.delete(oldestKey);
+    }
+
+    return value;
+  })().finally(() => {
+    inflight.delete(key);
+  });
+
+  inflight.set(key, pending);
+
+  return pending;
+}
+
+/**
+ * Handle historical and intraday spot candle requests.
+ *
+ * Existing INDEX.mjs provides the active provider.
+ */
+export async function handleCandlesRoute(
+  req,
+  res,
+  url,
+  pathname,
+  { provider } = {}
+) {
+  /**
+   * CORS preflight.
+   */
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
-      ...SECURITY_HEADERS,
-      'Access-Control-Max-Age': '86400',
+      ...HEADERS,
+
+      'Access-Control-Max-Age':
+        '86400',
     });
+
     return res.end();
   }
 
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    return sendJson(res, 405, {
-      success: false,
-      error: 'Method Not Allowed',
-    });
+  /**
+   * Only GET and HEAD are supported.
+   */
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'HEAD'
+  ) {
+    return respond(
+      req,
+      res,
+      405,
+      {
+        success: false,
+        error: 'Method Not Allowed',
+      }
+    );
   }
 
-  // 1. Historical Candles: GET /api/candles/history
-  if (pathname === '/api/candles/history') {
-    const symbol = url.searchParams.get('symbol') || url.searchParams.get('instrumentKey');
-    const interval = url.searchParams.get('interval') || '1minute';
-    const toDate = url.searchParams.get('toDate');
-    const fromDate = url.searchParams.get('fromDate');
+  const history =
+    pathname === '/api/candles/history';
 
-    if (!symbol || !toDate || !fromDate) {
-      return sendJson(res, 400, {
+  const intraday =
+    pathname === '/api/candles/intraday';
+
+  if (!history && !intraday) {
+    return respond(
+      req,
+      res,
+      404,
+      {
         success: false,
-        error: 'Missing query parameters: symbol (or instrumentKey), interval, toDate, fromDate are required.',
-      });
-    }
+        error: 'Route Not Found',
+      }
+    );
+  }
 
-    try {
-      const cacheKey = `hist|${symbol}|${interval}|${fromDate}|${toDate}`;
-      const candles = await getCachedCandles(cacheKey, 5 * 60_000, () =>
-        provider.historicalCandles(symbol, interval, toDate, fromDate)
-      );
+  /**
+   * The route depends on the provider for instrument resolution
+   * and real upstream candle requests.
+   */
+  const method = history
+    ? 'historicalCandles'
+    : 'intradayCandles';
 
-      return sendJson(res, 200, {
+  if (
+    !provider ||
+    typeof provider !== 'object' ||
+    typeof provider.resolveInstrumentKey !==
+      'function' ||
+    typeof provider[method] !== 'function'
+  ) {
+    return respond(
+      req,
+      res,
+      503,
+      {
+        success: false,
+        error: 'Candle provider unavailable',
+      }
+    );
+  }
+
+  const symbol = String(
+    url?.searchParams?.get('symbol') ||
+    url?.searchParams?.get('instrumentKey') ||
+    ''
+  ).trim();
+
+  const interval = String(
+    url?.searchParams?.get('interval') ||
+    '1minute'
+  ).trim();
+
+  /**
+   * Validate query input at the route boundary.
+   */
+  const validSymbol =
+    symbol.length > 0 &&
+    symbol.length <= 120 &&
+    /^[A-Za-z0-9&._:| -]+$/.test(symbol);
+
+  if (!validSymbol) {
+    return respond(
+      req,
+      res,
+      400,
+      {
+        success: false,
+        error: 'Invalid symbol or instrumentKey',
+      }
+    );
+  }
+
+  const allowedIntervals = history
+    ? HISTORY_INTERVALS
+    : INTRADAY_INTERVALS;
+
+  if (!allowedIntervals.has(interval)) {
+    return respond(
+      req,
+      res,
+      400,
+      {
+        success: false,
+        error: 'Invalid candle interval',
+      }
+    );
+  }
+
+  /**
+   * Resolve through the provider, then independently check that
+   * the resolved key belongs to an allowed spot segment.
+   */
+  let key;
+
+  try {
+    key = provider.resolveInstrumentKey(
+      symbol
+    );
+  } catch {
+    key = null;
+  }
+
+  if (
+    typeof key !== 'string' ||
+    !SPOT_KEY.test(key)
+  ) {
+    return respond(
+      req,
+      res,
+      400,
+      {
+        success: false,
+        error: 'Unknown or non-spot instrument',
+      }
+    );
+  }
+
+  const toDate = history
+    ? url.searchParams.get('toDate')
+    : null;
+
+  const fromDate = history
+    ? url.searchParams.get('fromDate')
+    : null;
+
+  if (
+    history &&
+    (
+      !validDate(toDate) ||
+      !validDate(fromDate) ||
+      fromDate > toDate
+    )
+  ) {
+    return respond(
+      req,
+      res,
+      400,
+      {
+        success: false,
+        error: 'Invalid candle date range',
+      }
+    );
+  }
+
+  const cacheKey = JSON.stringify([
+    history ? 'history' : 'intraday',
+    key,
+    interval,
+    fromDate,
+    toDate,
+  ]);
+
+  try {
+    const candles = await getCached(
+      provider,
+
+      cacheKey,
+
+      history
+        ? 5 * 60_000
+        : 3_000,
+
+      () =>
+        history
+          ? provider.historicalCandles(
+              key,
+              interval,
+              toDate,
+              fromDate
+            )
+          : provider.intradayCandles(
+              key,
+              interval
+            )
+    );
+
+    return respond(
+      req,
+      res,
+      200,
+      {
         success: true,
+
+        // Preserve the existing response fields used by DATA_HUB.
         symbol,
         interval,
-        count: Array.isArray(candles) ? candles.length : 0,
-        candles: candles || [],
-      });
-    } catch (err) {
-      return sendJson(res, upstreamStatus(err), {
+        count: candles.length,
+        candles,
+      }
+    );
+  } catch (err) {
+    const status = [
+      401,
+      403,
+      429,
+      503,
+    ].includes(err?.status)
+      ? err.status
+      : 502;
+
+    /*
+     * Do not expose raw upstream messages or internal paths.
+     */
+    return respond(
+      req,
+      res,
+      status,
+      {
         success: false,
-        error: err?.message || 'Failed to fetch historical candles.',
-      });
-    }
+
+        error:
+          'Candle data unavailable. Please retry.',
+      }
+    );
   }
-
-  // 2. Intraday Candles: GET /api/candles/intraday
-  if (pathname === '/api/candles/intraday') {
-    const symbol = url.searchParams.get('symbol') || url.searchParams.get('instrumentKey');
-    const interval = url.searchParams.get('interval') || '1minute';
-
-    if (!symbol) {
-      return sendJson(res, 400, {
-        success: false,
-        error: 'Missing query parameter: symbol (or instrumentKey) is required.',
-      });
-    }
-
-    try {
-      const cacheKey = `intra|${symbol}|${interval}`;
-      const candles = await getCachedCandles(cacheKey, 3_000, () =>
-        provider.intradayCandles(symbol, interval)
-      );
-
-      return sendJson(res, 200, {
-        success: true,
-        symbol,
-        interval,
-        count: Array.isArray(candles) ? candles.length : 0,
-        candles: candles || [],
-      });
-    } catch (err) {
-      return sendJson(res, upstreamStatus(err), {
-        success: false,
-        error: err?.message || 'Failed to fetch intraday candles.',
-      });
-    }
-  }
-
-  return sendJson(res, 404, {
-    success: false,
-    error: 'Route Not Found',
-  });
 }

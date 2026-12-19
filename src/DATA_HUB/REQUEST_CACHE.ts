@@ -1,5 +1,3 @@
-// src/DATA_HUB/REQUEST_CACHE.ts
-
 import {
   API_TIMEOUTS,
   calculateBackoffWithJitter,
@@ -10,23 +8,6 @@ import {
   isTransientError,
   retryBudget,
 } from './API_CONFIG';
-
-/**
- * ============================================================================
- * CENTRAL SHARED GET REQUEST DEDUPLICATION, TAGGED LRU CACHE & SWR ENGINE
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
- *
- * Single Responsibility: Coalescing concurrent identical GET requests,
- * ref-counted AbortSignal cancellation, opt-in race-safe Stale-While-Revalidate
- * (SWR) with subscriber broadcast & monotonic sequence guard, memory-lean JSON
- * caching, invalid-JSON payload protection, recursive deep-clone isolation,
- * in-memory cache mutation, tag-based surgical eviction, RFC 7231 Retry-After
- * telemetry, and token-bucket retries.
- *
- * Zero domain logic, zero UI, zero fake fallback data, zero external links.
- * ============================================================================
- */
 
 interface SettledEntry {
   status: number;
@@ -42,43 +23,28 @@ interface SettledEntry {
 
 interface CacheRecord {
   promise: Promise<SettledEntry>;
-  /** 0 while in-flight; epoch ms expiry timestamp once settled */
   until: number;
-  /** Timestamp till the data is considered 100% fresh */
   freshUntil: number;
-  /** Timestamp till the data can be served stale while revalidating in background */
   staleUntil: number;
   settledValue?: SettledEntry;
   isRevalidating?: boolean;
-  /** Monotonic sequence counter to prevent out-of-order SWR background updates */
   revalidateSeq: number;
   swrAbortController?: AbortController;
   abortController: AbortController;
-  /** Counts EVERY active caller (both with and without AbortSignal) */
   totalWaiters: number;
   expiryTimer: ReturnType<typeof globalThis.setTimeout> | null;
-  /** Associated cache tags for surgical eviction (e.g. ['quotes', 'realtime']) */
   tags: Set<string>;
 }
 
 export interface SharedFetchOptions {
-  /** Time (ms) the data remains completely fresh. Default: 1500ms. */
   ttlMs?: number;
-  /** Opt-in window (ms) to serve stale data while revalidating in background. Default: 0ms (no stale). */
   swrMs?: number;
-  /** Cache-buster query params stripped when computing the canonical dedupe key. */
   ignoreParams?: readonly string[];
-  /** Network timeout (ms) per attempt. Default: API_TIMEOUTS.DEFAULT (20,000ms). */
   timeoutMs?: number;
-  /** When true, skips settled TTL cache entries and triggers a fresh network flight. */
   bypassCache?: boolean;
-  /** Automatic retries on transient 408/429/500/502/503/504 or network glitches. Default: 1. */
   retries?: number;
-  /** Optional tags for surgical bulk invalidation (e.g. ['quotes'], ['candles']) */
   tags?: readonly string[];
-  /** When true, deep-clones parsed JSON per caller to isolate mutations. Default: true. */
   clonePayload?: boolean;
-  /** When true, bypasses in-memory TTL caching if server sends Cache-Control: no-store. Default: false. */
   respectCacheControl?: boolean;
 }
 
@@ -112,7 +78,7 @@ type CacheUpdateListener = (event: CacheUpdateEvent) => void;
 
 const DEFAULT_TTL_MS = 1_500;
 const DEFAULT_SWR_MS = 0;
-const DEFAULT_IGNORED_PARAMS = ['t', 'v', '_'] as const;
+const DEFAULT_IGNORED_PARAMS: readonly string[] = [];
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 const MAX_CACHE_ENTRIES = 120;
 const MIN_RETRY_DELAY_MS = 100;
@@ -131,17 +97,16 @@ function notifyCacheUpdate(event: CacheUpdateEvent): void {
     try {
       listener(event);
     } catch {
-      // Isolate subscriber error
+      // Isolate listener failures.
     }
   });
 }
 
-/**
- * Subscribes to cache updates.
- * Returns an unsubscription teardown function.
- */
-export function subscribeCacheUpdate(listener: CacheUpdateListener): () => void {
+export function subscribeCacheUpdate(
+  listener: CacheUpdateListener
+): () => void {
   updateListeners.add(listener);
+
   return () => {
     updateListeners.delete(listener);
   };
@@ -156,11 +121,16 @@ function normalizeCacheKey(
       typeof location !== 'undefined' && location.origin
         ? location.origin
         : 'http://localhost';
+
     const parsed = new URL(url, base);
-    for (let i = 0; i < ignoreParams.length; i++) {
-      parsed.searchParams.delete(ignoreParams[i]);
+
+    for (const param of ignoreParams) {
+      parsed.searchParams.delete(param);
     }
+
     parsed.searchParams.sort();
+    parsed.hash = '';
+
     return parsed.toString();
   } catch {
     return url;
@@ -175,7 +145,10 @@ function clearRecordTimer(record: CacheRecord): void {
 }
 
 function abortBackgroundSwr(record: CacheRecord): void {
-  if (record.swrAbortController && !record.swrAbortController.signal.aborted) {
+  if (
+    record.swrAbortController &&
+    !record.swrAbortController.signal.aborted
+  ) {
     record.swrAbortController.abort(
       new DOMException(
         'Background cache revalidation cancelled.',
@@ -183,21 +156,33 @@ function abortBackgroundSwr(record: CacheRecord): void {
       )
     );
   }
+
   record.swrAbortController = undefined;
   record.isRevalidating = false;
 }
 
-function deleteCacheEntry(key: string, expected?: CacheRecord): void {
-  const cur = cacheStore.get(key);
-  if (!cur) return;
-  if (expected && cur !== expected) return;
-  clearRecordTimer(cur);
-  abortBackgroundSwr(cur);
+function deleteCacheEntry(
+  key: string,
+  expected?: CacheRecord
+): void {
+  const current = cacheStore.get(key);
+
+  if (!current) return;
+  if (expected && current !== expected) return;
+
+  clearRecordTimer(current);
+  abortBackgroundSwr(current);
   cacheStore.delete(key);
 }
 
 function sweepExpired(now: number): void {
-  if (now < nextSweepAt && cacheStore.size <= MAX_CACHE_ENTRIES) return;
+  if (
+    now < nextSweepAt &&
+    cacheStore.size <= MAX_CACHE_ENTRIES
+  ) {
+    return;
+  }
+
   nextSweepAt = now + 10_000;
 
   for (const [key, record] of cacheStore.entries()) {
@@ -206,14 +191,15 @@ function sweepExpired(now: number): void {
     }
   }
 
-  // Enforce strict O(1) insertion-order LRU cap on settled entries
   if (cacheStore.size > MAX_CACHE_ENTRIES) {
     const overflow = cacheStore.size - MAX_CACHE_ENTRIES;
     let removed = 0;
+
     for (const [key, record] of cacheStore.entries()) {
       if (record.until > 0) {
         deleteCacheEntry(key, record);
         removed += 1;
+
         if (removed >= overflow) break;
       }
     }
@@ -238,28 +224,39 @@ function buildResponse(settled: SettledEntry): Response {
   );
 }
 
-function createAbortError(signal?: AbortSignal | null): unknown {
-  if (signal?.reason !== undefined) return signal.reason;
-  return new DOMException('The operation was aborted.', 'AbortError');
-}
-
-/**
- * Parses Retry-After header supporting both integer seconds ("5")
- * and RFC 7231 HTTP-Date timestamps ("Sat, 12 Dec 2026 21:30:00 GMT").
- */
-function parseRetryAfterMs(retryAfterHeader: string | null): number | undefined {
-  if (!retryAfterHeader) return undefined;
-  const trimmed = retryAfterHeader.trim();
-  if (!trimmed) return undefined;
-
-  const parsedSec = Number(trimmed);
-  if (Number.isFinite(parsedSec) && parsedSec > 0) {
-    return Math.round(parsedSec * 1_000);
+function createAbortError(
+  signal?: AbortSignal | null
+): unknown {
+  if (signal?.reason !== undefined) {
+    return signal.reason;
   }
 
-  const parsedDateMs = Date.parse(trimmed);
-  if (Number.isFinite(parsedDateMs)) {
-    const deltaMs = parsedDateMs - Date.now();
+  return new DOMException(
+    'The operation was aborted.',
+    'AbortError'
+  );
+}
+
+function parseRetryAfterMs(
+  retryAfterHeader: string | null
+): number | undefined {
+  if (!retryAfterHeader) return undefined;
+
+  const trimmed = retryAfterHeader.trim();
+
+  if (!trimmed) return undefined;
+
+  const seconds = Number(trimmed);
+
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.round(seconds * 1_000);
+  }
+
+  const dateMs = Date.parse(trimmed);
+
+  if (Number.isFinite(dateMs)) {
+    const deltaMs = dateMs - Date.now();
+
     if (deltaMs > 0) {
       return Math.round(deltaMs);
     }
@@ -279,13 +276,21 @@ function computeRetryDelayMs(
     );
   }
 
-  return calculateBackoffWithJitter(attempt, 350, MAX_RETRY_DELAY_MS);
+  return calculateBackoffWithJitter(
+    attempt,
+    350,
+    MAX_RETRY_DELAY_MS
+  );
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+function sleepAbortable(
+  ms: number,
+  signal: AbortSignal
+): Promise<void> {
   if (signal.aborted) {
     return Promise.reject(createAbortError(signal));
   }
+
   return new Promise<void>((resolve, reject) => {
     const timer = globalThis.setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
@@ -301,10 +306,6 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/**
- * Parses JSON safely once, flagging malformed/HTML payloads via `jsonParseError`
- * so `sharedFetchJson` never mistakes a broken 200 HTML page for valid null data.
- */
 function parseAndCacheJson(settled: SettledEntry): void {
   if (settled.hasParsedJson) return;
 
@@ -316,6 +317,7 @@ function parseAndCacheJson(settled: SettledEntry): void {
   }
 
   const rawBody = settled.body ?? '';
+
   if (rawBody.trim().length === 0) {
     settled.parsedJson = null;
     settled.hasParsedJson = true;
@@ -327,6 +329,7 @@ function parseAndCacheJson(settled: SettledEntry): void {
     settled.parsedJson = JSON.parse(rawBody) as unknown;
     settled.hasParsedJson = true;
     settled.jsonParseError = false;
+
     if (settled.status >= 200 && settled.status < 300) {
       settled.body = undefined;
     }
@@ -337,10 +340,6 @@ function parseAndCacheJson(settled: SettledEntry): void {
   }
 }
 
-/**
- * Recursive deep clone fallback with circular-reference protection when
- * `structuredClone` is unavailable or encounters non-cloneable descriptors.
- */
 function deepCloneFallback(
   value: unknown,
   seen = new WeakMap<object, unknown>()
@@ -358,37 +357,48 @@ function deepCloneFallback(
   }
 
   if (Array.isArray(value)) {
-    const arrCopy: unknown[] = new Array(value.length);
-    seen.set(value, arrCopy);
+    const copy: unknown[] = new Array(value.length);
+    seen.set(value, copy);
+
     for (let i = 0; i < value.length; i += 1) {
-      arrCopy[i] = deepCloneFallback(value[i], seen);
+      copy[i] = deepCloneFallback(value[i], seen);
     }
-    return arrCopy;
+
+    return copy;
   }
 
-  const sourceObj = value as Record<string, unknown>;
-  const objCopy: Record<string, unknown> = {};
-  seen.set(value, objCopy);
-  const keys = Object.keys(sourceObj);
-  for (let i = 0; i < keys.length; i += 1) {
-    const k = keys[i];
-    objCopy[k] = deepCloneFallback(sourceObj[k], seen);
+  const source = value as Record<string, unknown>;
+  const copy: Record<string, unknown> = {};
+
+  seen.set(value, copy);
+
+  for (const key of Object.keys(source)) {
+    Object.defineProperty(copy, key, {
+      value: deepCloneFallback(source[key], seen),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
-  return objCopy;
+
+  return copy;
 }
 
-/**
- * Deep clones plain data when requested to guarantee caller isolation.
- */
-function cloneDataPayload<T>(source: unknown, shouldClone = true): T | null {
+function cloneDataPayload<T>(
+  source: unknown,
+  shouldClone = true
+): T | null {
   if (source === null || source === undefined) return null;
-  if (!shouldClone || typeof source !== 'object') return source as T;
+
+  if (!shouldClone || typeof source !== 'object') {
+    return source as T;
+  }
 
   if (typeof structuredClone === 'function') {
     try {
       return structuredClone(source) as T;
     } catch {
-      // Fallback below if structuredClone encounters non-cloneable descriptors
+      // Fall back below.
     }
   }
 
@@ -400,6 +410,7 @@ function formatJsonResult<T>(
   shouldClone = true
 ): SharedJsonResult<T> {
   const ok = settled.status >= 200 && settled.status < 300;
+
   parseAndCacheJson(settled);
 
   if (settled.jsonParseError) {
@@ -417,18 +428,26 @@ function formatJsonResult<T>(
   }
 
   if (!ok) {
-    const errPayload = settled.parsedJson as Record<string, unknown> | null;
-    const msg =
-      (errPayload &&
-        typeof errPayload.error === 'string' &&
-        errPayload.error) ||
+    const errorPayload =
+      settled.parsedJson as Record<string, unknown> | null;
+
+    const message =
+      (
+        errorPayload &&
+        typeof errorPayload.error === 'string' &&
+        errorPayload.error
+      ) ||
       settled.statusText ||
       `HTTP ${settled.status}`;
+
     return {
       ok: false,
       status: settled.status,
-      data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
-      error: msg,
+      data: cloneDataPayload<T>(
+        settled.parsedJson,
+        shouldClone
+      ),
+      error: message,
       ...(settled.retryAfterMs !== undefined
         ? { retryAfterMs: settled.retryAfterMs }
         : {}),
@@ -438,19 +457,16 @@ function formatJsonResult<T>(
   return {
     ok: true,
     status: settled.status,
-    data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
+    data: cloneDataPayload<T>(
+      settled.parsedJson,
+      shouldClone
+    ),
     ...(settled.retryAfterMs !== undefined
       ? { retryAfterMs: settled.retryAfterMs }
       : {}),
   };
 }
 
-/**
- * Ref-counted observer waiter:
- * Tracks ALL callers (both with and without AbortSignal).
- * Underlying network fetch is aborted ONLY when every active waiter has aborted
- * while the request is still in-flight.
- */
 function awaitWithCallerSignal(
   key: string,
   record: CacheRecord,
@@ -468,7 +484,10 @@ function awaitWithCallerSignal(
 
   if (!callerSignal) {
     return record.promise.finally(() => {
-      record.totalWaiters = Math.max(0, record.totalWaiters - 1);
+      record.totalWaiters = Math.max(
+        0,
+        record.totalWaiters - 1
+      );
     });
   }
 
@@ -476,11 +495,15 @@ function awaitWithCallerSignal(
     let settled = false;
 
     const releaseWaiter = (): void => {
-      record.totalWaiters = Math.max(0, record.totalWaiters - 1);
+      record.totalWaiters = Math.max(
+        0,
+        record.totalWaiters - 1
+      );
     };
 
     const onAbort = (): void => {
       if (settled) return;
+
       settled = true;
       releaseWaiter();
 
@@ -490,35 +513,39 @@ function awaitWithCallerSignal(
         !record.isRevalidating
       ) {
         deleteCacheEntry(key, record);
-        record.abortController.abort(createAbortError(callerSignal));
+        record.abortController.abort(
+          createAbortError(callerSignal)
+        );
       }
+
       reject(createAbortError(callerSignal));
     };
 
-    callerSignal.addEventListener('abort', onAbort, { once: true });
+    callerSignal.addEventListener('abort', onAbort, {
+      once: true,
+    });
 
     record.promise.then(
-      (val) => {
+      (value) => {
         if (settled) return;
+
         settled = true;
         callerSignal.removeEventListener('abort', onAbort);
         releaseWaiter();
-        resolve(val);
+        resolve(value);
       },
-      (err) => {
+      (error) => {
         if (settled) return;
+
         settled = true;
         callerSignal.removeEventListener('abort', onAbort);
         releaseWaiter();
-        reject(err);
+        reject(error);
       }
     );
   });
 }
 
-/**
- * Executes a network fetch attempt with fast-fail offline check and token-budget retry.
- */
 async function executeFetchWithRetry(
   url: string,
   restInit: RequestInit,
@@ -533,72 +560,92 @@ async function executeFetchWithRetry(
   let attempt = 0;
 
   for (;;) {
-    const { signal: attemptSignal, cleanup } = createTimeoutSignal(
-      timeoutMs,
-      sharedSignal
-    );
+    const { signal: attemptSignal, cleanup } =
+      createTimeoutSignal(timeoutMs, sharedSignal);
 
     try {
-      const res = await fetch(url, { ...restInit, signal: attemptSignal });
-      const body = await res.text();
+      const response = await fetch(url, {
+        ...restInit,
+        signal: attemptSignal,
+      });
+
+      const body = await response.text();
+
       const retryAfterMs = parseRetryAfterMs(
-        res.headers?.get?.('retry-after') ?? null
+        response.headers?.get?.('retry-after') ?? null
       );
 
       const cacheControl = (
-        res.headers?.get?.('cache-control') || ''
+        response.headers?.get?.('cache-control') || ''
       ).toLowerCase();
+
       const noStoreHeader =
-        cacheControl.includes('no-store') || cacheControl.includes('no-cache');
+        cacheControl.includes('no-store') ||
+        cacheControl.includes('no-cache');
 
       const settled: SettledEntry = {
-        status: res.status,
-        statusText: res.statusText ?? '',
+        status: response.status,
+        statusText: response.statusText ?? '',
         headers:
-          res.headers && typeof res.headers.entries === 'function'
-            ? [...res.headers.entries()]
+          response.headers &&
+          typeof response.headers.entries === 'function'
+            ? [...response.headers.entries()]
             : [],
         body,
         noStoreHeader,
-        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        ...(retryAfterMs !== undefined
+          ? { retryAfterMs }
+          : {}),
       };
 
       if (
-        !res.ok &&
+        !response.ok &&
         attempt < maxRetries &&
         !sharedSignal.aborted &&
         isBrowserOnline() &&
-        isRetryableHttpStatus(res.status) &&
+        isRetryableHttpStatus(response.status) &&
+        (
+          retryAfterMs === undefined ||
+          retryAfterMs <= MAX_RETRY_DELAY_MS
+        ) &&
         retryBudget.canRetry()
       ) {
         retryBudget.recordRetryAttempt();
-        const waitMs = computeRetryDelayMs(attempt, retryAfterMs);
+
+        const waitMs = computeRetryDelayMs(
+          attempt,
+          retryAfterMs
+        );
+
         attempt += 1;
         await sleepAbortable(waitMs, sharedSignal);
         continue;
       }
 
-      if (res.ok) {
+      if (response.ok) {
         retryBudget.recordSuccess();
       }
 
       return settled;
-    } catch (err: unknown) {
+    } catch (error: unknown) {
       if (
         attempt < maxRetries &&
         !sharedSignal.aborted &&
         isBrowserOnline() &&
-        !isAbortError(err) &&
-        isTransientError(err) &&
+        !isAbortError(error) &&
+        isTransientError(error) &&
         retryBudget.canRetry()
       ) {
         retryBudget.recordRetryAttempt();
+
         const waitMs = computeRetryDelayMs(attempt);
+
         attempt += 1;
         await sleepAbortable(waitMs, sharedSignal);
         continue;
       }
-      throw err;
+
+      throw error;
     } finally {
       cleanup();
     }
@@ -621,23 +668,32 @@ function getOrStartRequest(
     respectCacheControl = false,
   } = options;
 
-  const safeTtl = Math.max(0, Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS);
-  const safeSwr = Math.max(0, Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS);
+  const safeTtl = Math.max(
+    0,
+    Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS
+  );
+
+  const safeSwr = Math.max(
+    0,
+    Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS
+  );
 
   const now = Date.now();
+
   sweepExpired(now);
 
   const key = normalizeCacheKey(url, ignoreParams);
   const existing = cacheStore.get(key);
 
-  const safeRetries = Math.max(0, Math.min(2, Math.floor(retries)));
+  const safeRetries = Number.isFinite(retries)
+    ? Math.max(0, Math.min(2, Math.floor(retries)))
+    : 1;
+
   const { signal: _callerSignal, ...restInit } = init;
 
   if (existing) {
-    if (tags.length > 0) {
-      for (let t = 0; t < tags.length; t++) {
-        existing.tags.add(tags[t]);
-      }
+    for (const tag of tags) {
+      existing.tags.add(tag);
     }
 
     const isInFlight = existing.until === 0;
@@ -649,6 +705,7 @@ function getOrStartRequest(
         totalHits += 1;
         cacheStore.delete(key);
         cacheStore.set(key, existing);
+
         return { key, record: existing };
       }
 
@@ -657,8 +714,10 @@ function getOrStartRequest(
 
         if (!existing.isRevalidating) {
           existing.isRevalidating = true;
+
           const currentSeq = ++existing.revalidateSeq;
           const swrAbort = new AbortController();
+
           existing.swrAbortController = swrAbort;
 
           executeFetchWithRetry(
@@ -677,23 +736,37 @@ function getOrStartRequest(
                 return;
               }
 
-              if (settled.status >= 200 && settled.status < 300) {
-                if (respectCacheControl && settled.noStoreHeader) {
+              if (
+                settled.status >= 200 &&
+                settled.status < 300
+              ) {
+                if (
+                  respectCacheControl &&
+                  settled.noStoreHeader
+                ) {
                   deleteCacheEntry(key, existing);
                   return;
                 }
 
                 existing.settledValue = settled;
                 existing.promise = Promise.resolve(settled);
+
                 const settledAt = Date.now();
+
                 existing.freshUntil = settledAt + safeTtl;
-                existing.staleUntil = settledAt + safeTtl + safeSwr;
+
+                existing.staleUntil =
+                  settledAt + safeTtl + safeSwr;
+
                 existing.until = existing.staleUntil;
+
                 clearRecordTimer(existing);
-                existing.expiryTimer = globalThis.setTimeout(
-                  () => deleteCacheEntry(key, existing),
-                  safeTtl + safeSwr + 50
-                );
+
+                existing.expiryTimer =
+                  globalThis.setTimeout(
+                    () => deleteCacheEntry(key, existing),
+                    safeTtl + safeSwr + 50
+                  );
 
                 notifyCacheUpdate({
                   key,
@@ -704,18 +777,19 @@ function getOrStartRequest(
               }
             })
             .catch(() => {
-              // RFC 5861 stale-if-error: keep serving valid stale entry until staleUntil
+              // Keep the previous value until its stale window ends.
             })
             .finally(() => {
               if (existing.swrAbortController === swrAbort) {
                 existing.swrAbortController = undefined;
+                existing.isRevalidating = false;
               }
-              existing.isRevalidating = false;
             });
         }
 
         cacheStore.delete(key);
         cacheStore.set(key, existing);
+
         return { key, record: existing };
       }
     }
@@ -724,6 +798,7 @@ function getOrStartRequest(
   }
 
   totalMisses += 1;
+
   const sharedAbort = new AbortController();
   const initialTags = new Set<string>(tags);
 
@@ -736,6 +811,7 @@ function getOrStartRequest(
     totalWaiters: 0,
     expiryTimer: null,
     tags: initialTags,
+
     promise: executeFetchWithRetry(
       url,
       restInit,
@@ -744,45 +820,71 @@ function getOrStartRequest(
       sharedAbort.signal
     )
       .then((settled) => {
-        const isOk = settled.status >= 200 && settled.status < 300;
+        if (
+          cacheStore.get(key) !== record ||
+          record.revalidateSeq !== 0
+        ) {
+          return settled;
+        }
+
+        const isOk =
+          settled.status >= 200 && settled.status < 300;
+
         const blockedByHeader =
-          respectCacheControl && Boolean(settled.noStoreHeader);
+          respectCacheControl &&
+          Boolean(settled.noStoreHeader);
+
         const totalWindow = safeTtl + safeSwr;
 
         if (isOk && totalWindow > 0 && !blockedByHeader) {
           const settledAt = Date.now();
+
           record.freshUntil = settledAt + safeTtl;
           record.staleUntil = settledAt + totalWindow;
           record.until = record.staleUntil;
           record.settledValue = settled;
+
           record.expiryTimer = globalThis.setTimeout(() => {
             deleteCacheEntry(key, record);
           }, totalWindow + 50);
         } else {
           deleteCacheEntry(key, record);
         }
+
         return settled;
       })
-      .catch((err) => {
-        deleteCacheEntry(key, record);
-        throw err;
+      .catch((error) => {
+        if (record.revalidateSeq === 0) {
+          deleteCacheEntry(key, record);
+        }
+
+        throw error;
       }),
   };
 
   cacheStore.set(key, record);
+
   return { key, record };
 }
 
-/**
- * Deduplicated GET fetch returning an independent Response clone per caller.
- */
+function isShareableInit(init: RequestInit): boolean {
+  return (
+    (init.method || 'GET').toUpperCase() === 'GET' &&
+    Object.keys(init).every(
+      (key) =>
+        key === 'method' ||
+        key === 'signal' ||
+        key === 'cache'
+    )
+  );
+}
+
 export async function sharedFetch(
   url: string,
   init: RequestInit = {},
   options: SharedFetchOptions = {}
 ): Promise<Response> {
-  const method = (init.method || 'GET').toUpperCase();
-  if (method !== 'GET' || typeof Response === 'undefined') {
+  if (!isShareableInit(init) || typeof Response === 'undefined') {
     return fetch(url, init);
   }
 
@@ -790,16 +892,21 @@ export async function sharedFetch(
     throw createAbortError(init.signal);
   }
 
-  const { key, record } = getOrStartRequest(url, init, options);
-  const settled = await awaitWithCallerSignal(key, record, init.signal);
+  const { key, record } = getOrStartRequest(
+    url,
+    init,
+    options
+  );
+
+  const settled = await awaitWithCallerSignal(
+    key,
+    record,
+    init.signal
+  );
+
   return buildResponse(settled);
 }
 
-/**
- * Deduplicated GET fetch that parses JSON safely across all concurrent/cached callers.
- * Rejects malformed/HTML 2xx payloads cleanly and evicts poisoned cache entries.
- * Non-GET requests bypass the shared cache automatically.
- */
 export async function sharedFetchJson<T = unknown>(
   url: string,
   init: RequestInit = {},
@@ -812,19 +919,32 @@ export async function sharedFetchJson<T = unknown>(
   const shouldClone = options.clonePayload ?? true;
   const method = (init.method || 'GET').toUpperCase();
 
-  if (method !== 'GET') {
+  if (!isShareableInit(init)) {
     const { signal: callerSignal, ...restInit } = init;
-    const timeoutMs = options.timeoutMs ?? API_TIMEOUTS.DEFAULT;
+
+    const timeoutMs =
+      options.timeoutMs ?? API_TIMEOUTS.DEFAULT;
+
     const maxRetries = Math.max(
       0,
-      Math.min(2, Math.floor(options.retries ?? 0))
+      Math.min(
+        2,
+        Math.floor(
+          method === 'GET' ? options.retries ?? 1 : 0
+        )
+      )
     );
-    const abortCtrl = new AbortController();
-    const onCallerAbort = (): void =>
-      abortCtrl.abort(createAbortError(callerSignal));
+
+    const abortController = new AbortController();
+
+    const onCallerAbort = (): void => {
+      abortController.abort(createAbortError(callerSignal));
+    };
 
     if (callerSignal) {
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      callerSignal.addEventListener('abort', onCallerAbort, {
+        once: true,
+      });
     }
 
     try {
@@ -833,21 +953,37 @@ export async function sharedFetchJson<T = unknown>(
         restInit,
         timeoutMs,
         maxRetries,
-        abortCtrl.signal
+        abortController.signal
       );
+
       return formatJsonResult<T>(settled, shouldClone);
     } finally {
       if (callerSignal) {
-        callerSignal.removeEventListener('abort', onCallerAbort);
+        callerSignal.removeEventListener(
+          'abort',
+          onCallerAbort
+        );
       }
     }
   }
 
-  const { key, record } = getOrStartRequest(url, init, options);
-  const settled = await awaitWithCallerSignal(key, record, init.signal);
-  const result = formatJsonResult<T>(settled, shouldClone);
+  const { key, record } = getOrStartRequest(
+    url,
+    init,
+    options
+  );
 
-  // Never keep a malformed/HTML 2xx response in shared cache
+  const settled = await awaitWithCallerSignal(
+    key,
+    record,
+    init.signal
+  );
+
+  const result = formatJsonResult<T>(
+    settled,
+    shouldClone
+  );
+
   if (settled.jsonParseError && record.until > 0) {
     deleteCacheEntry(key, record);
   }
@@ -855,10 +991,6 @@ export async function sharedFetchJson<T = unknown>(
   return result;
 }
 
-/**
- * Updates cached data directly in memory from WebSocket/SSE ticks without HTTP round-trips
- * and broadcasts the update to subscribers.
- */
 export function setCachedData<T = unknown>(
   url: string,
   updater: T | ((prev: T | null) => T),
@@ -876,23 +1008,35 @@ export function setCachedData<T = unknown>(
     ignoreParams = DEFAULT_IGNORED_PARAMS,
   } = options;
 
-  const safeTtl = Math.max(0, Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS);
-  const safeSwr = Math.max(0, Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS);
+  const safeTtl = Math.max(
+    0,
+    Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS
+  );
+
+  const safeSwr = Math.max(
+    0,
+    Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS
+  );
 
   const key = normalizeCacheKey(url, ignoreParams);
   const existing = cacheStore.get(key);
 
-  let prevData: T | null = null;
+  let previousData: T | null = null;
+
   if (existing?.settledValue) {
     parseAndCacheJson(existing.settledValue);
+
     if (!existing.settledValue.jsonParseError) {
-      prevData = cloneDataPayload<T>(existing.settledValue.parsedJson, true);
+      previousData = cloneDataPayload<T>(
+        existing.settledValue.parsedJson,
+        true
+      );
     }
   }
 
   const rawNext =
     typeof updater === 'function'
-      ? (updater as (prev: T | null) => T)(prevData)
+      ? (updater as (prev: T | null) => T)(previousData)
       : updater;
 
   const safeNext = rawNext === undefined ? null : rawNext;
@@ -913,15 +1057,18 @@ export function setCachedData<T = unknown>(
   if (existing) {
     clearRecordTimer(existing);
     abortBackgroundSwr(existing);
+
     existing.settledValue = newSettled;
     existing.promise = Promise.resolve(newSettled);
     existing.freshUntil = settledAt + safeTtl;
     existing.staleUntil = settledAt + totalWindow;
     existing.until = existing.staleUntil;
     existing.revalidateSeq += 1;
-    if (tags.length > 0) {
-      for (let t = 0; t < tags.length; t++) existing.tags.add(tags[t]);
+
+    for (const tag of tags) {
+      existing.tags.add(tag);
     }
+
     existing.expiryTimer = globalThis.setTimeout(() => {
       deleteCacheEntry(key, existing);
     }, totalWindow + 50);
@@ -932,6 +1079,7 @@ export function setCachedData<T = unknown>(
       timestamp: settledAt,
       tags: Array.from(existing.tags),
     });
+
     return;
   }
 
@@ -965,35 +1113,35 @@ export function setCachedData<T = unknown>(
   });
 }
 
-/**
- * Synchronous in-memory Cache Inspector.
- * Returns cloned cached payload if present and valid, or null if expired or missing.
- */
 export function getCachedData<T = unknown>(
   url: string,
   ignoreParams: readonly string[] = DEFAULT_IGNORED_PARAMS
 ): T | null {
   const key = normalizeCacheKey(url, ignoreParams);
   const existing = cacheStore.get(key);
+
   if (!existing?.settledValue) return null;
 
   const now = Date.now();
+
   if (existing.until > 0 && existing.until <= now) {
     deleteCacheEntry(key, existing);
     return null;
   }
 
   parseAndCacheJson(existing.settledValue);
+
   if (existing.settledValue.jsonParseError) {
     deleteCacheEntry(key, existing);
     return null;
   }
-  return cloneDataPayload<T>(existing.settledValue.parsedJson, true);
+
+  return cloneDataPayload<T>(
+    existing.settledValue.parsedJson,
+    true
+  );
 }
 
-/**
- * Evicts a single cached URL entry cleanly (cancels its expiry timer and active SWR flight).
- */
 export function invalidateSharedFetch(
   url: string,
   ignoreParams: readonly string[] = DEFAULT_IGNORED_PARAMS
@@ -1002,54 +1150,59 @@ export function invalidateSharedFetch(
   deleteCacheEntry(key);
 }
 
-/**
- * Selectively invalidates cached requests matching a URL path prefix or substring.
- * Returns the count of evicted entries.
- */
-export function invalidateSharedFetchByPrefix(pathPrefix: string): number {
+export function invalidateSharedFetchByPrefix(
+  pathPrefix: string
+): number {
   if (!pathPrefix) return 0;
+
   const clean = pathPrefix.trim();
+
+  if (!clean) return 0;
+
   let count = 0;
+
   for (const [key, record] of cacheStore.entries()) {
     if (key.includes(clean)) {
       deleteCacheEntry(key, record);
       count += 1;
     }
   }
+
   return count;
 }
 
-/**
- * Selectively invalidates cached requests matching any of the specified cache tags.
- * Returns the count of evicted entries.
- */
-export function invalidateSharedFetchByTags(tags: readonly string[]): number {
+export function invalidateSharedFetchByTags(
+  tags: readonly string[]
+): number {
   if (!tags || tags.length === 0) return 0;
+
   const targetTags = new Set(
-    tags.map((t) => t.trim().toLowerCase()).filter(Boolean)
+    tags.map((tag) => tag.trim().toLowerCase()).filter(Boolean)
   );
+
   if (targetTags.size === 0) return 0;
 
   let count = 0;
+
   for (const [key, record] of cacheStore.entries()) {
     let matches = false;
+
     for (const tag of record.tags) {
       if (targetTags.has(tag.toLowerCase())) {
         matches = true;
         break;
       }
     }
+
     if (matches) {
       deleteCacheEntry(key, record);
       count += 1;
     }
   }
+
   return count;
 }
 
-/**
- * Clears all cached responses, cancels every pending eviction timer, and aborts active SWR flights.
- */
 export function clearSharedFetch(): void {
   for (const [key, record] of cacheStore.entries()) {
     deleteCacheEntry(key, record);
@@ -1060,18 +1213,19 @@ export function sharedFetchSize(): number {
   return cacheStore.size;
 }
 
-/**
- * Read-only cache telemetry snapshot for System Doctor & performance diagnostics.
- */
 export function getRequestCacheStats(): RequestCacheStats {
   let inFlightCount = 0;
   let revalidatingCount = 0;
+
   const allTags = new Set<string>();
 
-  cacheStore.forEach((rec) => {
-    if (rec.until === 0) inFlightCount += 1;
-    if (rec.isRevalidating) revalidatingCount += 1;
-    rec.tags.forEach((t) => allTags.add(t));
+  cacheStore.forEach((record) => {
+    if (record.until === 0) inFlightCount += 1;
+    if (record.isRevalidating) revalidatingCount += 1;
+
+    record.tags.forEach((tag) => {
+      allTags.add(tag);
+    });
   });
 
   return {

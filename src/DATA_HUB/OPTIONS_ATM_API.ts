@@ -8,10 +8,18 @@ import {
   isBrowserOnline,
   isTabVisible,
 } from './API_CONFIG';
+
 import { sharedFetchJson } from './REQUEST_CACHE';
-import type { AtmOptionRecord, SessionActivePredicate } from './MARKET_TYPES';
-import { getIndexStrikeStep, resolveIndexSymbol } from './MASTER_INDICES';
+
+import type {
+  AtmOptionRecord,
+  SessionActivePredicate,
+} from './MARKET_TYPES';
+
+import { resolveIndexSymbol } from './MASTER_INDICES';
 import { resolveStockSymbol } from './MASTER_STOCKS';
+import { universeStore } from './UNIVERSE_STORE';
+
 import {
   isMarketSessionTime,
   isExpirySettled,
@@ -19,21 +27,6 @@ import {
 } from '../SHARED_LIB/SESSION';
 
 export type { AtmOptionRecord };
-
-/**
- * ============================================================================
- * LIVE ATM & 1-ITM OPTION PREMIUMS API (/api/options/atm)
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
- *
- * Single Responsibility: Fast 20s ATM/1-ITM option LTP/OI cache, adaptive poller,
- * monotonic race-condition guard, shallow-diff listener guard, expiry-rollover
- * guard, HTTP status + Retry-After telemetry, and proactive ATM strike drift
- * detector with 20% hysteresis.
- *
- * Zero UI, Zero Fake Prices, Zero Legacy Imports, Strict TypeScript.
- * ============================================================================
- */
 
 export interface AtmDriftReport {
   readonly symbol: string;
@@ -61,184 +54,204 @@ interface AtmApiPayload {
   error?: unknown;
 }
 
-type AtmBatchListener = (records: Record<string, AtmOptionRecord>) => void;
-type SymbolAtmListener = (record: AtmOptionRecord | null) => void;
+type AtmBatchListener = (
+  records: Record<string, AtmOptionRecord>
+) => void;
 
-const FAST_POLL_INTERVAL_MS = 20_000;
-const SLOW_POLL_INTERVAL_MS = 90_000;
-const CACHE_TTL_MS = 2_000;
-const DRIFT_REFRESH_COOLDOWN_MS = 5_000;
-const ROLLOVER_REFRESH_COOLDOWN_MS = 60_000;
-const MAX_RETRY_AFTER_POLL_MS = 60_000;
+type SymbolAtmListener = (
+  record: AtmOptionRecord | null
+) => void;
 
-function readFinite(val: unknown): number | undefined {
-  if (typeof val === 'number') {
-    return Number.isFinite(val) ? val : undefined;
+const FAST = 20_000;
+const SLOW = 90_000;
+const DRIFT_COOLDOWN = 5_000;
+const ROLLOVER_COOLDOWN = 60_000;
+
+function num(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : undefined;
   }
-  if (typeof val === 'string' && val.trim().length > 0) {
-    const parsed = Number(val);
+
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : undefined;
   }
+
   return undefined;
 }
 
-function readPositive(val: unknown): number | undefined {
-  const num = readFinite(val);
-  return num !== undefined && num > 0 ? num : undefined;
+function positive(value: unknown): number | undefined {
+  const parsed = num(value);
+
+  return parsed !== undefined && parsed > 0
+    ? parsed
+    : undefined;
 }
 
-function canonicalizeSymbol(raw: string): string {
-  if (!raw) return '';
+function nonnegative(value: unknown): number | undefined {
+  const parsed = num(value);
+
+  return parsed !== undefined && parsed >= 0
+    ? parsed
+    : undefined;
+}
+
+function symbolOf(raw: string): string {
+  const symbol = (raw || '').trim();
+
+  if (!symbol) {
+    return '';
+  }
+
   return (
-    resolveIndexSymbol(raw) ??
-    resolveStockSymbol(raw) ??
-    raw.toUpperCase().trim()
+    universeStore.getInstrument(symbol)?.symbol ??
+    resolveIndexSymbol(symbol) ??
+    resolveStockSymbol(symbol) ??
+    symbol.toUpperCase()
   );
 }
 
-/**
- * Structural equality guard across all price, depth, OI, and strike fields
- * so unchanged 20s poll cycles preserve object references and emit zero re-renders.
- */
-function isAtmRecordUnchanged(
-  prev: AtmOptionRecord | undefined,
+function equal(
+  previous: AtmOptionRecord | undefined,
   next: AtmOptionRecord
 ): boolean {
-  if (!prev) return false;
+  if (!previous) return false;
+
+  const keys = Object.keys(next) as Array<
+    keyof AtmOptionRecord
+  >;
+
   return (
-    prev.strike === next.strike &&
-    prev.expiry === next.expiry &&
-    prev.ceKey === next.ceKey &&
-    prev.peKey === next.peKey &&
-    prev.ceLtp === next.ceLtp &&
-    prev.peLtp === next.peLtp &&
-    prev.ceBid === next.ceBid &&
-    prev.ceAsk === next.ceAsk &&
-    prev.ceOi === next.ceOi &&
-    prev.peBid === next.peBid &&
-    prev.peAsk === next.peAsk &&
-    prev.peOi === next.peOi &&
-    prev.itmCeStrike === next.itmCeStrike &&
-    prev.itmCeKey === next.itmCeKey &&
-    prev.itmCeLtp === next.itmCeLtp &&
-    prev.itmCeBid === next.itmCeBid &&
-    prev.itmCeAsk === next.itmCeAsk &&
-    prev.itmCeOi === next.itmCeOi &&
-    prev.itmPeStrike === next.itmPeStrike &&
-    prev.itmPeKey === next.itmPeKey &&
-    prev.itmPeLtp === next.itmPeLtp &&
-    prev.itmPeBid === next.itmPeBid &&
-    prev.itmPeAsk === next.itmPeAsk &&
-    prev.itmPeOi === next.itmPeOi
+    keys.length === Object.keys(previous).length &&
+    keys.every((key) => previous[key] === next[key])
   );
 }
 
 class OptionsAtmApiService {
   private cache = new Map<string, AtmOptionRecord>();
+
   private lastServerTimestamp = 0;
   private lastFetchTime = 0;
-  private lastRolloverRefreshAt = 0;
+  private lastRollover = 0;
+
   private lastError: string | null = null;
   private lastErrorStatus: number | null = null;
-  private lastRetryAfterMs: number | null = null;
-  private consecutiveErrors = 0;
-  private isPollingActive = false;
-  private pollTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  private inFlightPromise: Promise<Record<string, AtmOptionRecord> | null> | null =
-    null;
-  private fetchSeq = 0;
-  private appliedSeq = 0;
 
-  private lastDriftRefreshBySymbol = new Map<string, number>();
+  private retryAfter = 0;
+  private errors = 0;
+  private polling = false;
 
-  // Single-source session clock from SHARED_LIB/SESSION (overrideable via setSessionActivePredicate)
-  private sessionPredicate: SessionActivePredicate = isMarketSessionTime;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  private inFlight:
+    | Promise<Record<string, AtmOptionRecord> | null>
+    | null = null;
+
+  private generation = 0;
+
+  private driftTimes = new Map<string, number>();
+
+  private session: SessionActivePredicate =
+    isMarketSessionTime;
 
   private batchListeners = new Set<AtmBatchListener>();
-  private symbolListeners = new Map<string, Set<SymbolAtmListener>>();
+
+  private symbolListeners = new Map<
+    string,
+    Set<SymbolAtmListener>
+  >();
+
   private visibilityHandler: (() => void) | null = null;
   private onlineHandler: (() => void) | null = null;
 
   constructor() {
-    this.attachEnvironmentWatchdogs();
+    this.attach();
   }
 
-  public setSessionActivePredicate(predicate: SessionActivePredicate): void {
-    this.sessionPredicate = predicate;
+  public setSessionActivePredicate(
+    fn: SessionActivePredicate
+  ): void {
+    this.session = fn;
   }
 
-  /**
-   * Checks whether a cached record's expiry belongs to a past calendar day
-   * or has crossed its expiry-day settlement close (CAS 15:40) using SHARED_LIB.
-   */
-  private checkRecordExpiry(
-    expiryRaw: number,
-    nowMs = Date.now()
-  ): 'live' | 'settled-today' | 'past-day' {
-    if (!(expiryRaw > 0)) return 'live';
-    const expiryMs = expiryRaw > 1e12 ? expiryRaw : expiryRaw * 1000;
-    const expParts = marketParts(expiryMs);
-    const nowParts = marketParts(nowMs);
-
-    if (expParts.dateKey < nowParts.dateKey) return 'past-day';
-    if (expParts.dateKey === nowParts.dateKey) {
-      return isExpirySettled(expParts.dateKey, nowMs) ? 'settled-today' : 'live';
+  private expired(
+    expiry: number,
+    now = Date.now()
+  ): boolean {
+    if (!(expiry > 0)) {
+      return false;
     }
-    return 'live';
+
+    const ms = expiry > 1e12
+      ? expiry
+      : expiry * 1000;
+
+    const expiryDate = marketParts(ms).dateKey;
+    const today = marketParts(now).dateKey;
+
+    return (
+      expiryDate < today ||
+      (
+        expiryDate === today &&
+        isExpirySettled(expiryDate, now)
+      )
+    );
   }
 
-  /**
-   * Session-aware rollover refresh: only triggers network fetch if browser
-   * is online AND market session is active (prevents off-hours refresh loops).
-   */
-  private triggerRolloverRefreshIfNeeded(): void {
+  private refreshRollover(): void {
     const now = Date.now();
+
     if (
-      now - this.lastRolloverRefreshAt >= ROLLOVER_REFRESH_COOLDOWN_MS &&
+      now - this.lastRollover >= ROLLOVER_COOLDOWN &&
       isBrowserOnline() &&
-      this.sessionPredicate(now)
+      this.session(now)
     ) {
-      this.lastRolloverRefreshAt = now;
+      this.lastRollover = now;
       void this.fetchAtmQuotes(true);
     }
   }
 
-  public getAtmPremium(symbol: string): AtmOptionRecord | null {
-    if (!symbol) return null;
-    const sym = canonicalizeSymbol(symbol);
-    const rec = this.cache.get(sym);
-    if (!rec) return null;
+  public getAtmPremium(
+    symbol: string
+  ): AtmOptionRecord | null {
+    const clean = symbolOf(symbol);
+    const record = this.cache.get(clean);
 
-    const expiryState = this.checkRecordExpiry(rec.expiry);
-    if (expiryState === 'past-day') {
-      this.cache.delete(sym);
-      this.triggerRolloverRefreshIfNeeded();
+    if (!record) {
       return null;
     }
-    if (expiryState === 'settled-today') {
-      this.triggerRolloverRefreshIfNeeded();
+
+    if (this.expired(record.expiry)) {
+      this.cache.delete(clean);
+      this.refreshRollover();
+      return null;
     }
-    return rec;
+
+    return record;
   }
 
-  public getAtmQuote(symbol: string): AtmOptionRecord | null {
+  public getAtmQuote(
+    symbol: string
+  ): AtmOptionRecord | null {
     return this.getAtmPremium(symbol);
   }
 
   public getAllAtmQuotes(): Record<string, AtmOptionRecord> {
     const result: Record<string, AtmOptionRecord> = {};
     const now = Date.now();
-    this.cache.forEach((quote, sym) => {
-      if (this.checkRecordExpiry(quote.expiry, now) !== 'past-day') {
-        result[sym] = quote;
+
+    for (const [symbol, quote] of this.cache) {
+      if (!this.expired(quote.expiry, now)) {
+        result[symbol] = quote;
       }
-    });
+    }
+
     return result;
   }
 
   public getStatus(): AtmApiStatus {
     return {
-      isPolling: this.isPollingActive,
+      isPolling: this.polling,
       lastFetchAt: this.lastFetchTime,
       serverTimestamp: this.lastServerTimestamp,
       totalCached: this.cache.size,
@@ -247,56 +260,99 @@ class OptionsAtmApiService {
     };
   }
 
-  public getStrikeStep(symbol: string, spotLtp: number): number {
-    const clean = canonicalizeSymbol(symbol);
-    const indexStep = getIndexStrikeStep(clean);
-    if (indexStep && indexStep > 0) return indexStep;
+  private actualStrikes(symbol: string): number[] {
+    const record = this.getAtmPremium(symbol);
 
-    if (spotLtp >= 10_000) return 200;
-    if (spotLtp >= 5_000) return 100;
-    if (spotLtp >= 2_000) return 50;
-    if (spotLtp >= 1_000) return 20;
-    if (spotLtp >= 400) return 10;
-    if (spotLtp >= 150) return 5;
-    return 2.5;
-  }
+    if (!record) {
+      return [];
+    }
 
-  public calculateAtmStrike(symbol: string, spotLtp: number): number {
-    if (!(spotLtp > 0)) return 0;
-    const step = this.getStrikeStep(symbol, spotLtp);
-    return Math.round(spotLtp / step) * step;
+    return Array.from(
+      new Set(
+        [
+          record.strike,
+          record.itmCeStrike,
+          record.itmPeStrike,
+        ].filter(
+          (value): value is number =>
+            typeof value === 'number' &&
+            Number.isFinite(value) &&
+            value > 0
+        )
+      )
+    ).sort((a, b) => a - b);
   }
 
   /**
-   * Hysteresis Drift Detector:
-   * Requires spot to cross by >= 20% of the strike step beyond the boundary
-   * before confirming an ATM strike drift, preventing boundary flicker polling.
+   * Interval between available reported strikes.
+   * Returns 0 if fewer than two strikes are available.
    */
-  public detectAtmDrift(symbol: string, spotLtp: number): AtmDriftReport {
-    const clean = canonicalizeSymbol(symbol);
-    const currentCached = this.getAtmPremium(clean);
-    const cachedStrike = currentCached?.strike ?? 0;
-    const targetAtmStrike = this.calculateAtmStrike(clean, spotLtp);
+  public getStrikeStep(
+    symbol: string,
+    _spotLtp: number
+  ): number {
+    const strikes = this.actualStrikes(symbol);
+    let minimum = Infinity;
 
-    if (cachedStrike <= 0 || targetAtmStrike <= 0) {
-      return {
-        symbol: clean,
-        spotLtp,
-        cachedStrike,
-        targetAtmStrike,
-        hasShifted: false,
-        shiftDeltaPts: 0,
-      };
+    for (let i = 1; i < strikes.length; i++) {
+      minimum = Math.min(
+        minimum,
+        strikes[i] - strikes[i - 1]
+      );
     }
 
+    return Number.isFinite(minimum) ? minimum : 0;
+  }
+
+  /**
+   * Nearest among reported strikes only.
+   * 0 means unavailable; this is not a full-chain lookup.
+   */
+  public calculateAtmStrike(
+    symbol: string,
+    spotLtp: number
+  ): number {
+    if (
+      !Number.isFinite(spotLtp) ||
+      spotLtp <= 0
+    ) {
+      return 0;
+    }
+
+    const strikes = this.actualStrikes(symbol);
+
+    if (!strikes.length) {
+      return 0;
+    }
+
+    return strikes.reduce((best, strike) =>
+      Math.abs(strike - spotLtp) <
+      Math.abs(best - spotLtp)
+        ? strike
+        : best
+    );
+  }
+
+  public detectAtmDrift(
+    symbol: string,
+    spotLtp: number
+  ): AtmDriftReport {
+    const clean = symbolOf(symbol);
+
+    const cachedStrike =
+      this.getAtmPremium(clean)?.strike ?? 0;
+
+    const targetAtmStrike =
+      this.calculateAtmStrike(clean, spotLtp);
+
     const step = this.getStrikeStep(clean, spotLtp);
-    const hysteresisBuffer = step * 0.2;
-    const distFromCached = Math.abs(spotLtp - cachedStrike);
-    const hasCrossedHysteresis =
-      distFromCached >= step * 0.5 + hysteresisBuffer;
 
     const hasShifted =
-      cachedStrike !== targetAtmStrike && hasCrossedHysteresis;
+      cachedStrike > 0 &&
+      targetAtmStrike > 0 &&
+      step > 0 &&
+      targetAtmStrike !== cachedStrike &&
+      Math.abs(spotLtp - cachedStrike) >= step * 0.7;
 
     return {
       symbol: clean,
@@ -304,29 +360,33 @@ class OptionsAtmApiService {
       cachedStrike,
       targetAtmStrike,
       hasShifted,
-      shiftDeltaPts: hasShifted ? targetAtmStrike - cachedStrike : 0,
+      shiftDeltaPts: hasShifted
+        ? targetAtmStrike - cachedStrike
+        : 0,
     };
   }
 
-  public refreshIfAtmDrifted(symbol: string, spotLtp: number): AtmDriftReport {
+  public refreshIfAtmDrifted(
+    symbol: string,
+    spotLtp: number
+  ): AtmDriftReport {
     const report = this.detectAtmDrift(symbol, spotLtp);
-    if (report.hasShifted && isBrowserOnline() && this.sessionPredicate(Date.now())) {
-      const now = Date.now();
-      const lastTriggered =
-        this.lastDriftRefreshBySymbol.get(report.symbol) ?? 0;
-      if (now - lastTriggered >= DRIFT_REFRESH_COOLDOWN_MS) {
-        this.lastDriftRefreshBySymbol.set(report.symbol, now);
-        void this.fetchAtmQuotes(true);
-      }
+    const now = Date.now();
+
+    if (
+      report.hasShifted &&
+      isBrowserOnline() &&
+      this.session(now) &&
+      now - (this.driftTimes.get(report.symbol) ?? 0) >=
+        DRIFT_COOLDOWN
+    ) {
+      this.driftTimes.set(report.symbol, now);
+      void this.fetchAtmQuotes(true);
     }
+
     return report;
   }
 
-  /**
-   * Fetches /api/options/atm and updates the internal cache.
-   * Always resolves to the active cached dictionary (`getAllAtmQuotes()`) on success,
-   * while notifying `batchListeners` strictly with changed diffs (`updatedBatch`).
-   */
   public async fetchAtmQuotes(
     force = false
   ): Promise<Record<string, AtmOptionRecord> | null> {
@@ -335,24 +395,27 @@ class OptionsAtmApiService {
       this.lastErrorStatus = 0;
       return null;
     }
-    if (this.inFlightPromise && !force) {
-      return this.inFlightPromise;
+
+    // Share an already-running request, including forced calls.
+    if (this.inFlight) {
+      return this.inFlight;
     }
 
-    const currentSeq = ++this.fetchSeq;
-    const endpoint = buildApiUrl(API_ENDPOINTS.OPTIONS_ATM);
+    const generation = this.generation;
 
-    const run = (async (): Promise<Record<string, AtmOptionRecord> | null> => {
+    const job = (async (): Promise<
+      Record<string, AtmOptionRecord> | null
+    > => {
       try {
         const res = await sharedFetchJson<AtmApiPayload>(
-          endpoint,
+          buildApiUrl(API_ENDPOINTS.OPTIONS_ATM),
           {
             method: 'GET',
             headers: { Accept: 'application/json' },
             cache: 'no-store',
           },
           {
-            ttlMs: force ? 0 : CACHE_TTL_MS,
+            ttlMs: force ? 0 : 2_000,
             swrMs: 0,
             timeoutMs: API_TIMEOUTS.OPTIONS_ATM,
             bypassCache: force,
@@ -361,302 +424,399 @@ class OptionsAtmApiService {
           }
         );
 
-        if (currentSeq < this.appliedSeq) {
-          return this.getAllAtmQuotes();
-        }
-
-        if (!res.ok) {
-          this.consecutiveErrors += 1;
-          this.lastErrorStatus = res.status;
-          this.lastRetryAfterMs = res.retryAfterMs ?? null;
-          this.lastError =
-            res.error || `HTTP ${res.status}: Failed to fetch ATM options`;
+        if (generation !== this.generation) {
           return null;
         }
 
-        const data = res.data;
         if (
-          !data ||
-          !data.success ||
-          !data.premiums ||
-          typeof data.premiums !== 'object' ||
-          Array.isArray(data.premiums)
+          !res.ok ||
+          res.data?.success !== true ||
+          !res.data.premiums ||
+          typeof res.data.premiums !== 'object' ||
+          Array.isArray(res.data.premiums)
         ) {
-          this.consecutiveErrors += 1;
+          this.errors += 1;
           this.lastErrorStatus = res.status;
-          this.lastRetryAfterMs = null;
+          this.retryAfter = res.retryAfterMs ?? 0;
+
           this.lastError =
-            typeof data?.error === 'string'
-              ? data.error
-              : 'Invalid /api/options/atm payload structure';
+            (
+              typeof res.data?.error === 'string' &&
+              res.data.error
+            ) ||
+            res.error ||
+            `Invalid ATM response (HTTP ${res.status})`;
+
           return null;
         }
 
-        this.consecutiveErrors = 0;
-        this.appliedSeq = currentSeq;
+        const now = Date.now();
 
-        const nowMs = Date.now();
-        const serverTs =
-          readFinite(data.updatedAt) ??
-          readFinite(data.timestamp) ??
-          nowMs;
+        const serverTimestamp =
+          num(res.data.updatedAt) ??
+          num(res.data.timestamp) ??
+          0;
 
-        this.lastFetchTime = nowMs;
-        this.lastError = null;
-        this.lastErrorStatus = null;
-        this.lastRetryAfterMs = null;
+        const changed: Record<string, AtmOptionRecord> = {};
 
-        const updatedBatch: Record<string, AtmOptionRecord> = {};
-        let newestRecordTs = 0;
-
-        for (const [rawSym, rawRecord] of Object.entries(data.premiums)) {
+        for (
+          const [rawSymbol, value] of
+          Object.entries(res.data.premiums)
+        ) {
           if (
-            !rawRecord ||
-            typeof rawRecord !== 'object' ||
-            Array.isArray(rawRecord)
+            !value ||
+            typeof value !== 'object' ||
+            Array.isArray(value)
           ) {
             continue;
           }
-          const rec = rawRecord as Record<string, unknown>;
-          const sym = canonicalizeSymbol(rawSym);
-          if (!sym) continue;
 
-          const strike = readPositive(rec.strike);
-          if (strike === undefined) continue;
+          const raw = value as Record<string, unknown>;
 
-          const expiry = readFinite(rec.expiry) ?? 0;
-          if (this.checkRecordExpiry(expiry, nowMs) === 'past-day') {
+          const symbol = symbolOf(rawSymbol);
+          const strike = positive(raw.strike);
+          const expiry = num(raw.expiry) ?? 0;
+
+          if (
+            !symbol ||
+            strike === undefined ||
+            this.expired(expiry, now)
+          ) {
             continue;
           }
 
-          const ceLtp = readFinite(rec.ceLtp) ?? 0;
-          const peLtp = readFinite(rec.peLtp) ?? 0;
-          const itmCeLtp = readPositive(rec.itmCeLtp);
-          const itmPeLtp = readPositive(rec.itmPeLtp);
+          const ceLtp = positive(raw.ceLtp);
+          const peLtp = positive(raw.peLtp);
+          const itmCeLtp = positive(raw.itmCeLtp);
+          const itmPeLtp = positive(raw.itmPeLtp);
 
-          if (ceLtp <= 0 && peLtp <= 0 && !itmCeLtp && !itmPeLtp) continue;
-
-          const recUpdatedAt = readFinite(rec.updatedAt) ?? serverTs;
-          if (recUpdatedAt > newestRecordTs) {
-            newestRecordTs = recUpdatedAt;
+          if (
+            !ceLtp &&
+            !peLtp &&
+            !itmCeLtp &&
+            !itmPeLtp
+          ) {
+            continue;
           }
 
-          const normalized: AtmOptionRecord = {
-            symbol: sym,
+          const quote: AtmOptionRecord = Object.freeze({
+            symbol,
             strike,
             expiry,
-            ceKey: typeof rec.ceKey === 'string' ? rec.ceKey : '',
-            peKey: typeof rec.peKey === 'string' ? rec.peKey : '',
-            ceLtp: ceLtp > 0 ? ceLtp : 0,
-            peLtp: peLtp > 0 ? peLtp : 0,
-            ceBid: readPositive(rec.ceBid),
-            ceAsk: readPositive(rec.ceAsk),
-            ceOi: readPositive(rec.ceOi),
-            peBid: readPositive(rec.peBid),
-            peAsk: readPositive(rec.peAsk),
-            peOi: readPositive(rec.peOi),
-            itmCeStrike: readPositive(rec.itmCeStrike),
-            itmCeKey:
-              typeof rec.itmCeKey === 'string' && rec.itmCeKey
-                ? rec.itmCeKey
-                : undefined,
-            itmCeLtp,
-            itmCeBid: readPositive(rec.itmCeBid),
-            itmCeAsk: readPositive(rec.itmCeAsk),
-            itmCeOi: readPositive(rec.itmCeOi),
-            itmPeStrike: readPositive(rec.itmPeStrike),
-            itmPeKey:
-              typeof rec.itmPeKey === 'string' && rec.itmPeKey
-                ? rec.itmPeKey
-                : undefined,
-            itmPeLtp,
-            itmPeBid: readPositive(rec.itmPeBid),
-            itmPeAsk: readPositive(rec.itmPeAsk),
-            itmPeOi: readPositive(rec.itmPeOi),
-            updatedAt: recUpdatedAt,
-          };
 
-          const prev = this.cache.get(sym);
-          if (isAtmRecordUnchanged(prev, normalized)) {
+            ceKey:
+              typeof raw.ceKey === 'string'
+                ? raw.ceKey
+                : '',
+
+            peKey:
+              typeof raw.peKey === 'string'
+                ? raw.peKey
+                : '',
+
+            // Legacy normalized type requires numeric ATM leg LTPs.
+            ceLtp: ceLtp ?? 0,
+            peLtp: peLtp ?? 0,
+
+            ceBid: nonnegative(raw.ceBid),
+            ceAsk: nonnegative(raw.ceAsk),
+            ceOi: nonnegative(raw.ceOi),
+
+            peBid: nonnegative(raw.peBid),
+            peAsk: nonnegative(raw.peAsk),
+            peOi: nonnegative(raw.peOi),
+
+            itmCeStrike: positive(raw.itmCeStrike),
+
+            itmCeKey:
+              typeof raw.itmCeKey === 'string' &&
+              raw.itmCeKey
+                ? raw.itmCeKey
+                : undefined,
+
+            itmCeLtp,
+            itmCeBid: nonnegative(raw.itmCeBid),
+            itmCeAsk: nonnegative(raw.itmCeAsk),
+            itmCeOi: nonnegative(raw.itmCeOi),
+
+            itmPeStrike: positive(raw.itmPeStrike),
+
+            itmPeKey:
+              typeof raw.itmPeKey === 'string' &&
+              raw.itmPeKey
+                ? raw.itmPeKey
+                : undefined,
+
+            itmPeLtp,
+            itmPeBid: nonnegative(raw.itmPeBid),
+            itmPeAsk: nonnegative(raw.itmPeAsk),
+            itmPeOi: nonnegative(raw.itmPeOi),
+
+            updatedAt:
+              num(raw.updatedAt) ??
+              serverTimestamp,
+          });
+
+          const old = this.cache.get(symbol);
+
+          if (
+            old?.updatedAt &&
+            quote.updatedAt &&
+            quote.updatedAt < old.updatedAt
+          ) {
             continue;
           }
 
-          this.cache.set(sym, normalized);
-          updatedBatch[sym] = normalized;
+          if (equal(old, quote)) {
+            continue;
+          }
 
-          const symListeners = this.symbolListeners.get(sym);
-          if (symListeners && symListeners.size > 0) {
-            symListeners.forEach((fn) => {
-              try {
-                fn(normalized);
-              } catch {
-                // isolate subscriber error
-              }
-            });
+          this.cache.set(symbol, quote);
+          changed[symbol] = quote;
+
+          for (
+            const fn of
+            this.symbolListeners.get(symbol) ?? []
+          ) {
+            try {
+              fn(quote);
+            } catch {
+              // Isolate subscriber errors.
+            }
           }
         }
 
-        this.lastServerTimestamp =
-          newestRecordTs > 0 ? newestRecordTs : serverTs;
+        this.lastServerTimestamp = serverTimestamp;
+        this.lastFetchTime = now;
+        this.lastError = null;
+        this.lastErrorStatus = null;
+        this.retryAfter = 0;
+        this.errors = 0;
 
-        if (Object.keys(updatedBatch).length > 0) {
-          this.batchListeners.forEach((fn) => {
+        if (Object.keys(changed).length) {
+          for (const fn of this.batchListeners) {
             try {
-              fn(updatedBatch);
+              fn(changed);
             } catch {
-              // isolate subscriber error
+              // Isolate subscriber errors.
             }
-          });
+          }
         }
 
         return this.getAllAtmQuotes();
-      } catch (err: unknown) {
-        if (currentSeq >= this.appliedSeq) {
-          this.consecutiveErrors += 1;
+      } catch (error) {
+        if (generation === this.generation) {
+          this.errors += 1;
           this.lastErrorStatus = 0;
-          this.lastRetryAfterMs = null;
+          this.retryAfter = 0;
+
           this.lastError =
-            err instanceof Error
-              ? err.message
+            error instanceof Error
+              ? error.message
               : 'Network error fetching ATM options';
         }
+
         return null;
-      } finally {
-        if (this.inFlightPromise === run) {
-          this.inFlightPromise = null;
-        }
       }
     })();
 
-    this.inFlightPromise = run;
-    return run;
+    this.inFlight = job;
+
+    try {
+      return await job;
+    } finally {
+      if (this.inFlight === job) {
+        this.inFlight = null;
+      }
+    }
   }
 
   public startAtmPolling(): void {
-    if (this.isPollingActive) return;
-    this.isPollingActive = true;
-    this.attachEnvironmentWatchdogs();
-    this.scheduleNextPoll(0);
+    if (this.polling) return;
+
+    this.polling = true;
+    this.attach();
+    this.schedule(0);
   }
 
   public stopAtmPolling(): void {
-    this.isPollingActive = false;
-    if (this.pollTimer !== null) {
-      globalThis.clearTimeout(this.pollTimer);
-      this.pollTimer = null;
+    this.polling = false;
+
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
     }
   }
 
   public clearCache(): void {
+    this.generation += 1;
+    this.inFlight = null;
+
+    const oldSymbols = [...this.cache.keys()];
+
     this.cache.clear();
-    this.lastDriftRefreshBySymbol.clear();
+    this.driftTimes.clear();
+
     this.lastServerTimestamp = 0;
     this.lastFetchTime = 0;
-    this.lastRolloverRefreshAt = 0;
+    this.lastRollover = 0;
     this.lastError = null;
     this.lastErrorStatus = null;
-    this.lastRetryAfterMs = null;
-    this.consecutiveErrors = 0;
+    this.retryAfter = 0;
+    this.errors = 0;
+
+    for (const symbol of oldSymbols) {
+      for (
+        const fn of
+        this.symbolListeners.get(symbol) ?? []
+      ) {
+        try {
+          fn(null);
+        } catch {
+          // Isolate subscriber errors.
+        }
+      }
+    }
   }
 
   public destroy(): void {
     this.stopAtmPolling();
-    if (typeof document !== 'undefined' && this.visibilityHandler) {
-      document.removeEventListener('visibilitychange', this.visibilityHandler);
-      this.visibilityHandler = null;
+
+    this.generation += 1;
+    this.inFlight = null;
+
+    if (
+      typeof document !== 'undefined' &&
+      this.visibilityHandler
+    ) {
+      document.removeEventListener(
+        'visibilitychange',
+        this.visibilityHandler
+      );
     }
-    if (typeof window !== 'undefined' && this.onlineHandler) {
-      window.removeEventListener('online', this.onlineHandler);
-      this.onlineHandler = null;
+
+    if (
+      typeof window !== 'undefined' &&
+      this.onlineHandler
+    ) {
+      window.removeEventListener(
+        'online',
+        this.onlineHandler
+      );
     }
+
+    this.visibilityHandler = null;
+    this.onlineHandler = null;
+
     this.batchListeners.clear();
     this.symbolListeners.clear();
   }
 
-  private scheduleNextPoll(delayMs?: number): void {
-    if (!this.isPollingActive) return;
-
-    if (this.pollTimer !== null) {
-      globalThis.clearTimeout(this.pollTimer);
-      this.pollTimer = null;
+  private schedule(delay?: number): void {
+    if (!this.polling) {
+      return;
     }
 
-    const visible = isTabVisible();
-    const online = isBrowserOnline();
-    const inSession = this.sessionPredicate(Date.now());
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+    }
 
-    let baseInterval =
-      !online || !visible
-        ? SLOW_POLL_INTERVAL_MS
-        : inSession
-          ? FAST_POLL_INTERVAL_MS
-          : SLOW_POLL_INTERVAL_MS;
+    let interval =
+      !isBrowserOnline() || !isTabVisible()
+        ? SLOW
+        : this.session(Date.now())
+          ? FAST
+          : SLOW;
 
-    if (this.consecutiveErrors > 0 && delayMs === undefined) {
-      const errorBackoff = calculateBackoffWithJitter(
-        this.consecutiveErrors,
-        2_000,
-        30_000
+    if (this.errors) {
+      interval = Math.max(
+        interval,
+        calculateBackoffWithJitter(
+          this.errors,
+          2_000,
+          30_000
+        ),
+        this.retryAfter
       );
-      baseInterval = Math.max(baseInterval, errorBackoff);
-      if (this.lastRetryAfterMs !== null && this.lastRetryAfterMs > 0) {
-        baseInterval = Math.max(
-          baseInterval,
-          Math.min(MAX_RETRY_AFTER_POLL_MS, this.lastRetryAfterMs)
-        );
-      }
     }
 
-    const interval = delayMs !== undefined ? delayMs : baseInterval;
+    const wait = Math.max(
+      delay ?? interval,
+      this.retryAfter
+    );
 
-    this.pollTimer = globalThis.setTimeout(async () => {
-      if (!this.isPollingActive) return;
-      if (isBrowserOnline() && isTabVisible()) {
-        await this.fetchAtmQuotes(false);
-      }
-      this.scheduleNextPoll();
-    }, interval);
+    this.timer = setTimeout(
+      async () => {
+        this.timer = null;
+
+        if (!this.polling) {
+          return;
+        }
+
+        if (isBrowserOnline() && isTabVisible()) {
+          await this.fetchAtmQuotes(false);
+        }
+
+        this.schedule();
+      },
+      Math.min(wait, 2_147_483_647)
+    );
   }
 
-  private attachEnvironmentWatchdogs(): void {
-    if (typeof document !== 'undefined' && this.visibilityHandler === null) {
+  private attach(): void {
+    if (
+      typeof document !== 'undefined' &&
+      !this.visibilityHandler
+    ) {
       this.visibilityHandler = () => {
         if (
           document.visibilityState === 'visible' &&
-          this.isPollingActive &&
-          isBrowserOnline()
+          this.polling &&
+          isBrowserOnline() &&
+          Date.now() - this.lastFetchTime > 15_000
         ) {
-          const elapsed = Date.now() - this.lastFetchTime;
-          if (elapsed > 15_000) {
-            this.scheduleNextPoll(0);
-          }
+          this.schedule(0);
         }
       };
-      document.addEventListener('visibilitychange', this.visibilityHandler);
+
+      document.addEventListener(
+        'visibilitychange',
+        this.visibilityHandler
+      );
     }
 
-    if (typeof window !== 'undefined' && this.onlineHandler === null) {
+    if (
+      typeof window !== 'undefined' &&
+      !this.onlineHandler
+    ) {
       this.onlineHandler = () => {
-        if (this.isPollingActive && isTabVisible()) {
-          this.consecutiveErrors = 0;
-          this.lastRetryAfterMs = null;
-          this.scheduleNextPoll(0);
+        if (this.polling && isTabVisible()) {
+          this.schedule(0);
         }
       };
-      window.addEventListener('online', this.onlineHandler);
+
+      window.addEventListener(
+        'online',
+        this.onlineHandler
+      );
     }
   }
 
-  public subscribeAtmUpdates(fn: AtmBatchListener): () => void {
+  public subscribeAtmUpdates(
+    fn: AtmBatchListener
+  ): () => void {
     this.batchListeners.add(fn);
+
     const active = this.getAllAtmQuotes();
-    if (Object.keys(active).length > 0) {
+
+    if (Object.keys(active).length) {
       try {
         fn(active);
       } catch {
-        // isolate subscriber sync error
+        // Isolate subscriber errors.
       }
     }
+
     return () => {
       this.batchListeners.delete(fn);
     };
@@ -666,25 +826,35 @@ class OptionsAtmApiService {
     symbol: string,
     fn: SymbolAtmListener
   ): () => void {
-    const clean = canonicalizeSymbol(symbol);
-    if (!this.symbolListeners.has(clean)) {
-      this.symbolListeners.set(clean, new Set());
+    const clean = symbolOf(symbol);
+    let listeners = this.symbolListeners.get(clean);
+
+    if (!listeners) {
+      listeners = new Set();
+      this.symbolListeners.set(clean, listeners);
     }
-    const set = this.symbolListeners.get(clean)!;
-    set.add(fn);
+
+    listeners.add(fn);
 
     const current = this.getAtmPremium(clean);
+
     if (current) {
       try {
         fn(current);
       } catch {
-        // isolate subscriber sync error
+        // Isolate subscriber errors.
       }
     }
 
+    const target = listeners;
+
     return () => {
-      set.delete(fn);
-      if (set.size === 0) {
+      target.delete(fn);
+
+      if (
+        !target.size &&
+        this.symbolListeners.get(clean) === target
+      ) {
         this.symbolListeners.delete(clean);
       }
     };
@@ -695,18 +865,37 @@ export const optionsAtmApi = new OptionsAtmApiService();
 
 export const getAtmPremium = (symbol: string) =>
   optionsAtmApi.getAtmPremium(symbol);
+
 export const getAtmQuote = (symbol: string) =>
   optionsAtmApi.getAtmQuote(symbol);
-export const getAllAtmQuotes = () => optionsAtmApi.getAllAtmQuotes();
+
+export const getAllAtmQuotes = () =>
+  optionsAtmApi.getAllAtmQuotes();
+
 export const fetchAtmQuotes = (force?: boolean) =>
   optionsAtmApi.fetchAtmQuotes(force);
-export const detectAtmDrift = (symbol: string, spotLtp: number) =>
-  optionsAtmApi.detectAtmDrift(symbol, spotLtp);
-export const refreshIfAtmDrifted = (symbol: string, spotLtp: number) =>
-  optionsAtmApi.refreshIfAtmDrifted(symbol, spotLtp);
-export const startAtmPolling = () => optionsAtmApi.startAtmPolling();
-export const stopAtmPolling = () => optionsAtmApi.stopAtmPolling();
-export const subscribeAtmUpdates = (fn: AtmBatchListener) =>
-  optionsAtmApi.subscribeAtmUpdates(fn);
-export const subscribeSymbolAtm = (symbol: string, fn: SymbolAtmListener) =>
-  optionsAtmApi.subscribeSymbolAtm(symbol, fn);
+
+export const detectAtmDrift = (
+  symbol: string,
+  spotLtp: number
+) => optionsAtmApi.detectAtmDrift(symbol, spotLtp);
+
+export const refreshIfAtmDrifted = (
+  symbol: string,
+  spotLtp: number
+) => optionsAtmApi.refreshIfAtmDrifted(symbol, spotLtp);
+
+export const startAtmPolling = () =>
+  optionsAtmApi.startAtmPolling();
+
+export const stopAtmPolling = () =>
+  optionsAtmApi.stopAtmPolling();
+
+export const subscribeAtmUpdates = (
+  fn: AtmBatchListener
+) => optionsAtmApi.subscribeAtmUpdates(fn);
+
+export const subscribeSymbolAtm = (
+  symbol: string,
+  fn: SymbolAtmListener
+) => optionsAtmApi.subscribeSymbolAtm(symbol, fn);

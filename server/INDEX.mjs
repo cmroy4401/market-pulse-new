@@ -1,317 +1,769 @@
 /**
- * ============================================================================
  * FILE: server/INDEX.mjs
- * STEP 16/16 — MASTER HTTP SERVER BOOT, ROUTER & ORCHESTRATOR
- * ============================================================================
- * Single Responsibility: Node.js HTTP server bootstrapper, modular route
- * dispatcher, background task coordinator, and graceful shutdown manager.
+ * STEP 16/16 — MASTER HTTP SERVER & ORCHESTRATOR
  *
- * Strict Rule #3 Compliance:
- *   - 100% SPOT PRICE + REAL OPTION CHAIN ONLY.
- *   - ZERO Futures data across all routes and background tasks.
+ * Uppercase backend orchestrator.
+ * Lowercase legacy entry remains untouched.
  *
- * Endpoints Mounted:
- *   GET /api/status           — System health & Upstox WebSocket telemetry
- *   GET /api/quotes           — Real-time Spot quotes snapshot (248 instruments)
- *   GET /api/quotes/:symbol   — Single Spot instrument quote
- *   GET /api/stream           — Real-time SSE live spot ticks
- *   GET /api/options/atm      — Real ATM & 1-Step ITM Option Chain premiums
- *   GET /api/market           — Schema-1 Option Chain + Greeks (0 Futures)
- *   GET /api/candles/history  — Historical Spot candles
- *   GET /api/candles/intraday — Intraday 1m/30m Spot candles
- *   GET /api/instruments     — Master Spot universe (220 stocks + 28 indices)
- *   GET /api/news             — AI financial news headlines
- * ============================================================================
+ * Responsibilities:
+ *   - Load configuration and catalogue
+ *   - Create provider, Flow Engine and market cache
+ *   - Connect CAPITAL route handlers
+ *   - Schedule independent background tasks
+ *   - Handle SSE clients and graceful shutdown
+ *
+ * IMPORTANT:
+ * Automatic F&O catalogue download and DATA_HUB synchronization
+ * are not implemented in this file.
  */
 
 import http from 'node:http';
-import { CONFIG, validateConfig } from './CONFIG.mjs';
-import { ALL_INSTRUMENTS } from './INSTRUMENTS_DATA.mjs';
-import { createProvider } from './PROVIDERS/INDEX.mjs';
-import { createFlowEngine } from './FLOW_ENGINE.mjs';
-import { createMarketCache } from './MARKET_FILE.mjs';
 
-// Modular Route Handlers
-import { handleStatusRoute } from './ROUTES/STATUS.mjs';
-import { handleQuotesRoute } from './ROUTES/QUOTES.mjs';
-import { handleStreamRoute, broadcastToClients } from './ROUTES/STREAM.mjs';
-import { handleOptionsAtmRoute } from './ROUTES/OPTIONS_ATM.mjs';
-import { handleMarketRoute } from './ROUTES/MARKET.mjs';
-import { handleCandlesRoute } from './ROUTES/CANDLES.mjs';
-import { handleInstrumentsRoute } from './ROUTES/INSTRUMENTS.mjs';
-import { handleNewsRoute } from './ROUTES/NEWS.mjs';
+import {
+  CONFIG,
+  validateConfig,
+} from './CONFIG.mjs';
 
-const log = (...args) => console.log(new Date().toISOString(), '[Server]', ...args);
+import {
+  ALL_INSTRUMENTS,
+} from './INSTRUMENTS_DATA.mjs';
 
-// 1. Validate Environment Configurations
+import {
+  createProvider,
+} from './PROVIDERS/INDEX.mjs';
+
+import {
+  createFlowEngine,
+} from './FLOW_ENGINE.mjs';
+
+import {
+  createMarketCache,
+} from './MARKET_FILE.mjs';
+
+import {
+  handleStatusRoute,
+} from './ROUTES/STATUS.mjs';
+
+import {
+  handleQuotesRoute,
+} from './ROUTES/QUOTES.mjs';
+
+import {
+  handleStreamRoute,
+  broadcastToClients,
+} from './ROUTES/STREAM.mjs';
+
+import {
+  handleOptionsAtmRoute,
+} from './ROUTES/OPTIONS_ATM.mjs';
+
+import {
+  handleMarketRoute,
+} from './ROUTES/MARKET.mjs';
+
+import {
+  handleCandlesRoute,
+} from './ROUTES/CANDLES.mjs';
+
+import {
+  handleInstrumentsRoute,
+} from './ROUTES/INSTRUMENTS.mjs';
+
+import {
+  handleNewsRoute,
+} from './ROUTES/NEWS.mjs';
+
+/**
+ * Server log helper.
+ *
+ * Do not include access-token values in logs.
+ */
+const log = (...args) => {
+  console.log(
+    new Date().toISOString(),
+    '[Server]',
+    ...args
+  );
+};
+
+/**
+ * Validate environment configuration.
+ */
 validateConfig();
 
-// 2. Initialize Central In-Memory Cache with Atomic Disk Backup
-const marketCache = createMarketCache({ dataDir: CONFIG.PATHS.CACHE_DIR });
+/**
+ * Central in-memory market cache.
+ *
+ * The cache may restore a compatible disk snapshot.
+ * Restored values are not automatically proof of live data.
+ */
+const marketCache = createMarketCache({
+  dataDir: CONFIG.PATHS.CACHE_DIR,
+});
+
 marketCache.loadFromDisk();
 
-// 3. Initialize Provider and Flow Engine (100% Spot + Real Option Chain)
-const provider = createProvider(ALL_INSTRUMENTS);
+/**
+ * Provider and Flow Engine.
+ */
+const provider = createProvider(
+  ALL_INSTRUMENTS
+);
+
 const flowEngine = createFlowEngine({
-  getQuoteCache: () => marketCache.getQuotesMap(),
+  getQuoteCache: () =>
+    marketCache.getQuotesMap(),
 });
 
-// 4. Active Server-Sent Events (SSE) Subscribers Set
+/**
+ * Active SSE response objects.
+ */
 const sseClients = new Set();
 
-const SECURITY_HEADERS = Object.freeze({
-  'Content-Type': 'application/json; charset=utf-8',
-  'Cache-Control': 'no-store, no-cache, must-revalidate',
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer',
-  'Access-Control-Allow-Origin': CONFIG.SERVER.CORS_ORIGIN,
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+let shuttingDown = false;
+let feedStarted = false;
+
+/**
+ * Track timers and in-flight background jobs for shutdown.
+ */
+const timers = new Set();
+const jobs = new Set();
+
+const HEADERS = Object.freeze({
+  'Content-Type':
+    'application/json; charset=utf-8',
+
+  'Cache-Control':
+    'no-store, no-cache, must-revalidate',
+
+  'X-Content-Type-Options':
+    'nosniff',
+
+  'Referrer-Policy':
+    'no-referrer',
+
+  'Access-Control-Allow-Origin':
+    CONFIG.SERVER.CORS_ORIGIN,
+
+  'Access-Control-Allow-Methods':
+    'GET, HEAD, OPTIONS',
+
+  'Access-Control-Allow-Headers':
+    'Content-Type, Authorization',
 });
 
-function sendJson(res, statusCode, data) {
-  res.writeHead(statusCode, SECURITY_HEADERS);
-  res.end(JSON.stringify(data));
+/**
+ * Send JSON without a body for HEAD requests.
+ */
+function sendJson(
+  req,
+  res,
+  code,
+  payload
+) {
+  res.writeHead(code, HEADERS);
+
+  return res.end(
+    req.method === 'HEAD'
+      ? undefined
+      : JSON.stringify(payload)
+  );
 }
 
-// 5. Node.js HTTP Server Setup & Hardened Timeouts
-const server = http.createServer(async (req, res) => {
-  try {
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        ...SECURITY_HEADERS,
-        'Access-Control-Max-Age': '86400',
-      });
-      return res.end();
-    }
-
-    let url;
-    let pathname;
+/**
+ * Main CAPITAL backend HTTP server.
+ */
+const server = http.createServer(
+  async (req, res) => {
     try {
-      url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-      pathname = decodeURIComponent(url.pathname);
+      if (shuttingDown) {
+        return sendJson(
+          req,
+          res,
+          503,
+          {
+            success: false,
+            error: 'Server is shutting down',
+          }
+        );
+      }
+
+      let url;
+      let pathname;
+
+      try {
+        /*
+         * Fixed base is used only to parse a relative request URL.
+         * Browser-facing requests still use the configured backend.
+         */
+        url = new URL(
+          req.url,
+          'http://localhost'
+        );
+
+        // Route handlers receive an already decoded pathname.
+        pathname = decodeURIComponent(
+          url.pathname
+        );
+      } catch {
+        return sendJson(
+          req,
+          res,
+          400,
+          {
+            success: false,
+            error: 'Malformed URL',
+          }
+        );
+      }
+
+      /**
+       * Global CORS preflight.
+       */
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          ...HEADERS,
+
+          'Access-Control-Max-Age':
+            '86400',
+        });
+
+        return res.end();
+      }
+
+      /**
+       * Status and health.
+       */
+      if (
+        pathname === '/api/status' ||
+        pathname === '/api/health'
+      ) {
+        return await handleStatusRoute(
+          req,
+          res,
+          {
+            provider,
+
+            universe:
+              ALL_INSTRUMENTS,
+
+            quoteCache:
+              marketCache.getQuotesMap(),
+
+            sseClients,
+          }
+        );
+      }
+
+      /**
+       * All spot quotes or one spot quote.
+       */
+      if (
+        pathname === '/api/quotes' ||
+        pathname.startsWith('/api/quotes/')
+      ) {
+        return await handleQuotesRoute(
+          req,
+          res,
+          url,
+          pathname,
+          {
+            quoteCache:
+              marketCache.getQuotesMap(),
+          }
+        );
+      }
+
+      /**
+       * Real-time SSE stream.
+       */
+      if (pathname === '/api/stream') {
+        return await handleStreamRoute(
+          req,
+          res,
+          {
+            quoteCache:
+              marketCache.getQuotesMap(),
+
+            sseClients,
+          }
+        );
+      }
+
+      /**
+       * ATM and ITM option premiums.
+       *
+       * marketCache is passed explicitly so File 11 can use
+       * its optional cached-premium fallback.
+       */
+      if (pathname === '/api/options/atm') {
+        return await handleOptionsAtmRoute(
+          req,
+          res,
+          {
+            provider,
+            marketCache,
+          }
+        );
+      }
+
+      /**
+       * Schema-1 option-chain snapshot.
+       */
+      if (pathname === '/api/market') {
+        return await handleMarketRoute(
+          req,
+          res,
+          { flowEngine }
+        );
+      }
+
+      /**
+       * Spot candle routes.
+       */
+      if (
+        pathname === '/api/candles/history' ||
+        pathname === '/api/candles/intraday'
+      ) {
+        return await handleCandlesRoute(
+          req,
+          res,
+          url,
+          pathname,
+          { provider }
+        );
+      }
+
+      /**
+       * Backend instrument catalogue.
+       */
+      if (pathname === '/api/instruments') {
+        return await handleInstrumentsRoute(
+          req,
+          res
+        );
+      }
+
+      /**
+       * Financial news.
+       */
+      if (pathname === '/api/news') {
+        return await handleNewsRoute(
+          req,
+          res,
+          url
+        );
+      }
+
+      /**
+       * Root diagnostic response.
+       */
+      if (
+        pathname === '/' ||
+        pathname === '/api'
+      ) {
+        if (
+          req.method !== 'GET' &&
+          req.method !== 'HEAD'
+        ) {
+          return sendJson(
+            req,
+            res,
+            405,
+            {
+              success: false,
+              error: 'Method Not Allowed',
+            }
+          );
+        }
+
+        return sendJson(
+          req,
+          res,
+          200,
+          {
+            name: 'Stock Pulse Backend Server',
+
+            status: 'online',
+
+            provider: CONFIG.PROVIDER.ID,
+
+            mode: 'Spot + Option Chain',
+
+            universeCount:
+              ALL_INSTRUMENTS.length,
+
+            endpoints: [
+              '/api/status',
+              '/api/quotes',
+              '/api/quotes/:symbol',
+              '/api/stream',
+              '/api/options/atm',
+              '/api/market',
+              '/api/candles/history',
+              '/api/candles/intraday',
+              '/api/instruments',
+              '/api/news',
+            ],
+          }
+        );
+      }
+
+      return sendJson(
+        req,
+        res,
+        404,
+        {
+          success: false,
+          error: 'Route Not Found',
+        }
+      );
     } catch {
-      return sendJson(res, 400, { success: false, error: 'Malformed URL' });
-    }
+      /*
+       * Do not expose raw internal errors or URLs to clients.
+       */
+      log('Request handling failed.');
 
-    // Health & System Status: /api/status | /api/health
-    if (pathname === '/api/status' || pathname === '/api/health') {
-      return handleStatusRoute(req, res, {
-        provider,
-        universe: ALL_INSTRUMENTS,
-        quoteCache: marketCache.getQuotesMap(),
-        sseClients,
-      });
-    }
+      if (!res.headersSent) {
+        return sendJson(
+          req,
+          res,
+          500,
+          {
+            success: false,
+            error: 'Internal Server Error',
+          }
+        );
+      }
 
-    // Live Spot Quotes: /api/quotes | /api/quotes/:symbol
-    if (pathname === '/api/quotes' || pathname.startsWith('/api/quotes/')) {
-      return handleQuotesRoute(req, res, url, pathname, {
-        quoteCache: marketCache.getQuotesMap(),
-      });
-    }
-
-    // Real-Time Server-Sent Events (SSE) Stream: /api/stream
-    if (pathname === '/api/stream') {
-      return handleStreamRoute(req, res, {
-        quoteCache: marketCache.getQuotesMap(),
-        sseClients,
-      });
-    }
-
-    // Real ATM & 1-Step ITM Option Premiums: /api/options/atm
-    if (pathname === '/api/options/atm') {
-      return handleOptionsAtmRoute(req, res, { provider });
-    }
-
-    // Option Chain Schema-1 Snapshot: /api/market
-    if (pathname === '/api/market') {
-      return handleMarketRoute(req, res, { flowEngine });
-    }
-
-    // Spot Candles (Historical & Intraday): /api/candles/history | /api/candles/intraday
-    if (pathname === '/api/candles/history' || pathname === '/api/candles/intraday') {
-      return handleCandlesRoute(req, res, url, pathname, { provider });
-    }
-
-    // Master Universe (248 Spot Instruments): /api/instruments
-    if (pathname === '/api/instruments') {
-      return handleInstrumentsRoute(req, res);
-    }
-
-    // AI Financial News Headlines: /api/news
-    if (pathname === '/api/news') {
-      return handleNewsRoute(req, res, url);
-    }
-
-    // Root Welcome & Diagnostic Endpoints Discovery
-    if (pathname === '/' || pathname === '/api') {
-      return sendJson(res, 200, {
-        name: 'Stock Pulse Backend Server',
-        status: 'online',
-        provider: CONFIG.PROVIDER.ID,
-        mode: '100% Spot + Real Option Chain',
-        universeCount: ALL_INSTRUMENTS.length,
-        endpoints: [
-          '/api/status',
-          '/api/quotes',
-          '/api/quotes/:symbol',
-          '/api/stream',
-          '/api/options/atm',
-          '/api/market',
-          '/api/candles/history',
-          '/api/candles/intraday',
-          '/api/instruments',
-          '/api/news',
-        ],
-      });
-    }
-
-    return sendJson(res, 404, { success: false, error: 'Route Not Found' });
-  } catch (err) {
-    log('Unhandled Request Error:', req.method, req.url, err?.message || err);
-    if (!res.headersSent) {
-      sendJson(res, 500, { success: false, error: 'Internal Server Error' });
-    } else {
       res.destroy();
     }
   }
-});
+);
 
+/**
+ * HTTP server timeout settings.
+ */
 server.headersTimeout = 15_000;
 server.requestTimeout = 30_000;
 server.keepAliveTimeout = 5_000;
 
-// 6. Background Schedulers
-let heartbeatTimer = null;
-let snapshotTimer = null;
-let atmTimer = null;
-let marketTimer = null;
-let diskSaveTimer = null;
+server.on('error', () => {
+  console.error(
+    '[Server] HTTP server failed to start or listen.'
+  );
 
-// 7. Server Boot & Warm-up Sequence
-server.listen(CONFIG.SERVER.PORT, CONFIG.SERVER.HOST, async () => {
-  log(`Listening on http://${CONFIG.SERVER.HOST}:${CONFIG.SERVER.PORT}`);
-  log(`Loaded ${ALL_INSTRUMENTS.length} Spot instruments (220 F&O stocks + 28 indices). Zero Futures.`);
-
-  try {
-    log('Initializing Upstox provider and FlowEngine...');
-    await provider.init?.();
-    await flowEngine.init?.().catch(() => {});
-    log('Provider and FlowEngine initialized.');
-
-    // Seed Initial REST Quotes Snapshot
-    const initialQuotes = await provider.fetchSnapshotQuotes?.();
-    if (initialQuotes) {
-      marketCache.mergeQuotes(initialQuotes);
-      log(`Initial snapshot seeded with ${marketCache.getSummary().quotesCount} spot quotes.`);
-    }
-
-    // Seed Initial ATM / 1-Step ITM Option Chain Premiums
-    provider
-      .refreshAtmOptionPremiums?.()
-      .then((prems) => {
-        if (prems) marketCache.setAtmPremiums(prems);
-        log(`Initial real ATM option premiums loaded: ${Object.keys(prems || {}).length} symbols.`);
-      })
-      .catch((err) => log('Initial option premiums warning:', err?.message || err));
-
-    // Pre-warm full Option Chain + Greeks (/api/market)
-    flowEngine
-      .getMarket?.()
-      .then((m) => log(`Option chain & Greeks pre-warmed: ${m?.series?.length || 0} series.`))
-      .catch((err) => log('Option chain pre-warm warning:', err?.message || err));
-
-    // Start Live WebSocket Feed (Subscribes strictly to 248 Spot keys)
-    provider.startFeed?.((batch) => {
-      marketCache.mergeQuotes(batch);
-      broadcastToClients(batch, sseClients);
-    });
-    log('Upstox WebSocket V3 live spot feed started.');
-
-    // 20s SSE Heartbeat
-    heartbeatTimer = setInterval(() => {
-      if (sseClients.size === 0) return;
-      broadcastToClients({ type: 'ping', timestamp: Date.now() }, sseClients);
-    }, CONFIG.STREAM.HEARTBEAT_INTERVAL_MS);
-
-    // 60s Spot Quotes REST Snapshot Refresh
-    snapshotTimer = setInterval(async () => {
-      try {
-        const quotes = await provider.fetchSnapshotQuotes?.();
-        if (quotes) marketCache.mergeQuotes(quotes);
-      } catch (err) {
-        log('Background snapshot update warning:', err?.message || err);
-      }
-    }, CONFIG.TIMERS.SNAPSHOT_UPDATE_MS);
-
-    // 20s Real ATM/ITM Option Premiums Refresh
-    atmTimer = setInterval(async () => {
-      try {
-        const prems = await provider.refreshAtmOptionPremiums?.();
-        if (prems) marketCache.setAtmPremiums(prems);
-      } catch (err) {
-        log('Background option premiums warning:', err?.message || err);
-      }
-    }, CONFIG.TIMERS.ATM_OPTIONS_REFRESH_MS);
-
-    // 60s Option Chain Pre-Warm
-    marketTimer = setInterval(async () => {
-      try {
-        await flowEngine.getMarket?.();
-      } catch (err) {
-        log('Background market chain refresh warning:', err?.message || err);
-      }
-    }, CONFIG.TIMERS.MARKET_CHAIN_REFRESH_MS);
-
-    // 30s Atomic Disk Persistence
-    diskSaveTimer = setInterval(() => {
-      marketCache.saveToDisk();
-    }, 30_000);
-  } catch (err) {
-    log('Startup warning:', err?.message || err);
-    log('Server will continue running. Check UPSTOX_ACCESS_TOKEN in environment.');
-  }
+  process.exitCode = 1;
 });
 
-// 8. Graceful Shutdown Protocol
-let shuttingDown = false;
-function handleShutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  log(`Received ${signal}. Shutting down server gracefully...`);
+/**
+ * Schedule one non-overlapping task.
+ *
+ * A task cannot overlap itself. Different tasks are independent.
+ * Failed tasks are logged without exposing raw errors and will be
+ * attempted again on their next interval.
+ */
+function schedule(
+  name,
+  interval,
+  task,
+  immediate = false
+) {
+  let running = false;
 
-  if (heartbeatTimer) clearInterval(heartbeatTimer);
-  if (snapshotTimer) clearInterval(snapshotTimer);
-  if (atmTimer) clearInterval(atmTimer);
-  if (marketTimer) clearInterval(marketTimer);
-  if (diskSaveTimer) clearInterval(diskSaveTimer);
+  const run = () => {
+    if (
+      shuttingDown ||
+      running
+    ) {
+      return;
+    }
+
+    running = true;
+
+    const job = Promise.resolve()
+      .then(task)
+      .catch(() => {
+        log(
+          `${name} failed; will retry.`
+        );
+      })
+      .finally(() => {
+        running = false;
+        jobs.delete(job);
+      });
+
+    jobs.add(job);
+  };
+
+  const timer = setInterval(
+    run,
+    interval
+  );
+
+  timers.add(timer);
+
+  if (immediate) {
+    run();
+  }
+}
+
+/**
+ * Receive quote batches from the provider.
+ */
+function acceptQuotes(batch) {
+  if (
+    shuttingDown ||
+    !batch ||
+    typeof batch !== 'object'
+  ) {
+    return;
+  }
+
+  marketCache.mergeQuotes(batch);
+
+  broadcastToClients(
+    batch,
+    sseClients
+  );
+}
+
+/**
+ * Start HTTP server and background tasks.
+ */
+server.listen(
+  CONFIG.SERVER.PORT,
+  CONFIG.SERVER.HOST,
+  () => {
+    log(
+      `Listening on ${CONFIG.SERVER.HOST}:${CONFIG.SERVER.PORT}; ` +
+      `catalogue count ${ALL_INSTRUMENTS.length}.`
+    );
+
+    /**
+     * SSE heartbeat runs independently of provider initialization.
+     */
+    schedule(
+      'SSE heartbeat',
+      CONFIG.STREAM.HEARTBEAT_INTERVAL_MS,
+      () => {
+        if (sseClients.size) {
+          broadcastToClients(
+            {
+              type: 'ping',
+              timestamp: Date.now(),
+            },
+            sseClients
+          );
+        }
+      }
+    );
+
+    /**
+     * Cache persistence is independent of live provider startup.
+     */
+    schedule(
+      'Snapshot persistence',
+      30_000,
+      () => marketCache.saveToDisk()
+    );
+
+    if (!CONFIG.UPSTOX.ACCESS_TOKEN) {
+      log(
+        'Live data unavailable: UPSTOX_ACCESS_TOKEN is not configured.'
+      );
+
+      return;
+    }
+
+    /**
+     * Start stream independently of option-master initialization.
+     */
+    try {
+      provider.startFeed(acceptQuotes);
+      feedStarted = true;
+    } catch {
+      log(
+        'Stream startup failed; provider initialization retry remains scheduled.'
+      );
+    }
+
+    /**
+     * Retry provider initialization if the first attempt fails.
+     */
+    let providerInitialized = false;
+
+    schedule(
+      'Provider initialization',
+      5 * 60_000,
+      async () => {
+        if (!providerInitialized) {
+          await provider.init();
+          providerInitialized = true;
+        }
+
+        if (
+          !feedStarted &&
+          !shuttingDown
+        ) {
+          provider.startFeed(acceptQuotes);
+          feedStarted = true;
+        }
+      },
+      true
+    );
+
+    /**
+     * Periodic spot snapshot.
+     *
+     * Updated provider calls acceptQuotes itself when the stream
+     * handler is attached. Avoid merging that same result twice.
+     */
+    schedule(
+      'Spot snapshot refresh',
+      CONFIG.TIMERS.SNAPSHOT_UPDATE_MS,
+      async () => {
+        const result =
+          await provider.fetchSnapshotQuotes();
+
+        if (
+          !shuttingDown &&
+          !feedStarted &&
+          result
+        ) {
+          marketCache.mergeQuotes(result);
+        }
+      },
+      true
+    );
+
+    /**
+     * Periodic real ATM/ITM premium refresh.
+     */
+    schedule(
+      'Option premium refresh',
+      CONFIG.TIMERS.ATM_OPTIONS_REFRESH_MS,
+      async () => {
+        const result =
+          await provider.refreshAtmOptionPremiums();
+
+        if (
+          !shuttingDown &&
+          result
+        ) {
+          marketCache.setAtmPremiums(
+            result
+          );
+        }
+      },
+      true
+    );
+
+    /**
+     * Periodic option-chain snapshot build.
+     */
+    schedule(
+      'Option chain refresh',
+      CONFIG.TIMERS.MARKET_CHAIN_REFRESH_MS,
+      async () => {
+        await flowEngine.getMarket();
+      },
+      true
+    );
+
+    log(
+      'Daily F&O catalogue download and DATA_HUB synchronization are not configured.'
+    );
+  }
+);
+
+/**
+ * Graceful shutdown.
+ *
+ * Stop scheduling, close stream connections and allow a bounded
+ * amount of time for already-running background work.
+ */
+async function shutdown(signal) {
+  if (shuttingDown) {
+    return;
+  }
+
+  shuttingDown = true;
+
+  log(
+    `Received ${signal}; shutting down.`
+  );
+
+  for (const timer of timers) {
+    clearInterval(timer);
+  }
+
+  timers.clear();
 
   try {
-    provider.stopFeed?.();
-  } catch {}
+    provider.stopFeed();
+  } catch {
+    log('Provider stop failed.');
+  }
 
   for (const client of sseClients) {
     try {
       client.end();
-    } catch {}
+    } catch {
+      // Ignore client close errors during shutdown.
+    }
   }
+
   sseClients.clear();
+
+  const closeServer = new Promise(
+    (resolve) => {
+      server.close(() => resolve());
+    }
+  );
+
+  server.closeIdleConnections?.();
+
+  const timeout = new Promise(
+    (resolve) => {
+      const timer = setTimeout(
+        resolve,
+        5000
+      );
+
+      timer.unref();
+    }
+  );
+
+  await Promise.race([
+    Promise.allSettled([
+      ...jobs,
+      closeServer,
+    ]),
+    timeout,
+  ]);
 
   try {
     marketCache.saveToDisk();
-  } catch {}
+  } catch {
+    log('Final snapshot save failed.');
+  }
 
-  server.close(() => {
-    log('Server stopped cleanly.');
-    process.exit(0);
-  });
+  server.closeAllConnections?.();
 
-  setTimeout(() => {
-    log('Forced exit after timeout.');
-    process.exit(0);
-  }, 5_000).unref();
+  process.exitCode = 0;
 }
 
-process.on('SIGINT', () => handleShutdown('SIGINT'));
-process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+process.once(
+  'SIGINT',
+  () => {
+    void shutdown('SIGINT');
+  }
+);
+
+process.once(
+  'SIGTERM',
+  () => {
+    void shutdown('SIGTERM');
+  }
+);

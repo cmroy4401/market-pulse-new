@@ -271,7 +271,6 @@ export function sanitizeQuote(
       : 0;
 
   const netChange = readFinite(raw.net_change);
-  const ohlcClose = readFinite(ohlc?.close);
   const rawChangePct = readFinite(raw.changePct);
 
   let prevClose =
@@ -292,13 +291,8 @@ export function sanitizeQuote(
     prevClose = Number((ltp - netChange).toFixed(2));
   }
 
-  if (
-    prevClose === 0 &&
-    ohlcClose !== undefined &&
-    ohlcClose > 0
-  ) {
-    prevClose = ohlcClose;
-  }
+  // ohlc.close can be the current session close, not the previous close.
+  // Do not use it as a previous-close fallback.
 
   const changePctAvailable =
     prevClose > 0 || rawChangePct !== undefined;

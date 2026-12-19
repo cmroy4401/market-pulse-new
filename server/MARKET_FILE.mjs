@@ -9,67 +9,43 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-
-import {
-  resolveInstrumentSymbol,
-} from './INSTRUMENTS_DATA.mjs';
+import { resolveInstrumentSymbol } from './INSTRUMENTS_DATA.mjs';
 
 const IST_OFFSET_MS = 330 * 60_000;
 
-const round2 = (n) => Math.round(n * 100) / 100;
+const round2 = n => Math.round(n * 100) / 100;
 
-const number = (value) => {
-  if (
-    value === null ||
-    value === undefined ||
-    value === ''
-  ) {
+const number = value => {
+  if (value === null || value === undefined || value === '') {
     return null;
   }
-
   const n = Number(value);
-
   return Number.isFinite(n) ? n : null;
 };
 
-const positive = (value) => {
+const positive = value => {
   const n = number(value);
-
-  return n !== null && n > 0
-    ? n
-    : null;
+  return n !== null && n > 0 ? n : null;
 };
 
-const nonNegative = (value) => {
+const nonNegative = value => {
   const n = number(value);
-
-  return n !== null && n >= 0
-    ? n
-    : null;
+  return n !== null && n >= 0 ? n : null;
 };
 
-const rounded = (value) => {
-  return value === null
-    ? null
-    : round2(value);
+const rounded = value => {
+  return value === null ? null : round2(value);
 };
 
-const canonical = (symbol) => {
-  return (
-    resolveInstrumentSymbol(symbol) ||
-    String(symbol || '')
-      .trim()
-      .toUpperCase()
-  );
+const canonical = symbol => {
+  return resolveInstrumentSymbol(symbol) || String(symbol || '').trim().toUpperCase();
 };
 
 /**
  * Returns Indian calendar date independently of server timezone.
  */
 export function istDateKey(ms = Date.now()) {
-  return new Date(ms + IST_OFFSET_MS)
-    .toISOString()
-    .slice(0, 10);
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
 /**
@@ -78,11 +54,7 @@ export function istDateKey(ms = Date.now()) {
  * Previous cached values may be reused only within the same session.
  * The cache clears previous-session values when the IST date changes.
  */
-export function normalizeQuote(
-  symbol,
-  raw,
-  prev = null
-) {
+export function normalizeQuote(symbol, raw, prev = null) {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
@@ -93,61 +65,20 @@ export function normalizeQuote(
     return null;
   }
 
-  const ltp =
-    positive(raw.ltp ?? raw.last_price) ??
-    positive(prev?.ltp);
+  const ltp = positive(raw.ltp ?? raw.last_price) ?? positive(prev?.ltp);
 
   if (ltp === null) {
     return null;
   }
 
-  const prevClose =
-    positive(
-      raw.prevClose ??
-      raw.prev_close_price ??
-      raw.cp
-    ) ??
-    positive(prev?.prevClose);
-
-  const open =
-    positive(raw.open ?? raw.ohlc?.open) ??
-    positive(prev?.open);
-
-  const high =
-    positive(raw.high ?? raw.ohlc?.high) ??
-    positive(prev?.high);
-
-  const low =
-    positive(raw.low ?? raw.ohlc?.low) ??
-    positive(prev?.low);
-
-  const volume =
-    nonNegative(
-      raw.volume ??
-      raw.ohlc?.volume
-    ) ??
-    nonNegative(prev?.volume);
-
-  const vwap =
-    positive(
-      raw.vwap ??
-      raw.average_price
-    ) ??
-    positive(prev?.vwap);
-
-  const avgVolume =
-    positive(
-      raw.avgVolume ??
-      raw.average_volume
-    ) ??
-    positive(prev?.avgVolume);
-
-  const tradeAt =
-    positive(
-      raw.lastTradeAt ??
-      raw.last_trade_time
-    ) ??
-    positive(prev?.lastTradeAt);
+  const prevClose = positive(raw.prevClose ?? raw.prev_close_price ?? raw.cp) ?? positive(prev?.prevClose);
+  const open = positive(raw.open ?? raw.ohlc?.open) ?? positive(prev?.open);
+  const high = positive(raw.high ?? raw.ohlc?.high) ?? positive(prev?.high);
+  const low = positive(raw.low ?? raw.ohlc?.low) ?? positive(prev?.low);
+  const volume = nonNegative(raw.volume ?? raw.ohlc?.volume) ?? nonNegative(prev?.volume);
+  const vwap = positive(raw.vwap ?? raw.average_price) ?? positive(prev?.vwap);
+  const avgVolume = positive(raw.avgVolume ?? raw.average_volume) ?? positive(prev?.avgVolume);
+  const tradeAt = positive(raw.lastTradeAt ?? raw.last_trade_time) ?? positive(prev?.lastTradeAt);
 
   /*
    * Do not infer previous close or OHLC from LTP.
@@ -157,31 +88,14 @@ export function normalizeQuote(
    */
   const result = {
     symbol: sym,
-
     ltp: round2(ltp),
-
     open: rounded(open),
     high: rounded(high),
     low: rounded(low),
-
     prevClose: rounded(prevClose),
-
-    changePct:
-      prevClose === null
-        ? null
-        : round2(
-            ((ltp - prevClose) / prevClose) * 100
-          ),
-
-    changePts:
-      prevClose === null
-        ? null
-        : round2(ltp - prevClose),
-
-    volume:
-      volume === null
-        ? null
-        : Math.round(volume),
+    changePct: prevClose === null ? null : round2((ltp - prevClose) / prevClose * 100),
+    changePts: prevClose === null ? null : round2(ltp - prevClose),
+    volume: volume === null ? null : Math.round(volume)
   };
 
   if (vwap !== null) {
@@ -217,17 +131,11 @@ export function normalizeAtmPremium(raw) {
 
   const ceLtp = nonNegative(raw.ceLtp);
   const peLtp = nonNegative(raw.peLtp);
-
   const itmCeLtp = nonNegative(raw.itmCeLtp);
   const itmPeLtp = nonNegative(raw.itmPeLtp);
 
-  const hasQuotedLeg = [
-    ceLtp,
-    peLtp,
-    itmCeLtp,
-    itmPeLtp,
-  ].some(
-    (n) => n !== null && n > 0
+  const hasQuotedLeg = [ceLtp, peLtp, itmCeLtp, itmPeLtp].some(
+    n => n !== null && n > 0
   );
 
   if (!hasQuotedLeg) {
@@ -237,38 +145,30 @@ export function normalizeAtmPremium(raw) {
   return {
     // Preserve decimal strikes such as 152.5.
     strike,
-
     expiry: positive(raw.expiry),
-
     ceKey: String(raw.ceKey || ''),
     peKey: String(raw.peKey || ''),
-
     ceLtp: rounded(ceLtp),
     peLtp: rounded(peLtp),
-
     ceBid: nonNegative(raw.ceBid),
     ceAsk: nonNegative(raw.ceAsk),
     ceOi: nonNegative(raw.ceOi),
-
     peBid: nonNegative(raw.peBid),
     peAsk: nonNegative(raw.peAsk),
     peOi: nonNegative(raw.peOi),
-
     itmCeStrike: positive(raw.itmCeStrike),
     itmCeKey: String(raw.itmCeKey || ''),
     itmCeLtp: rounded(itmCeLtp),
     itmCeBid: nonNegative(raw.itmCeBid),
     itmCeAsk: nonNegative(raw.itmCeAsk),
     itmCeOi: nonNegative(raw.itmCeOi),
-
     itmPeStrike: positive(raw.itmPeStrike),
     itmPeKey: String(raw.itmPeKey || ''),
     itmPeLtp: rounded(itmPeLtp),
     itmPeBid: nonNegative(raw.itmPeBid),
     itmPeAsk: nonNegative(raw.itmPeAsk),
     itmPeOi: nonNegative(raw.itmPeOi),
-
-    updatedAt: positive(raw.updatedAt),
+    updatedAt: positive(raw.updatedAt)
   };
 }
 
@@ -282,14 +182,14 @@ export function marketSnapshot({
   at,
   date,
   quotes,
-  atmPremiums,
+  atmPremiums
 }) {
   return {
     schema: 1,
     at: Math.round(at || 0),
     date,
     quotes,
-    atmPremiums,
+    atmPremiums
   };
 }
 
@@ -297,14 +197,15 @@ export function marketSnapshot({
  * Create one in-memory market cache per server process.
  */
 export function createMarketCache({
-  dataDir = '',
+  dataDir = ''
 } = {}) {
   const quotes = new Map();
   const atmPremiums = new Map();
 
-  const latestPath = dataDir
-    ? path.join(dataDir, 'latest.json')
-    : '';
+  // null means no coordinator-supplied restriction yet.
+  let allowedSymbols = null;
+
+  const latestPath = dataDir ? path.join(dataDir, 'latest.json') : '';
 
   let updatedAt = 0;
   let sessionDate = istDateKey();
@@ -325,7 +226,6 @@ export function createMarketCache({
     if (day !== sessionDate) {
       quotes.clear();
       atmPremiums.clear();
-
       sessionDate = day;
       updatedAt = 0;
       dirty = true;
@@ -340,16 +240,8 @@ export function createMarketCache({
   /**
    * Merge a batch of spot quotes into the current-session cache.
    */
-  function mergeQuotes(
-    batch,
-    at = Date.now()
-  ) {
-    if (
-      !batch ||
-      typeof batch !== 'object' ||
-      !Number.isFinite(at) ||
-      at <= 0
-    ) {
+  function mergeQuotes(batch, at = Date.now()) {
+    if (!batch || typeof batch !== 'object' || !Number.isFinite(at) || at <= 0) {
       return 0;
     }
 
@@ -357,20 +249,14 @@ export function createMarketCache({
 
     let changed = 0;
 
-    for (
-      const [symbol, raw] of Object.entries(batch)
-    ) {
+    for (const [symbol, raw] of Object.entries(batch)) {
       const sym = canonical(symbol);
 
-      if (!sym) {
+      if (!sym || allowedSymbols && !allowedSymbols.has(sym)) {
         continue;
       }
 
-      const next = normalizeQuote(
-        sym,
-        raw,
-        quotes.get(sym)
-      );
+      const next = normalizeQuote(sym, raw, quotes.get(sym));
 
       if (next) {
         quotes.set(sym, next);
@@ -392,16 +278,8 @@ export function createMarketCache({
    * Individual premium freshness must be handled by the provider
    * and consuming route.
    */
-  function setAtmPremiums(
-    batch,
-    at = Date.now()
-  ) {
-    if (
-      !batch ||
-      typeof batch !== 'object' ||
-      !Number.isFinite(at) ||
-      at <= 0
-    ) {
+  function setAtmPremiums(batch, at = Date.now()) {
+    if (!batch || typeof batch !== 'object' || !Number.isFinite(at) || at <= 0) {
       return 0;
     }
 
@@ -409,12 +287,10 @@ export function createMarketCache({
 
     let changed = 0;
 
-    for (
-      const [symbol, raw] of Object.entries(batch)
-    ) {
+    for (const [symbol, raw] of Object.entries(batch)) {
       const sym = canonical(symbol);
 
-      const next = sym
+      const next = sym && (!allowedSymbols || allowedSymbols.has(sym))
         ? normalizeAtmPremium(raw)
         : null;
 
@@ -432,6 +308,64 @@ export function createMarketCache({
   }
 
   /**
+   * Install a coordinator-validated current catalogue and prune removed
+   * symbols. Reject invalid input before changing cache state. The coordinator
+   * must call this after publishing the matching catalogue and persist as needed.
+   * This does not advance the timestamp of the remaining market data.
+   */
+  function setUniverse(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('[MarketFile] A non-empty universe is required.');
+    }
+
+    const next = new Set();
+
+    for (const item of items) {
+      if (!item || typeof item.symbol !== 'string' || !item.symbol.trim()) {
+        throw new Error('[MarketFile] Invalid universe symbol.');
+      }
+
+      const symbol = canonical(item.symbol);
+
+      if (!symbol) {
+        throw new Error('[MarketFile] Invalid universe symbol.');
+      }
+
+      next.add(symbol);
+    }
+
+    rollSession(Date.now());
+
+    allowedSymbols = next;
+
+    let removedQuotes = 0;
+    let removedPremiums = 0;
+
+    for (const symbol of quotes.keys()) {
+      if (!next.has(symbol)) {
+        quotes.delete(symbol);
+        removedQuotes++;
+      }
+    }
+
+    for (const symbol of atmPremiums.keys()) {
+      if (!next.has(symbol)) {
+        atmPremiums.delete(symbol);
+        removedPremiums++;
+      }
+    }
+
+    if (removedQuotes || removedPremiums) {
+      dirty = true;
+    }
+
+    return {
+      removedQuotes,
+      removedPremiums
+    };
+  }
+
+  /**
    * Rebuild cached JSON only when data changes.
    */
   function rebuild() {
@@ -445,16 +379,11 @@ export function createMarketCache({
     cachedPayload = marketSnapshot({
       at: updatedAt,
       date: sessionDate,
-
       quotes: Object.fromEntries(quotes),
-
-      atmPremiums: Object.fromEntries(
-        atmPremiums
-      ),
+      atmPremiums: Object.fromEntries(atmPremiums)
     });
 
     cachedJson = JSON.stringify(cachedPayload);
-
     dirty = false;
   }
 
@@ -470,11 +399,7 @@ export function createMarketCache({
 
   function getQuote(symbol) {
     rollSession(Date.now());
-
-    return (
-      quotes.get(canonical(symbol)) ||
-      null
-    );
+    return quotes.get(canonical(symbol)) || null;
   }
 
   /*
@@ -498,7 +423,7 @@ export function createMarketCache({
       at: updatedAt || null,
       date: sessionDate,
       quotesCount: quotes.size,
-      atmPremiumsCount: atmPremiums.size,
+      atmPremiumsCount: atmPremiums.size
     };
   }
 
@@ -512,7 +437,7 @@ export function createMarketCache({
   function saveToDisk() {
     rollSession(Date.now());
 
-    if (!latestPath || quotes.size === 0) {
+    if (!latestPath || quotes.size === 0 && !allowedSymbols) {
       return false;
     }
 
@@ -520,7 +445,7 @@ export function createMarketCache({
 
     try {
       fs.mkdirSync(dataDir, {
-        recursive: true,
+        recursive: true
       });
 
       tmp =
@@ -535,17 +460,13 @@ export function createMarketCache({
        */
       const payload = {
         ...getSnapshot(),
-        cacheFormat: 'market-file-v2',
+        cacheFormat: 'market-file-v2'
       };
 
-      fs.writeFileSync(
-        tmp,
-        JSON.stringify(payload),
-        {
-          encoding: 'utf8',
-          flag: 'wx',
-        }
-      );
+      fs.writeFileSync(tmp, JSON.stringify(payload), {
+        encoding: 'utf8',
+        flag: 'wx'
+      });
 
       fs.renameSync(tmp, latestPath);
 
@@ -559,11 +480,7 @@ export function createMarketCache({
         }
       }
 
-      console.warn(
-        '[MarketFile] saveToDisk failed:',
-        err?.message || err
-      );
-
+      console.warn('[MarketFile] saveToDisk failed:', err?.message || err);
       return false;
     }
   }
@@ -580,11 +497,7 @@ export function createMarketCache({
     }
 
     try {
-      const content = fs.readFileSync(
-        latestPath,
-        'utf8'
-      );
-
+      const content = fs.readFileSync(latestPath, 'utf8');
       const parsed = JSON.parse(content);
 
       if (
@@ -609,13 +522,10 @@ export function createMarketCache({
       const nextQuotes = new Map();
       const nextPremiums = new Map();
 
-      for (
-        const [symbol, raw] of
-        Object.entries(parsed.quotes)
-      ) {
+      for (const [symbol, raw] of Object.entries(parsed.quotes)) {
         const sym = canonical(symbol);
 
-        const next = sym
+        const next = sym && (!allowedSymbols || allowedSymbols.has(sym))
           ? normalizeQuote(sym, raw)
           : null;
 
@@ -628,17 +538,11 @@ export function createMarketCache({
         return false;
       }
 
-      if (
-        parsed.atmPremiums &&
-        typeof parsed.atmPremiums === 'object'
-      ) {
-        for (
-          const [symbol, raw] of
-          Object.entries(parsed.atmPremiums)
-        ) {
+      if (parsed.atmPremiums && typeof parsed.atmPremiums === 'object') {
+        for (const [symbol, raw] of Object.entries(parsed.atmPremiums)) {
           const sym = canonical(symbol);
 
-          const next = sym
+          const next = sym && (!allowedSymbols || allowedSymbols.has(sym))
             ? normalizeAtmPremium(raw)
             : null;
 
@@ -667,10 +571,7 @@ export function createMarketCache({
     } catch (err) {
       // Missing snapshot on first boot is expected.
       if (err?.code !== 'ENOENT') {
-        console.warn(
-          '[MarketFile] loadFromDisk failed:',
-          err?.message || err
-        );
+        console.warn('[MarketFile] loadFromDisk failed:', err?.message || err);
       }
 
       return false;
@@ -680,16 +581,14 @@ export function createMarketCache({
   return {
     mergeQuotes,
     setAtmPremiums,
-
+    setUniverse,
     getSnapshot,
     getSnapshotJson,
-
     getQuote,
     getQuotesMap,
     getAtmPremiumsMap,
     getSummary,
-
     saveToDisk,
-    loadFromDisk,
+    loadFromDisk
   };
 }

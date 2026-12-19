@@ -4,7 +4,7 @@
  * ============================================================================
  * CENTRAL MARKET DOMAIN TYPE CONTRACTS
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * Type contracts only. Runtime validation belongs to DATA_HUB services.
  *
  * Single Responsibility: Pure TypeScript interfaces & discriminated unions for
  * Spot Quotes, Master Instruments/Sectors, Connection Telemetry, Real Options,
@@ -31,8 +31,10 @@ export type BuildupType =
   | 'Neutral';
 
 /**
- * Normalized Live Spot Quote Snapshot (100% Spot Price & Real Market Data).
- * Carries precomputed `changePts` (rupees delta) alongside `changePct`.
+ * Existing normalized spot quote contract used by current consumers.
+ * Numeric fields do not express unavailable values. Some existing consumers
+ * currently use zero as a fallback; migrate those consumers before changing
+ * this interface to nullable fields. See ServerSpotQuote for the wire shape.
  */
 export interface Quote {
   symbol: string;
@@ -52,6 +54,69 @@ export interface Quote {
   volumeSurgeRatio?: number;
   buildup?: BuildupType;
   lastTradeAt?: number;
+}
+
+/**
+ * A number reported by the server may be missing or explicitly null.
+ * Do not convert null/undefined to zero without an explicit display policy.
+ */
+export type NullableMarketNumber = number | null;
+
+/**
+ * Expected spot quote values before runtime validation/normalization.
+ * Optional fields accommodate partial payloads; actual untrusted HTTP/SSE
+ * input must still be parsed from unknown and checked for finite numbers.
+ */
+export interface ServerSpotQuote {
+  symbol?: string;
+  ltp?: NullableMarketNumber;
+  open?: NullableMarketNumber;
+  high?: NullableMarketNumber;
+  low?: NullableMarketNumber;
+  prevClose?: NullableMarketNumber;
+  changePct?: NullableMarketNumber;
+  changePts?: NullableMarketNumber;
+  volume?: NullableMarketNumber;
+  vwap?: NullableMarketNumber;
+  oi?: NullableMarketNumber;
+  prevOi?: NullableMarketNumber;
+  oiChangePct?: NullableMarketNumber;
+  avgVolume?: NullableMarketNumber;
+  volumeSurgeRatio?: NullableMarketNumber;
+  lastTradeAt?: NullableMarketNumber;
+}
+
+/**
+ * Server option-premium values may be absent or null when a leg is missing.
+ * This wire shape is not proof that a quote is live, fresh or valid.
+ */
+export interface ServerAtmOptionRecord {
+  symbol?: string;
+  strike?: NullableMarketNumber;
+  expiry?: NullableMarketNumber;
+  ceKey?: string;
+  peKey?: string;
+  ceLtp?: NullableMarketNumber;
+  peLtp?: NullableMarketNumber;
+  ceBid?: NullableMarketNumber;
+  ceAsk?: NullableMarketNumber;
+  ceOi?: NullableMarketNumber;
+  peBid?: NullableMarketNumber;
+  peAsk?: NullableMarketNumber;
+  peOi?: NullableMarketNumber;
+  itmCeStrike?: NullableMarketNumber;
+  itmCeKey?: string;
+  itmCeLtp?: NullableMarketNumber;
+  itmCeBid?: NullableMarketNumber;
+  itmCeAsk?: NullableMarketNumber;
+  itmCeOi?: NullableMarketNumber;
+  itmPeStrike?: NullableMarketNumber;
+  itmPeKey?: string;
+  itmPeLtp?: NullableMarketNumber;
+  itmPeBid?: NullableMarketNumber;
+  itmPeAsk?: NullableMarketNumber;
+  itmPeOi?: NullableMarketNumber;
+  updatedAt?: NullableMarketNumber;
 }
 
 /**
@@ -82,6 +147,7 @@ export interface ActiveChartItem {
 
 export type OptionSide = 'CE' | 'PE';
 export type OptionSelectionMode = 'ITM1' | 'ATM';
+
 export type OptionLegSource =
   | 'chain+live'
   | 'chain'
@@ -89,8 +155,9 @@ export type OptionLegSource =
   | 'unavailable';
 
 /**
- * Single Canonical Live ATM & 1-Step ITM Option Record from /api/options/atm.
- * Synced 1:1 with server/providers/upstox.mjs refreshAtmOptionPremiums().
+ * Existing normalized ATM & 1-step ITM option record for DATA_HUB consumers.
+ * The server may send missing/null legs; see ServerAtmOptionRecord for its
+ * expected wire shape. The consuming service must validate freshness.
  */
 export interface AtmOptionRecord {
   symbol: string;
@@ -125,8 +192,8 @@ export type LiveAtmExtended = AtmOptionRecord;
 export type AtmOptionPremium = AtmOptionRecord;
 
 /**
- * Verified Real Option Leg Snapshot (Zero Guessed Premiums, Zero Fake Deltas).
- * Carries real Delta, Gamma, Theta, Vega and liquidity metadata:
+ * Option leg snapshot contract. Real values and freshness require runtime checks.
+ * May carry Delta, Gamma, Theta, Vega and liquidity metadata:
  * - Index: 1-Step ITM (ITM1)
  * - Stock: Exact ATM (ATM)
  */
@@ -172,7 +239,8 @@ export interface InstrumentInfo {
 }
 
 /**
- * Full Master Catalogue Instrument with verified F&O lot size, optional strike step, and sector link.
+ * Catalogue instrument with lot, optional strike step and sector link.
+ * This type alone does not verify lot size or source freshness.
  */
 export interface MasterInstrument extends InstrumentInfo {
   readonly lot: number;
@@ -183,7 +251,8 @@ export interface MasterInstrument extends InstrumentInfo {
 }
 
 /**
- * Canonical NSE Sector Definition linking official Sectoral Index to F&O constituent stocks.
+ * Application sector definition and related index display metadata.
+ * stockSymbols are application grouping data, not proof of official index membership.
  */
 export interface MasterSector {
   readonly id: string;

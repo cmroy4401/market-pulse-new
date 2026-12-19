@@ -1,85 +1,278 @@
 /**
- * ============================================================================
  * FILE: server/ROUTES/STATUS.mjs
- * STEP 08/16 — SYSTEM HEALTH & PROVIDER STATUS ROUTE HANDLER
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * STEP 08/16 — SYSTEM HEALTH & PROVIDER STATUS
  *
- * Single Responsibility: Serves `GET /api/status` and `GET /api/health`.
- * Provides health telemetry, Upstox WebSocket state, tracked universe count,
- * in-memory quote cache volume, and active client stream subscriptions.
- * ============================================================================
+ * Serves:
+ *   GET /api/status
+ *   GET /api/health
+ *
+ * HTTP 200 means the status handler responded.
+ *
+ * `ready` indicates only the reported stream connection.
+ * It does not prove quote freshness or complete market availability.
  */
 
 import { CONFIG } from '../CONFIG.mjs';
 
-const SECURITY_HEADERS = Object.freeze({
-  'Content-Type': 'application/json; charset=utf-8',
-  'Cache-Control': 'no-store, no-cache, must-revalidate',
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer',
-  'Access-Control-Allow-Origin': CONFIG.SERVER.CORS_ORIGIN,
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+const HEADERS = Object.freeze({
+  'Content-Type':
+    'application/json; charset=utf-8',
+
+  'Cache-Control':
+    'no-store, no-cache, must-revalidate',
+
+  'X-Content-Type-Options':
+    'nosniff',
+
+  'Referrer-Policy':
+    'no-referrer',
+
+  'Access-Control-Allow-Origin':
+    CONFIG.SERVER.CORS_ORIGIN,
+
+  'Access-Control-Allow-Methods':
+    'GET, HEAD, OPTIONS',
+
+  'Access-Control-Allow-Headers':
+    'Content-Type, Authorization',
 });
 
-function sendJson(res, statusCode, data) {
-  res.writeHead(statusCode, SECURITY_HEADERS);
-  res.end(JSON.stringify(data));
+const ALLOWED_STATUS = new Set([
+  'connected',
+  'connecting',
+  'disconnected',
+  'error',
+  'no-token',
+]);
+
+/**
+ * Normalize a non-negative count.
+ */
+const count = (value) => {
+  return (
+    Number.isFinite(value) &&
+    value >= 0
+  )
+    ? Math.floor(value)
+    : 0;
+};
+
+/**
+ * Normalize a positive timestamp.
+ */
+const timeOrNull = (value) => {
+  return (
+    Number.isFinite(value) &&
+    value > 0
+  )
+    ? Math.floor(value)
+    : null;
+};
+
+/**
+ * Send JSON for GET and errors.
+ *
+ * HEAD returns headers and status only, without a response body.
+ */
+function sendJson(
+  req,
+  res,
+  code,
+  body
+) {
+  res.writeHead(code, HEADERS);
+
+  return res.end(
+    req.method === 'HEAD'
+      ? undefined
+      : JSON.stringify(body)
+  );
 }
 
 /**
- * Route handler for `GET /api/status` and `GET /api/health`.
+ * Handle /api/status and /api/health.
  *
- * @param {import('node:http').IncomingMessage} req
- * @param {import('node:http').ServerResponse} res
- * @param {Object} context
- * @param {Object} context.provider - Active Upstox provider instance
- * @param {Array} context.universe - Tracked Spot instruments (248 total)
- * @param {Map|Object} context.quoteCache - In-memory quotes cache
- * @param {Set} context.sseClients - Active SSE client connections
+ * Existing INDEX.mjs supplies:
+ *   - provider
+ *   - universe
+ *   - quoteCache
+ *   - sseClients
+ *
+ * The token value, raw provider object and raw error strings
+ * are not returned to the client.
  */
-export function handleStatusRoute(req, res, { provider, universe, quoteCache, sseClients }) {
+export function handleStatusRoute(
+  req,
+  res,
+  {
+    provider,
+    universe,
+    quoteCache,
+    sseClients,
+  } = {}
+) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
-      ...SECURITY_HEADERS,
-      'Access-Control-Max-Age': '86400',
+      ...HEADERS,
+
+      'Access-Control-Max-Age':
+        '86400',
     });
+
     return res.end();
   }
 
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    return sendJson(res, 405, {
-      success: false,
-      error: 'Method Not Allowed',
-    });
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'HEAD'
+  ) {
+    return sendJson(
+      req,
+      res,
+      405,
+      {
+        success: false,
+        error: 'Method Not Allowed',
+      }
+    );
   }
 
-  const providerStatus = provider?.getStatus ? provider.getStatus() : {};
+  let raw = {};
+  let statusReadFailed = false;
+
+  try {
+    const result =
+      provider?.getStatus?.();
+
+    if (
+      result &&
+      typeof result === 'object'
+    ) {
+      raw = result;
+    }
+  } catch {
+    /*
+     * Keep the endpoint responsive if provider status fails.
+     * Do not expose the raw exception.
+     */
+    statusReadFailed = true;
+  }
+
+  const hasToken = Boolean(
+    CONFIG.UPSTOX.ACCESS_TOKEN
+  );
+
+  const reported = ALLOWED_STATUS.has(
+    raw.connectionStatus
+  )
+    ? raw.connectionStatus
+    : 'disconnected';
+
+  const status = !hasToken
+    ? 'no-token'
+    : statusReadFailed
+      ? 'error'
+      : reported;
+
+  /*
+   * This checks the provider's reported connection state only.
+   * It does not independently verify current quote freshness.
+   */
+  const ready =
+    hasToken &&
+    status === 'connected';
+
+  /*
+   * Do not send raw provider error strings to clients:
+   * they might contain URLs, credentials or internal details.
+   */
+  const errorMessage =
+    status === 'no-token'
+      ? 'Upstox token is not configured.'
+      : statusReadFailed
+        ? 'Provider status is unavailable.'
+        : status === 'error'
+          ? 'Provider connection error.'
+          : null;
+
   const quotesCount =
     quoteCache instanceof Map
       ? quoteCache.size
-      : quoteCache && typeof quoteCache === 'object'
+      : quoteCache &&
+          typeof quoteCache === 'object' &&
+          !Array.isArray(quoteCache)
         ? Object.keys(quoteCache).length
         : 0;
 
   const payload = {
+    // The status endpoint itself responded.
     success: true,
-    ready: true,
-    status: providerStatus.connectionStatus || 'disconnected',
-    hasToken: Boolean(CONFIG.UPSTOX.ACCESS_TOKEN),
-    lastError: providerStatus.connectionError ? { message: providerStatus.connectionError } : null,
+
+    // Stream connection readiness; not a quote-freshness guarantee.
+    ready,
+
+    status,
+    hasToken,
+
+    lastError: errorMessage
+      ? { message: errorMessage }
+      : null,
+
+    /*
+     * Explicitly allow only known provider telemetry fields.
+     * Never spread the complete provider status object.
+     */
     provider: {
-      ...providerStatus,
-      id: providerStatus.id || CONFIG.PROVIDER.ID,
-      label: providerStatus.label || CONFIG.PROVIDER.LABEL,
+      id: CONFIG.PROVIDER.ID,
+
+      label:
+        CONFIG.PROVIDER.LABEL ||
+        'Upstox',
+
+      connectionStatus: status,
+      connectionError: errorMessage,
+
+      lastTickAt: timeOrNull(
+        raw.lastTickAt
+      ),
+
+      quotesCount: count(
+        raw.quotesCount
+      ),
+
+      optionChainsMapped: count(
+        raw.optionChainsMapped
+      ),
+
+      atmPremiumsCount: count(
+        raw.atmPremiumsCount
+      ),
+
+      instrumentsLoadedAt: timeOrNull(
+        raw.instrumentsLoadedAt
+      ),
+
       alwaysLive: false,
     },
-    universeCount: Array.isArray(universe) ? universe.length : 0,
+
+    universeCount: Array.isArray(universe)
+      ? universe.length
+      : 0,
+
     cachedQuotesCount: quotesCount,
-    connectedClients: sseClients instanceof Set ? sseClients.size : 0,
+
+    connectedClients:
+      sseClients instanceof Set
+        ? sseClients.size
+        : 0,
+
     timestamp: Date.now(),
   };
 
-  sendJson(res, 200, payload);
+  return sendJson(
+    req,
+    res,
+    200,
+    payload
+  );
 }

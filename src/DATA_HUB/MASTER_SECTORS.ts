@@ -3,12 +3,13 @@
 import type { MasterSector } from './MARKET_TYPES';
 
 /**
- * ============================================================================
- * OFFICIAL MASTER SECTORS REGISTRY (SINGLE SOURCE OF TRUTH)
- * Single Responsibility: Canonical Sector Definitions synced 1:1 with all 220
- * F&O stocks in MASTER_STOCKS.ts and sectoral benchmark indices in MASTER_INDICES.ts.
- * Zero UI, zero network fetch, zero guessed fallback classification.
- * ============================================================================
+ * Static bootstrap aligned to the server's 218-stock bundled catalogue.
+ *
+ * These business groupings are not verified official classifications or
+ * official index constituents. Index symbols identify benchmark roles.
+ *
+ * The server's refreshed catalogue must become the runtime source for
+ * the active universe; this file alone does not implement that refresh.
  */
 
 function defineSector(sector: {
@@ -23,7 +24,9 @@ function defineSector(sector: {
     id: sector.id,
     name: sector.name,
     fullName: sector.fullName,
-    ...(sector.indexSymbol ? { indexSymbol: sector.indexSymbol } : {}),
+    ...(sector.indexSymbol
+      ? { indexSymbol: sector.indexSymbol }
+      : {}),
     ...(sector.secondaryIndexSymbols
       ? {
           secondaryIndexSymbols: Object.freeze([
@@ -42,104 +45,61 @@ export const MASTER_SECTORS: readonly MasterSector[] = Object.freeze([
     fullName: 'Private Sector Banks',
     indexSymbol: 'NIFTY_PVT_BANK',
     stockSymbols: [
-      'HDFCBANK',
-      'ICICIBANK',
-      'KOTAKBANK',
-      'AXISBANK',
-      'INDUSINDBK',
-      'IDFCFIRSTB',
-      'FEDERALBNK',
-      'AUBANK',
-      'BANDHANBNK',
-      'RBLBANK',
-      'YESBANK',
-      'UJJIVANSFB',
-      'CUB',
-      'KARURVYSYA',
+      'HDFCBANK', 'ICICIBANK', 'KOTAKBANK', 'AXISBANK',
+      'INDUSINDBK', 'IDFCFIRSTB', 'FEDERALBNK', 'AUBANK',
+      'BANDHANBNK', 'RBLBANK', 'YESBANK', 'UJJIVANSFB',
+      'CUB', 'KARURVYSYA',
     ],
   }),
+
   defineSector({
     id: 'psu_bank',
     name: 'PSU BANK',
     fullName: 'Public Sector Banks',
     indexSymbol: 'NIFTY_PSU_BANK',
     stockSymbols: [
-      'SBIN',
-      'PNB',
-      'BANKBARODA',
-      'CANBK',
-      'UNIONBANK',
-      'INDIANB',
-      'BANKINDIA',
-      'MAHABANK',
+      'SBIN', 'PNB', 'BANKBARODA', 'CANBK',
+      'UNIONBANK', 'INDIANB', 'BANKINDIA', 'MAHABANK',
     ],
   }),
+
   defineSector({
     id: 'auto',
     name: 'AUTO',
     fullName: 'Automobiles & Ancillaries',
     indexSymbol: 'NIFTY_AUTO',
     stockSymbols: [
-      'MARUTI',
-      'TMPV',
-      'M&M',
-      'BAJAJ-AUTO',
-      'HEROMOTOCO',
-      'EICHERMOT',
-      'TVSMOTOR',
-      'ASHOKLEY',
-      'HYUNDAI',
-      'FORCEMOT',
-      'ATHERENERG',
-      'MOTHERSON',
-      'BOSCHLTD',
-      'BHARATFORG',
-      'TIINDIA',
-      'UNOMINDA',
-      'SONACOMS',
+      'MARUTI', 'TMPV', 'M&M', 'BAJAJ-AUTO', 'HEROMOTOCO',
+      'EICHERMOT', 'TVSMOTOR', 'ASHOKLEY', 'HYUNDAI',
+      'FORCEMOT', 'ATHERENERG', 'MOTHERSON', 'BOSCHLTD',
+      'BHARATFORG', 'TIINDIA', 'UNOMINDA', 'SONACOMS',
     ],
   }),
+
   defineSector({
     id: 'it',
     name: 'IT',
     fullName: 'Information Technology & Software Services',
     indexSymbol: 'NIFTY_IT',
     stockSymbols: [
-      'TCS',
-      'INFY',
-      'HCLTECH',
-      'WIPRO',
-      'TECHM',
-      'LTM',
-      'PERSISTENT',
-      'COFORGE',
-      'MPHASIS',
-      'TATAELXSI',
-      'KPITTECH',
-      'OFSS',
-      'SAGILITY',
+      'TCS', 'INFY', 'HCLTECH', 'WIPRO', 'TECHM', 'LTM',
+      'PERSISTENT', 'COFORGE', 'MPHASIS', 'TATAELXSI',
+      'KPITTECH', 'OFSS', 'SAGILITY',
     ],
   }),
+
   defineSector({
     id: 'pharma',
     name: 'PHARMA',
     fullName: 'Pharmaceuticals & Formulations',
     indexSymbol: 'NIFTY_PHARMA',
     stockSymbols: [
-      'SUNPHARMA',
-      'DRREDDY',
-      'CIPLA',
-      'DIVISLAB',
-      'LUPIN',
-      'TORNTPHARM',
-      'MANKIND',
-      'ZYDUSLIFE',
-      'AUROPHARMA',
-      'ALKEM',
-      'GLENMARK',
-      'LAURUSLABS',
+      'SUNPHARMA', 'DRREDDY', 'CIPLA', 'DIVISLAB', 'LUPIN',
+      'TORNTPHARM', 'MANKIND', 'ZYDUSLIFE', 'AUROPHARMA',
+      'ALKEM', 'GLENMARK', 'LAURUSLABS',
     ],
   }),
+
   defineSector({
     id: 'healthcare',
     name: 'HEALTHCARE',
@@ -147,161 +107,94 @@ export const MASTER_SECTORS: readonly MasterSector[] = Object.freeze([
     indexSymbol: 'NIFTY_HEALTHCARE',
     stockSymbols: ['BIOCON', 'APOLLOHOSP', 'MAXHEALTH', 'FORTIS'],
   }),
+
   defineSector({
     id: 'metal',
     name: 'METAL',
     fullName: 'Metals, Mining & Steel',
     indexSymbol: 'NIFTY_METAL',
     stockSymbols: [
-      'TATASTEEL',
-      'JSWSTEEL',
-      'HINDALCO',
-      'JINDALSTEL',
-      'VEDL',
-      'NMDC',
-      'COALINDIA',
-      'SAIL',
-      'NATIONALUM',
+      'TATASTEEL', 'JSWSTEEL', 'HINDALCO', 'JINDALSTEL',
+      'VEDL', 'NMDC', 'COALINDIA', 'SAIL', 'NATIONALUM',
       'HINDZINC',
     ],
   }),
+
   defineSector({
     id: 'fmcg',
     name: 'FMCG',
     fullName: 'Fast Moving Consumer Goods & Beverages',
     indexSymbol: 'NIFTY_FMCG',
     stockSymbols: [
-      'ITC',
-      'HINDUNILVR',
-      'NESTLEIND',
-      'BRITANNIA',
-      'TATACONSUM',
-      'DABUR',
-      'MARICO',
-      'GODREJCP',
-      'COLPAL',
-      'UNITDSPR',
-      'VBL',
-      'RADICO',
-      'PATANJALI',
-      'GODFRYPHLP',
+      'ITC', 'HINDUNILVR', 'NESTLEIND', 'BRITANNIA',
+      'TATACONSUM', 'DABUR', 'MARICO', 'GODREJCP',
+      'COLPAL', 'UNITDSPR', 'VBL', 'RADICO',
+      'PATANJALI', 'GODFRYPHLP',
     ],
   }),
+
   defineSector({
     id: 'oil_gas',
     name: 'OIL & GAS',
     fullName: 'Oil, Gas & Petroleum Products',
     indexSymbol: 'NIFTY_OIL_GAS',
     stockSymbols: [
-      'RELIANCE',
-      'ONGC',
-      'IOC',
-      'BPCL',
-      'HINDPETRO',
-      'GAIL',
-      'OIL',
-      'PETRONET',
+      'RELIANCE', 'ONGC', 'IOC', 'BPCL',
+      'HINDPETRO', 'GAIL', 'OIL', 'PETRONET',
     ],
   }),
+
   defineSector({
     id: 'energy',
     name: 'ENERGY',
     fullName: 'Power Generation, Transmission & Renewables',
     indexSymbol: 'NIFTY_ENERGY',
     stockSymbols: [
-      'NTPC',
-      'POWERGRID',
-      'TATAPOWER',
-      'ADANIPOWER',
-      'ADANIENSOL',
-      'ADANIGREEN',
-      'JSWENERGY',
-      'NHPC',
-      'SUZLON',
-      'INOXWIND',
-      'PREMIERENE',
-      'WAAREEENER',
+      'NTPC', 'POWERGRID', 'TATAPOWER', 'ADANIPOWER',
+      'ADANIENSOL', 'ADANIGREEN', 'JSWENERGY', 'NHPC',
+      'SUZLON', 'INOXWIND', 'PREMIERENE', 'WAAREEENER',
     ],
   }),
+
   defineSector({
     id: 'financial_services',
     name: 'FINANCIAL SERVICES',
     fullName: 'Financial Services, NBFCs & Capital Markets',
     indexSymbol: 'NIFTY_FIN_SERVICE',
     stockSymbols: [
-      'BAJFINANCE',
-      'BAJAJFINSV',
-      'BAJAJHLDNG',
-      'CHOLAFIN',
-      'SHRIRAMFIN',
-      'MUTHOOTFIN',
-      'MANAPPURAM',
-      'LTF',
-      'ABCAPITAL',
-      'PNBHOUSING',
-      'LICHSGFIN',
-      'PFC',
-      'RECLTD',
-      'IREDA',
-      'IRFC',
-      'JIOFIN',
-      'LICI',
-      'HDFCLIFE',
-      'SBILIFE',
-      'ICICIPRULI',
-      'ICICIGI',
-      'SBICARD',
-      'MFSL',
-      'HDFCAMC',
-      'NAM-INDIA',
-      '360ONE',
-      'ANANDRATHI',
-      'ANGELONE',
-      'MOTILALOFS',
-      'BSE',
-      'MCX',
-      'CAMS',
-      'CDSL',
-      'KFINTECH',
-      'IEX',
+      'BAJFINANCE', 'BAJAJFINSV', 'CHOLAFIN', 'SHRIRAMFIN',
+      'MUTHOOTFIN', 'MANAPPURAM', 'LTF', 'ABCAPITAL',
+      'PNBHOUSING', 'LICHSGFIN', 'PFC', 'RECLTD', 'IRFC',
+      'JIOFIN', 'LICI', 'HDFCLIFE', 'SBILIFE', 'ICICIGI',
+      'SBICARD', 'MFSL', 'HDFCAMC', 'NAM-INDIA', '360ONE',
+      'ANANDRATHI', 'ANGELONE', 'MOTILALOFS', 'BSE', 'MCX',
+      'CAMS', 'CDSL', 'KFINTECH',
     ],
   }),
+
   defineSector({
     id: 'realty',
     name: 'REALTY',
     fullName: 'Real Estate Developers',
     indexSymbol: 'NIFTY_REALTY',
     stockSymbols: [
-      'DLF',
-      'GODREJPROP',
-      'OBEROIRLTY',
-      'LODHA',
-      'PRESTIGE',
-      'PHOENIXLTD',
+      'DLF', 'GODREJPROP', 'OBEROIRLTY',
+      'LODHA', 'PRESTIGE', 'PHOENIXLTD',
     ],
   }),
+
   defineSector({
     id: 'consumer_durables',
     name: 'CONSUMER DURABLES',
     fullName: 'Consumer Durables & Retail',
     indexSymbol: 'NIFTY_CONSR_DURBL',
     stockSymbols: [
-      'TITAN',
-      'TRENT',
-      'DMART',
-      'PAGEIND',
-      'KALYANKJIL',
-      'VMM',
-      'VOLTAS',
-      'BLUESTARCO',
-      'DIXON',
-      'AMBER',
-      'CROMPTON',
-      'PGEL',
-      'JUBLFOOD',
-      'ASIANPAINT',
+      'TITAN', 'TRENT', 'DMART', 'PAGEIND', 'KALYANKJIL',
+      'VMM', 'VOLTAS', 'BLUESTARCO', 'DIXON', 'AMBER',
+      'CROMPTON', 'PGEL', 'JUBLFOOD', 'ASIANPAINT',
     ],
   }),
+
   defineSector({
     id: 'consumption',
     name: 'CONSUMPTION',
@@ -309,6 +202,7 @@ export const MASTER_SECTORS: readonly MasterSector[] = Object.freeze([
     indexSymbol: 'NIFTY_CONSUMPTION',
     stockSymbols: ['INDHOTEL'],
   }),
+
   defineSector({
     id: 'defence',
     name: 'DEFENCE',
@@ -316,25 +210,24 @@ export const MASTER_SECTORS: readonly MasterSector[] = Object.freeze([
     indexSymbol: 'NIFTY_DEFENCE',
     stockSymbols: ['BDL', 'COCHINSHIP', 'MAZDOCK', 'DATAPATTNS'],
   }),
+
   defineSector({
     id: 'new_age_internet',
     name: 'NEW-AGE INTERNET',
     fullName: 'New-Age Internet, Consumer Tech & Fintech',
     stockSymbols: [
-      'ETERNAL',
-      'SWIGGY',
-      'NAUKRI',
-      'PAYTM',
-      'POLICYBZR',
-      'NYKAA',
+      'ETERNAL', 'SWIGGY', 'NAUKRI',
+      'PAYTM', 'POLICYBZR', 'NYKAA',
     ],
   }),
+
   defineSector({
     id: 'transport_logistics',
     name: 'TRANSPORT & LOGISTICS',
     fullName: 'Ports, Airports, Aviation & Logistics',
     stockSymbols: ['ADANIPORTS', 'GMRAIRPORT', 'DELHIVERY', 'INDIGO'],
   }),
+
   defineSector({
     id: 'pse',
     name: 'PSE',
@@ -342,60 +235,41 @@ export const MASTER_SECTORS: readonly MasterSector[] = Object.freeze([
     indexSymbol: 'NIFTY_PSE',
     stockSymbols: ['CONCOR', 'RVNL', 'NBCC'],
   }),
+
   defineSector({
     id: 'manufacturing',
     name: 'MANUFACTURING',
     fullName: 'Industrial Manufacturing & Capital Goods',
     indexSymbol: 'NIFTY_INDIA_MFG',
     stockSymbols: [
-      'LT',
-      'SIEMENS',
-      'ABB',
-      'BHEL',
-      'HAL',
-      'BEL',
-      'CUMMINSIND',
-      'CGPOWER',
-      'KAYNES',
-      'KEI',
-      'POLYCAB',
-      'HAVELLS',
-      'POWERINDIA',
-      'GVT&D',
-      'ENRIN',
-      'SYRMA',
+      'LT', 'SIEMENS', 'ABB', 'BHEL', 'HAL', 'BEL',
+      'CUMMINSIND', 'CGPOWER', 'KAYNES', 'KEI', 'POLYCAB',
+      'HAVELLS', 'POWERINDIA', 'GVT&D', 'ENRIN', 'SYRMA',
     ],
   }),
+
   defineSector({
     id: 'commodities',
     name: 'COMMODITIES',
     fullName: 'Chemicals & Commodities',
     indexSymbol: 'NIFTY_COMMODITIES',
     stockSymbols: [
-      'PIDILITIND',
-      'SRF',
-      'PIIND',
-      'UPL',
-      'SOLARINDS',
-      'COROMANDEL',
-      'NAVINFLUOR',
+      'PIDILITIND', 'SRF', 'PIIND', 'UPL',
+      'SOLARINDS', 'COROMANDEL', 'NAVINFLUOR',
     ],
   }),
+
   defineSector({
     id: 'infra',
     name: 'INFRASTRUCTURE',
     fullName: 'Infrastructure, Cement & Construction',
     indexSymbol: 'NIFTY_INFRA',
     stockSymbols: [
-      'ULTRACEMCO',
-      'AMBUJACEM',
-      'SHREECEM',
-      'DALBHARAT',
-      'ASTRAL',
-      'SUPREMEIND',
-      'APLAPOLLO',
+      'ULTRACEMCO', 'AMBUJACEM', 'SHREECEM',
+      'ASTRAL', 'SUPREMEIND', 'APLAPOLLO',
     ],
   }),
+
   defineSector({
     id: 'services',
     name: 'SERVICES',
@@ -404,18 +278,35 @@ export const MASTER_SECTORS: readonly MasterSector[] = Object.freeze([
     secondaryIndexSymbols: ['NIFTY_MEDIA'],
     stockSymbols: ['BHARTIARTL', 'IDEA', 'INDUSTOWER'],
   }),
+
   defineSector({
     id: 'finsrv_25_50',
     name: 'FIN SRV 25/50',
     fullName: 'Diversified Financial Services 25/50',
     indexSymbol: 'NIFTY_FINSRV_25_50',
-    stockSymbols: ['ADANIENT', 'GRASIM'],
+    stockSymbols: [],
+  }),
+
+  defineSector({
+    id: 'unclassified',
+    name: 'UNCLASSIFIED',
+    fullName: 'Unverified classification',
+    stockSymbols: [
+      'ACUTAAS',
+      'ADANIENT',
+      'APARINDS',
+      'GRASIM',
+      'ICICILIFE',
+    ],
   }),
 ]);
 
+/**
+ * Historical compatibility aliases; not a substitute for current
+ * instrument-key verification.
+ */
 export const STOCK_SECTOR_ALIASES: Readonly<Record<string, string>> =
   Object.freeze({
-    TATAMOTORS: 'TMPV',
     ZOMATO: 'ETERNAL',
     LTIM: 'LTM',
     'MCDOWELL-N': 'UNITDSPR',
@@ -431,76 +322,87 @@ function normalizeStockKey(symbol: string): string {
     .replace(/\.(NS|BO)$/, '')
     .replace(/-(EQ|BE|BL|SM)$/, '')
     .trim();
-  return STOCK_SECTOR_ALIASES[clean] ?? clean;
+
+  return Object.hasOwn(STOCK_SECTOR_ALIASES, clean)
+    ? STOCK_SECTOR_ALIASES[clean]
+    : clean;
 }
 
-/**
- * 2. O(1) PRECOMPUTED LOOKUP INDEXES
- */
 export const SECTOR_BY_ID: ReadonlyMap<string, MasterSector> = new Map(
-  MASTER_SECTORS.map((s) => [s.id, s])
+  MASTER_SECTORS.map((sector) => [sector.id, sector])
 );
 
 export const SECTOR_BY_NAME: ReadonlyMap<string, MasterSector> = new Map(
-  MASTER_SECTORS.map((s) => [s.name.toUpperCase(), s])
+  MASTER_SECTORS.map((sector) => [sector.name.toUpperCase(), sector])
 );
 
 export const SECTOR_BY_INDEX_SYMBOL: ReadonlyMap<string, MasterSector> = (() => {
   const map = new Map<string, MasterSector>();
-  for (let i = 0; i < MASTER_SECTORS.length; i++) {
-    const sector = MASTER_SECTORS[i];
+
+  for (const sector of MASTER_SECTORS) {
     if (sector.indexSymbol) {
       map.set(sector.indexSymbol.toUpperCase(), sector);
     }
-    if (sector.secondaryIndexSymbols) {
-      for (let j = 0; j < sector.secondaryIndexSymbols.length; j++) {
-        const secIdx = sector.secondaryIndexSymbols[j].toUpperCase();
-        if (!map.has(secIdx)) {
-          map.set(secIdx, sector);
-        }
+
+    for (const secondary of sector.secondaryIndexSymbols ?? []) {
+      const key = secondary.toUpperCase();
+
+      if (!map.has(key)) {
+        map.set(key, sector);
       }
     }
   }
+
   return map;
 })();
 
 const STOCK_TO_SECTOR_MAP: ReadonlyMap<string, MasterSector> = (() => {
   const map = new Map<string, MasterSector>();
-  for (let i = 0; i < MASTER_SECTORS.length; i++) {
-    const sector = MASTER_SECTORS[i];
-    for (let j = 0; j < sector.stockSymbols.length; j++) {
-      const sym = sector.stockSymbols[j].toUpperCase();
-      if (!map.has(sym)) {
-        map.set(sym, sector);
+
+  for (const sector of MASTER_SECTORS) {
+    for (const symbol of sector.stockSymbols) {
+      const key = symbol.toUpperCase();
+
+      if (!map.has(key)) {
+        map.set(key, sector);
       }
     }
   }
+
   return map;
 })();
 
 const EMPTY_PEERS: readonly string[] = Object.freeze([]);
 
-const PEER_SYMBOLS_BY_STOCK: ReadonlyMap<string, readonly string[]> = (() => {
+const PEER_SYMBOLS_BY_STOCK: ReadonlyMap<
+  string,
+  readonly string[]
+> = (() => {
   const map = new Map<string, readonly string[]>();
-  for (let i = 0; i < MASTER_SECTORS.length; i++) {
-    const sector = MASTER_SECTORS[i];
-    const allSyms = sector.stockSymbols;
-    for (let j = 0; j < allSyms.length; j++) {
-      const target = allSyms[j].toUpperCase();
+
+  for (const sector of MASTER_SECTORS) {
+    // Unclassified stocks must not be presented as sector peers.
+    if (sector.id === 'unclassified') continue;
+
+    for (const symbol of sector.stockSymbols) {
+      const target = symbol.toUpperCase();
+
       if (!map.has(target)) {
-        const peers = Object.freeze(
-          allSyms.filter((s) => s.toUpperCase() !== target)
+        map.set(
+          target,
+          Object.freeze(
+            sector.stockSymbols.filter(
+              (peer) => peer.toUpperCase() !== target
+            )
+          )
         );
-        map.set(target, peers);
       }
     }
   }
+
   return map;
 })();
 
-/**
- * 3. CATALOGUE THEME ALIAS MAP (Hyphenated theme keys -> Canonical Sector ID)
- */
 export const CATALOGUE_THEME_TO_SECTOR_ID: Readonly<Record<string, string>> =
   Object.freeze({
     'banks-private': 'pvt_bank',
@@ -529,26 +431,36 @@ export const CATALOGUE_THEME_TO_SECTOR_ID: Readonly<Record<string, string>> =
     diversified: 'finsrv_25_50',
   });
 
-/**
- * 4. O(1) SECTOR & PEER HELPERS
- */
 export function resolveCanonicalSectorId(
   sectorOrThemeId: string
 ): string | undefined {
   if (!sectorOrThemeId) return undefined;
+
   const trimmed = sectorOrThemeId.trim().toLowerCase();
-  if (SECTOR_BY_ID.has(trimmed)) return trimmed;
+
+  if (SECTOR_BY_ID.has(trimmed)) {
+    return trimmed;
+  }
+
   const mapped = CATALOGUE_THEME_TO_SECTOR_ID[trimmed];
-  if (mapped && SECTOR_BY_ID.has(mapped)) return mapped;
+
+  if (mapped && SECTOR_BY_ID.has(mapped)) {
+    return mapped;
+  }
+
   return undefined;
 }
 
-export function getSectorById(sectorId: string): MasterSector | undefined {
+export function getSectorById(
+  sectorId: string
+): MasterSector | undefined {
   const canonical = resolveCanonicalSectorId(sectorId);
   return canonical ? SECTOR_BY_ID.get(canonical) : undefined;
 }
 
-export function getSectorByName(name: string): MasterSector | undefined {
+export function getSectorByName(
+  name: string
+): MasterSector | undefined {
   if (!name) return undefined;
   return SECTOR_BY_NAME.get(name.trim().toUpperCase());
 }
@@ -560,32 +472,45 @@ export function getSectorByIndexSymbol(
   return SECTOR_BY_INDEX_SYMBOL.get(indexSymbol.trim().toUpperCase());
 }
 
-export function getSectorForStock(symbol: string): MasterSector | undefined {
+export function getSectorForStock(
+  symbol: string
+): MasterSector | undefined {
   if (!symbol) return undefined;
   return STOCK_TO_SECTOR_MAP.get(normalizeStockKey(symbol));
 }
 
-export function getSectorNameForStock(symbol: string): string | undefined {
+export function getSectorNameForStock(
+  symbol: string
+): string | undefined {
   return getSectorForStock(symbol)?.name;
 }
 
-export function getSectorIdForStock(symbol: string): string | undefined {
+export function getSectorIdForStock(
+  symbol: string
+): string | undefined {
   return getSectorForStock(symbol)?.id;
 }
 
-export function getSectorIndexSymbol(sectorId: string): string | undefined {
+export function getSectorIndexSymbol(
+  sectorId: string
+): string | undefined {
   return getSectorById(sectorId)?.indexSymbol;
 }
 
-export function getSectorStockSymbols(sectorId: string): readonly string[] {
+export function getSectorStockSymbols(
+  sectorId: string
+): readonly string[] {
   return getSectorById(sectorId)?.stockSymbols ?? EMPTY_PEERS;
 }
 
 /**
- * O(1) zero-allocation peer lookup: returns peer stock symbols in the same
- * canonical sector (excluding the target symbol).
+ * Static business-group peers, not official index constituents.
  */
 export function getPeerSymbols(symbol: string): readonly string[] {
   if (!symbol) return EMPTY_PEERS;
-  return PEER_SYMBOLS_BY_STOCK.get(normalizeStockKey(symbol)) ?? EMPTY_PEERS;
+
+  return (
+    PEER_SYMBOLS_BY_STOCK.get(normalizeStockKey(symbol)) ??
+    EMPTY_PEERS
+  );
 }

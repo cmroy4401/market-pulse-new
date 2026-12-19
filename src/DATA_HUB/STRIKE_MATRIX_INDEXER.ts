@@ -19,8 +19,8 @@ export interface StrikePairResult {
   readonly ce: ParsedContractQuote | null;
   readonly pe: ParsedContractQuote | null;
   readonly straddlePremium: number | null;
-  readonly totalOi: number;
-  readonly totalVolume: number;
+  readonly totalOi: number | null;
+  readonly totalVolume: number | null;
 }
 
 export interface AtmSelectionResult {
@@ -33,10 +33,10 @@ export interface AtmSelectionResult {
 }
 
 export interface ChainTotalsResult {
-  readonly totalCeOi: number;
-  readonly totalPeOi: number;
-  readonly totalCeVolume: number;
-  readonly totalPeVolume: number;
+  readonly totalCeOi: number | null;
+  readonly totalPeOi: number | null;
+  readonly totalCeVolume: number | null;
+  readonly totalPeVolume: number | null;
   readonly pcrOi: number | null;
   readonly pcrVolume: number | null;
 }
@@ -158,7 +158,7 @@ export function buildStrikeMatrix(
       if (
         !entry.ce ||
         (quote.isTradeable && !entry.ce.isTradeable) ||
-        (quote.ltp > 0 && entry.ce.ltp <= 0)
+        ((quote.ltp ?? 0) > 0 && (entry.ce.ltp ?? 0) <= 0)
       ) {
         entry.ce = quote;
       }
@@ -166,7 +166,7 @@ export function buildStrikeMatrix(
       if (
         !entry.pe ||
         (quote.isTradeable && !entry.pe.isTradeable) ||
-        (quote.ltp > 0 && entry.pe.ltp <= 0)
+        ((quote.ltp ?? 0) > 0 && (entry.pe.ltp ?? 0) <= 0)
       ) {
         entry.pe = quote;
       }
@@ -212,17 +212,21 @@ export function getStrikePair(
   const ce = entry.ce;
   const pe = entry.pe;
 
-  const ceLtp = ce && ce.ltp > 0 ? ce.ltp : null;
-  const peLtp = pe && pe.ltp > 0 ? pe.ltp : null;
+  const ceLtp = ce && ce.ltp !== null && ce.ltp > 0 ? ce.ltp : null;
+  const peLtp = pe && pe.ltp !== null && pe.ltp > 0 ? pe.ltp : null;
 
   const straddlePremium =
     ceLtp !== null && peLtp !== null
       ? Number((ceLtp + peLtp).toFixed(2))
       : null;
 
-  const totalOi = (ce?.oi ?? 0) + (pe?.oi ?? 0);
-  const totalVolume =
-    (ce?.volume ?? 0) + (pe?.volume ?? 0);
+  // A total requires both reported legs; missing data is not zero.
+  const totalOi = ce?.oi != null && pe?.oi != null
+    ? ce.oi + pe.oi
+    : null;
+  const totalVolume = ce?.volume != null && pe?.volume != null
+    ? ce.volume + pe.volume
+    : null;
 
   return {
     strike,
@@ -293,11 +297,13 @@ export function findLiquidAtmStrike(
 
     const ceValid =
       !!ce &&
+      ce.ltp !== null &&
       Number.isFinite(ce.ltp) &&
       ce.ltp > 0;
 
     const peValid =
       !!pe &&
+      pe.ltp !== null &&
       Number.isFinite(pe.ltp) &&
       pe.ltp > 0;
 
@@ -418,6 +424,7 @@ export function findLiquidStepItmStrike(
 
     return Boolean(
       quote &&
+      quote.ltp !== null &&
       Number.isFinite(quote.ltp) &&
       quote.ltp > 0
     );
@@ -594,34 +601,43 @@ export function getStrikesAroundSpot(
 export function calculateTotalChainMetrics(
   matrixData: IndexedStrikeMatrix
 ): ChainTotalsResult {
-  let totalCeOi = 0;
-  let totalPeOi = 0;
-  let totalCeVolume = 0;
-  let totalPeVolume = 0;
+  let ceOi = 0;
+  let peOi = 0;
+  let ceVolume = 0;
+  let peVolume = 0;
+  let ceCount = 0;
+  let peCount = 0;
+  let ceOiComplete = true;
+  let peOiComplete = true;
+  let ceVolumeComplete = true;
+  let peVolumeComplete = true;
 
+  // Report null rather than a fabricated complete total for missing values.
   matrixData.matrix.forEach((entry) => {
     if (entry.ce) {
-      totalCeOi += entry.ce.oi;
-      totalCeVolume += entry.ce.volume;
+      ceCount++;
+      if (entry.ce.oi === null) ceOiComplete = false;
+      else ceOi += entry.ce.oi;
+      if (entry.ce.volume === null) ceVolumeComplete = false;
+      else ceVolume += entry.ce.volume;
     }
-
     if (entry.pe) {
-      totalPeOi += entry.pe.oi;
-      totalPeVolume += entry.pe.volume;
+      peCount++;
+      if (entry.pe.oi === null) peOiComplete = false;
+      else peOi += entry.pe.oi;
+      if (entry.pe.volume === null) peVolumeComplete = false;
+      else peVolume += entry.pe.volume;
     }
   });
 
-  const pcrOi =
-    totalCeOi > 0
-      ? Number((totalPeOi / totalCeOi).toFixed(2))
-      : null;
-
-  const pcrVolume =
-    totalCeVolume > 0
-      ? Number(
-          (totalPeVolume / totalCeVolume).toFixed(2)
-        )
-      : null;
+  const totalCeOi = ceCount && ceOiComplete ? ceOi : null;
+  const totalPeOi = peCount && peOiComplete ? peOi : null;
+  const totalCeVolume = ceCount && ceVolumeComplete ? ceVolume : null;
+  const totalPeVolume = peCount && peVolumeComplete ? peVolume : null;
+  const pcrOi = totalCeOi !== null && totalCeOi > 0 && totalPeOi !== null
+    ? Number((totalPeOi / totalCeOi).toFixed(2)) : null;
+  const pcrVolume = totalCeVolume !== null && totalCeVolume > 0 && totalPeVolume !== null
+    ? Number((totalPeVolume / totalCeVolume).toFixed(2)) : null;
 
   return {
     totalCeOi,
@@ -644,17 +660,21 @@ export function calculateMaxPainStrike(
     return null;
   }
 
-  const activeOiQuotes: ParsedContractQuote[] = [];
+  // Missing OI prevents a reliable max-pain calculation.
+  if (quotes.some(quote => quote.oi === null)) return null;
+
+  const activeOiQuotes: Array<ParsedContractQuote & { oi: number }> = [];
 
   for (const quote of quotes) {
     if (
+      quote.oi !== null &&
       Number.isFinite(quote.oi) &&
       quote.oi > 0 &&
       Number.isFinite(quote.strike) &&
       quote.strike > 0 &&
       (quote.side === 'CE' || quote.side === 'PE')
     ) {
-      activeOiQuotes.push(quote);
+      activeOiQuotes.push(quote as ParsedContractQuote & { oi: number });
     }
   }
 
@@ -726,6 +746,7 @@ export function computeOiWalls(
   for (const quote of quotes) {
     if (
       !quote ||
+      quote.oi === null ||
       !Number.isFinite(quote.oi) ||
       quote.oi <= 0 ||
       !Number.isFinite(quote.strike) ||
@@ -774,10 +795,13 @@ export function computeOiWalls(
     }
   }
 
+  // Existing walls can describe available rows, but a partial OI set cannot
+  // support an independently calculated PCR or max-pain value.
+  const hasMissingOi = quotes.some(quote => quote.oi === null);
   const pcr =
     precomputed?.pcr !== undefined
       ? precomputed.pcr
-      : callOiSum > 0
+      : !hasMissingOi && callOiSum > 0
         ? Number((putOiSum / callOiSum).toFixed(2))
         : null;
 

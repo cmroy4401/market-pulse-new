@@ -6,35 +6,28 @@ import {
   isBrowserOnline,
   isTabVisible,
 } from './API_CONFIG';
+
 import type {
   Quote,
   ConnectionStatus,
   SessionActivePredicate,
 } from './MARKET_TYPES';
+
 import { sanitizeQuote } from './QUOTES_API';
 import { isMarketSessionTime } from '../SHARED_LIB/SESSION';
 
-/**
- * ============================================================================
- * LIVE SSE STREAM SERVICE (/api/stream)
- * ============================================================================
- * Pure math. Zero UI. Zero fake data.
- *
- * Single Responsibility: EventSource connection lifecycle, O(1) Map-backed
- * 300ms tick batching, dual socket + quote-staleness watchdog, mobile bfcache
- * (pageshow/pagehide) recovery, offline pause/resume, hidden-tab reconnect
- * deferral, 3-minute background tab pause/resume, and jittered backoff reconnect.
- *
- * Zero store coupling, zero UI, zero legacy imports, zero fake data.
- * ============================================================================
- */
+export type QuoteBatchHandler = (
+  batch: Record<string, Quote>
+) => void;
 
-export type QuoteBatchHandler = (batch: Record<string, Quote>) => void;
 export type StatusChangeHandler = (
   status: ConnectionStatus,
   error: string | null
 ) => void;
-export type TickTimestampHandler = (timestamp: number) => void;
+
+export type TickTimestampHandler = (
+  timestamp: number
+) => void;
 
 export interface SseConnectionStats {
   readonly status: ConnectionStatus;
@@ -52,62 +45,63 @@ export interface SseConnectionStats {
 
 const TICK_FLUSH_MS = 300;
 const BURST_FLUSH_THRESHOLD = 80;
+
 const SOCKET_STALE_AFTER_MS = 60_000;
 const QUOTE_STALE_AFTER_MS = 75_000;
 const WATCHDOG_POLL_MS = 15_000;
+
 const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_MS = 30_000;
-const BACKGROUND_PAUSE_MS = 180_000; // 3 min: avoids reconnect churn on quick tab switches
+const BACKGROUND_PAUSE_MS = 180_000;
 
 class SseStreamService {
   private sse: EventSource | null = null;
-  private isDestroyed = true;
-  private isConnecting = false;
-  private reconnectTimeout: ReturnType<typeof globalThis.setTimeout> | null = null;
-  private reconnectAttempts = 0;
-  private totalReconnects = 0;
-  private totalTicksReceived = 0;
+
+  private destroyed = true;
+  private connecting = false;
+
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdog: ReturnType<typeof setInterval> | null = null;
+  private backgroundTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private paused = false;
+  private attempts = 0;
+  private reconnects = 0;
+  private ticks = 0;
+
   private connectedSince = 0;
-
-  private pendingTicksMap = new Map<string, Quote>();
-  private flushTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-
   private lastMessageAt = 0;
   private lastQuoteTickAt = 0;
-  private staleWatchdogTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
-  private backgroundPauseTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  private isPausedForBackground = false;
+  private status: ConnectionStatus = 'disconnected';
+  private error: string | null = null;
 
-  private currentStatus: ConnectionStatus = 'disconnected';
-  private currentError: string | null = null;
-
-  // Single-source session clock from SHARED_LIB/SESSION (overrideable via setSessionActivePredicate)
-  private sessionPredicate: SessionActivePredicate = isMarketSessionTime;
+  private pending = new Map<string, Quote>();
 
   private quoteListeners = new Set<QuoteBatchHandler>();
   private statusListeners = new Set<StatusChangeHandler>();
   private tickListeners = new Set<TickTimestampHandler>();
-  private environmentListenersAttached = false;
+
+  private sessionPredicate: SessionActivePredicate =
+    isMarketSessionTime;
 
   constructor() {
     this.attachEnvironmentListeners();
   }
 
-  /**
-   * Allows linking SHARED_LIB/SESSION/MARKET_SESSION (`isMarketSessionTime`)
-   * or injecting a mock clock during integration testing.
-   */
-  public setSessionActivePredicate(predicate: SessionActivePredicate): void {
+  public setSessionActivePredicate(
+    predicate: SessionActivePredicate
+  ): void {
     this.sessionPredicate = predicate;
   }
 
   public getStatus(): ConnectionStatus {
-    return this.currentStatus;
+    return this.status;
   }
 
   public getLastError(): string | null {
-    return this.currentError;
+    return this.error;
   }
 
   public getLastMessageAt(): number {
@@ -115,12 +109,13 @@ class SseStreamService {
   }
 
   public getReconnectAttempts(): number {
-    return this.reconnectAttempts;
+    return this.attempts;
   }
 
   public isConnected(): boolean {
     return (
-      this.currentStatus === 'connected' &&
+      typeof EventSource !== 'undefined' &&
+      this.status === 'connected' &&
       this.sse !== null &&
       this.sse.readyState === EventSource.OPEN
     );
@@ -128,34 +123,39 @@ class SseStreamService {
 
   public getConnectionStats(): SseConnectionStats {
     return {
-      status: this.currentStatus,
-      lastError: this.currentError,
+      status: this.status,
+      lastError: this.error,
       isConnected: this.isConnected(),
-      isPausedForBackground: this.isPausedForBackground,
-      reconnectAttempts: this.reconnectAttempts,
-      totalReconnects: this.totalReconnects,
-      totalTicksReceived: this.totalTicksReceived,
+      isPausedForBackground: this.paused,
+      reconnectAttempts: this.attempts,
+      totalReconnects: this.reconnects,
+      totalTicksReceived: this.ticks,
       connectedSince: this.connectedSince,
       lastMessageAt: this.lastMessageAt,
       lastQuoteTickAt: this.lastQuoteTickAt,
-      pendingTickCount: this.pendingTicksMap.size,
+      pendingTickCount: this.pending.size,
     };
   }
 
   public onQuotes(fn: QuoteBatchHandler): () => void {
     this.quoteListeners.add(fn);
+
     return () => {
       this.quoteListeners.delete(fn);
     };
   }
 
-  public onStatusChange(fn: StatusChangeHandler): () => void {
+  public onStatusChange(
+    fn: StatusChangeHandler
+  ): () => void {
     this.statusListeners.add(fn);
+
     try {
-      fn(this.currentStatus, this.currentError);
+      fn(this.status, this.error);
     } catch {
-      // isolate subscriber error
+      // Isolate subscriber errors.
     }
+
     return () => {
       this.statusListeners.delete(fn);
     };
@@ -163,13 +163,15 @@ class SseStreamService {
 
   public onTick(fn: TickTimestampHandler): () => void {
     this.tickListeners.add(fn);
+
     if (this.lastQuoteTickAt > 0) {
       try {
         fn(this.lastQuoteTickAt);
       } catch {
-        // isolate subscriber error
+        // Isolate subscriber errors.
       }
     }
+
     return () => {
       this.tickListeners.delete(fn);
     };
@@ -179,53 +181,72 @@ class SseStreamService {
     status: ConnectionStatus,
     error: string | null = null
   ): void {
-    if (this.currentStatus === status && this.currentError === error) return;
-    this.currentStatus = status;
-    this.currentError = error;
+    if (
+      this.status === status &&
+      this.error === error
+    ) {
+      return;
+    }
 
-    this.statusListeners.forEach((fn) => {
+    this.status = status;
+    this.error = error;
+
+    for (const fn of this.statusListeners) {
       try {
         fn(status, error);
       } catch {
-        // isolate subscriber error
+        // Isolate subscriber errors.
       }
-    });
+    }
   }
 
-  public queueTicks(batch: Record<string, Quote>, immediate = false): void {
+  public queueTicks(
+    batch: Record<string, Quote>,
+    immediate = false
+  ): void {
     if (!batch) return;
-    const entries = Object.entries(batch);
-    if (entries.length === 0) return;
 
-    for (let i = 0; i < entries.length; i++) {
-      const [sym, q] = entries[i];
-      if (q && q.ltp > 0) {
-        this.pendingTicksMap.set(sym, q);
+    for (const [symbol, quote] of Object.entries(batch)) {
+      if (
+        !quote ||
+        !Number.isFinite(quote.ltp) ||
+        quote.ltp <= 0
+      ) {
+        continue;
+      }
+
+      this.pending.set(symbol, quote);
+
+      // Update both display roles on every incoming update.
+      if (symbol === 'FINNIFTY') {
+        this.pending.set('NIFTY_FIN_SERVICE', {
+          ...quote,
+          symbol: 'NIFTY_FIN_SERVICE',
+        });
+      }
+
+      if (symbol === 'NIFTY_FIN_SERVICE') {
+        this.pending.set('FINNIFTY', {
+          ...quote,
+          symbol: 'FINNIFTY',
+        });
       }
     }
 
-    // Mirror shared Upstox key NSE_INDEX|Nifty Fin Service across FINNIFTY & NIFTY_FIN_SERVICE
-    const finService = this.pendingTicksMap.get('NIFTY_FIN_SERVICE');
-    const finNifty = this.pendingTicksMap.get('FINNIFTY');
-    if (finService && !finNifty) {
-      this.pendingTicksMap.set('FINNIFTY', {
-        ...finService,
-        symbol: 'FINNIFTY',
-      });
-    } else if (finNifty && !finService) {
-      this.pendingTicksMap.set('NIFTY_FIN_SERVICE', {
-        ...finNifty,
-        symbol: 'NIFTY_FIN_SERVICE',
-      });
+    if (!this.pending.size) {
+      return;
     }
 
-    if (immediate || this.pendingTicksMap.size >= BURST_FLUSH_THRESHOLD) {
+    if (
+      immediate ||
+      this.pending.size >= BURST_FLUSH_THRESHOLD
+    ) {
       this.flushTicks();
       return;
     }
 
     if (this.flushTimer === null) {
-      this.flushTimer = globalThis.setTimeout(
+      this.flushTimer = setTimeout(
         () => this.flushTicks(),
         TICK_FLUSH_MS
       );
@@ -234,117 +255,215 @@ class SseStreamService {
 
   private flushTicks(): void {
     if (this.flushTimer !== null) {
-      globalThis.clearTimeout(this.flushTimer);
+      clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
 
-    if (this.pendingTicksMap.size === 0) return;
+    if (!this.pending.size) {
+      return;
+    }
 
-    const batch: Record<string, Quote> = {};
-    this.pendingTicksMap.forEach((q, sym) => {
-      batch[sym] = q;
-    });
-    this.pendingTicksMap.clear();
+    const batch: Record<string, Quote> =
+      Object.fromEntries(this.pending);
 
-    this.quoteListeners.forEach((fn) => {
+    this.pending.clear();
+
+    for (const fn of this.quoteListeners) {
       try {
         fn(batch);
       } catch {
-        // isolate subscriber error
+        // Isolate subscriber errors.
       }
-    });
+    }
   }
 
-  private notifyTick(ts: number, count: number): void {
-    this.lastQuoteTickAt = ts;
-    this.totalTicksReceived += count;
-    this.tickListeners.forEach((fn) => {
+  private notifyTick(
+    timestamp: number,
+    count: number
+  ): void {
+    this.lastQuoteTickAt = timestamp;
+    this.ticks += count;
+
+    for (const fn of this.tickListeners) {
       try {
-        fn(ts);
+        fn(timestamp);
       } catch {
-        // isolate subscriber error
+        // Isolate subscriber errors.
       }
-    });
+    }
   }
 
-  private startStaleWatchdog(): void {
-    this.stopStaleWatchdog();
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearBackground(): void {
+    if (this.backgroundTimer !== null) {
+      clearTimeout(this.backgroundTimer);
+      this.backgroundTimer = null;
+    }
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdog !== null) {
+      clearInterval(this.watchdog);
+      this.watchdog = null;
+    }
+  }
+
+  private closeSource(): void {
+    this.stopWatchdog();
+    this.connectedSince = 0;
+
+    if (this.sse) {
+      const old = this.sse;
+      this.sse = null;
+
+      old.onopen = null;
+      old.onmessage = null;
+      old.onerror = null;
+      old.close();
+    }
+  }
+
+  private startWatchdog(): void {
+    this.stopWatchdog();
     this.lastMessageAt = Date.now();
 
-    this.staleWatchdogTimer = globalThis.setInterval(() => {
-      if (this.isDestroyed || !this.sse) return;
-      if (!isTabVisible() || !isBrowserOnline()) return;
+    this.watchdog = setInterval(() => {
+      if (
+        this.destroyed ||
+        !this.sse ||
+        !isTabVisible() ||
+        !isBrowserOnline()
+      ) {
+        return;
+      }
 
       const now = Date.now();
-      const inSession = this.sessionPredicate(now);
-      if (!inSession) return;
 
-      const socketSilent = now - this.lastMessageAt > SOCKET_STALE_AFTER_MS;
-      const lastQuoteActivity =
+      let active = false;
+
+      try {
+        active = this.sessionPredicate(now);
+      } catch {
+        return;
+      }
+
+      if (!active) {
+        return;
+      }
+
+      const silent =
+        now - this.lastMessageAt >
+        SOCKET_STALE_AFTER_MS;
+
+      const lastQuote =
         this.lastQuoteTickAt >= this.connectedSince
           ? this.lastQuoteTickAt
           : this.connectedSince;
-      const quotesStalled =
-        lastQuoteActivity > 0 &&
-        now - lastQuoteActivity > QUOTE_STALE_AFTER_MS;
 
-      if (socketSilent || quotesStalled) {
-        this.closeEventSource();
+      const quoteStale =
+        lastQuote > 0 &&
+        now - lastQuote > QUOTE_STALE_AFTER_MS;
+
+      if (silent || quoteStale) {
+        this.closeSource();
+
         this.setStatus(
           'disconnected',
-          quotesStalled && !socketSilent
-            ? 'Live market ticks stalled (>75s). Reconnecting...'
-            : 'Live feed stalled (>60s without frames). Reconnecting...'
+          quoteStale && !silent
+            ? 'Live market ticks stalled; reconnecting'
+            : 'Live feed stalled; reconnecting'
         );
+
         this.scheduleReconnect();
       }
     }, WATCHDOG_POLL_MS);
   }
 
-  private stopStaleWatchdog(): void {
-    if (this.staleWatchdogTimer !== null) {
-      globalThis.clearInterval(this.staleWatchdogTimer);
-      this.staleWatchdogTimer = null;
+  private scheduleReconnect(): void {
+    if (
+      this.reconnectTimer !== null ||
+      this.destroyed ||
+      this.paused ||
+      !isBrowserOnline() ||
+      this.status === 'no-token'
+    ) {
+      return;
     }
-  }
 
-  private clearBackgroundPauseTimer(): void {
-    if (this.backgroundPauseTimer !== null) {
-      globalThis.clearTimeout(this.backgroundPauseTimer);
-      this.backgroundPauseTimer = null;
-    }
-  }
+    if (!isTabVisible()) {
+      this.clearBackground();
+      this.paused = true;
 
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimeout !== null) {
-      globalThis.clearTimeout(this.reconnectTimeout);
-      this.reconnectTimeout = null;
+      this.setStatus(
+        'disconnected',
+        'Stream paused while tab is inactive'
+      );
+
+      return;
     }
+
+    const delay = Math.min(
+      RECONNECT_MAX_MS,
+      Math.round(
+        RECONNECT_BASE_MS *
+          Math.pow(1.5, Math.min(this.attempts, 32))
+      ) + Math.floor(Math.random() * 600)
+    );
+
+    this.attempts += 1;
+    this.reconnects += 1;
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+
+      if (this.destroyed || !isBrowserOnline()) {
+        return;
+      }
+
+      if (!isTabVisible()) {
+        this.paused = true;
+
+        this.setStatus(
+          'disconnected',
+          'Stream paused while tab is inactive'
+        );
+
+        return;
+      }
+
+      void this.connect();
+    }, delay);
   }
 
   private attachEnvironmentListeners(): void {
-    if (this.environmentListenersAttached) return;
-    this.environmentListenersAttached = true;
-
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') {
           this.flushTicks();
 
           if (
-            !this.isDestroyed &&
+            !this.destroyed &&
             this.isConnected() &&
-            this.backgroundPauseTimer === null
+            this.backgroundTimer === null
           ) {
-            this.backgroundPauseTimer = globalThis.setTimeout(() => {
-              this.backgroundPauseTimer = null;
+            this.backgroundTimer = setTimeout(() => {
+              this.backgroundTimer = null;
+
               if (
-                !this.isDestroyed &&
+                !this.destroyed &&
                 document.visibilityState === 'hidden' &&
                 this.isConnected()
               ) {
-                this.isPausedForBackground = true;
-                this.closeEventSource();
+                this.paused = true;
+                this.clearReconnect();
+                this.closeSource();
+
                 this.setStatus(
                   'disconnected',
                   'Stream paused while tab is inactive'
@@ -352,188 +471,211 @@ class SseStreamService {
               }
             }, BACKGROUND_PAUSE_MS);
           }
-        } else {
-          this.clearBackgroundPauseTimer();
-          if (
-            this.isDestroyed ||
-            this.currentStatus === 'no-token' ||
-            !isBrowserOnline()
-          ) {
-            return;
-          }
 
-          const now = Date.now();
-          const isStale =
-            this.sessionPredicate(now) &&
-            this.lastMessageAt > 0 &&
-            now - this.lastMessageAt > SOCKET_STALE_AFTER_MS;
-
-          if (this.isPausedForBackground || !this.isConnected() || isStale) {
-            this.isPausedForBackground = false;
-            this.reconnectAttempts = 0;
-            this.clearReconnectTimer();
-            this.closeEventSource();
-            void this.connect();
-          }
+          return;
         }
-      });
-    }
 
-    if (typeof window !== 'undefined') {
-      window.addEventListener('offline', () => {
-        this.flushTicks();
-        this.clearReconnectTimer();
-        if (!this.isDestroyed) {
-          this.closeEventSource();
-          this.setStatus('disconnected', 'Network offline — stream paused');
-        }
-      });
+        this.clearBackground();
 
-      window.addEventListener('online', () => {
         if (
-          this.isDestroyed ||
-          this.currentStatus === 'no-token' ||
-          this.isConnected()
+          this.destroyed ||
+          this.status === 'no-token' ||
+          !isBrowserOnline()
         ) {
           return;
         }
-        this.reconnectAttempts = 0;
-        if (!isTabVisible()) {
-          this.isPausedForBackground = true;
-          this.setStatus('disconnected', 'Stream paused while tab is inactive');
-          return;
-        }
-        this.isPausedForBackground = false;
-        void this.connect();
-      });
 
-      window.addEventListener('pagehide', (event: PageTransitionEvent) => {
-        this.flushTicks();
-        if (!event.persisted && !this.isDestroyed) {
-          this.closeEventSource();
-        }
-      });
+        const now = Date.now();
 
-      window.addEventListener('pageshow', (event: PageTransitionEvent) => {
+        let active = false;
+
+        try {
+          active = this.sessionPredicate(now);
+        } catch {
+          // Do not make a stale decision on predicate failure.
+        }
+
+        const stale =
+          active &&
+          this.lastMessageAt > 0 &&
+          now - this.lastMessageAt > SOCKET_STALE_AFTER_MS;
+
         if (
-          event.persisted &&
-          !this.isDestroyed &&
-          this.currentStatus !== 'no-token' &&
-          isBrowserOnline() &&
-          isTabVisible() &&
-          !this.isConnected()
+          this.paused ||
+          !this.isConnected() ||
+          stale
         ) {
-          this.isPausedForBackground = false;
-          this.reconnectAttempts = 0;
+          this.paused = false;
+          this.clearReconnect();
+          this.closeSource();
           void this.connect();
         }
       });
     }
-  }
 
-  private closeEventSource(): void {
-    this.stopStaleWatchdog();
-    this.connectedSince = 0;
-    if (this.sse) {
-      this.sse.onopen = null;
-      this.sse.onmessage = null;
-      this.sse.onerror = null;
-      this.sse.close();
-      this.sse = null;
-    }
-  }
-
-  private scheduleReconnect(): void {
-    if (
-      this.reconnectTimeout !== null ||
-      this.isDestroyed ||
-      this.isPausedForBackground ||
-      !isBrowserOnline()
-    ) {
-      return;
-    }
-    if (this.currentStatus === 'no-token') return;
-
-    // Defer reconnect loops while tab is hidden
-    if (!isTabVisible()) {
-      this.clearBackgroundPauseTimer();
-      this.isPausedForBackground = true;
-      this.setStatus('disconnected', 'Stream paused while tab is inactive');
+    if (typeof window === 'undefined') {
       return;
     }
 
-    const jitter = Math.floor(Math.random() * 600);
-    const delay = Math.min(
-      RECONNECT_MAX_MS,
-      Math.round(RECONNECT_BASE_MS * Math.pow(1.5, this.reconnectAttempts)) +
-        jitter
-    );
-    this.reconnectAttempts += 1;
-    this.totalReconnects += 1;
+    window.addEventListener('offline', () => {
+      this.flushTicks();
+      this.clearReconnect();
+      this.clearBackground();
 
-    this.reconnectTimeout = globalThis.setTimeout(() => {
-      this.reconnectTimeout = null;
-      if (!this.isDestroyed && isBrowserOnline()) {
-        if (!isTabVisible()) {
-          this.isPausedForBackground = true;
-          this.setStatus('disconnected', 'Stream paused while tab is inactive');
-          return;
-        }
-        void this.connect();
+      if (!this.destroyed) {
+        this.closeSource();
+
+        this.setStatus(
+          'disconnected',
+          'Network offline — stream paused'
+        );
       }
-    }, delay);
+    });
+
+    window.addEventListener('online', () => {
+      if (
+        this.destroyed ||
+        this.status === 'no-token' ||
+        this.isConnected()
+      ) {
+        return;
+      }
+
+      if (!isTabVisible()) {
+        this.paused = true;
+
+        this.setStatus(
+          'disconnected',
+          'Stream paused while tab is inactive'
+        );
+
+        return;
+      }
+
+      this.paused = false;
+      this.clearReconnect();
+      void this.connect();
+    });
+
+    window.addEventListener('pagehide', () => {
+      this.flushTicks();
+      this.clearReconnect();
+      this.clearBackground();
+
+      if (!this.destroyed) {
+        this.closeSource();
+      }
+    });
+
+    window.addEventListener(
+      'pageshow',
+      (event: PageTransitionEvent) => {
+        if (
+          event.persisted &&
+          !this.destroyed &&
+          this.status !== 'no-token' &&
+          isBrowserOnline() &&
+          isTabVisible() &&
+          !this.isConnected()
+        ) {
+          this.paused = false;
+          this.clearReconnect();
+          void this.connect();
+        }
+      }
+    );
   }
 
   public async connect(): Promise<boolean> {
-    if (this.isConnecting || this.isDestroyed) return false;
-    if (!isBrowserOnline()) {
-      this.setStatus('disconnected', 'Network offline — waiting to reconnect');
+    if (this.connecting || this.destroyed) {
       return false;
     }
+
+    if (!isBrowserOnline()) {
+      this.setStatus(
+        'disconnected',
+        'Network offline — waiting to reconnect'
+      );
+
+      return false;
+    }
+
+    if (typeof EventSource === 'undefined') {
+      this.setStatus(
+        'error',
+        'EventSource unavailable in this environment'
+      );
+
+      return false;
+    }
+
     if (
       this.sse &&
-      (this.sse.readyState === EventSource.OPEN ||
-        this.sse.readyState === EventSource.CONNECTING)
+      (
+        this.sse.readyState === EventSource.OPEN ||
+        this.sse.readyState === EventSource.CONNECTING
+      )
     ) {
       return true;
     }
-    if (typeof EventSource === 'undefined') {
-      this.setStatus('error', 'EventSource unavailable in this environment');
-      return false;
-    }
 
-    this.isConnecting = true;
-    this.isPausedForBackground = false;
-    this.clearBackgroundPauseTimer();
-    this.clearReconnectTimer();
+    this.connecting = true;
+    this.paused = false;
 
-    this.closeEventSource();
-    this.setStatus('connecting', null);
+    this.clearBackground();
+    this.clearReconnect();
+    this.closeSource();
+    this.setStatus('connecting');
 
     try {
-      const streamUrl = buildApiUrl(API_ENDPOINTS.STREAM);
-      const stream = new EventSource(streamUrl);
+      const stream = new EventSource(
+        buildApiUrl(API_ENDPOINTS.STREAM)
+      );
+
       this.sse = stream;
 
       stream.onopen = () => {
-        if (this.isDestroyed || this.sse !== stream) return;
-        this.reconnectAttempts = 0;
+        if (
+          this.destroyed ||
+          this.sse !== stream
+        ) {
+          return;
+        }
+
         this.connectedSince = Date.now();
-        this.setStatus('connected', null);
-        this.startStaleWatchdog();
+        this.setStatus('connected');
+        this.startWatchdog();
       };
 
       stream.onmessage = (event: MessageEvent<string>) => {
-        if (this.isDestroyed || this.sse !== stream) return;
+        if (
+          this.destroyed ||
+          this.sse !== stream
+        ) {
+          return;
+        }
 
         const now = Date.now();
         this.lastMessageAt = now;
 
+        if (
+          this.connectedSince &&
+          now - this.connectedSince >= 30_000
+        ) {
+          this.attempts = 0;
+        }
+
         try {
           const parsed: unknown = JSON.parse(event.data);
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+
+          if (
+            !parsed ||
+            typeof parsed !== 'object' ||
+            Array.isArray(parsed)
+          ) {
             return;
           }
+
           const data = parsed as Record<string, unknown>;
 
           if (
@@ -544,114 +686,152 @@ class SseStreamService {
             return;
           }
 
-          if (data.type === 'no-token' || data.error === 'no-token') {
-            this.closeEventSource();
+          if (
+            data.type === 'no-token' ||
+            data.error === 'no-token'
+          ) {
+            this.closeSource();
+
             this.setStatus(
               'no-token',
               typeof data.message === 'string'
                 ? data.message
                 : 'Upstox access token missing on backend'
             );
+
             return;
           }
 
-          if (data.type === 'error' || typeof data.error === 'string') {
-            const errMsg =
-              typeof data.message === 'string' && data.message.trim()
+          if (
+            data.type === 'error' ||
+            typeof data.error === 'string'
+          ) {
+            const message =
+              typeof data.message === 'string' &&
+              data.message.trim()
                 ? data.message
-                : typeof data.error === 'string' && data.error.trim()
+                : typeof data.error === 'string' &&
+                    data.error.trim()
                   ? data.error
                   : 'Stream error reported by server';
-            this.setStatus('error', errMsg);
+
+            this.setStatus('error', message);
             return;
           }
 
           const batch: Record<string, Quote> = {};
-          let validQuoteCount = 0;
-          const singleQuoteHint =
-            typeof data.symbol === 'string' &&
-            (typeof data.ltp === 'number' ||
-              typeof data.last_price === 'number');
+          let count = 0;
 
-          if (singleQuoteHint) {
-            const q = sanitizeQuote(data, String(data.symbol));
-            if (q) {
-              batch[q.symbol] = q;
-              validQuoteCount += 1;
+          if (
+            typeof data.symbol === 'string' &&
+            (
+              typeof data.ltp === 'number' ||
+              typeof data.last_price === 'number'
+            )
+          ) {
+            const quote = sanitizeQuote(data, data.symbol);
+
+            if (quote) {
+              batch[quote.symbol] = quote;
+              count += 1;
             }
           } else {
-            for (const [key, rawQuote] of Object.entries(data)) {
-              if (rawQuote && typeof rawQuote === 'object') {
-                const q = sanitizeQuote(rawQuote, key);
-                if (q) {
-                  batch[q.symbol] = q;
-                  validQuoteCount += 1;
+            for (const [key, raw] of Object.entries(data)) {
+              if (raw && typeof raw === 'object') {
+                const quote = sanitizeQuote(raw, key);
+
+                if (quote) {
+                  batch[quote.symbol] = quote;
+                  count += 1;
                 }
               }
             }
           }
 
-          if (validQuoteCount > 0) {
-            this.notifyTick(now, validQuoteCount);
+          if (count) {
+            this.setStatus('connected');
+            this.notifyTick(now, count);
             this.queueTicks(batch);
           }
         } catch {
-          // Ignore malformed JSON frame cleanly without dropping the live stream
+          // Invalid JSON frame: retain the connection.
         }
       };
 
       stream.onerror = () => {
-        if (this.isDestroyed || this.sse !== stream) return;
-        this.closeEventSource();
+        if (
+          this.destroyed ||
+          this.sse !== stream
+        ) {
+          return;
+        }
+
+        if (
+          this.connectedSince &&
+          Date.now() - this.connectedSince >= 30_000
+        ) {
+          this.attempts = 0;
+        }
+
+        this.closeSource();
+
         this.setStatus(
           'disconnected',
           isBrowserOnline()
             ? 'Live feed reconnecting...'
             : 'Network offline — waiting to reconnect'
         );
+
         this.scheduleReconnect();
       };
 
       return true;
-    } catch (err: unknown) {
-      this.closeEventSource();
+    } catch (error) {
+      this.closeSource();
+
       this.setStatus(
         'disconnected',
-        err instanceof Error
-          ? err.message
+        error instanceof Error
+          ? error.message
           : 'Failed to initialize EventSource'
       );
+
       this.scheduleReconnect();
       return false;
     } finally {
-      this.isConnecting = false;
+      this.connecting = false;
     }
   }
 
   public start(): void {
-    this.isDestroyed = false;
-    this.reconnectAttempts = 0;
-    this.isPausedForBackground = false;
-    this.clearBackgroundPauseTimer();
+    this.destroyed = false;
+    this.attempts = 0;
+    this.paused = false;
+
+    this.clearBackground();
     void this.connect();
   }
 
   public disconnect(): void {
-    this.isDestroyed = true;
-    this.isPausedForBackground = false;
-    this.clearBackgroundPauseTimer();
-    this.clearReconnectTimer();
+    this.destroyed = true;
+    this.paused = false;
+
+    this.clearBackground();
+    this.clearReconnect();
 
     if (this.flushTimer !== null) {
-      globalThis.clearTimeout(this.flushTimer);
+      clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
 
-    this.stopStaleWatchdog();
-    this.closeEventSource();
-    this.pendingTicksMap.clear();
-    this.reconnectAttempts = 0;
-    this.setStatus('disconnected', 'Stream closed by client');
+    this.closeSource();
+    this.pending.clear();
+    this.attempts = 0;
+
+    this.setStatus(
+      'disconnected',
+      'Stream closed by client'
+    );
   }
 }
 

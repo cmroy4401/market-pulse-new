@@ -44,6 +44,10 @@ export interface Quote {
   low: number;
   prevClose: number;
   changePct: number;
+  /** False means the numeric changePct is a legacy fallback, not market data. */
+  changePctAvailable?: boolean;
+  /** False means the numeric prevClose is a legacy fallback, not market data. */
+  prevCloseAvailable?: boolean;
   changePts?: number;
   volume: number;
   vwap?: number;

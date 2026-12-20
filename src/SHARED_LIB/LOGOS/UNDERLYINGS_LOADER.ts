@@ -8,17 +8,6 @@ import {
   sharedFetchJson,
 } from '../../DATA_HUB';
 
-/**
- * ============================================================================
- * UNDERLYINGS CATALOGUE LOADER & PRE-INDEXED SYMBOL SEARCH ENGINE
- * Single Responsibility: Load/validate /underlyings.json through the central
- * DATA_HUB deduplication cache (sharing ['catalogue', 'universe'] tags),
- * provide frozen O(1) symbol lookups, WeakMap pre-indexed ranked search, and
- * recent symbol history.
- * Zero UI, Zero Deep Imports, Zero Fake Fallback Entries.
- * ============================================================================
- */
-
 export interface Underlying {
   readonly symbol: string;
   readonly name: string;
@@ -51,6 +40,7 @@ interface IndexedUnderlying {
   readonly symUpper: string;
   readonly nameUpper: string;
   readonly aliasUpper: string;
+  readonly aliasList: readonly string[];
   readonly haystack: string;
   readonly compactHaystack: string;
   readonly kindPenalty: number;
@@ -101,12 +91,11 @@ const EMPTY_FROZEN_LIST: Underlying[] = Object.freeze([]) as unknown as Underlyi
 let loadedUniverse: Underlying[] | null = null;
 let loadedThemeDirectory: ThemeDirectory | null = null;
 let bySymbolMap = new Map<string, Underlying>();
+let bySectorMap = new Map<string, Underlying[]>();
+let byBasketMap = new Map<string, Underlying[]>();
 let inFlightLoad: Promise<Underlying[]> | null = null;
+let loadGeneration = 0;
 
-/**
- * WeakMap cache storing pre-normalized search corpus per list reference.
- * Prevents repeated regex and uppercase allocations on every keystroke.
- */
 const searchIndexCache = new WeakMap<
   readonly Underlying[],
   readonly IndexedUnderlying[]
@@ -144,19 +133,19 @@ function normalizeUnderlyingRow(raw: unknown): Underlying | null {
 
   const sector =
     typeof raw.sector === 'string' && raw.sector.trim()
-      ? raw.sector.trim()
+      ? raw.sector.trim().toLowerCase()
       : undefined;
 
   const baskets = Array.isArray(raw.baskets)
-    ? raw.baskets.filter(
-        (b): b is string => typeof b === 'string' && b.trim().length > 0
-      )
+    ? raw.baskets
+        .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+        .map((b) => b.trim().toLowerCase())
     : undefined;
 
   const expiries = Array.isArray(raw.expiries)
-    ? raw.expiries.filter(
-        (e): e is string => typeof e === 'string' && e.trim().length > 0
-      )
+    ? raw.expiries
+        .filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+        .map((e) => e.trim())
     : undefined;
 
   return Object.freeze({
@@ -203,7 +192,6 @@ function parseThemeDirectory(raw: unknown): ThemeDirectory | null {
     baskets: normalizeThemeGroup(raw.baskets),
   });
 }
-
 function getSearchIndex(
   list: readonly Underlying[]
 ): readonly IndexedUnderlying[] {
@@ -215,8 +203,9 @@ function getSearchIndex(
     const item = list[i];
     const symUpper = item.symbol.toUpperCase();
     const nameUpper = (item.name || '').toUpperCase();
-    const aliases = UNDERLYING_SEARCH_ALIASES[symUpper];
-    const aliasUpper = aliases ? aliases.join(' ').toUpperCase() : '';
+    const rawAliases = UNDERLYING_SEARCH_ALIASES[symUpper] ?? [];
+    const aliasList = rawAliases.map((a) => a.toUpperCase());
+    const aliasUpper = aliasList.join(' ');
     const haystack = aliasUpper
       ? `${symUpper} ${nameUpper} ${aliasUpper}`
       : `${symUpper} ${nameUpper}`;
@@ -226,6 +215,7 @@ function getSearchIndex(
       symUpper,
       nameUpper,
       aliasUpper,
+      aliasList,
       haystack,
       compactHaystack: haystack.replace(/[^A-Z0-9]/g, ''),
       kindPenalty: item.kind === 'index' ? 0 : 0.5,
@@ -234,6 +224,49 @@ function getSearchIndex(
 
   searchIndexCache.set(list, indexed);
   return indexed;
+}
+
+/**
+ * Bounded Levenshtein distance (Fuse.js / Bitap style early-exit).
+ * Returns distance if <= maxDist, otherwise returns -1 immediately.
+ */
+function boundedEditDistance(
+  source: string,
+  target: string,
+  maxDist: number
+): number {
+  const sLen = source.length;
+  const tLen = target.length;
+  if (Math.abs(sLen - tLen) > maxDist) return -1;
+  if (sLen === 0) return tLen <= maxDist ? tLen : -1;
+  if (tLen === 0) return sLen <= maxDist ? sLen : -1;
+
+  let prev = new Array<number>(tLen + 1);
+  let curr = new Array<number>(tLen + 1);
+  for (let j = 0; j <= tLen; j += 1) prev[j] = j;
+
+  for (let i = 1; i <= sLen; i += 1) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const sChar = source.charCodeAt(i - 1);
+
+    for (let j = 1; j <= tLen; j += 1) {
+      const cost = sChar === target.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      const val = del < ins ? (del < sub ? del : sub) : ins < sub ? ins : sub;
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+
+    if (rowMin > maxDist) return -1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[tLen] <= maxDist ? prev[tLen] : -1;
 }
 
 function createAbortError(signal: AbortSignal): unknown {
@@ -269,11 +302,52 @@ function raceWithSignal<T>(
   });
 }
 
-/**
- * Loads and validates /underlyings.json via the central DATA_HUB deduplication cache.
- * Shares ['catalogue', 'universe'] tags with DATA_HUB/UNIVERSE_STORE.
- * Never caches failed network attempts so subsequent calls cleanly recover.
- */
+function rebuildInvertedIndexes(valid: readonly Underlying[]): void {
+  const nextSymbolMap = new Map<string, Underlying>();
+  const sectorBuckets = new Map<string, Underlying[]>();
+  const basketBuckets = new Map<string, Underlying[]>();
+
+  for (let i = 0; i < valid.length; i += 1) {
+    const item = valid[i];
+    nextSymbolMap.set(item.symbol, item);
+
+    if (item.sector) {
+      let list = sectorBuckets.get(item.sector);
+      if (!list) {
+        list = [];
+        sectorBuckets.set(item.sector, list);
+      }
+      list.push(item);
+    }
+
+    if (item.baskets) {
+      for (let b = 0; b < item.baskets.length; b += 1) {
+        const basketId = item.baskets[b];
+        let list = basketBuckets.get(basketId);
+        if (!list) {
+          list = [];
+          basketBuckets.set(basketId, list);
+        }
+        list.push(item);
+      }
+    }
+  }
+
+  const frozenSectors = new Map<string, Underlying[]>();
+  sectorBuckets.forEach((items, key) => {
+    frozenSectors.set(key, Object.freeze(items) as unknown as Underlying[]);
+  });
+
+  const frozenBaskets = new Map<string, Underlying[]>();
+  basketBuckets.forEach((items, key) => {
+    frozenBaskets.set(key, Object.freeze(items) as unknown as Underlying[]);
+  });
+
+  bySymbolMap = nextSymbolMap;
+  bySectorMap = frozenSectors;
+  byBasketMap = frozenBaskets;
+}
+
 export function loadUnderlyings(
   force = false,
   signal?: AbortSignal
@@ -288,9 +362,10 @@ export function loadUnderlyings(
     return raceWithSignal(inFlightLoad, signal);
   }
 
+  const currentGen = ++loadGeneration;
   const url = buildApiUrl(API_ENDPOINTS.UNDERLYINGS_CATALOGUE);
 
-  const task = (async (): Promise<Underlying[]> => {
+  const pending = (async (): Promise<Underlying[]> => {
     try {
       const res = await sharedFetchJson<RawUnderlyingsPayload>(
         url,
@@ -304,6 +379,10 @@ export function loadUnderlyings(
         }
       );
 
+      if (currentGen !== loadGeneration) {
+        return loadedUniverse ?? EMPTY_FROZEN_LIST;
+      }
+
       if (!res.ok || !res.data) {
         return loadedUniverse ?? EMPTY_FROZEN_LIST;
       }
@@ -312,76 +391,62 @@ export function loadUnderlyings(
         ? res.data.underlyings
         : [];
       const valid: Underlying[] = [];
-      const nextMap = new Map<string, Underlying>();
+      const seen = new Set<string>();
 
       for (let i = 0; i < rawList.length; i += 1) {
         const parsed = normalizeUnderlyingRow(rawList[i]);
-        if (parsed && !nextMap.has(parsed.symbol)) {
+        if (parsed && !seen.has(parsed.symbol)) {
+          seen.add(parsed.symbol);
           valid.push(parsed);
-          nextMap.set(parsed.symbol, parsed);
         }
       }
 
       if (valid.length === 0) {
-        if (import.meta.env.DEV) {
-          console.warn(
-            '[UNDERLYINGS_LOADER] Catalogue returned zero valid entries.'
-          );
-        }
         return loadedUniverse ?? EMPTY_FROZEN_LIST;
       }
 
       const frozenList = Object.freeze(valid) as unknown as Underlying[];
       loadedThemeDirectory = parseThemeDirectory(res.data.themes);
       loadedUniverse = frozenList;
-      bySymbolMap = nextMap;
-
-      if (import.meta.env.DEV && valid.length < rawList.length) {
-        console.warn(
-          `[UNDERLYINGS_LOADER] Skipped ${rawList.length - valid.length} invalid catalogue entries.`
-        );
-      }
+      rebuildInvertedIndexes(frozenList);
 
       return frozenList;
     } catch (err: unknown) {
       if (isAbortError(err)) throw err;
       return loadedUniverse ?? EMPTY_FROZEN_LIST;
     } finally {
-      if (inFlightLoad === task) {
+      if (currentGen === loadGeneration) {
         inFlightLoad = null;
       }
     }
   })();
 
-  inFlightLoad = task;
-  return raceWithSignal(task, signal);
+  inFlightLoad = pending;
+  return raceWithSignal(pending, signal);
 }
-
-/**
- * Synchronous access to loaded sector & basket labels (null until loaded).
- */
 export function getThemeDirectory(): ThemeDirectory | null {
   return loadedThemeDirectory;
 }
 
-/**
- * Synchronous referentially-stable access to the frozen loaded underlyings list.
- */
 export function getUniverse(): Underlying[] {
   return loadedUniverse ?? EMPTY_FROZEN_LIST;
 }
 
-/**
- * O(1) lookup for a single underlying by canonical symbol.
- */
 export function getUnderlyingBySymbol(symbol: string): Underlying | undefined {
   if (!symbol) return undefined;
   return bySymbolMap.get(symbol.trim().toUpperCase());
 }
 
-/**
- * Returns pinned flagship indices present in the loaded catalogue in PINNED_SYMBOLS order.
- */
+export function getUnderlyingsBySector(sectorId: string): Underlying[] {
+  if (!sectorId) return EMPTY_FROZEN_LIST;
+  return bySectorMap.get(sectorId.trim().toLowerCase()) ?? EMPTY_FROZEN_LIST;
+}
+
+export function getUnderlyingsByBasket(basketId: string): Underlying[] {
+  if (!basketId) return EMPTY_FROZEN_LIST;
+  return byBasketMap.get(basketId.trim().toLowerCase()) ?? EMPTY_FROZEN_LIST;
+}
+
 export function getPinnedUnderlyings(): Underlying[] {
   const out: Underlying[] = [];
   for (let i = 0; i < PINNED_SYMBOLS.length; i += 1) {
@@ -391,19 +456,10 @@ export function getPinnedUnderlyings(): Underlying[] {
   return out;
 }
 
-/**
- * Filters the loaded catalogue by instrument kind ('index' | 'stock').
- */
 export function getUnderlyingsByKind(kind: 'index' | 'stock'): Underlying[] {
   return getUniverse().filter((item) => item.kind === kind);
 }
 
-/**
- * Pre-indexed weighted symbol search.
- * Ranking: Exact symbol > Symbol prefix > Name prefix > Symbol substring >
- * Name substring > Alias match > Compact match > Multi-token match.
- * Indices rank ahead of stocks at equal match tiers.
- */
 export function searchUnderlyings(
   query: string,
   list: readonly Underlying[] = getUniverse(),
@@ -418,6 +474,8 @@ export function searchUnderlyings(
   const compactQuery = q.replace(/[^A-Z0-9]/g, '');
   const tokens = q.split(/[^A-Z0-9]+/).filter(Boolean);
   const multiToken = tokens.length > 1;
+  const allowFuzzy = compactQuery.length >= 4;
+  const maxFuzzyDist = compactQuery.length >= 7 ? 2 : 1;
 
   const scored: Array<{ item: Underlying; score: number }> = [];
 
@@ -425,16 +483,44 @@ export function searchUnderlyings(
     const row = indexed[i];
     let score = -1;
 
-    if (row.symUpper === q) score = 0;
-    else if (row.symUpper.startsWith(q)) score = 1;
-    else if (row.nameUpper.startsWith(q)) score = 1.5;
-    else if (row.symUpper.includes(q)) score = 2;
-    else if (row.nameUpper.includes(q)) score = 3;
-    else if (row.aliasUpper && row.aliasUpper.includes(q)) score = 3.25;
-    else if (compactQuery && row.compactHaystack.includes(compactQuery)) {
+    if (row.symUpper === q) {
+      score = 0;
+    } else if (row.symUpper.startsWith(q)) {
+      score = 1;
+    } else if (row.nameUpper.startsWith(q)) {
+      score = 1.5;
+    } else if (row.symUpper.includes(q)) {
+      score = 2;
+    } else if (row.nameUpper.includes(q)) {
+      score = 3;
+    } else if (row.aliasUpper && row.aliasUpper.includes(q)) {
+      score = 3.25;
+    } else if (compactQuery && row.compactHaystack.includes(compactQuery)) {
       score = 3.5;
     } else if (multiToken && tokens.every((tok) => row.haystack.includes(tok))) {
       score = 4;
+    } else if (allowFuzzy) {
+      const symDist = boundedEditDistance(
+        compactQuery,
+        row.symUpper,
+        maxFuzzyDist
+      );
+      if (symDist >= 0) {
+        score = 4.5 + symDist * 0.4;
+      } else if (row.aliasList.length > 0) {
+        for (let a = 0; a < row.aliasList.length; a += 1) {
+          const aliasCompact = row.aliasList[a].replace(/[^A-Z0-9]/g, '');
+          const aliasDist = boundedEditDistance(
+            compactQuery,
+            aliasCompact,
+            maxFuzzyDist
+          );
+          if (aliasDist >= 0) {
+            score = 5 + aliasDist * 0.4;
+            break;
+          }
+        }
+      }
     }
 
     if (score >= 0) {
@@ -465,6 +551,7 @@ export function getRecent(): string[] {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map((s) => s.trim().toUpperCase())
       .slice(0, RECENT_LIMIT);
   } catch {
     return [];

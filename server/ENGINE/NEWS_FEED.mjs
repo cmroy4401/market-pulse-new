@@ -68,7 +68,7 @@ const MAX_HEADLINE_AGE_MS = 14 * 24 * 60 * 60_000;
 
 const FEED_HEADERS = Object.freeze({
   Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
-  'User-Agent': 'Mozilla/5.0 (compatible; StockPulseNewsBot/2.0; +https://nseindia.com)',
+  'User-Agent': 'Mozilla/5.0 (compatible; StockPulseNewsBot/2.0)',
 });
 
 /**

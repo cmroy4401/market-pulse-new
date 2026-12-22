@@ -119,7 +119,8 @@ export const INTERVAL_LOOKBACK_DAYS = Object.freeze({
 const BASE_SECURITY_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'X-Content-Type-Options': 'nosniff',
-  Vary: 'Accept-Encoding',
+  Vary: 'Origin, Accept-Encoding',
+
 });
 
 const ERROR_CACHE_HEADERS = Object.freeze({
@@ -714,7 +715,8 @@ function sendCandleResponse(req, res, options) {
     res.writeHead(304, {
       ...options.cacheHeaders,
       ETag: options.etag,
-      Vary: 'Accept-Encoding',
+      Vary: 'Origin, Accept-Encoding',
+
       ...extra,
     });
     res.end();

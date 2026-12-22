@@ -79,7 +79,8 @@ const STATIC_SUBROUTES = new Set(['analytics', 'ladders', 'minutes']);
 const BASE_SECURITY_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'X-Content-Type-Options': 'nosniff',
-  Vary: 'Accept-Encoding',
+  Vary: 'Origin, Accept-Encoding',
+
 });
 
 const ERROR_CACHE_HEADERS = Object.freeze({
@@ -614,7 +615,8 @@ export function createMarketRoute(deps) {
       res.writeHead(304, {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: payload.etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
         ...extra,
       });
       res.end();
@@ -860,7 +862,8 @@ export function createMarketRoute(deps) {
         res.writeHead(304, {
           ...LIVE_REVALIDATE_HEADERS,
           ETag: etag,
-          Vary: 'Accept-Encoding',
+          Vary: 'Origin, Accept-Encoding',
+
           ...extraHeaders,
         });
         res.end();
@@ -1163,7 +1166,8 @@ export function createMarketRoute(deps) {
       res.writeHead(304, {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
         ...extraHeaders,
       });
       res.end();
@@ -1239,7 +1243,8 @@ export function createMarketRoute(deps) {
       res.writeHead(304, {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
         ...extraHeaders,
       });
       res.end();
@@ -1359,7 +1364,8 @@ export function createMarketRoute(deps) {
       res.writeHead(304, {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
         ...extraHeaders,
       });
       res.end();

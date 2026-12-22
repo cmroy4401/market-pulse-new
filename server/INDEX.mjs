@@ -350,13 +350,11 @@ export function createAppServer(overrides = {}) {
   });
 
   // Real daily F&O universe sync hook wired to scheduler & POST /api/instruments/sync
-  const runFnoSync = async (opts) => {
+    const runFnoSync = async (opts) => {
     const reason = opts?.reason || 'manual-api';
-    if (fnoScheduler && typeof fnoScheduler.triggerNow === 'function') {
-      return fnoScheduler.triggerNow(reason);
-    }
     return syncFnoUniverseFromUpstox({ pass: reason });
   };
+
 
   const instrumentsRoute = createInstrumentsRoute({
     getSchedulerState: () => ({ ...schedulerState }),

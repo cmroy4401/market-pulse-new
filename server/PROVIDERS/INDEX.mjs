@@ -28,7 +28,7 @@
  * Connected Modules:
  *   - Imports: server/CONFIG.mjs, server/PROVIDERS/UPSTOX.mjs
  *   - Used by: server/ENGINE/FLOW_ENGINE.mjs, server/ROUTES/STATUS.mjs,
- *              server/ROUTES/STREAM.mjs, server/ROUTES/OPTIONS.mjs,
+ *              server/ROUTES/STREAM.mjs, server/ROUTES/OPTIONS_ATM.mjs,
  *              server/ROUTES/CANDLES.mjs, server/INDEX.mjs
  * ============================================================================
  */

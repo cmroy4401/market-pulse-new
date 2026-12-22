@@ -917,8 +917,10 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
 
     try {
       const authData = await httpClient.get(CONFIG.UPSTOX.ENDPOINTS.WS_AUTHORIZE_V3, {
+        apiVersion: '3.0',
         maxAttempts: 2,
       });
+
 
       const authObj = isPlainObject(authData) ? authData : {};
       const wsUrl =

@@ -9,16 +9,17 @@
  *   Act as the zero-dependency composition root for the Stock Pulse Node.js
  *   backend (pure ESM, Render 512MB RAM & Cloudflare CORS hardened):
  *     - Listen-first boot sequence so /health responds immediately on deploy.
- *     - Wires MARKET_FILE, FLOW_ENGINE, PROVIDERS/INDEX, NEWS_FEED, and all
- *       8 ROUTES/* handlers with O(1) prefix dispatch.
- *     - Strict CORS allowlist with ETag / Retry-After / X-Refresh-Throttled
- *       exposed for Cloudflare-hosted frontends.
+ *     - Wires MARKET_FILE, FLOW_ENGINE, PROVIDERS/INDEX (createProvider),
+ *       NEWS_FEED, daily F&O catalogue scheduler, and all 8 ROUTES/* handlers.
+ *     - Uses CONFIG.resolveCorsOrigin() for exact, multi-origin & *.pages.dev
+ *       allowlisting with ETag / Retry-After / X-Refresh-Throttled exposed.
  *     - Render-tuned HTTP keep-alive & header timeouts (SSE exempted from
  *       requestTimeout), URL length guard, and security headers.
- *     - Overlap-safe background schedulers (session-aware ATM sweep, Flow
- *       Engine refresh, and daily IST catalogue rotation broadcast).
+ *     - Overlap-safe background schedulers (session-aware ATM sweep with
+ *       marketCache.replaceAtmPremiums + SSE fan-out, Flow Engine refresh,
+ *       and daily IST catalogue rotation propagating to provider & cache).
  *     - Two-phase SIGINT/SIGTERM graceful drain (503 /health -> SSE shutdown
- *       event -> HTTP close -> subsystem teardown -> safety force-exit timer).
+ *       event -> HTTP close -> disk snapshot save -> subsystem teardown).
  *     - Main-module entry guard so Termux can import/test createAppServer()
  *       without auto-binding a live port.
  *
@@ -27,10 +28,10 @@
  *              server/UTILS/CACHE_STORE.mjs, server/ENGINE/MARKET_FILE.mjs,
  *              server/ENGINE/FLOW_ENGINE.mjs, server/ENGINE/NEWS_FEED.mjs,
  *              server/PROVIDERS/INDEX.mjs, server/ROUTES/*
- *   - Exports: isOriginAllowed, createAppServer, startServer
+ *   - Exports: createAppServer, startServer
  *   - State:   http.Server handle, shuttingDown flag, scheduler timer handles
- *              with inFlight guards, catalogue unsubscribe handle, and safety
- *              shutdown timer.
+ *              with inFlight guards, daily F&O scheduler stop handle,
+ *              catalogue unsubscribe handle, and safety shutdown timer.
  *
  * Connected Modules:
  *   - Imports: All 17 modular files under server/
@@ -47,19 +48,21 @@ import {
   getIstDateKey,
   hasUpstoxToken,
   isIstMarketSession,
+  resolveCorsOrigin,
 } from './CONFIG.mjs';
 import {
   ALL_INSTRUMENTS,
   TRACKED_INDICES,
   TRACKED_SECTOR_INDICES,
   TRACKED_STOCKS,
+  startDailyFnoUniverseScheduler,
   subscribeCatalogue,
 } from './INSTRUMENTS_DATA.mjs';
 import { serverCacheRegistry } from './UTILS/CACHE_STORE.mjs';
 import { createMarketCache } from './ENGINE/MARKET_FILE.mjs';
 import { createFlowEngine } from './ENGINE/FLOW_ENGINE.mjs';
 import { clearNewsCache, warmNewsPool } from './ENGINE/NEWS_FEED.mjs';
-import { createMarketDataProvider } from './PROVIDERS/INDEX.mjs';
+import { createProvider } from './PROVIDERS/INDEX.mjs';
 
 import { createStatusRoute } from './ROUTES/STATUS.mjs';
 import { createQuotesRoute } from './ROUTES/QUOTES.mjs';
@@ -121,68 +124,14 @@ const API_MANIFEST_ROUTES = Object.freeze([
 ]);
 
 /**
- * Parses configured CORS origins into a clean normalized list.
- *
- * @param {string | readonly string[] | undefined} rawOrigin
- * @returns {string[]}
- */
-function normalizeCorsAllowlist(rawOrigin) {
-  if (Array.isArray(rawOrigin)) {
-    return rawOrigin
-      .map((item) => (typeof item === 'string' ? item.trim() : ''))
-      .filter(Boolean);
-  }
-  if (typeof rawOrigin === 'string' && rawOrigin.trim()) {
-    return rawOrigin
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-  }
-  return ['*'];
-}
-
-/**
- * Pure CORS allowlist matcher. Supports exact origin matching and `*`.
- *
- * @param {string | undefined} origin
- * @param {readonly string[]} allowlist
- * @returns {{ allowed: boolean, headerValue: string | null, credentials: boolean }}
- */
-export function isOriginAllowed(origin, allowlist) {
-  if (!Array.isArray(allowlist) || allowlist.length === 0) {
-    return { allowed: false, headerValue: null, credentials: false };
-  }
-
-  const hasWildcard = allowlist.includes('*');
-  if (!origin || typeof origin !== 'string') {
-    return {
-      allowed: hasWildcard,
-      headerValue: hasWildcard ? '*' : null,
-      credentials: false,
-    };
-  }
-
-  const trimmed = origin.trim();
-  if (allowlist.includes(trimmed)) {
-    return { allowed: true, headerValue: trimmed, credentials: true };
-  }
-
-  if (hasWildcard) {
-    return { allowed: true, headerValue: '*', credentials: false };
-  }
-
-  return { allowed: false, headerValue: null, credentials: false };
-}
-
-/**
- * Applies security and CORS headers to the response before route handlers run.
+ * Applies security and CORS headers using CONFIG.mjs `resolveCorsOrigin()`,
+ * supporting exact origins, multi-origin lists, and `*.pages.dev` previews.
  *
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
- * @param {readonly string[]} corsAllowlist
  * @returns {boolean} True when the request was an OPTIONS preflight and ended.
  */
-function applyCorsAndSecurityHeaders(req, res, corsAllowlist) {
+function applyCorsAndSecurityHeaders(req, res) {
   for (const [k, v] of Object.entries(BASE_SECURITY_HEADERS)) {
     res.setHeader(k, v);
   }
@@ -190,12 +139,12 @@ function applyCorsAndSecurityHeaders(req, res, corsAllowlist) {
   const rawOrigin = Array.isArray(req.headers.origin)
     ? req.headers.origin[0]
     : req.headers.origin;
-  const cors = isOriginAllowed(rawOrigin, corsAllowlist);
+  const resolvedOrigin = resolveCorsOrigin(rawOrigin);
 
-  if (cors.allowed && cors.headerValue) {
-    res.setHeader('Access-Control-Allow-Origin', cors.headerValue);
+  if (resolvedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', resolvedOrigin);
     res.setHeader('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
-    if (cors.credentials) {
+    if (resolvedOrigin !== '*') {
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
     }
@@ -204,12 +153,18 @@ function applyCorsAndSecurityHeaders(req, res, corsAllowlist) {
   }
 
   if (req.method === 'OPTIONS') {
-    if (!cors.allowed && rawOrigin) {
+    if (!resolvedOrigin && rawOrigin) {
       res.writeHead(403, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       });
-      res.end(JSON.stringify({ ok: false, code: 'CORS_FORBIDDEN', error: 'Origin not allowed.' }));
+      res.end(
+        JSON.stringify({
+          ok: false,
+          code: 'CORS_FORBIDDEN',
+          error: 'Origin not allowed.',
+        })
+      );
       return true;
     }
 
@@ -315,18 +270,16 @@ function hasMethod(obj, key) {
  *   marketCache?: ReturnType<typeof createMarketCache>,
  *   flowEngine?: ReturnType<typeof createFlowEngine>,
  *   provider?: Record<string, unknown>,
- *   corsOrigin?: string | readonly string[],
- *   dataDir?: string
+ *   cacheDir?: string
  * }} [overrides]
  */
 export function createAppServer(overrides = {}) {
-  const corsAllowlist = normalizeCorsAllowlist(
-    overrides.corsOrigin ?? CONFIG.SERVER?.CORS_ORIGIN
-  );
-
   let shuttingDown = false;
   let started = false;
   let stopped = false;
+
+  /** @type {(() => void) | null} */
+  let stopFnoScheduler = null;
 
   const schedulerState = {
     lastAtmSweepAt: /** @type {number | null} */ (null),
@@ -336,24 +289,21 @@ export function createAppServer(overrides = {}) {
     lastError: /** @type {string | null} */ (null),
   };
 
-  // 1. Core state stores & engines
+  // 1. Core state stores & engines (exact CONFIG.PATHS.CACHE_DIR & contracts)
   const marketCache =
     overrides.marketCache ||
     createMarketCache({
-      dataDir: overrides.dataDir ?? CONFIG.PATHS?.DATA_DIR,
+      dataDir: overrides.cacheDir ?? CONFIG.PATHS.CACHE_DIR,
     });
 
   const provider =
     overrides.provider ||
-    createMarketDataProvider({
-      marketCache,
-    });
+    createProvider(ALL_INSTRUMENTS);
 
   const flowEngine =
     overrides.flowEngine ||
     createFlowEngine({
-      marketCache,
-      provider,
+      getQuoteCache: () => marketCache.getQuotesMap(),
     });
 
   // 2. Wire all 8 modular route handlers
@@ -395,11 +345,21 @@ export function createAppServer(overrides = {}) {
     isShuttingDown: () => shuttingDown,
   });
 
+  // Daily F&O universe sync hook shared between boot scheduler & POST /api/instruments/sync
+  const runFnoSync = async (opts) => {
+    if (hasMethod(provider, 'syncCatalogue')) {
+      return /** @type {Function} */ (provider.syncCatalogue)(opts);
+    }
+    return {
+      ok: true,
+      note: 'Daily F&O scheduler active.',
+      totalUniqueSpotCount: ALL_INSTRUMENTS.length,
+    };
+  };
+
   const instrumentsRoute = createInstrumentsRoute({
     getSchedulerState: () => ({ ...schedulerState }),
-    triggerSync: hasMethod(provider, 'syncCatalogue')
-      ? (opts) => /** @type {Function} */ (provider.syncCatalogue)(opts)
-      : undefined,
+    triggerSync: runFnoSync,
     isShuttingDown: () => shuttingDown,
   });
 
@@ -407,7 +367,7 @@ export function createAppServer(overrides = {}) {
     isShuttingDown: () => shuttingDown,
   });
 
-  // 3. Reactive live fan-out wiring (Provider / Catalogue -> SSE STREAM)
+  // 3. Reactive live fan-out wiring (Provider / Catalogue -> Cache + SSE STREAM)
   /** @type {Array<() => void>} */
   const unsubscribers = [];
 
@@ -419,8 +379,18 @@ export function createAppServer(overrides = {}) {
       unsubscribers.push(unsub);
     }
   } else if (hasMethod(provider, 'on')) {
-    const onTicks = (batch, seq) => streamRoute.broadcastTicks(batch, seq);
-    const onAtm = (premiums, at) => streamRoute.broadcastAtmPremiums(premiums, at);
+    const onTicks = (batch, seq) => {
+      if (batch && typeof batch === 'object') {
+        marketCache.mergeQuotes(batch);
+        streamRoute.broadcastTicks(batch, seq);
+      }
+    };
+    const onAtm = (premiums, at) => {
+      if (premiums && typeof premiums === 'object') {
+        marketCache.replaceAtmPremiums(premiums);
+        streamRoute.broadcastAtmPremiums(premiums, at);
+      }
+    };
     const onStatus = (payload) => streamRoute.broadcastStatus(payload);
     /** @type {Function} */ (provider.on)('ticks', onTicks);
     /** @type {Function} */ (provider.on)('atm', onAtm);
@@ -434,15 +404,6 @@ export function createAppServer(overrides = {}) {
     }
   }
 
-  if (hasMethod(provider, 'onAtmPremiums')) {
-    const unsub = /** @type {Function} */ (provider.onAtmPremiums)((premiums, at) => {
-      streamRoute.broadcastAtmPremiums(premiums, at);
-    });
-    if (typeof unsub === 'function') {
-      unsubscribers.push(unsub);
-    }
-  }
-
   if (hasMethod(provider, 'onStatusChange')) {
     const unsub = /** @type {Function} */ (provider.onStatusChange)((payload) => {
       streamRoute.broadcastStatus(payload);
@@ -452,7 +413,22 @@ export function createAppServer(overrides = {}) {
     }
   }
 
+  // Propagate daily catalogue rotations into provider, marketCache & SSE clients
   const unsubCatalogue = subscribeCatalogue((event) => {
+    if (hasMethod(provider, 'setUniverse')) {
+      try {
+        /** @type {Function} */ (provider.setUniverse)(ALL_INSTRUMENTS);
+      } catch {
+        // Keep active universe if provider swap throws.
+      }
+    }
+    if (hasMethod(marketCache, 'setUniverse')) {
+      try {
+        marketCache.setUniverse(ALL_INSTRUMENTS);
+      } catch {
+        // Keep active cache universe if swap throws.
+      }
+    }
     streamRoute.broadcastStatus({
       event: 'catalogue-rotated',
       revision: event?.revision ?? null,
@@ -461,7 +437,7 @@ export function createAppServer(overrides = {}) {
   });
   unsubscribers.push(unsubCatalogue);
 
-  // 4. Overlap-safe background scheduler loop
+  // 4. Overlap-safe background scheduler loop (ATM sweep + Flow Engine refresh)
   /** @type {NodeJS.Timeout | null} */
   let schedulerTimer = null;
 
@@ -485,6 +461,12 @@ export function createAppServer(overrides = {}) {
       schedulerState.lastAtmSweepAt = now;
       Promise.resolve()
         .then(() => /** @type {Function} */ (provider.refreshAtmOptionPremiums)())
+        .then((premiums) => {
+          if (premiums && typeof premiums === 'object' && Object.keys(premiums).length > 0) {
+            marketCache.replaceAtmPremiums(premiums);
+            streamRoute.broadcastAtmPremiums(premiums, Date.now());
+          }
+        })
         .catch((err) => {
           schedulerState.lastError =
             err instanceof Error ? err.message : String(err);
@@ -517,7 +499,7 @@ export function createAppServer(overrides = {}) {
   // 5. Primary HTTP Request Dispatcher (O(1) prefix routing)
   const server = http.createServer(async (req, res) => {
     try {
-      const handledPreflight = applyCorsAndSecurityHeaders(req, res, corsAllowlist);
+      const handledPreflight = applyCorsAndSecurityHeaders(req, res);
       if (handledPreflight) {
         return;
       }
@@ -658,8 +640,8 @@ export function createAppServer(overrides = {}) {
   server.headersTimeout = HEADERS_TIMEOUT_MS;
   server.requestTimeout = REQUEST_TIMEOUT_MS;
   /**
-   * Starts non-blocking background warm-up (news pool, initial REST snapshot,
-   * Upstox WS stream, and session-aware scheduler ticks).
+   * Starts non-blocking background warm-up (news pool, daily F&O scheduler,
+   * initial REST quote snapshot, Upstox WS startFeed, and ATM/Flow schedulers).
    */
   function startBackgroundServices() {
     if (started || shuttingDown) {
@@ -670,11 +652,31 @@ export function createAppServer(overrides = {}) {
     // Warm 16-feed direct news pool asynchronously (never blocks boot/health).
     warmNewsPool().catch(() => {});
 
-    // Start provider live WebSocket + initial snapshot if token is configured.
+    // Start daily 06:00/08:00 IST F&O universe rotation scheduler.
+    if (typeof startDailyFnoUniverseScheduler === 'function') {
+      try {
+        const stopFn = startDailyFnoUniverseScheduler();
+        if (typeof stopFn === 'function') {
+          stopFnoScheduler = stopFn;
+        }
+      } catch (err) {
+        console.warn(
+          '[SERVER] Daily F&O scheduler start skipped:',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+
+    // Start provider live WebSocket via startFeed(onQuotes) & initial REST snapshot.
     if (hasUpstoxToken()) {
       if (hasMethod(provider, 'fetchSnapshotQuotes')) {
         Promise.resolve()
           .then(() => /** @type {Function} */ (provider.fetchSnapshotQuotes)())
+          .then((quotes) => {
+            if (quotes && typeof quotes === 'object') {
+              marketCache.mergeQuotes(quotes);
+            }
+          })
           .catch((err) => {
             console.warn(
               '[SERVER] Initial quote snapshot skipped:',
@@ -683,21 +685,19 @@ export function createAppServer(overrides = {}) {
           });
       }
 
-      if (hasMethod(provider, 'connect')) {
+      if (hasMethod(provider, 'startFeed')) {
         Promise.resolve()
-          .then(() => /** @type {Function} */ (provider.connect)())
+          .then(() =>
+            /** @type {Function} */ (provider.startFeed)((batch, seq) => {
+              if (batch && typeof batch === 'object') {
+                marketCache.mergeQuotes(batch);
+                streamRoute.broadcastTicks(batch, seq);
+              }
+            })
+          )
           .catch((err) => {
             console.warn(
-              '[SERVER] Provider WS connect skipped:',
-              err instanceof Error ? err.message : String(err)
-            );
-          });
-      } else if (hasMethod(provider, 'start')) {
-        Promise.resolve()
-          .then(() => /** @type {Function} */ (provider.start)())
-          .catch((err) => {
-            console.warn(
-              '[SERVER] Provider start skipped:',
+              '[SERVER] Provider startFeed skipped:',
               err instanceof Error ? err.message : String(err)
             );
           });
@@ -714,10 +714,10 @@ export function createAppServer(overrides = {}) {
 
   /**
    * Two-phase graceful shutdown:
-   *   Phase 1: Mark shuttingDown (503 on /health), stop scheduler, emit SSE
+   *   Phase 1: Mark shuttingDown (503 on /health), stop schedulers, emit SSE
    *            shutdown event, and stop accepting new HTTP connections.
-   *   Phase 2: Close idle keep-alive sockets and deterministically destroy all
-   *            routes, engines, provider, and cache registries.
+   *   Phase 2: Close idle keep-alive sockets, persist marketCache to disk, and
+   *            deterministically destroy all routes, engines, provider & caches.
    */
   async function shutdown(reason = 'manual') {
     if (stopped) {
@@ -731,6 +731,15 @@ export function createAppServer(overrides = {}) {
     if (schedulerTimer) {
       clearInterval(schedulerTimer);
       schedulerTimer = null;
+    }
+
+    if (stopFnoScheduler) {
+      try {
+        stopFnoScheduler();
+      } catch {
+        // Continue shutdown.
+      }
+      stopFnoScheduler = null;
     }
 
     for (const unsub of unsubscribers) {
@@ -756,6 +765,21 @@ export function createAppServer(overrides = {}) {
       }
     });
 
+    // Persist same-day spot & ATM snapshot cleanly before tearing down.
+    if (hasMethod(marketCache, 'saveToDiskAsync')) {
+      try {
+        await /** @type {Function} */ (marketCache.saveToDiskAsync)();
+      } catch {
+        // Non-fatal on shutdown.
+      }
+    } else if (hasMethod(marketCache, 'saveToDisk')) {
+      try {
+        /** @type {Function} */ (marketCache.saveToDisk)();
+      } catch {
+        // Non-fatal on shutdown.
+      }
+    }
+
     statusRoute.destroy();
     quotesRoute.destroy();
     optionsAtmRoute.destroy();
@@ -770,11 +794,11 @@ export function createAppServer(overrides = {}) {
       } catch {
         // Ignore provider cleanup errors during shutdown.
       }
-    } else if (hasMethod(provider, 'disconnect')) {
+    } else if (hasMethod(provider, 'stopFeed')) {
       try {
-        await /** @type {Function} */ (provider.disconnect)();
+        await /** @type {Function} */ (provider.stopFeed)();
       } catch {
-        // Ignore provider disconnect errors during shutdown.
+        // Ignore provider stop errors during shutdown.
       }
     }
 
@@ -854,7 +878,7 @@ export async function startServer(options = {}) {
 
   console.log(
     `[SERVER] Stock Pulse API listening on http://${host}:${port} ` +
-      `(env=${CONFIG.SERVER?.NODE_ENV || 'development'}, ` +
+      `(env=${CONFIG.ENV || 'development'}, ` +
       `instruments=${ALL_INSTRUMENTS.length}, token=${hasUpstoxToken() ? 'set' : 'missing'})`
   );
 

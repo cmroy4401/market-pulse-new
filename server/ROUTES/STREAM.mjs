@@ -1,306 +1,1274 @@
+// server/ROUTES/STREAM.mjs
 /**
- * FILE: server/ROUTES/STREAM.mjs
- * STEP 10/16 — REAL-TIME SSE STREAM ROUTE HANDLER
+ * ============================================================================
+ * FILE: server/ROUTES/STREAM.mjs — STEP 00 (FILE 12/18)
+ * LIVE SSE /api/stream WITH Last-Event-ID REPLAY & BACKPRESSURE PROTECTION
+ * ============================================================================
  *
- * Server-Sent Events for cached spot quotes and live updates.
+ * Single Responsibility:
+ *   Serve live same-day spot ticks and optional real ATM/ITM option premiums
+ *   over Server-Sent Events (GET /api/stream) with low latency and bounded
+ *   memory usage under Render 512MB RAM constraints:
+ *     - Spec-compliant WHATWG SSE framing (id, event, retry, data).
+ *     - Last-Event-ID / ?lastEventId= delta replay via the Provider ring
+ *       buffer with automatic full-snapshot reset on sequence gaps.
+ *     - Zero-copy single-frame broadcast Buffers for unfiltered subscribers
+ *       plus alias-aware ?symbols= filtering (reusing QUOTES.mjs parser).
+ *     - Per-socket backpressure guard (writableNeedDrain & byte ceiling) that
+ *       drops stalled frames and disconnects persistently slow clients.
+ *     - Hard MAX_CLIENTS & per-IP concurrency caps, reverse-proxy anti-
+ *       buffering headers, 15s keepalive heartbeats, and graceful shutdown
+ *       drain via event: shutdown.
  *
- * Initial snapshot cache se aata hai. Is module mein uski
- * individual quote freshness guarantee nahi ki jaati.
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  server/CONFIG.mjs (CONFIG, getIstDateKey, hasUpstoxToken,
+ *                isIstMarketSession)
+ *              server/INSTRUMENTS_DATA.mjs (getInstrument,
+ *                resolveInstrumentSymbol)
+ *              server/ROUTES/QUOTES.mjs (MAX_SYMBOLS_PARAM, parseSymbolsParam)
+ *              Injected runtime instances (marketCache, provider,
+ *                isShuttingDown)
+ *   - Exports: DEFAULT_RETRY_MS, DEFAULT_HEARTBEAT_MS,
+ *              DEFAULT_MAX_BUFFERED_BYTES, formatSseFrame, parseLastEventId,
+ *              createStreamRoute
+ *   - State:   Active subscriber Set (clients), per-IP count Map (clientsByIp),
+ *              heartbeat interval handle, last observed ring-buffer sequence,
+ *              and factual streaming telemetry counters.
  *
- * Heartbeats INDEX.mjs se aate hain; ye module apna alag
- * heartbeat timer create nahi karta.
+ * Connected Modules:
+ *   - Imports: server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
+ *              server/ROUTES/QUOTES.mjs
+ *   - Used by: server/ROUTES/STATUS.mjs (via getClientCount), server/INDEX.mjs
+ * ============================================================================
  */
 
-import { CONFIG } from '../CONFIG.mjs';
+import {
+  CONFIG,
+  getIstDateKey,
+  hasUpstoxToken,
+  isIstMarketSession,
+} from '../CONFIG.mjs';
+import {
+  getInstrument,
+  resolveInstrumentSymbol,
+} from '../INSTRUMENTS_DATA.mjs';
+import {
+  MAX_SYMBOLS_PARAM,
+  parseSymbolsParam,
+} from './QUOTES.mjs';
+
+export const DEFAULT_RETRY_MS = 3_000;
+export const DEFAULT_HEARTBEAT_MS = 15_000;
+export const DEFAULT_MAX_BUFFERED_BYTES = 128 * 1024; // 128 KB per-socket cap
+
+const DEFAULT_MAX_CLIENTS = 200;
+const DEFAULT_MAX_PER_IP = 8;
+const DEFAULT_MAX_CONSECUTIVE_DROPS = 20;
+const DEFAULT_REPLAY_LIMIT = 150;
+const STREAM_PATH = '/api/stream';
+const MAX_IP_LENGTH = 64;
+const MAX_EVENT_FIELD_LENGTH = 64;
+const HEARTBEAT_FALLBACK_SEC = '5';
 
 const SSE_HEADERS = Object.freeze({
-  'Content-Type':
-    'text/event-stream; charset=utf-8',
-
-  'Cache-Control':
-    'no-cache, no-transform',
-
-  Connection:
-    'keep-alive',
-
-  'Access-Control-Allow-Origin':
-    CONFIG.SERVER.CORS_ORIGIN,
-
-  // Reverse proxy buffering disable karne ka standard header.
-  'X-Accel-Buffering':
-    'no',
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'Cache-Control': 'no-cache, no-transform',
+  Connection: 'keep-alive',
+  'X-Accel-Buffering': 'no',
+  'Content-Encoding': 'identity',
+  'X-Content-Type-Options': 'nosniff',
 });
 
-const JSON_HEADERS = Object.freeze({
-  'Content-Type':
-    'application/json; charset=utf-8',
-
-  'Cache-Control':
-    'no-store',
-
-  'Access-Control-Allow-Origin':
-    CONFIG.SERVER.CORS_ORIGIN,
+const ERROR_HEADERS = Object.freeze({
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+  Pragma: 'no-cache',
+  'X-Content-Type-Options': 'nosniff',
 });
 
 /**
- * res.write() ka false return ye nahi batata ki frame reject hua.
- * Frame Node ke buffer mein accept hua hai, lekin next write se
- * pehle `drain` ka wait karna chahiye.
+ * @typedef {Object} SseClient
+ * @property {number} id
+ * @property {import('node:http').ServerResponse} res
+ * @property {string} ip
+ * @property {Set<string> | null} symbolSet
+ * @property {boolean} includeAtm
+ * @property {number} connectedAt
+ * @property {number} lastWriteAt
+ * @property {number} consecutiveDrops
+ * @property {number} droppedFrames
+ * @property {number} sentFrames
+ * @property {boolean} closed
+ * @property {() => void} onClose
+ * @property {(err?: Error) => void} onError
+ * @property {() => void} onDrain
  */
-const waitingForDrain = new WeakSet();
 
 /**
- * Remove and close an unusable or stalled client.
+ * Runtime guard for plain non-array objects.
+ *
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
  */
-function removeClient(
-  client,
-  clients
-) {
-  waitingForDrain.delete(client);
-  clients.delete(client);
-
-  if (
-    !client.destroyed &&
-    !client.writableEnded
-  ) {
-    if (
-      typeof client.destroy === 'function'
-    ) {
-      client.destroy();
-    } else if (
-      typeof client.end === 'function'
-    ) {
-      client.end();
-    }
-  }
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**
- * Write one SSE frame.
+ * Safely parses a request URL without throwing on malformed query strings.
  *
- * Agar previous frame ke baad client abhi bhi drain nahi hua,
- * connection close karte hain. Browser EventSource baad mein
- * reconnect kar sakta hai aur fresh cache snapshot le sakta hai.
+ * @param {import('node:http').IncomingMessage} req
+ * @param {URL | null | undefined} providedUrl
+ * @returns {URL}
  */
-function writeEvent(
-  client,
-  message,
-  clients
-) {
-  if (
-    client.destroyed ||
-    client.writableEnded ||
-    waitingForDrain.has(client)
-  ) {
-    removeClient(client, clients);
-    return false;
+function resolveRequestUrl(req, providedUrl) {
+  if (providedUrl instanceof URL) {
+    return providedUrl;
   }
-
   try {
-    const accepted = client.write(message);
-
-    if (accepted === false) {
-      waitingForDrain.add(client);
-
-      client.once('drain', () => {
-        waitingForDrain.delete(client);
-      });
-    }
-
-    return true;
+    return new URL(req.url || STREAM_PATH, 'http://localhost');
   } catch {
-    removeClient(client, clients);
-    return false;
+    return new URL(STREAM_PATH, 'http://localhost');
   }
 }
 
 /**
- * Broadcast one quote batch or control frame.
+ * Parses truthy query flags ("1", "true", "yes").
  *
- * Existing INDEX.mjs quote batches aur ping events isi function
- * se bhejta hai. Payload ek baar serialize hota hai.
- *
- * @param {Object} payload
- * @param {Set<import('node:http').ServerResponse>} sseClients
+ * @param {string | null} value
+ * @returns {boolean}
  */
-export function broadcastToClients(
-  payload,
-  sseClients
-) {
-  if (
-    !(sseClients instanceof Set) ||
-    !sseClients.size
-  ) {
+function isTruthyParam(value) {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
+/**
+ * Strips CR/LF characters from SSE control fields (`event:`, `id:`) to prevent
+ * header/frame injection.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function sanitizeControlField(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    return '';
+  }
+  return String(value)
+    .replace(/[\r\n\0]+/g, '')
+    .trim()
+    .slice(0, MAX_EVENT_FIELD_LENGTH);
+}
+
+/**
+ * Formats one spec-compliant WHATWG Server-Sent Event frame.
+ * Pre-serialized JSON strings are framed directly without double-stringifying.
+ *
+ * @param {{
+ *   event?: string,
+ *   id?: string | number | null,
+ *   data: string | unknown,
+ *   retryMs?: number
+ * }} frame
+ * @returns {string}
+ */
+export function formatSseFrame({ event, id, data, retryMs }) {
+  let out = '';
+
+  if (typeof retryMs === 'number' && Number.isFinite(retryMs) && retryMs >= 500) {
+    out += `retry: ${Math.round(retryMs)}\n`;
+  }
+
+  if (id !== undefined && id !== null && id !== '') {
+    const cleanId = sanitizeControlField(id);
+    if (cleanId) {
+      out += `id: ${cleanId}\n`;
+    }
+  }
+
+  if (typeof event === 'string' && event) {
+    const cleanEvent = sanitizeControlField(event);
+    if (cleanEvent) {
+      out += `event: ${cleanEvent}\n`;
+    }
+  }
+
+  const rawData = typeof data === 'string' ? data : JSON.stringify(data);
+  if (rawData.includes('\n') || rawData.includes('\r')) {
+    const lines = rawData.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    for (const line of lines) {
+      out += `data: ${line}\n`;
+    }
+  } else {
+    out += `data: ${rawData}\n`;
+  }
+
+  out += '\n';
+  return out;
+}
+
+/**
+ * Parses a strictly non-negative integer sequence ID from the `Last-Event-ID`
+ * header (priority) or `?lastEventId=` query parameter.
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {URL | null | undefined} parsedUrl
+ * @returns {number | null}
+ */
+export function parseLastEventId(req, parsedUrl) {
+  const headerVal = req?.headers?.['last-event-id'];
+  const rawHeader = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  const url = parsedUrl instanceof URL ? parsedUrl : null;
+  const rawQuery = url ? url.searchParams.get('lastEventId') : null;
+
+  const candidate =
+    typeof rawHeader === 'string' && rawHeader.trim() !== ''
+      ? rawHeader.trim()
+      : typeof rawQuery === 'string' && rawQuery.trim() !== ''
+        ? rawQuery.trim()
+        : '';
+
+  if (!/^\d+$/.test(candidate)) {
+    return null;
+  }
+
+  const parsed = Number(candidate);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * Extracts a sanitized client IP for per-IP SSE connection caps (compatible
+ * with Cloudflare / Render proxy headers without allowing unbounded Map keys).
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {string}
+ */
+function extractClientIp(req) {
+  const cfIp = req?.headers?.['cf-connecting-ip'];
+  const xff = req?.headers?.['x-forwarded-for'];
+  let raw = '';
+
+  if (typeof cfIp === 'string' && cfIp.trim()) {
+    raw = cfIp.trim();
+  } else if (typeof xff === 'string' && xff.trim()) {
+    raw = xff.split(',')[0].trim();
+  } else if (Array.isArray(xff) && typeof xff[0] === 'string') {
+    raw = xff[0].split(',')[0].trim();
+  } else if (typeof req?.socket?.remoteAddress === 'string') {
+    raw = req.socket.remoteAddress.trim();
+  }
+
+  const cleaned = raw.replace(/[^a-fA-F0-9:.]/g, '').slice(0, MAX_IP_LENGTH);
+  return cleaned || 'unknown';
+}
+
+/**
+ * Resolves a canonical symbol key for tick/ATM batch filtering.
+ *
+ * @param {string} rawSymbol
+ * @returns {string}
+ */
+function normalizeSymbolKey(rawSymbol) {
+  const resolved = resolveInstrumentSymbol(rawSymbol);
+  return resolved || rawSymbol.trim().toUpperCase();
+}
+
+/**
+ * Writes a JSON error response cleanly before SSE headers are sent.
+ *
+ * @param {import('node:http').ServerResponse} res
+ * @param {number} statusCode
+ * @param {Record<string, unknown>} payload
+ * @param {Record<string, string>} [extraHeaders]
+ */
+function writeErrorJson(res, statusCode, payload, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) {
     return;
   }
 
-  let message;
-
-  try {
-    message =
-      `data: ${JSON.stringify(payload)}\n\n`;
-  } catch (err) {
-    console.warn(
-      '[Stream] Cannot serialize event:',
-      err?.message || err
-    );
-
-    return;
-  }
-
-  for (const client of sseClients) {
-    writeEvent(
-      client,
-      message,
-      sseClients
-    );
-  }
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  res.writeHead(statusCode, {
+    ...ERROR_HEADERS,
+    'Content-Length': String(body.byteLength),
+    ...extraHeaders,
+  });
+  res.end(body);
 }
-
 /**
- * Handle GET /api/stream.
+ * Creates the live SSE `/api/stream` route handler wired to MARKET_FILE and
+ * the Provider Orchestrator's O(1) tick ring buffer.
  *
- * Existing server router supplies:
- *   quoteCache — current in-memory quote Map
- *   sseClients — shared Set of active responses
+ * @param {{
+ *   marketCache: {
+ *     getSummary: () => {
+ *       at: number | null,
+ *       date: string,
+ *       quotesCount: number,
+ *       atmPremiumsCount: number,
+ *       revision: number
+ *     },
+ *     getQuotesJson: () => string,
+ *     getAtmPremiumsJson: () => string,
+ *     getQuote: (symbol: string) => Record<string, unknown> | null,
+ *     getAtmPremium: (symbol: string) => Record<string, unknown> | null
+ *   },
+ *   provider?: {
+ *     getRecentTicks?: (sinceSeq?: number, limit?: number) => {
+ *       entries: Array<{
+ *         seq: number,
+ *         at: number,
+ *         symbolCount: number,
+ *         batch: Readonly<Record<string, Record<string, unknown>>>
+ *       }>,
+ *       latestSeq: number,
+ *       gapDetected: boolean
+ *     },
+ *     getLatestTickSeq?: () => number,
+ *     getStatus?: () => Record<string, unknown>
+ *   } | null,
+ *   isShuttingDown?: () => boolean,
+ *   maxClients?: number,
+ *   maxPerIp?: number,
+ *   heartbeatMs?: number,
+ *   retryMs?: number,
+ *   maxBufferedBytes?: number,
+ *   maxConsecutiveDrops?: number,
+ *   replayLimit?: number
+ * }} deps
  */
-export function handleStreamRoute(
-  req,
-  res,
-  {
-    quoteCache,
-    sseClients,
-  } = {}
-) {
-  /**
-   * CORS preflight.
-   */
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin':
-        CONFIG.SERVER.CORS_ORIGIN,
-
-      'Access-Control-Allow-Methods':
-        'GET, OPTIONS',
-
-      'Access-Control-Allow-Headers':
-        'Content-Type, Authorization',
-
-      'Access-Control-Max-Age':
-        '86400',
-    });
-
-    return res.end();
+export function createStreamRoute(deps) {
+  if (!deps || !deps.marketCache || typeof deps.marketCache.getSummary !== 'function') {
+    throw new Error('[Route:STREAM] A valid marketCache instance is required.');
   }
 
-  /**
-   * SSE stream GET request par hi open hota hai.
-   */
-  if (req.method !== 'GET') {
-    res.writeHead(405, JSON_HEADERS);
+  const { marketCache, provider = null, isShuttingDown } = deps;
 
-    return res.end(
-      JSON.stringify({
-        success: false,
-        error: 'Method Not Allowed',
-      })
-    );
-  }
-
-  /**
-   * Existing server integration Map aur Set provide karta hai.
-   * Missing dependencies par fake successful stream na kholen.
-   */
-  if (
-    !(quoteCache instanceof Map) ||
-    !(sseClients instanceof Set)
-  ) {
-    res.writeHead(503, JSON_HEADERS);
-
-    return res.end(
-      JSON.stringify({
-        success: false,
-        error: 'Stream cache unavailable',
-      })
-    );
-  }
-
-  /*
-   * Headers commit karne se pehle snapshot serialize karein.
-   * Agar snapshot invalid ho toh JSON error return ho sake.
-   */
-  let initial;
-
-  try {
-    initial = quoteCache.size
-      ? `data: ${JSON.stringify(
-          Object.fromEntries(quoteCache)
-        )}\n\n`
-      : null;
-  } catch {
-    res.writeHead(500, JSON_HEADERS);
-
-    return res.end(
-      JSON.stringify({
-        success: false,
-        error:
-          'Unable to serialize stream snapshot',
-      })
-    );
-  }
-
-  /**
-   * Persistent SSE connection ke socket options.
-   */
-  req.socket?.setTimeout?.(0);
-  req.socket?.setNoDelay?.(true);
-  req.socket?.setKeepAlive?.(true);
-
-  res.writeHead(200, SSE_HEADERS);
-
-  /**
-   * Close/error/abort par subscriber Set se removal.
-   */
-  const cleanup = () => {
-    waitingForDrain.delete(res);
-    sseClients.delete(res);
-  };
-
-  res.once('close', cleanup);
-  res.once('error', cleanup);
-  req.once('aborted', cleanup);
-
-  sseClients.add(res);
-
-  /**
-   * Existing frontend-compatible handshake.
-   */
-  const handshake = {
-    type: 'connected',
-    timestamp: Date.now(),
-  };
-
-  const handshakeSent = writeEvent(
-    res,
-    `data: ${JSON.stringify(handshake)}\n\n`,
-    sseClients
+  const maxClientsCap = Math.max(
+    1,
+    Math.floor(
+      Number.isFinite(deps.maxClients)
+        ? deps.maxClients
+        : (CONFIG.STREAM?.MAX_CLIENTS ?? DEFAULT_MAX_CLIENTS)
+    )
+  );
+  const maxPerIpCap = Math.max(
+    1,
+    Math.floor(Number.isFinite(deps.maxPerIp) ? deps.maxPerIp : DEFAULT_MAX_PER_IP)
+  );
+  const heartbeatIntervalMs = Math.max(
+    1_000,
+    Math.floor(
+      Number.isFinite(deps.heartbeatMs) ? deps.heartbeatMs : DEFAULT_HEARTBEAT_MS
+    )
+  );
+  const clientRetryMs = Math.max(
+    500,
+    Math.floor(Number.isFinite(deps.retryMs) ? deps.retryMs : DEFAULT_RETRY_MS)
+  );
+  const bufferedBytesLimit = Math.max(
+    8 * 1024,
+    Math.floor(
+      Number.isFinite(deps.maxBufferedBytes)
+        ? deps.maxBufferedBytes
+        : DEFAULT_MAX_BUFFERED_BYTES
+    )
+  );
+  const consecutiveDropLimit = Math.max(
+    1,
+    Math.floor(
+      Number.isFinite(deps.maxConsecutiveDrops)
+        ? deps.maxConsecutiveDrops
+        : DEFAULT_MAX_CONSECUTIVE_DROPS
+    )
+  );
+  const safeReplayLimit = Math.max(
+    1,
+    Math.min(
+      512,
+      Math.floor(Number.isFinite(deps.replayLimit) ? deps.replayLimit : DEFAULT_REPLAY_LIMIT)
+    )
   );
 
-  if (!handshakeSent) {
-    return;
+  /** @type {Set<SseClient>} */
+  const clients = new Set();
+  /** @type {Map<string, number>} */
+  const clientsByIp = new Map();
+
+  let nextClientId = 1;
+  let lastKnownSeq = 0;
+  let peakClients = 0;
+  let destroyed = false;
+
+  const stats = {
+    totalConnections: 0,
+    rejectedCapacity: 0,
+    rejectedPerIp: 0,
+    replayServedCount: 0,
+    replayBatchesSent: 0,
+    fullBootstrapCount: 0,
+    gapResetsCount: 0,
+    backpressureDrops: 0,
+    slowClientDisconnects: 0,
+    framesBroadcast: 0,
+    heartbeatPings: 0,
+    lastBroadcastAt: /** @type {number | null} */ (null),
+  };
+
+  /**
+   * Safely checks whether the server is currently draining for shutdown.
+   *
+   * @returns {boolean}
+   */
+  function checkShuttingDown() {
+    if (destroyed) {
+      return true;
+    }
+    if (typeof isShuttingDown !== 'function') {
+      return false;
+    }
+    try {
+      return Boolean(isShuttingDown());
+    } catch {
+      return false;
+    }
   }
 
   /**
-   * Existing frontend-compatible quote snapshot.
+   * Reads the latest monotonic sequence ID from the provider ring buffer.
    *
-   * Snapshot cached values hain; yeh independent proof nahi
-   * ki har quote current market tick hai.
+   * @returns {number}
    */
-  if (initial) {
-    writeEvent(
-      res,
-      initial,
-      sseClients
-    );
+  function readProviderLatestSeq() {
+    if (provider && typeof provider.getLatestTickSeq === 'function') {
+      try {
+        const s = Number(provider.getLatestTickSeq());
+        if (Number.isSafeInteger(s) && s >= 0) {
+          lastKnownSeq = Math.max(lastKnownSeq, s);
+          return s;
+        }
+      } catch {
+        // Keep lastKnownSeq if provider status read fails momentarily.
+      }
+    }
+    return lastKnownSeq;
   }
+
+  /**
+   * Removes an SSE client idempotently, releasing IP counts and socket listeners.
+   *
+   * @param {SseClient} client
+   * @param {boolean} [forceClose]
+   */
+  function removeClient(client, forceClose = false) {
+    if (client.closed) {
+      return;
+    }
+    client.closed = true;
+
+    clients.delete(client);
+
+    const ipCount = clientsByIp.get(client.ip) ?? 0;
+    if (ipCount <= 1) {
+      clientsByIp.delete(client.ip);
+    } else {
+      clientsByIp.set(client.ip, ipCount - 1);
+    }
+
+    const res = client.res;
+    if (typeof res.removeListener === 'function') {
+      res.removeListener('close', client.onClose);
+      res.removeListener('error', client.onError);
+      res.removeListener('drain', client.onDrain);
+    }
+
+    if (forceClose && !res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch {
+        if (typeof res.destroy === 'function') {
+          res.destroy();
+        }
+      }
+    }
+  }
+
+  /**
+   * Writes one pre-encoded UTF-8 SSE Buffer to a single client with strict
+   * backpressure protection. Drops frames when the TCP write buffer saturates
+   * and disconnects clients that stall continuously.
+   *
+   * @param {SseClient} client
+   * @param {Buffer} frameBuf
+   * @param {{ critical?: boolean }} [options]
+   * @returns {boolean}
+   */
+  function writeFrame(client, frameBuf, { critical = false } = {}) {
+    if (client.closed) {
+      return false;
+    }
+
+    const res = client.res;
+    if (res.destroyed || res.writableEnded) {
+      removeClient(client, false);
+      return false;
+    }
+
+    const queuedBytes = Number(res.writableLength) || 0;
+    const congested =
+      Boolean(res.writableNeedDrain) || queuedBytes >= bufferedBytesLimit;
+
+    if (congested && !critical) {
+      stats.backpressureDrops += 1;
+      client.droppedFrames += 1;
+      client.consecutiveDrops += 1;
+      if (client.consecutiveDrops >= consecutiveDropLimit) {
+        stats.slowClientDisconnects += 1;
+        removeClient(client, true);
+      }
+      return false;
+    }
+
+    try {
+      const ok = res.write(frameBuf);
+      client.lastWriteAt = Date.now();
+      client.sentFrames += 1;
+      if (ok !== false) {
+        client.consecutiveDrops = 0;
+      }
+      return true;
+    } catch {
+      removeClient(client, true);
+      return false;
+    }
+  }
+
+  /**
+   * Extracts only subscribed symbols from a quote/ATM/tick record map.
+   *
+   * @param {Readonly<Record<string, unknown>>} source
+   * @param {Set<string>} symbolSet
+   * @returns {{ data: Record<string, unknown>, count: number }}
+   */
+  function filterRecordMap(source, symbolSet) {
+    /** @type {Record<string, unknown>} */
+    const out = {};
+    let count = 0;
+
+    for (const [rawSym, record] of Object.entries(source)) {
+      if (!isPlainObject(record)) {
+        continue;
+      }
+      const sym = normalizeSymbolKey(rawSym);
+      if (symbolSet.has(sym)) {
+        out[sym] = record;
+        count += 1;
+      }
+    }
+
+    return { data: out, count };
+  }
+
+  /**
+   * Builds and sends the initial `event: snapshot` frame, reusing dirty-cached
+   * MARKET_FILE JSON strings directly for unfiltered clients.
+   *
+   * @param {SseClient} client
+   * @param {{
+   *   at: number | null,
+   *   date: string,
+   *   quotesCount: number,
+   *   atmPremiumsCount: number,
+   *   revision: number
+   * }} summary
+   * @param {number} latestSeq
+   * @param {boolean} gapReset
+   */
+  function sendInitialSnapshot(client, summary, latestSeq, gapReset) {
+    const now = Date.now();
+    const marketOpen = isIstMarketSession(now);
+    const atVal = summary.at ?? now;
+
+    /** @type {string} */
+    let jsonPayload;
+
+    if (client.symbolSet === null) {
+      const quotesJson = marketCache.getQuotesJson();
+      const atmSegment = client.includeAtm
+        ? `,"atmCount":${summary.atmPremiumsCount},"atmPremiums":${marketCache.getAtmPremiumsJson()}`
+        : '';
+      const gapSegment = gapReset ? ',"gapReset":true' : '';
+
+      jsonPayload =
+        `{"schema":1,"mode":"snapshot","at":${atVal},` +
+        `"date":${JSON.stringify(summary.date)},"revision":${summary.revision},` +
+        `"seq":${latestSeq},"marketOpen":${marketOpen},"count":${summary.quotesCount}` +
+        `${gapSegment},"quotes":${quotesJson}${atmSegment}}`;
+    } else {
+      /** @type {Record<string, Record<string, unknown>>} */
+      const quotesOut = {};
+      /** @type {Record<string, Record<string, unknown>>} */
+      const atmOut = {};
+
+      for (const sym of client.symbolSet) {
+        const q = marketCache.getQuote(sym);
+        if (q) {
+          quotesOut[sym] = q;
+        }
+        if (client.includeAtm) {
+          const prem = marketCache.getAtmPremium(sym);
+          if (prem) {
+            atmOut[sym] = prem;
+          }
+        }
+      }
+
+      /** @type {Record<string, unknown>} */
+      const body = {
+        schema: 1,
+        mode: 'snapshot',
+        at: atVal,
+        date: summary.date,
+        revision: summary.revision,
+        seq: latestSeq,
+        marketOpen,
+        count: Object.keys(quotesOut).length,
+        quotes: quotesOut,
+      };
+      if (gapReset) {
+        body.gapReset = true;
+      }
+      if (client.includeAtm) {
+        body.atmCount = Object.keys(atmOut).length;
+        body.atmPremiums = atmOut;
+      }
+      jsonPayload = JSON.stringify(body);
+    }
+
+    const frameBuf = Buffer.from(
+      formatSseFrame({
+        event: 'snapshot',
+        id: latestSeq > 0 ? latestSeq : undefined,
+        data: jsonPayload,
+      }),
+      'utf8'
+    );
+
+    stats.fullBootstrapCount += 1;
+    if (gapReset) {
+      stats.gapResetsCount += 1;
+    }
+    writeFrame(client, frameBuf, { critical: true });
+  }
+
+  /**
+   * Attempts delta replay from the Provider O(1) ring buffer when a client
+   * reconnects with `Last-Event-ID`. Returns `true` if delta replay succeeded,
+   * or `false` when the caller should fall back to a full snapshot.
+   *
+   * @param {SseClient} client
+   * @param {number} sinceSeq
+   * @param {{ date: string, quotesCount: number }} summary
+   * @returns {{ replayed: boolean, latestSeq: number, gapDetected: boolean }}
+   */
+  function tryReplayMissedTicks(client, sinceSeq, summary) {
+    if (
+      sinceSeq <= 0 ||
+      summary.quotesCount === 0 ||
+      !provider ||
+      typeof provider.getRecentTicks !== 'function'
+    ) {
+      return {
+        replayed: false,
+        latestSeq: readProviderLatestSeq(),
+        gapDetected: false,
+      };
+    }
+
+    const replay = provider.getRecentTicks(sinceSeq, safeReplayLimit);
+    const latestSeq = replay.latestSeq;
+    lastKnownSeq = Math.max(lastKnownSeq, latestSeq);
+
+    // Detect overwritten ring slots, server-restart sequence regressions,
+    // or a cleared ring buffer after a universe swap.
+    const clearedGap = replay.entries.length === 0 && sinceSeq < latestSeq;
+    if (replay.gapDetected || sinceSeq > latestSeq || clearedGap) {
+      return { replayed: false, latestSeq, gapDetected: true };
+    }
+
+    let sentCount = 0;
+    for (const entry of replay.entries) {
+      if (client.closed) {
+        break;
+      }
+
+      const selected =
+        client.symbolSet === null
+          ? { data: entry.batch, count: entry.symbolCount }
+          : filterRecordMap(entry.batch, client.symbolSet);
+
+      if (selected.count === 0) {
+        continue;
+      }
+
+      const frameBuf = Buffer.from(
+        formatSseFrame({
+          event: 'ticks',
+          id: entry.seq,
+          data: {
+            schema: 1,
+            at: entry.at,
+            seq: entry.seq,
+            count: selected.count,
+            replayed: true,
+            ticks: selected.data,
+          },
+        }),
+        'utf8'
+      );
+
+      if (writeFrame(client, frameBuf, { critical: false })) {
+        sentCount += 1;
+        stats.replayBatchesSent += 1;
+      }
+    }
+
+    // Confirm caught-up sequence when nothing matched the client's filter.
+    if (sentCount === 0 && !client.closed) {
+      const syncBuf = Buffer.from(
+        formatSseFrame({
+          event: 'status',
+          id: latestSeq > 0 ? latestSeq : undefined,
+          data: {
+            mode: 'replay',
+            synced: true,
+            replayed: 0,
+            seq: latestSeq,
+            date: summary.date,
+            marketOpen: isIstMarketSession(),
+            at: Date.now(),
+          },
+        }),
+        'utf8'
+      );
+      writeFrame(client, syncBuf, { critical: true });
+    }
+
+    stats.replayServedCount += 1;
+    return { replayed: true, latestSeq, gapDetected: false };
+  }
+
+  /**
+   * Sends an honest cold-boot status event without fabricating spot quotes.
+   *
+   * @param {SseClient} client
+   */
+  function sendColdStatus(client) {
+    const providerStatus =
+      provider && typeof provider.getStatus === 'function' ? provider.getStatus() : null;
+    const connStatus = String(providerStatus?.connectionStatus || 'disconnected');
+    const tokenConfigured = hasUpstoxToken();
+
+    let code = 'QUOTES_WARMING';
+    let message = 'Live spot stream connected; awaiting initial quotes for today.';
+
+    if (!tokenConfigured || connStatus === 'no-token') {
+      code = 'NO_UPSTOX_TOKEN';
+      message = 'Upstox access token is not configured on the server.';
+    } else if (connStatus === 'token-expired') {
+      code = 'TOKEN_EXPIRED';
+      message = 'Upstox access token has expired and must be refreshed.';
+    }
+
+    const buf = Buffer.from(
+      formatSseFrame({
+        event: 'status',
+        data: {
+          mode: 'warming',
+          code,
+          message,
+          connectionStatus: connStatus,
+          date: getIstDateKey(),
+          marketOpen: isIstMarketSession(),
+          at: Date.now(),
+        },
+      }),
+      'utf8'
+    );
+    writeFrame(client, buf, { critical: true });
+  }
+  /**
+   * Primary HTTP handler for `GET /api/stream`.
+   * Supports `?symbols=`, `?includeAtm=1`, and `Last-Event-ID` / `?lastEventId=`.
+   *
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {URL} [parsedUrl]
+   */
+  function handleStream(req, res, parsedUrl) {
+    if (req.method !== 'GET') {
+      writeErrorJson(
+        res,
+        405,
+        { ok: false, code: 'METHOD_NOT_ALLOWED', error: 'Method not allowed' },
+        { Allow: 'GET' }
+      );
+      return;
+    }
+
+    if (checkShuttingDown()) {
+      writeErrorJson(
+        res,
+        503,
+        { ok: false, code: 'SERVER_SHUTTING_DOWN', error: 'Server is shutting down.' },
+        { 'Retry-After': HEARTBEAT_FALLBACK_SEC }
+      );
+      return;
+    }
+
+    if (clients.size >= maxClientsCap) {
+      stats.rejectedCapacity += 1;
+      writeErrorJson(
+        res,
+        503,
+        {
+          ok: false,
+          code: 'STREAM_CAPACITY_REACHED',
+          error: `SSE stream reached maximum client capacity (${maxClientsCap}).`,
+        },
+        { 'Retry-After': HEARTBEAT_FALLBACK_SEC }
+      );
+      return;
+    }
+
+    const ip = extractClientIp(req);
+    const currentIpCount = clientsByIp.get(ip) ?? 0;
+    if (currentIpCount >= maxPerIpCap) {
+      stats.rejectedPerIp += 1;
+      writeErrorJson(
+        res,
+        429,
+        {
+          ok: false,
+          code: 'TOO_MANY_STREAMS',
+          error: `Too many concurrent SSE streams from this client IP (limit ${maxPerIpCap}).`,
+        },
+        { 'Retry-After': HEARTBEAT_FALLBACK_SEC }
+      );
+      return;
+    }
+
+    const url = resolveRequestUrl(req, parsedUrl);
+    const rawSymbols = url.searchParams.get('symbols');
+    /** @type {Set<string> | null} */
+    let symbolSet = null;
+
+    if (rawSymbols !== null && rawSymbols.trim() !== '') {
+      const parsed = parseSymbolsParam(rawSymbols, MAX_SYMBOLS_PARAM);
+      if (parsed.resolved.length === 0) {
+        writeErrorJson(res, 400, {
+          ok: false,
+          code: 'NO_VALID_SYMBOLS',
+          error: 'No valid tracked spot symbols provided in ?symbols= parameter.',
+          unknown: parsed.unknown,
+        });
+        return;
+      }
+      symbolSet = new Set(parsed.resolved);
+    }
+
+    const includeAtm = isTruthyParam(url.searchParams.get('includeAtm'));
+    const lastEventId = parseLastEventId(req, url);
+
+    // Disable Nagle's algorithm and flush anti-buffering headers immediately.
+    if (req.socket && typeof req.socket.setNoDelay === 'function') {
+      req.socket.setNoDelay(true);
+    }
+    res.writeHead(200, SSE_HEADERS);
+    if (typeof res.flushHeaders === 'function') {
+      res.flushHeaders();
+    }
+
+    /** @type {SseClient} */
+    const client = {
+      id: nextClientId,
+      res,
+      ip,
+      symbolSet,
+      includeAtm,
+      connectedAt: Date.now(),
+      lastWriteAt: Date.now(),
+      consecutiveDrops: 0,
+      droppedFrames: 0,
+      sentFrames: 0,
+      closed: false,
+      onClose: () => {},
+      onError: () => {},
+      onDrain: () => {},
+    };
+    nextClientId += 1;
+
+    client.onClose = () => removeClient(client, false);
+    client.onError = () => removeClient(client, true);
+    client.onDrain = () => {
+      client.consecutiveDrops = 0;
+    };
+
+    if (typeof res.once === 'function') {
+      res.once('close', client.onClose);
+      res.once('error', client.onError);
+    }
+    if (typeof res.on === 'function') {
+      res.on('drain', client.onDrain);
+    }
+
+    clients.add(client);
+    clientsByIp.set(ip, currentIpCount + 1);
+    stats.totalConnections += 1;
+    if (clients.size > peakClients) {
+      peakClients = clients.size;
+    }
+
+    // Configure client reconnect backoff interval.
+    writeFrame(client, Buffer.from(`retry: ${clientRetryMs}\n\n`, 'utf8'), {
+      critical: true,
+    });
+
+    const summary = marketCache.getSummary();
+    if (summary.quotesCount === 0) {
+      sendColdStatus(client);
+      return;
+    }
+
+    if (lastEventId !== null) {
+      const result = tryReplayMissedTicks(client, lastEventId, summary);
+      if (result.replayed) {
+        return;
+      }
+      sendInitialSnapshot(client, summary, result.latestSeq, result.gapDetected);
+      return;
+    }
+
+    sendInitialSnapshot(client, summary, readProviderLatestSeq(), false);
+  }
+
+  /**
+   * Broadcasts one micro-batched live tick update to all active subscribers.
+   * Unfiltered clients share a single pre-encoded UTF-8 Buffer.
+   *
+   * @param {Readonly<Record<string, Record<string, unknown>>>} batch
+   * @param {number} [seq]
+   * @returns {number}
+   */
+  function broadcastTicks(batch, seq) {
+    if (destroyed || clients.size === 0 || !isPlainObject(batch)) {
+      return 0;
+    }
+
+    const keys = Object.keys(batch);
+    if (keys.length === 0) {
+      return 0;
+    }
+
+    const now = Date.now();
+    let effectiveSeq = 0;
+    if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0) {
+      effectiveSeq = seq;
+      lastKnownSeq = Math.max(lastKnownSeq, seq);
+    } else {
+      effectiveSeq = readProviderLatestSeq();
+    }
+
+    /** @type {Buffer | null} */
+    let fullFrameBuf = null;
+    let delivered = 0;
+
+    for (const client of [...clients]) {
+      if (client.closed) {
+        continue;
+      }
+
+      if (client.symbolSet === null) {
+        if (!fullFrameBuf) {
+          fullFrameBuf = Buffer.from(
+            formatSseFrame({
+              event: 'ticks',
+              id: effectiveSeq > 0 ? effectiveSeq : undefined,
+              data: {
+                schema: 1,
+                at: now,
+                seq: effectiveSeq > 0 ? effectiveSeq : null,
+                count: keys.length,
+                ticks: batch,
+              },
+            }),
+            'utf8'
+          );
+        }
+        if (writeFrame(client, fullFrameBuf, { critical: false })) {
+          delivered += 1;
+        }
+      } else {
+        const selected = filterRecordMap(batch, client.symbolSet);
+        if (selected.count === 0) {
+          continue;
+        }
+        const filteredBuf = Buffer.from(
+          formatSseFrame({
+            event: 'ticks',
+            id: effectiveSeq > 0 ? effectiveSeq : undefined,
+            data: {
+              schema: 1,
+              at: now,
+              seq: effectiveSeq > 0 ? effectiveSeq : null,
+              count: selected.count,
+              ticks: selected.data,
+            },
+          }),
+          'utf8'
+        );
+        if (writeFrame(client, filteredBuf, { critical: false })) {
+          delivered += 1;
+        }
+      }
+    }
+
+    if (delivered > 0) {
+      stats.framesBroadcast += 1;
+      stats.lastBroadcastAt = now;
+    }
+
+    return delivered;
+  }
+
+  /**
+   * Broadcasts real ATM / 1-step ITM option premium sweeps exclusively to
+   * subscribers that opted in via `?includeAtm=1`.
+   *
+   * @param {Readonly<Record<string, Record<string, unknown>>>} premiums
+   * @param {number} [at]
+   * @returns {number}
+   */
+  function broadcastAtmPremiums(premiums, at = Date.now()) {
+    if (destroyed || clients.size === 0 || !isPlainObject(premiums)) {
+      return 0;
+    }
+
+    const keys = Object.keys(premiums);
+    if (keys.length === 0) {
+      return 0;
+    }
+
+    /** @type {Buffer | null} */
+    let fullFrameBuf = null;
+    let delivered = 0;
+
+    for (const client of [...clients]) {
+      if (client.closed || !client.includeAtm) {
+        continue;
+      }
+
+      if (client.symbolSet === null) {
+        if (!fullFrameBuf) {
+          fullFrameBuf = Buffer.from(
+            formatSseFrame({
+              event: 'atm',
+              data: {
+                schema: 1,
+                at: Math.round(at),
+                count: keys.length,
+                atmPremiums: premiums,
+              },
+            }),
+            'utf8'
+          );
+        }
+        if (writeFrame(client, fullFrameBuf, { critical: false })) {
+          delivered += 1;
+        }
+      } else {
+        const selected = filterRecordMap(premiums, client.symbolSet);
+        if (selected.count === 0) {
+          continue;
+        }
+        const filteredBuf = Buffer.from(
+          formatSseFrame({
+            event: 'atm',
+            data: {
+              schema: 1,
+              at: Math.round(at),
+              count: selected.count,
+              atmPremiums: selected.data,
+            },
+          }),
+          'utf8'
+        );
+        if (writeFrame(client, filteredBuf, { critical: false })) {
+          delivered += 1;
+        }
+      }
+    }
+
+    if (delivered > 0) {
+      stats.framesBroadcast += 1;
+      stats.lastBroadcastAt = Date.now();
+    }
+
+    return delivered;
+  }
+
+  /**
+   * Broadcasts one control/status event (WS reconnect, session rollover, or
+   * daily F&O catalogue rotation) across all connected SSE clients.
+   *
+   * @param {Record<string, unknown>} statusPayload
+   * @returns {number}
+   */
+  function broadcastStatus(statusPayload) {
+    if (destroyed || clients.size === 0 || !isPlainObject(statusPayload)) {
+      return 0;
+    }
+
+    const now = Date.now();
+    const frameBuf = Buffer.from(
+      formatSseFrame({
+        event: 'status',
+        data: {
+          ...statusPayload,
+          at: typeof statusPayload.at === 'number' ? statusPayload.at : now,
+          date: typeof statusPayload.date === 'string' ? statusPayload.date : getIstDateKey(now),
+          marketOpen:
+            typeof statusPayload.marketOpen === 'boolean'
+              ? statusPayload.marketOpen
+              : isIstMarketSession(now),
+        },
+      }),
+      'utf8'
+    );
+
+    let delivered = 0;
+    for (const client of [...clients]) {
+      if (writeFrame(client, frameBuf, { critical: true })) {
+        delivered += 1;
+      }
+    }
+
+    if (delivered > 0) {
+      stats.framesBroadcast += 1;
+      stats.lastBroadcastAt = now;
+    }
+
+    return delivered;
+  }
+
+  // Periodic keepalive comment prevents Cloudflare / Render idle proxy timeouts.
+  const heartbeatTimer = setInterval(() => {
+    if (destroyed || clients.size === 0) {
+      return;
+    }
+
+    const pingBuf = Buffer.from(`: ping ${Date.now()}\n\n`, 'utf8');
+    let sent = 0;
+
+    for (const client of [...clients]) {
+      if (client.closed) {
+        continue;
+      }
+      const res = client.res;
+      if (res.destroyed || res.writableEnded) {
+        removeClient(client, false);
+        continue;
+      }
+      // Skip heartbeat when socket already awaits drain to avoid buffer growth.
+      if (res.writableNeedDrain || (Number(res.writableLength) || 0) >= bufferedBytesLimit) {
+        continue;
+      }
+      try {
+        res.write(pingBuf);
+        client.lastWriteAt = Date.now();
+        sent += 1;
+      } catch {
+        removeClient(client, true);
+      }
+    }
+
+    if (sent > 0) {
+      stats.heartbeatPings += 1;
+    }
+  }, heartbeatIntervalMs);
+
+  if (typeof heartbeatTimer.unref === 'function') {
+    heartbeatTimer.unref();
+  }
+
+  /**
+   * Returns current live SSE subscriber count (wired to ROUTES/STATUS.mjs).
+   *
+   * @returns {number}
+   */
+  function getClientCount() {
+    return clients.size;
+  }
+
+  /**
+   * Returns factual streaming, replay, and backpressure diagnostics.
+   */
+  function getStreamStats() {
+    return {
+      activeClients: clients.size,
+      uniqueIps: clientsByIp.size,
+      peakClients,
+      maxClients: maxClientsCap,
+      maxPerIp: maxPerIpCap,
+      lastSeq: lastKnownSeq,
+      heartbeatMs: heartbeatIntervalMs,
+      maxBufferedBytes: bufferedBytesLimit,
+      ...stats,
+    };
+  }
+
+  /**
+   * Drains active SSE subscribers cleanly on SIGINT/SIGTERM with an explicit
+   * `event: shutdown` frame and clears the heartbeat interval.
+   */
+  function destroy() {
+    if (destroyed) {
+      return;
+    }
+    destroyed = true;
+    clearInterval(heartbeatTimer);
+
+    if (clients.size > 0) {
+      const shutdownBuf = Buffer.from(
+        formatSseFrame({
+          event: 'shutdown',
+          data: {
+            reason: 'server-shutdown',
+            at: Date.now(),
+          },
+        }),
+        'utf8'
+      );
+
+      for (const client of [...clients]) {
+        writeFrame(client, shutdownBuf, { critical: true });
+        removeClient(client, true);
+      }
+    }
+
+    clients.clear();
+    clientsByIp.clear();
+  }
+
+  return {
+    handleStream,
+    broadcastTicks,
+    broadcastAtmPremiums,
+    broadcastStatus,
+    getClientCount,
+    getStreamStats,
+    destroy,
+  };
 }

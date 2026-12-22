@@ -87,6 +87,8 @@ const ATM_SWEEP_CLOSED_MS = 5 * 60_000;
 const FLOW_REFRESH_OPEN_MS = 45_000;
 const FLOW_REFRESH_CLOSED_MS = 10 * 60_000;
 const SCHEDULER_TICK_MS = 5_000;
+const DISK_SAVE_INTERVAL_MS = 30_000;
+
 
 const BASE_SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -285,13 +287,16 @@ export function createAppServer(overrides = {}) {
   /** @type {{ stop?: () => void, triggerNow?: (reason?: string) => Promise<unknown>, getSyncState?: () => Record<string, unknown> } | null} */
   let fnoScheduler = null;
 
-  const schedulerState = {
+    const schedulerState = {
     lastAtmSweepAt: /** @type {number | null} */ (null),
     lastFlowRefreshAt: /** @type {number | null} */ (null),
+    lastDiskSaveAt: /** @type {number | null} */ (null),
     atmInFlight: false,
     flowInFlight: false,
+    diskSaveInFlight: false,
     lastError: /** @type {string | null} */ (null),
   };
+
 
   // 1. Core state stores & engines (exact CONFIG.PATHS.CACHE_DIR & contracts)
   const marketCache =
@@ -475,7 +480,7 @@ export function createAppServer(overrides = {}) {
         });
     }
 
-    if (
+        if (
       !schedulerState.flowInFlight &&
       hasMethod(flowEngine, 'getMarket') &&
       (schedulerState.lastFlowRefreshAt === null ||
@@ -493,7 +498,27 @@ export function createAppServer(overrides = {}) {
           schedulerState.flowInFlight = false;
         });
     }
+
+    if (
+      !schedulerState.diskSaveInFlight &&
+      hasMethod(marketCache, 'saveToDiskAsync') &&
+      (schedulerState.lastDiskSaveAt === null ||
+        now - schedulerState.lastDiskSaveAt >= DISK_SAVE_INTERVAL_MS)
+    ) {
+      schedulerState.diskSaveInFlight = true;
+      schedulerState.lastDiskSaveAt = now;
+      Promise.resolve()
+        .then(() => /** @type {Function} */ (marketCache.saveToDiskAsync)())
+        .catch((err) => {
+          schedulerState.lastError =
+            err instanceof Error ? err.message : String(err);
+        })
+        .finally(() => {
+          schedulerState.diskSaveInFlight = false;
+        });
+    }
   }
+
 
   // 5. Primary HTTP Request Dispatcher (O(1) prefix routing)
   const server = http.createServer(async (req, res) => {

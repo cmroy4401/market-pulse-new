@@ -18,6 +18,8 @@
  *     - Overlap-safe background schedulers (session-aware ATM sweep with
  *       marketCache.replaceAtmPremiums + SSE fan-out, Flow Engine refresh,
  *       and daily IST catalogue rotation propagating to provider & cache).
+ *     - Single-source SSE tick broadcast via provider.onTickBatch(batch, entry)
+ *       using entry.seq (no duplicate push inside startFeed).
  *     - Two-phase SIGINT/SIGTERM graceful drain (503 /health -> SSE shutdown
  *       event -> HTTP close -> disk snapshot save -> subsystem teardown).
  *     - Main-module entry guard so Termux can import/test createAppServer()
@@ -29,9 +31,9 @@
  *              server/ENGINE/FLOW_ENGINE.mjs, server/ENGINE/NEWS_FEED.mjs,
  *              server/PROVIDERS/INDEX.mjs, server/ROUTES/*
  *   - Exports: createAppServer, startServer
- *   - State:   http.Server handle, shuttingDown flag, scheduler timer handles
- *              with inFlight guards, daily F&O scheduler stop handle,
- *              catalogue unsubscribe handle, and safety shutdown timer.
+ *   - State:   http.Server handle, shuttingDown flag, scheduler timer handle
+ *              with inFlight guards, daily F&O scheduler object, catalogue
+ *              unsubscribe handle, and safety shutdown timer.
  *
  * Connected Modules:
  *   - Imports: All 17 modular files under server/
@@ -57,6 +59,7 @@ import {
   TRACKED_STOCKS,
   startDailyFnoUniverseScheduler,
   subscribeCatalogue,
+  syncFnoUniverseFromUpstox,
 } from './INSTRUMENTS_DATA.mjs';
 import { serverCacheRegistry } from './UTILS/CACHE_STORE.mjs';
 import { createMarketCache } from './ENGINE/MARKET_FILE.mjs';
@@ -262,6 +265,7 @@ function hasMethod(obj, key) {
       typeof /** @type {Record<string, unknown>} */ (obj)[key] === 'function'
   );
 }
+
 /**
  * Builds the complete Stock Pulse HTTP server, wires all subsystems & routes,
  * and returns lifecycle controls without auto-binding a port.
@@ -278,8 +282,8 @@ export function createAppServer(overrides = {}) {
   let started = false;
   let stopped = false;
 
-  /** @type {(() => void) | null} */
-  let stopFnoScheduler = null;
+  /** @type {{ stop?: () => void, triggerNow?: (reason?: string) => Promise<unknown>, getSyncState?: () => Record<string, unknown> } | null} */
+  let fnoScheduler = null;
 
   const schedulerState = {
     lastAtmSweepAt: /** @type {number | null} */ (null),
@@ -345,16 +349,13 @@ export function createAppServer(overrides = {}) {
     isShuttingDown: () => shuttingDown,
   });
 
-  // Daily F&O universe sync hook shared between boot scheduler & POST /api/instruments/sync
+  // Real daily F&O universe sync hook wired to scheduler & POST /api/instruments/sync
   const runFnoSync = async (opts) => {
-    if (hasMethod(provider, 'syncCatalogue')) {
-      return /** @type {Function} */ (provider.syncCatalogue)(opts);
+    const reason = opts?.reason || 'manual-api';
+    if (fnoScheduler && typeof fnoScheduler.triggerNow === 'function') {
+      return fnoScheduler.triggerNow(reason);
     }
-    return {
-      ok: true,
-      note: 'Daily F&O scheduler active.',
-      totalUniqueSpotCount: ALL_INSTRUMENTS.length,
-    };
+    return syncFnoUniverseFromUpstox({ pass: reason });
   };
 
   const instrumentsRoute = createInstrumentsRoute({
@@ -367,22 +368,22 @@ export function createAppServer(overrides = {}) {
     isShuttingDown: () => shuttingDown,
   });
 
-  // 3. Reactive live fan-out wiring (Provider / Catalogue -> Cache + SSE STREAM)
+  // 3. Reactive live fan-out wiring (single-source SSE ticks via entry.seq)
   /** @type {Array<() => void>} */
   const unsubscribers = [];
 
   if (hasMethod(provider, 'onTickBatch')) {
-    const unsub = /** @type {Function} */ (provider.onTickBatch)((batch, seq) => {
-      streamRoute.broadcastTicks(batch, seq);
+    const unsub = /** @type {Function} */ (provider.onTickBatch)((batch, entry) => {
+      streamRoute.broadcastTicks(batch, entry?.seq);
     });
     if (typeof unsub === 'function') {
       unsubscribers.push(unsub);
     }
   } else if (hasMethod(provider, 'on')) {
-    const onTicks = (batch, seq) => {
+    const onTicks = (batch, entry) => {
       if (batch && typeof batch === 'object') {
         marketCache.mergeQuotes(batch);
-        streamRoute.broadcastTicks(batch, seq);
+        streamRoute.broadcastTicks(batch, typeof entry === 'number' ? entry : entry?.seq);
       }
     };
     const onAtm = (premiums, at) => {
@@ -431,7 +432,7 @@ export function createAppServer(overrides = {}) {
     }
     streamRoute.broadcastStatus({
       event: 'catalogue-rotated',
-      revision: event?.revision ?? null,
+      revision: event?.meta?.revision ?? null,
       totalUniqueSpotCount: ALL_INSTRUMENTS.length,
     });
   });
@@ -639,6 +640,7 @@ export function createAppServer(overrides = {}) {
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
   server.headersTimeout = HEADERS_TIMEOUT_MS;
   server.requestTimeout = REQUEST_TIMEOUT_MS;
+
   /**
    * Starts non-blocking background warm-up (news pool, daily F&O scheduler,
    * initial REST quote snapshot, Upstox WS startFeed, and ATM/Flow schedulers).
@@ -655,10 +657,7 @@ export function createAppServer(overrides = {}) {
     // Start daily 06:00/08:00 IST F&O universe rotation scheduler.
     if (typeof startDailyFnoUniverseScheduler === 'function') {
       try {
-        const stopFn = startDailyFnoUniverseScheduler();
-        if (typeof stopFn === 'function') {
-          stopFnoScheduler = stopFn;
-        }
+        fnoScheduler = startDailyFnoUniverseScheduler();
       } catch (err) {
         console.warn(
           '[SERVER] Daily F&O scheduler start skipped:',
@@ -688,10 +687,9 @@ export function createAppServer(overrides = {}) {
       if (hasMethod(provider, 'startFeed')) {
         Promise.resolve()
           .then(() =>
-            /** @type {Function} */ (provider.startFeed)((batch, seq) => {
+            /** @type {Function} */ (provider.startFeed)((batch) => {
               if (batch && typeof batch === 'object') {
                 marketCache.mergeQuotes(batch);
-                streamRoute.broadcastTicks(batch, seq);
               }
             })
           )
@@ -733,13 +731,13 @@ export function createAppServer(overrides = {}) {
       schedulerTimer = null;
     }
 
-    if (stopFnoScheduler) {
+    if (fnoScheduler && typeof fnoScheduler.stop === 'function') {
       try {
-        stopFnoScheduler();
+        fnoScheduler.stop();
       } catch {
         // Continue shutdown.
       }
-      stopFnoScheduler = null;
+      fnoScheduler = null;
     }
 
     for (const unsub of unsubscribers) {

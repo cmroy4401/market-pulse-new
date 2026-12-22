@@ -1,7 +1,7 @@
 // server/CONFIG.mjs
 /**
  * ============================================================================
- * FILE: server/CONFIG.mjs — STEP 00 (FILE 01/16)
+ * FILE: server/CONFIG.mjs — STEP 00 (FILE 01/18)
  * CENTRAL BACKEND CONFIGURATION, ENV VALIDATOR & RENDER/CLOUDFLARE SECURITY
  * ============================================================================
  *

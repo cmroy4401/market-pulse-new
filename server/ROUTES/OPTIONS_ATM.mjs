@@ -95,7 +95,8 @@ const CHAIN_PREFIX = '/api/options/chain';
 const BASE_SECURITY_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'X-Content-Type-Options': 'nosniff',
-  Vary: 'Accept-Encoding',
+  Vary: 'Origin, Accept-Encoding',
+
 });
 
 const ERROR_CACHE_HEADERS = Object.freeze({
@@ -763,7 +764,8 @@ export function createOptionsAtmRoute(deps) {
       res.writeHead(304, {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: payload.etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
       });
       res.end();
       return;
@@ -974,7 +976,8 @@ export function createOptionsAtmRoute(deps) {
       res.writeHead(304, {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
       });
       res.end();
       return;

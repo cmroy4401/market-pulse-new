@@ -226,7 +226,8 @@ export function createProcessMonitor({ ramBudgetMb = resolveRamBudgetMb() } = {}
     return {
       nodeVersion: process.version,
       pid: process.pid,
-      env: CONFIG.SERVER?.NODE_ENV || process.env.NODE_ENV || 'development',
+      env: CONFIG.ENV || process.env.NODE_ENV || 'development',
+
       startedAt,
       uptimeSec: Math.max(0, Math.floor(process.uptime())),
       memory: {

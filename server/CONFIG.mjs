@@ -25,8 +25,7 @@
  *              mutation; Upstox secret is never enumerable or serialized)
  *
  * Connected Modules:
- *   - server/INSTRUMENTS_DATA.mjs, server/MARKET_FILE.mjs,
- *     server/FLOW_ENGINE.mjs, server/NEWS_FEED.mjs
+ *   - server/INSTRUMENTS_DATA.mjs, server/ENGINE/MARKET_FILE.mjs, server/ENGINE/FLOW_ENGINE.mjs, server/ENGINE/NEWS_FEED.mjs
  *   - server/PROVIDERS/UPSTOX.mjs, server/PROVIDERS/INDEX.mjs
  *   - server/ROUTES/*.mjs (STATUS, QUOTES, STREAM, OPTIONS_ATM, MARKET,
  *     CANDLES, INSTRUMENTS, NEWS)

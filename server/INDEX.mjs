@@ -1,517 +1,923 @@
+// server/INDEX.mjs
 /**
- * FILE: server/INDEX.mjs
- * STEP 16/16 — MASTER HTTP SERVER & ORCHESTRATOR
+ * ============================================================================
+ * FILE: server/INDEX.mjs — STEP 00 (FILE 18/18)
+ * MASTER HTTP SERVER, ROUTE DISPATCHER, SCHEDULER & GRACEFUL SHUTDOWN
+ * ============================================================================
  *
- * Uppercase backend orchestrator.
- * Lowercase legacy entry remains untouched.
+ * Single Responsibility:
+ *   Act as the zero-dependency composition root for the Stock Pulse Node.js
+ *   backend (pure ESM, Render 512MB RAM & Cloudflare CORS hardened):
+ *     - Listen-first boot sequence so /health responds immediately on deploy.
+ *     - Wires MARKET_FILE, FLOW_ENGINE, PROVIDERS/INDEX, NEWS_FEED, and all
+ *       8 ROUTES/* handlers with O(1) prefix dispatch.
+ *     - Strict CORS allowlist with ETag / Retry-After / X-Refresh-Throttled
+ *       exposed for Cloudflare-hosted frontends.
+ *     - Render-tuned HTTP keep-alive & header timeouts (SSE exempted from
+ *       requestTimeout), URL length guard, and security headers.
+ *     - Overlap-safe background schedulers (session-aware ATM sweep, Flow
+ *       Engine refresh, and daily IST catalogue rotation broadcast).
+ *     - Two-phase SIGINT/SIGTERM graceful drain (503 /health -> SSE shutdown
+ *       event -> HTTP close -> subsystem teardown -> safety force-exit timer).
+ *     - Main-module entry guard so Termux can import/test createAppServer()
+ *       without auto-binding a live port.
  *
- * Responsibilities:
- *   - Load configuration and catalogue
- *   - Create provider, Flow Engine and market cache
- *   - Connect CAPITAL route handlers
- *   - Schedule independent background tasks
- *   - Handle SSE clients and graceful shutdown
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
+ *              server/UTILS/CACHE_STORE.mjs, server/ENGINE/MARKET_FILE.mjs,
+ *              server/ENGINE/FLOW_ENGINE.mjs, server/ENGINE/NEWS_FEED.mjs,
+ *              server/PROVIDERS/INDEX.mjs, server/ROUTES/*
+ *   - Exports: isOriginAllowed, createAppServer, startServer
+ *   - State:   http.Server handle, shuttingDown flag, scheduler timer handles
+ *              with inFlight guards, catalogue unsubscribe handle, and safety
+ *              shutdown timer.
  *
- * IMPORTANT:
- * Automatic F&O catalogue download and DATA_HUB synchronization
- * are not implemented in this file.
+ * Connected Modules:
+ *   - Imports: All 17 modular files under server/
+ *   - Used by: package.json ("start": "node server/INDEX.mjs")
+ * ============================================================================
  */
 
 import http from 'node:http';
-import { CONFIG, validateConfig } from './CONFIG.mjs';
-import { ALL_INSTRUMENTS, getInstrument, getInstrumentCatalogueStatus } from './INSTRUMENTS_DATA.mjs';
-import { createProvider } from './PROVIDERS/INDEX.mjs';
-import { createFlowEngine } from './FLOW_ENGINE.mjs';
-import { createMarketCache, normalizeQuote } from './MARKET_FILE.mjs';
-import { handleStatusRoute } from './ROUTES/STATUS.mjs';
-import { handleQuotesRoute } from './ROUTES/QUOTES.mjs';
-import { handleStreamRoute, broadcastToClients } from './ROUTES/STREAM.mjs';
-import { handleOptionsAtmRoute } from './ROUTES/OPTIONS_ATM.mjs';
-import { handleMarketRoute } from './ROUTES/MARKET.mjs';
-import { handleCandlesRoute } from './ROUTES/CANDLES.mjs';
-import { handleInstrumentsRoute } from './ROUTES/INSTRUMENTS.mjs';
-import { handleNewsRoute } from './ROUTES/NEWS.mjs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-/**
- * Server log helper.
- *
- * Do not include access-token values in logs.
- */
-const log = (...args) => {
-  console.log(new Date().toISOString(), '[Server]', ...args);
-};
+import {
+  CONFIG,
+  getIstDateKey,
+  hasUpstoxToken,
+  isIstMarketSession,
+} from './CONFIG.mjs';
+import {
+  ALL_INSTRUMENTS,
+  TRACKED_INDICES,
+  TRACKED_SECTOR_INDICES,
+  TRACKED_STOCKS,
+  subscribeCatalogue,
+} from './INSTRUMENTS_DATA.mjs';
+import { serverCacheRegistry } from './UTILS/CACHE_STORE.mjs';
+import { createMarketCache } from './ENGINE/MARKET_FILE.mjs';
+import { createFlowEngine } from './ENGINE/FLOW_ENGINE.mjs';
+import { clearNewsCache, warmNewsPool } from './ENGINE/NEWS_FEED.mjs';
+import { createMarketDataProvider } from './PROVIDERS/INDEX.mjs';
 
-/**
- * Validate environment configuration.
- */
-validateConfig();
+import { createStatusRoute } from './ROUTES/STATUS.mjs';
+import { createQuotesRoute } from './ROUTES/QUOTES.mjs';
+import { createStreamRoute } from './ROUTES/STREAM.mjs';
+import { createOptionsAtmRoute } from './ROUTES/OPTIONS_ATM.mjs';
+import { createMarketRoute } from './ROUTES/MARKET.mjs';
+import { createCandlesRoute } from './ROUTES/CANDLES.mjs';
+import { createInstrumentsRoute } from './ROUTES/INSTRUMENTS.mjs';
+import { createNewsRoute } from './ROUTES/NEWS.mjs';
 
-/**
- * Central in-memory market cache.
- *
- * The cache may restore a compatible disk snapshot.
- * Restored values are not automatically proof of live data.
- */
-const marketCache = createMarketCache({
-  dataDir: CONFIG.PATHS.CACHE_DIR
-});
+const MAX_URL_LENGTH = 2_048;
+const KEEP_ALIVE_TIMEOUT_MS = 65_000;
+const HEADERS_TIMEOUT_MS = 66_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 
-// Install the current catalogue before disk restore so obsolete stock
-// snapshots cannot re-enter the active cache. A future refresh coordinator
-// must call setUniverse again after publishing each updated catalogue.
-marketCache.setUniverse(ALL_INSTRUMENTS);
-marketCache.loadFromDisk();
+const ATM_SWEEP_OPEN_MS = 12_000;
+const ATM_SWEEP_CLOSED_MS = 5 * 60_000;
+const FLOW_REFRESH_OPEN_MS = 45_000;
+const FLOW_REFRESH_CLOSED_MS = 10 * 60_000;
+const SCHEDULER_TICK_MS = 5_000;
 
-/**
- * Provider and Flow Engine.
- */
-const provider = createProvider(ALL_INSTRUMENTS);
-
-const flowEngine = createFlowEngine({
-  getQuoteCache: () => marketCache.getQuotesMap()
-});
-
-/**
- * Active SSE response objects.
- */
-const sseClients = new Set();
-
-let shuttingDown = false;
-let feedStarted = false;
-
-/**
- * Track timers and in-flight background jobs for shutdown.
- */
-const timers = new Set();
-const jobs = new Set();
-
-const HEADERS = Object.freeze({
-  'Content-Type': 'application/json; charset=utf-8',
-  'Cache-Control': 'no-store, no-cache, must-revalidate',
+const BASE_SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
-  'Access-Control-Allow-Origin': CONFIG.SERVER.CORS_ORIGIN,
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+  'X-Frame-Options': 'DENY',
 });
 
+const CORS_ALLOW_METHODS = 'GET, HEAD, POST, OPTIONS';
+const CORS_ALLOW_HEADERS =
+  'Content-Type, Accept, Authorization, If-None-Match, Last-Event-ID, X-Sync-Key';
+const CORS_EXPOSE_HEADERS =
+  'ETag, Retry-After, X-Refresh-Throttled, Content-Encoding';
+
+const API_MANIFEST_ROUTES = Object.freeze([
+  '/health',
+  '/api/status',
+  '/api/quotes',
+  '/api/quotes/:symbol',
+  '/api/stream',
+  '/api/options/atm',
+  '/api/options/expiries/:symbol',
+  '/api/options/chain/:symbol',
+  '/api/market',
+  '/api/market/analytics',
+  '/api/market/ladders',
+  '/api/market/minutes',
+  '/api/market/:symbol',
+  '/api/candles/history',
+  '/api/candles/intraday',
+  '/api/instruments',
+  '/api/instruments/search',
+  '/api/instruments/sectors',
+  '/api/instruments/status',
+  '/api/instruments/sync',
+  '/api/news',
+  '/api/news/sources',
+  '/api/news/:symbol',
+]);
+
 /**
- * Send JSON without a body for HEAD requests.
+ * Parses configured CORS origins into a clean normalized list.
+ *
+ * @param {string | readonly string[] | undefined} rawOrigin
+ * @returns {string[]}
  */
-function sendJson(req, res, code, payload) {
-  res.writeHead(code, HEADERS);
-  return res.end(req.method === 'HEAD' ? undefined : JSON.stringify(payload));
+function normalizeCorsAllowlist(rawOrigin) {
+  if (Array.isArray(rawOrigin)) {
+    return rawOrigin
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean);
+  }
+  if (typeof rawOrigin === 'string' && rawOrigin.trim()) {
+    return rawOrigin
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return ['*'];
 }
 
 /**
- * Main CAPITAL backend HTTP server.
- */
-const server = http.createServer(async (req, res) => {
-  try {
-    if (shuttingDown) {
-      return sendJson(req, res, 503, {
-        success: false,
-        error: 'Server is shutting down'
-      });
-    }
-
-    let url;
-    let pathname;
-
-    try {
-      /*
-       * Fixed base is used only to parse a relative request URL.
-       * Browser-facing requests still use the configured backend.
-       */
-      url = new URL(req.url, 'http://localhost');
-
-      // Route handlers receive an already decoded pathname.
-      pathname = decodeURIComponent(url.pathname);
-    } catch {
-      return sendJson(req, res, 400, {
-        success: false,
-        error: 'Malformed URL'
-      });
-    }
-
-    /**
-     * Global CORS preflight.
-     */
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        ...HEADERS,
-        'Access-Control-Max-Age': '86400'
-      });
-
-      return res.end();
-    }
-
-    /**
-     * Status and health.
-     */
-    if (pathname === '/api/status' || pathname === '/api/health') {
-      return await handleStatusRoute(req, res, {
-        provider,
-        universe: ALL_INSTRUMENTS,
-        quoteCache: marketCache.getQuotesMap(),
-        sseClients
-      });
-    }
-
-    /**
-     * All spot quotes or one spot quote.
-     */
-    if (pathname === '/api/quotes' || pathname.startsWith('/api/quotes/')) {
-      return await handleQuotesRoute(req, res, url, pathname, {
-        quoteCache: marketCache.getQuotesMap()
-      });
-    }
-
-    /**
-     * Real-time SSE stream.
-     */
-    if (pathname === '/api/stream') {
-      return await handleStreamRoute(req, res, {
-        quoteCache: marketCache.getQuotesMap(),
-        sseClients
-      });
-    }
-
-    /**
-     * ATM and ITM option premiums.
-     *
-     * marketCache is passed explicitly so File 11 can use
-     * its optional cached-premium fallback.
-     */
-    if (pathname === '/api/options/atm') {
-      return await handleOptionsAtmRoute(req, res, {
-        provider,
-        marketCache
-      });
-    }
-
-    /**
-     * Schema-1 option-chain snapshot.
-     */
-    if (pathname === '/api/market') {
-      return await handleMarketRoute(req, res, {
-        flowEngine
-      });
-    }
-
-    /**
-     * Spot candle routes.
-     */
-    if (
-      pathname === '/api/candles/history' ||
-      pathname === '/api/candles/intraday'
-    ) {
-      return await handleCandlesRoute(req, res, url, pathname, {
-        provider
-      });
-    }
-
-    /**
-     * Backend instrument catalogue.
-     */
-    if (pathname === '/api/instruments') {
-      return await handleInstrumentsRoute(req, res);
-    }
-
-    /**
-     * Financial news.
-     */
-    if (pathname === '/api/news') {
-      return await handleNewsRoute(req, res, url);
-    }
-
-    /**
-     * Root diagnostic response.
-     */
-    if (pathname === '/' || pathname === '/api') {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        return sendJson(req, res, 405, {
-          success: false,
-          error: 'Method Not Allowed'
-        });
-      }
-
-      return sendJson(req, res, 200, {
-        name: 'Stock Pulse Backend Server',
-        status: 'online',
-        provider: CONFIG.PROVIDER.ID,
-        mode: 'Spot + Option Chain',
-        universeCount: ALL_INSTRUMENTS.length,
-        endpoints: [
-          '/api/status',
-          '/api/quotes',
-          '/api/quotes/:symbol',
-          '/api/stream',
-          '/api/options/atm',
-          '/api/market',
-          '/api/candles/history',
-          '/api/candles/intraday',
-          '/api/instruments',
-          '/api/news'
-        ]
-      });
-    }
-
-    return sendJson(req, res, 404, {
-      success: false,
-      error: 'Route Not Found'
-    });
-  } catch {
-    /*
-     * Do not expose raw internal errors or URLs to clients.
-     */
-    log('Request handling failed.');
-
-    if (!res.headersSent) {
-      return sendJson(req, res, 500, {
-        success: false,
-        error: 'Internal Server Error'
-      });
-    }
-
-    res.destroy();
-  }
-});
-
-/**
- * HTTP server timeout settings.
- */
-server.headersTimeout = 15_000;
-server.requestTimeout = 30_000;
-server.keepAliveTimeout = 5_000;
-
-server.on('error', () => {
-  console.error('[Server] HTTP server failed to start or listen.');
-  process.exitCode = 1;
-});
-
-/**
- * Schedule one non-overlapping task.
+ * Pure CORS allowlist matcher. Supports exact origin matching and `*`.
  *
- * A task cannot overlap itself. Different tasks are independent.
- * Failed tasks are logged without exposing raw errors and will be
- * attempted again on their next interval.
+ * @param {string | undefined} origin
+ * @param {readonly string[]} allowlist
+ * @returns {{ allowed: boolean, headerValue: string | null, credentials: boolean }}
  */
-function schedule(name, interval, task, immediate = false) {
-  let running = false;
+export function isOriginAllowed(origin, allowlist) {
+  if (!Array.isArray(allowlist) || allowlist.length === 0) {
+    return { allowed: false, headerValue: null, credentials: false };
+  }
 
-  const run = () => {
-    if (shuttingDown || running) {
+  const hasWildcard = allowlist.includes('*');
+  if (!origin || typeof origin !== 'string') {
+    return {
+      allowed: hasWildcard,
+      headerValue: hasWildcard ? '*' : null,
+      credentials: false,
+    };
+  }
+
+  const trimmed = origin.trim();
+  if (allowlist.includes(trimmed)) {
+    return { allowed: true, headerValue: trimmed, credentials: true };
+  }
+
+  if (hasWildcard) {
+    return { allowed: true, headerValue: '*', credentials: false };
+  }
+
+  return { allowed: false, headerValue: null, credentials: false };
+}
+
+/**
+ * Applies security and CORS headers to the response before route handlers run.
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {import('node:http').ServerResponse} res
+ * @param {readonly string[]} corsAllowlist
+ * @returns {boolean} True when the request was an OPTIONS preflight and ended.
+ */
+function applyCorsAndSecurityHeaders(req, res, corsAllowlist) {
+  for (const [k, v] of Object.entries(BASE_SECURITY_HEADERS)) {
+    res.setHeader(k, v);
+  }
+
+  const rawOrigin = Array.isArray(req.headers.origin)
+    ? req.headers.origin[0]
+    : req.headers.origin;
+  const cors = isOriginAllowed(rawOrigin, corsAllowlist);
+
+  if (cors.allowed && cors.headerValue) {
+    res.setHeader('Access-Control-Allow-Origin', cors.headerValue);
+    res.setHeader('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
+    if (cors.credentials) {
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
+  } else if (rawOrigin) {
+    res.setHeader('Vary', 'Origin');
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (!cors.allowed && rawOrigin) {
+      res.writeHead(403, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: false, code: 'CORS_FORBIDDEN', error: 'Origin not allowed.' }));
+      return true;
+    }
+
+    res.writeHead(204, {
+      'Access-Control-Allow-Methods': CORS_ALLOW_METHODS,
+      'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
+      'Access-Control-Max-Age': '86400',
+    });
+    res.end();
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Writes a JSON response with no-store headers, honoring HEAD requests.
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {import('node:http').ServerResponse} res
+ * @param {number} statusCode
+ * @param {Record<string, unknown>} payload
+ * @param {Record<string, string>} [extraHeaders]
+ */
+function writeJson(req, res, statusCode, payload, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) {
+    return;
+  }
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    Pragma: 'no-cache',
+    'Content-Length': String(body.byteLength),
+    ...extraHeaders,
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(body);
+}
+
+/**
+ * Normalizes request pathname safely (collapses trailing/double slashes).
+ *
+ * @param {string} rawUrl
+ * @returns {{ ok: true, url: URL, pathname: string } | { ok: false, status: number, code: string, error: string }}
+ */
+function parseSafeRequestUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) {
+    return {
+      ok: true,
+      url: new URL('/', 'http://localhost'),
+      pathname: '/',
+    };
+  }
+
+  if (rawUrl.length > MAX_URL_LENGTH) {
+    return {
+      ok: false,
+      status: 414,
+      code: 'URI_TOO_LONG',
+      error: `Request URL exceeds maximum length (${MAX_URL_LENGTH}).`,
+    };
+  }
+
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const collapsed = parsed.pathname.replace(/\/{2,}/g, '/');
+    const normalized =
+      collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+    return { ok: true, url: parsed, pathname: normalized };
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      code: 'BAD_REQUEST',
+      error: 'Malformed request URL.',
+    };
+  }
+}
+
+/**
+ * Safe helper to check whether a function exists on an injected object.
+ *
+ * @param {unknown} obj
+ * @param {string} key
+ * @returns {boolean}
+ */
+function hasMethod(obj, key) {
+  return Boolean(
+    obj &&
+      typeof obj === 'object' &&
+      typeof /** @type {Record<string, unknown>} */ (obj)[key] === 'function'
+  );
+}
+/**
+ * Builds the complete Stock Pulse HTTP server, wires all subsystems & routes,
+ * and returns lifecycle controls without auto-binding a port.
+ *
+ * @param {{
+ *   marketCache?: ReturnType<typeof createMarketCache>,
+ *   flowEngine?: ReturnType<typeof createFlowEngine>,
+ *   provider?: Record<string, unknown>,
+ *   corsOrigin?: string | readonly string[],
+ *   dataDir?: string
+ * }} [overrides]
+ */
+export function createAppServer(overrides = {}) {
+  const corsAllowlist = normalizeCorsAllowlist(
+    overrides.corsOrigin ?? CONFIG.SERVER?.CORS_ORIGIN
+  );
+
+  let shuttingDown = false;
+  let started = false;
+  let stopped = false;
+
+  const schedulerState = {
+    lastAtmSweepAt: /** @type {number | null} */ (null),
+    lastFlowRefreshAt: /** @type {number | null} */ (null),
+    atmInFlight: false,
+    flowInFlight: false,
+    lastError: /** @type {string | null} */ (null),
+  };
+
+  // 1. Core state stores & engines
+  const marketCache =
+    overrides.marketCache ||
+    createMarketCache({
+      dataDir: overrides.dataDir ?? CONFIG.PATHS?.DATA_DIR,
+    });
+
+  const provider =
+    overrides.provider ||
+    createMarketDataProvider({
+      marketCache,
+    });
+
+  const flowEngine =
+    overrides.flowEngine ||
+    createFlowEngine({
+      marketCache,
+      provider,
+    });
+
+  // 2. Wire all 8 modular route handlers
+  const streamRoute = createStreamRoute({
+    marketCache,
+    provider,
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const statusRoute = createStatusRoute({
+    provider,
+    marketCache,
+    flowEngine,
+    getSseClientCount: () => streamRoute.getClientCount(),
+    getSchedulerState: () => ({ ...schedulerState }),
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const quotesRoute = createQuotesRoute({
+    marketCache,
+    provider,
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const optionsAtmRoute = createOptionsAtmRoute({
+    marketCache,
+    provider,
+    flowEngine,
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const marketRoute = createMarketRoute({
+    flowEngine,
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const candlesRoute = createCandlesRoute({
+    provider,
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const instrumentsRoute = createInstrumentsRoute({
+    getSchedulerState: () => ({ ...schedulerState }),
+    triggerSync: hasMethod(provider, 'syncCatalogue')
+      ? (opts) => /** @type {Function} */ (provider.syncCatalogue)(opts)
+      : undefined,
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const newsRoute = createNewsRoute({
+    isShuttingDown: () => shuttingDown,
+  });
+
+  // 3. Reactive live fan-out wiring (Provider / Catalogue -> SSE STREAM)
+  /** @type {Array<() => void>} */
+  const unsubscribers = [];
+
+  if (hasMethod(provider, 'onTickBatch')) {
+    const unsub = /** @type {Function} */ (provider.onTickBatch)((batch, seq) => {
+      streamRoute.broadcastTicks(batch, seq);
+    });
+    if (typeof unsub === 'function') {
+      unsubscribers.push(unsub);
+    }
+  } else if (hasMethod(provider, 'on')) {
+    const onTicks = (batch, seq) => streamRoute.broadcastTicks(batch, seq);
+    const onAtm = (premiums, at) => streamRoute.broadcastAtmPremiums(premiums, at);
+    const onStatus = (payload) => streamRoute.broadcastStatus(payload);
+    /** @type {Function} */ (provider.on)('ticks', onTicks);
+    /** @type {Function} */ (provider.on)('atm', onAtm);
+    /** @type {Function} */ (provider.on)('status', onStatus);
+    if (hasMethod(provider, 'off')) {
+      unsubscribers.push(() => {
+        /** @type {Function} */ (provider.off)('ticks', onTicks);
+        /** @type {Function} */ (provider.off)('atm', onAtm);
+        /** @type {Function} */ (provider.off)('status', onStatus);
+      });
+    }
+  }
+
+  if (hasMethod(provider, 'onAtmPremiums')) {
+    const unsub = /** @type {Function} */ (provider.onAtmPremiums)((premiums, at) => {
+      streamRoute.broadcastAtmPremiums(premiums, at);
+    });
+    if (typeof unsub === 'function') {
+      unsubscribers.push(unsub);
+    }
+  }
+
+  if (hasMethod(provider, 'onStatusChange')) {
+    const unsub = /** @type {Function} */ (provider.onStatusChange)((payload) => {
+      streamRoute.broadcastStatus(payload);
+    });
+    if (typeof unsub === 'function') {
+      unsubscribers.push(unsub);
+    }
+  }
+
+  const unsubCatalogue = subscribeCatalogue((event) => {
+    streamRoute.broadcastStatus({
+      event: 'catalogue-rotated',
+      revision: event?.revision ?? null,
+      totalUniqueSpotCount: ALL_INSTRUMENTS.length,
+    });
+  });
+  unsubscribers.push(unsubCatalogue);
+
+  // 4. Overlap-safe background scheduler loop
+  /** @type {NodeJS.Timeout | null} */
+  let schedulerTimer = null;
+
+  async function runSchedulerTick() {
+    if (shuttingDown || !hasUpstoxToken()) {
       return;
     }
 
-    running = true;
+    const now = Date.now();
+    const marketOpen = isIstMarketSession(now);
+    const atmCadence = marketOpen ? ATM_SWEEP_OPEN_MS : ATM_SWEEP_CLOSED_MS;
+    const flowCadence = marketOpen ? FLOW_REFRESH_OPEN_MS : FLOW_REFRESH_CLOSED_MS;
 
-    const job = Promise.resolve()
-      .then(task)
-      .catch(() => {
-        log(`${name} failed; will retry.`);
-      })
-      .finally(() => {
-        running = false;
-        jobs.delete(job);
+    if (
+      !schedulerState.atmInFlight &&
+      hasMethod(provider, 'refreshAtmOptionPremiums') &&
+      (schedulerState.lastAtmSweepAt === null ||
+        now - schedulerState.lastAtmSweepAt >= atmCadence)
+    ) {
+      schedulerState.atmInFlight = true;
+      schedulerState.lastAtmSweepAt = now;
+      Promise.resolve()
+        .then(() => /** @type {Function} */ (provider.refreshAtmOptionPremiums)())
+        .catch((err) => {
+          schedulerState.lastError =
+            err instanceof Error ? err.message : String(err);
+        })
+        .finally(() => {
+          schedulerState.atmInFlight = false;
+        });
+    }
+
+    if (
+      !schedulerState.flowInFlight &&
+      hasMethod(flowEngine, 'getMarket') &&
+      (schedulerState.lastFlowRefreshAt === null ||
+        now - schedulerState.lastFlowRefreshAt >= flowCadence)
+    ) {
+      schedulerState.flowInFlight = true;
+      schedulerState.lastFlowRefreshAt = now;
+      Promise.resolve()
+        .then(() => flowEngine.getMarket({ force: false }))
+        .catch((err) => {
+          schedulerState.lastError =
+            err instanceof Error ? err.message : String(err);
+        })
+        .finally(() => {
+          schedulerState.flowInFlight = false;
+        });
+    }
+  }
+
+  // 5. Primary HTTP Request Dispatcher (O(1) prefix routing)
+  const server = http.createServer(async (req, res) => {
+    try {
+      const handledPreflight = applyCorsAndSecurityHeaders(req, res, corsAllowlist);
+      if (handledPreflight) {
+        return;
+      }
+
+      const parsed = parseSafeRequestUrl(req.url || '/');
+      if (!parsed.ok) {
+        writeJson(req, res, parsed.status, {
+          ok: false,
+          code: parsed.code,
+          error: parsed.error,
+        });
+        return;
+      }
+
+      const { url, pathname } = parsed;
+
+      // Exempt long-lived SSE connections from the 30s HTTP request timeout.
+      if (pathname === '/api/stream') {
+        req.setTimeout(0);
+        res.setTimeout(0);
+        streamRoute.handleStream(req, res, url);
+        return;
+      }
+
+      // Root API manifest
+      if (pathname === '/') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          writeJson(
+            req,
+            res,
+            405,
+            { ok: false, code: 'METHOD_NOT_ALLOWED', error: 'Method not allowed' },
+            { Allow: 'GET, HEAD' }
+          );
+          return;
+        }
+        writeJson(req, res, 200, {
+          ok: true,
+          service: 'Stock Pulse Market API',
+          schema: 1,
+          date: getIstDateKey(),
+          marketOpen: isIstMarketSession(),
+          counts: {
+            coreIndices: TRACKED_INDICES.length,
+            sectorIndices: TRACKED_SECTOR_INDICES.length,
+            stocks: TRACKED_STOCKS.length,
+            totalUniqueSpot: ALL_INSTRUMENTS.length,
+          },
+          routes: API_MANIFEST_ROUTES,
+        });
+        return;
+      }
+
+      // Liveness probes (Render zero-downtime deploy checks)
+      if (
+        pathname === '/health' ||
+        pathname === '/healthz' ||
+        pathname === '/api/health'
+      ) {
+        statusRoute.handleHealth(req, res);
+        return;
+      }
+
+      if (pathname === '/api/status') {
+        await statusRoute.handleStatus(req, res, url);
+        return;
+      }
+
+      if (pathname === '/api/quotes' || pathname.startsWith('/api/quotes/')) {
+        quotesRoute.handleQuotes(req, res, url);
+        return;
+      }
+
+      if (
+        pathname === '/api/options/atm' ||
+        pathname.startsWith('/api/options/atm/') ||
+        pathname === '/api/options/expiries' ||
+        pathname.startsWith('/api/options/expiries/') ||
+        pathname === '/api/options/chain' ||
+        pathname.startsWith('/api/options/chain/')
+      ) {
+        await optionsAtmRoute.handleOptionsAtm(req, res, url);
+        return;
+      }
+
+      if (pathname === '/api/market' || pathname.startsWith('/api/market/')) {
+        await marketRoute.handleMarket(req, res, url);
+        return;
+      }
+
+      if (
+        pathname === '/api/candles/history' ||
+        pathname.startsWith('/api/candles/history/') ||
+        pathname === '/api/candles/intraday' ||
+        pathname.startsWith('/api/candles/intraday/')
+      ) {
+        await candlesRoute.handleCandles(req, res, url);
+        return;
+      }
+
+      if (
+        pathname === '/api/instruments' ||
+        pathname.startsWith('/api/instruments/')
+      ) {
+        await instrumentsRoute.handleInstruments(req, res, url);
+        return;
+      }
+
+      if (pathname === '/api/news' || pathname.startsWith('/api/news/')) {
+        await newsRoute.handleNews(req, res, url);
+        return;
+      }
+
+      writeJson(req, res, 404, {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: `Route not found: ${pathname}`,
       });
+    } catch (err) {
+      console.error(
+        '[SERVER] Unhandled request error:',
+        err instanceof Error ? err.message : String(err)
+      );
+      if (!res.headersSent) {
+        writeJson(req, res, 500, {
+          ok: false,
+          code: 'INTERNAL_SERVER_ERROR',
+          error: 'An unexpected server error occurred.',
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
 
-    jobs.add(job);
+  // Render / reverse-proxy timeout tuning (headersTimeout > keepAliveTimeout).
+  server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  /**
+   * Starts non-blocking background warm-up (news pool, initial REST snapshot,
+   * Upstox WS stream, and session-aware scheduler ticks).
+   */
+  function startBackgroundServices() {
+    if (started || shuttingDown) {
+      return;
+    }
+    started = true;
+
+    // Warm 16-feed direct news pool asynchronously (never blocks boot/health).
+    warmNewsPool().catch(() => {});
+
+    // Start provider live WebSocket + initial snapshot if token is configured.
+    if (hasUpstoxToken()) {
+      if (hasMethod(provider, 'fetchSnapshotQuotes')) {
+        Promise.resolve()
+          .then(() => /** @type {Function} */ (provider.fetchSnapshotQuotes)())
+          .catch((err) => {
+            console.warn(
+              '[SERVER] Initial quote snapshot skipped:',
+              err instanceof Error ? err.message : String(err)
+            );
+          });
+      }
+
+      if (hasMethod(provider, 'connect')) {
+        Promise.resolve()
+          .then(() => /** @type {Function} */ (provider.connect)())
+          .catch((err) => {
+            console.warn(
+              '[SERVER] Provider WS connect skipped:',
+              err instanceof Error ? err.message : String(err)
+            );
+          });
+      } else if (hasMethod(provider, 'start')) {
+        Promise.resolve()
+          .then(() => /** @type {Function} */ (provider.start)())
+          .catch((err) => {
+            console.warn(
+              '[SERVER] Provider start skipped:',
+              err instanceof Error ? err.message : String(err)
+            );
+          });
+      }
+    }
+
+    schedulerTimer = setInterval(() => {
+      runSchedulerTick().catch(() => {});
+    }, SCHEDULER_TICK_MS);
+    if (typeof schedulerTimer.unref === 'function') {
+      schedulerTimer.unref();
+    }
+  }
+
+  /**
+   * Two-phase graceful shutdown:
+   *   Phase 1: Mark shuttingDown (503 on /health), stop scheduler, emit SSE
+   *            shutdown event, and stop accepting new HTTP connections.
+   *   Phase 2: Close idle keep-alive sockets and deterministically destroy all
+   *            routes, engines, provider, and cache registries.
+   */
+  async function shutdown(reason = 'manual') {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    shuttingDown = true;
+
+    console.log(`[SERVER] Graceful shutdown initiated (${reason})...`);
+
+    if (schedulerTimer) {
+      clearInterval(schedulerTimer);
+      schedulerTimer = null;
+    }
+
+    for (const unsub of unsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // Continue draining remaining listeners.
+      }
+    }
+    unsubscribers.length = 0;
+
+    // Drain SSE streams first so clients reconnect cleanly.
+    streamRoute.destroy();
+
+    await new Promise((resolve) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+      if (typeof server.closeIdleConnections === 'function') {
+        server.closeIdleConnections();
+      }
+    });
+
+    statusRoute.destroy();
+    quotesRoute.destroy();
+    optionsAtmRoute.destroy();
+    marketRoute.destroy();
+    candlesRoute.destroy();
+    instrumentsRoute.destroy();
+    newsRoute.destroy();
+
+    if (hasMethod(provider, 'destroy')) {
+      try {
+        await /** @type {Function} */ (provider.destroy)();
+      } catch {
+        // Ignore provider cleanup errors during shutdown.
+      }
+    } else if (hasMethod(provider, 'disconnect')) {
+      try {
+        await /** @type {Function} */ (provider.disconnect)();
+      } catch {
+        // Ignore provider disconnect errors during shutdown.
+      }
+    }
+
+    if (hasMethod(flowEngine, 'destroy')) {
+      try {
+        flowEngine.destroy();
+      } catch {
+        // Ignore flow engine cleanup errors during shutdown.
+      }
+    }
+
+    clearNewsCache();
+    serverCacheRegistry.clearAll?.();
+
+    if (hasMethod(marketCache, 'destroy')) {
+      try {
+        marketCache.destroy();
+      } catch {
+        // Ignore market cache cleanup errors during shutdown.
+      }
+    }
+
+    console.log('[SERVER] Shutdown complete.');
+  }
+
+  return {
+    server,
+    startBackgroundServices,
+    shutdown,
+    isShuttingDown: () => shuttingDown,
+    routes: {
+      statusRoute,
+      quotesRoute,
+      streamRoute,
+      optionsAtmRoute,
+      marketRoute,
+      candlesRoute,
+      instrumentsRoute,
+      newsRoute,
+    },
+    subsystems: {
+      marketCache,
+      flowEngine,
+      provider,
+    },
   };
-
-  const timer = setInterval(run, interval);
-  timers.add(timer);
-
-  if (immediate) {
-    run();
-  }
 }
 
 /**
- * Receive quote batches from the provider.
+ * Boots the Stock Pulse HTTP server (listen-first for Render health checks),
+ * attaches SIGINT/SIGTERM & crash safety handlers, and begins background warm-up.
+ *
+ * @param {Parameters<typeof createAppServer>[0] & { host?: string, port?: number }} [options]
  */
-function acceptQuotes(batch) {
-  if (shuttingDown || !batch || typeof batch !== 'object') {
-    return;
+export async function startServer(options = {}) {
+  const host = options.host || CONFIG.SERVER?.HOST || '0.0.0.0';
+  const port = Number(options.port ?? CONFIG.SERVER?.PORT ?? 4000);
+
+  const app = createAppServer(options);
+
+  // Restore persisted same-day market snapshot before binding (non-fatal).
+  if (hasMethod(app.subsystems.marketCache, 'loadFromDisk')) {
+    try {
+      await /** @type {Function} */ (app.subsystems.marketCache.loadFromDisk)();
+    } catch {
+      // Cold boot continues cleanly.
+    }
   }
 
-  // Only publish instruments and quote values accepted by the current catalogue.
-  // Never broadcast a removed or malformed raw provider record.
-  const current = marketCache.getQuotesMap();
-  const accepted = Object.create(null);
-  for (const [key, raw] of Object.entries(batch)) {
-    const instrument = getInstrument(key);
-    if (!instrument) continue;
-    const normalized = normalizeQuote(instrument.symbol, raw, current.get(instrument.symbol));
-    if (normalized) accepted[instrument.symbol] = normalized;
-  }
-  if (!Object.keys(accepted).length) return;
-  marketCache.mergeQuotes(accepted);
-  broadcastToClients(accepted, sseClients);
-}
+  await new Promise((resolve, reject) => {
+    app.server.once('error', reject);
+    app.server.listen(port, host, () => {
+      app.server.removeListener('error', reject);
+      resolve();
+    });
+  });
 
-/**
- * Start HTTP server and background tasks.
- */
-server.listen(CONFIG.SERVER.PORT, CONFIG.SERVER.HOST, () => {
-  log(
-    `Listening on ${CONFIG.SERVER.HOST}:${CONFIG.SERVER.PORT}; ` +
-    `catalogue count ${ALL_INSTRUMENTS.length}.`
+  console.log(
+    `[SERVER] Stock Pulse API listening on http://${host}:${port} ` +
+      `(env=${CONFIG.SERVER?.NODE_ENV || 'development'}, ` +
+      `instruments=${ALL_INSTRUMENTS.length}, token=${hasUpstoxToken() ? 'set' : 'missing'})`
   );
 
-  /**
-   * SSE heartbeat runs independently of provider initialization.
-   */
-  schedule('SSE heartbeat', CONFIG.STREAM.HEARTBEAT_INTERVAL_MS, () => {
-    if (sseClients.size) {
-      broadcastToClients({
-        type: 'ping',
-        timestamp: Date.now()
-      }, sseClients);
+  app.startBackgroundServices();
+
+  let exitStarted = false;
+  const handleSignal = (signal) => {
+    if (exitStarted) {
+      return;
     }
+    exitStarted = true;
+
+    const forceExitTimer = setTimeout(() => {
+      console.error(`[SERVER] Forced exit after ${SHUTDOWN_TIMEOUT_MS}ms timeout.`);
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    if (typeof forceExitTimer.unref === 'function') {
+      forceExitTimer.unref();
+    }
+
+    app
+      .shutdown(signal)
+      .then(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(0);
+      })
+      .catch(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(1);
+      });
+  };
+
+  process.once('SIGTERM', () => handleSignal('SIGTERM'));
+  process.once('SIGINT', () => handleSignal('SIGINT'));
+
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      '[SERVER] Unhandled rejection:',
+      reason instanceof Error ? reason.message : String(reason)
+    );
   });
 
-  /**
-   * Cache persistence is independent of live provider startup.
-   */
-  schedule('Snapshot persistence', 30_000, () => marketCache.saveToDisk());
-
-  if (!CONFIG.UPSTOX.ACCESS_TOKEN) {
-    log('Live data unavailable: UPSTOX_ACCESS_TOKEN is not configured.');
-    return;
-  }
-
-  /**
-   * Start stream independently of option-master initialization.
-   */
-  try {
-    provider.startFeed(acceptQuotes);
-    feedStarted = true;
-  } catch {
-    log('Stream startup failed; provider initialization retry remains scheduled.');
-  }
-
-  /**
-   * Retry provider initialization if the first attempt fails.
-   */
-  let providerInitialized = false;
-
-  schedule('Provider initialization', 5 * 60_000, async () => {
-    if (!providerInitialized) {
-      await provider.init();
-      providerInitialized = true;
-    }
-
-    if (!feedStarted && !shuttingDown) {
-      provider.startFeed(acceptQuotes);
-      feedStarted = true;
-    }
-  }, true);
-
-  /**
-   * Periodic spot snapshot.
-   *
-   * Updated provider calls acceptQuotes itself when the stream
-   * handler is attached. Avoid merging that same result twice.
-   */
-  schedule('Spot snapshot refresh', CONFIG.TIMERS.SNAPSHOT_UPDATE_MS, async () => {
-    const revision = getInstrumentCatalogueStatus().revision;
-    const result = await provider.fetchSnapshotQuotes();
-
-    if (!shuttingDown && revision === getInstrumentCatalogueStatus().revision && !feedStarted && result) {
-      marketCache.mergeQuotes(result);
-    }
-  }, true);
-
-  /**
-   * Periodic real ATM/ITM premium refresh.
-   */
-  schedule('Option premium refresh', CONFIG.TIMERS.ATM_OPTIONS_REFRESH_MS, async () => {
-    const revision = getInstrumentCatalogueStatus().revision;
-    const result = await provider.refreshAtmOptionPremiums();
-
-    if (!shuttingDown && revision === getInstrumentCatalogueStatus().revision && result) {
-      marketCache.setAtmPremiums(result);
-    }
-  }, true);
-
-  /**
-   * Periodic option-chain snapshot build.
-   */
-  schedule('Option chain refresh', CONFIG.TIMERS.MARKET_CHAIN_REFRESH_MS, async () => {
-    await flowEngine.getMarket();
-  }, true);
-
-  log('Daily F&O catalogue download and DATA_HUB synchronization are not configured.');
-});
-
-/**
- * Graceful shutdown.
- *
- * Stop scheduling, close stream connections and allow a bounded
- * amount of time for already-running background work.
- */
-async function shutdown(signal) {
-  if (shuttingDown) {
-    return;
-  }
-
-  shuttingDown = true;
-  log(`Received ${signal}; shutting down.`);
-
-  for (const timer of timers) {
-    clearInterval(timer);
-  }
-
-  timers.clear();
-
-  try {
-    provider.stopFeed();
-  } catch {
-    log('Provider stop failed.');
-  }
-
-  for (const client of sseClients) {
-    try {
-      client.end();
-    } catch {
-      // Ignore client close errors during shutdown.
-    }
-  }
-
-  sseClients.clear();
-
-  const closeServer = new Promise(resolve => {
-    server.close(() => resolve());
+  process.on('uncaughtException', (err) => {
+    console.error(
+      '[SERVER] Uncaught exception:',
+      err instanceof Error ? err.message : String(err)
+    );
   });
 
-  server.closeIdleConnections?.();
-
-  const timeout = new Promise(resolve => {
-    const timer = setTimeout(resolve, 5000);
-    timer.unref();
-  });
-
-  await Promise.race([
-    Promise.allSettled([...jobs, closeServer]),
-    timeout
-  ]);
-
-  try {
-    marketCache.saveToDisk();
-  } catch {
-    log('Final snapshot save failed.');
-  }
-
-  server.closeAllConnections?.();
-  process.exitCode = 0;
+  return app;
 }
 
-process.once('SIGINT', () => {
-  void shutdown('SIGINT');
-});
+// Direct-execution entry guard (safe for Termux import/smoke tests).
+const isMainModule =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
-process.once('SIGTERM', () => {
-  void shutdown('SIGTERM');
-});
+if (isMainModule) {
+  startServer().catch((err) => {
+    console.error(
+      '[SERVER] Fatal boot error:',
+      err instanceof Error ? err.message : String(err)
+    );
+    process.exit(1);
+  });
+}

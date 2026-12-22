@@ -94,7 +94,8 @@ const CATEGORY_SORT_RANK = Object.freeze({
 const BASE_SECURITY_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'X-Content-Type-Options': 'nosniff',
-  Vary: 'Accept-Encoding',
+  Vary: 'Origin, Accept-Encoding',
+
 });
 
 const ERROR_CACHE_HEADERS = Object.freeze({
@@ -1090,7 +1091,8 @@ export function createInstrumentsRoute(deps = {}) {
       res.writeHead(304, {
         ...cacheHeaders,
         ETag: payload.etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
       });
       res.end();
       return;
@@ -1217,7 +1219,8 @@ export function createInstrumentsRoute(deps = {}) {
       res.writeHead(304, {
         ...CATALOGUE_CACHE_HEADERS,
         ETag: etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
       });
       res.end();
       return;
@@ -1584,7 +1587,8 @@ export function createInstrumentsRoute(deps = {}) {
       res.writeHead(304, {
         ...CATALOGUE_CACHE_HEADERS,
         ETag: etag,
-        Vary: 'Accept-Encoding',
+        Vary: 'Origin, Accept-Encoding',
+
       });
       res.end();
       return;

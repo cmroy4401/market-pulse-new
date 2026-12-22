@@ -33,7 +33,7 @@
  *   - Imports: server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
  *              server/UTILS/HTTP_CLIENT.mjs
  *   - Used by: server/PROVIDERS/INDEX.mjs, server/ROUTES/CANDLES.mjs,
- *              server/ROUTES/OPTIONS.mjs, server/ROUTES/STATUS.mjs,
+ *              server/ROUTES/OPTIONS_ATM.mjs, server/ROUTES/STATUS.mjs,
  *              server/INDEX.mjs
  * ============================================================================
  */

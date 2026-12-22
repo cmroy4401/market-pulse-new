@@ -1543,7 +1543,8 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       `${CONFIG.UPSTOX.ENDPOINTS.HISTORICAL_CANDLE_V3}/` +
       `${encodeURIComponent(key)}/${spec.unit}/${spec.interval}/${toDate}/${fromDate}`;
 
-    const data = await httpClient.get(reqPath, { signal });
+        const data = await httpClient.get(reqPath, { apiVersion: '3.0', signal });
+
     const candles = isPlainObject(data) && Array.isArray(data.candles) ? data.candles : [];
     return candles;
   }
@@ -1577,7 +1578,8 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       `${CONFIG.UPSTOX.ENDPOINTS.INTRADAY_CANDLE_V3}/` +
       `${encodeURIComponent(key)}/${spec.unit}/${spec.interval}`;
 
-    const data = await httpClient.get(reqPath, { signal });
+        const data = await httpClient.get(reqPath, { apiVersion: '3.0', signal });
+
     const candles = isPlainObject(data) && Array.isArray(data.candles) ? data.candles : [];
     return candles;
   }

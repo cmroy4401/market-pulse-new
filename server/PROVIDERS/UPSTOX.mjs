@@ -17,7 +17,8 @@
  *       searched strike ladders & bounded 4-worker pool.
  *     - On-demand real option-chain fetching (/v2/option/chain).
  *     - Official Upstox V3 historical & intraday spot candles.
- *     - Cached OAuth token verification (/v2/user/profile).
+ *     - Cached OAuth token verification (/v2/user/profile with lightweight
+ *       spot-quote fallback on 401/403 for market-data-scoped tokens).
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
@@ -411,7 +412,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
   let lastFrameAt = null;
   let quoteDay = getIstDateKey();
 
-  // Cached /v2/user/profile token probe state.
+  // Cached /v2/user/profile (+ market-quote fallback) token probe state.
   let tokenProbe = {
     checkedAt: /** @type {number | null} */ (null),
     valid: /** @type {boolean | null} */ (null),
@@ -419,6 +420,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       hasUpstoxToken() ? 'unknown' : 'no-token'
     ),
     errorCode: /** @type {string | null} */ (null),
+    scope: /** @type {'full' | 'market-data' | null} */ (null),
   };
 
   /**
@@ -1055,6 +1057,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
           valid: false,
           status: 'expired',
           errorCode: err.code,
+          scope: null,
         };
         return;
       }
@@ -1586,7 +1589,9 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
 
   /**
    * Probes Upstox OAuth token validity via /v2/user/profile (cached 60s).
-   * Returns factual validity status without exposing user PII or token values.
+   * If /v2/user/profile returns 401/403 (common for market-data/analytics-only
+   * tokens), falls back to a lightweight spot-quote probe before declaring
+   * the token expired. Never exposes user PII or token values.
    *
    * @param {{ force?: boolean }} [options]
    */
@@ -1597,6 +1602,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
         valid: false,
         status: 'no-token',
         errorCode: 'NO_TOKEN',
+        scope: null,
       };
       return { ...tokenProbe };
     }
@@ -1616,21 +1622,71 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
         valid: true,
         status: 'valid',
         errorCode: null,
+        scope: 'full',
       };
     } catch (err) {
       if (err instanceof HttpClientError && err.isAuthError) {
-        tokenProbe = {
-          checkedAt: Date.now(),
-          valid: false,
-          status: 'expired',
-          errorCode: err.code,
-        };
+        const probeKey =
+          resolveInstrumentKey('NIFTY') ||
+          universe[0]?.instrumentKey ||
+          'NSE_INDEX|Nifty 50';
+
+        try {
+          const quoteData = await httpClient.get(
+            `${CONFIG.UPSTOX.ENDPOINTS.MARKET_QUOTES}?instrument_key=${encodeURIComponent(probeKey)}`,
+            { maxAttempts: 1 }
+          );
+
+          const hasValidQuote =
+            isPlainObject(quoteData) &&
+            Object.values(quoteData).some(
+              (row) => isPlainObject(row) && toPos(row.last_price) !== null
+            );
+
+          if (hasValidQuote) {
+            tokenProbe = {
+              checkedAt: Date.now(),
+              valid: true,
+              status: 'valid',
+              errorCode: null,
+              scope: 'market-data',
+            };
+          } else {
+            tokenProbe = {
+              checkedAt: Date.now(),
+              valid: null,
+              status: 'unknown',
+              errorCode: 'EMPTY_PROBE_QUOTE',
+              scope: null,
+            };
+          }
+        } catch (probeErr) {
+          if (probeErr instanceof HttpClientError && probeErr.isAuthError) {
+            tokenProbe = {
+              checkedAt: Date.now(),
+              valid: false,
+              status: 'expired',
+              errorCode: probeErr.code,
+              scope: null,
+            };
+          } else {
+            tokenProbe = {
+              checkedAt: Date.now(),
+              valid: null,
+              status: 'unknown',
+              errorCode:
+                probeErr instanceof HttpClientError ? probeErr.code : 'PROBE_FAILED',
+              scope: null,
+            };
+          }
+        }
       } else {
         tokenProbe = {
           checkedAt: Date.now(),
           valid: null,
           status: 'unknown',
           errorCode: err instanceof HttpClientError ? err.code : 'PROBE_FAILED',
+          scope: null,
         };
       }
     }

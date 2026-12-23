@@ -1,16 +1,43 @@
 // src/DATA_HUB/MARKET_TYPES.ts
-
 /**
  * ============================================================================
- * CENTRAL MARKET DOMAIN TYPE CONTRACTS
+ * FILE: src/DATA_HUB/MARKET_TYPES.ts — STEP 01 (FILE 03/19)
+ * CENTRAL MARKET DOMAIN TYPE CONTRACTS & BACKEND WIRE SCHEMAS
  * ============================================================================
- * Type contracts only. Runtime validation belongs to DATA_HUB services.
  *
- * Single Responsibility: Pure TypeScript interfaces & discriminated unions for
- * Spot Quotes, Master Instruments/Sectors, Connection Telemetry, Real Options,
- * and Session Clock Injection.
+ * Single Responsibility:
+ *   Define pure, strictly typed TypeScript interfaces, literal unions, and
+ *   wire-to-internal domain contracts shared across all Stock Pulse modules:
+ *     - Session clock injection predicate.
+ *     - Spot Quote wire shape (ServerSpotQuote) & normalized Quote model
+ *       (including server-parity updatedAt timestamp).
+ *     - Live SSE connection & store source lifecycle unions.
+ *     - Real ATM / 1-Step ITM Option records & OptionLegSnapshot contracts.
+ *     - Backend FLOW_ENGINE.mjs institutional analytics contracts (Dealer GEX,
+ *       Zero-Gamma Flip, OI Walls, Max Pain, PCR, ATM Drift & Straddle %).
+ *     - Spot-only 6-column Candle tuples (CANDLES.mjs) & News Feed contracts
+ *       (NEWS_FEED.mjs).
+ *     - Master Instrument & Sector taxonomy contracts.
  *
- * Zero runtime logic, zero UI, zero network fetch, zero `any`.
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  None (pure type definitions only; zero runtime logic)
+ *   - Exports: SessionActivePredicate, BuildupType, NullableMarketNumber,
+ *              Quote, ServerSpotQuote, ServerAtmOptionRecord, ConnectionStatus,
+ *              MarketSource, ActiveChartItem, OptionSide, OptionSelectionMode,
+ *              OptionLegSource, AtmOptionRecord, LiveAtmExtended,
+ *              AtmOptionPremium, OptionLegSnapshot, GexRegime, OiWallLevel,
+ *              PcrMetrics, OiWallsSnapshot, GexSnapshot, AtmDriftSnapshot,
+ *              SeriesAnalyticsSnapshot, SpotCandleTuple, SpotCandleObject,
+ *              NewsCategory, NewsHeadline, InstrumentCategory, InstrumentInfo,
+ *              MasterInstrument, MasterSector
+ *   - State:   Zero runtime state, zero UI, zero network fetch, zero `any`.
+ *
+ * Connected Modules:
+ *   - Imports: None (pure leaf contract module)
+ *   - Used by: MASTER_INDICES.ts, MASTER_SECTORS.ts, MASTER_STOCKS.ts,
+ *              UNIVERSE_STORE.ts, QUOTES_API.ts, SSE_STREAM.ts,
+ *              OPTIONS_ATM_API.ts, OPTION_CHAIN_SERVICE.ts, CANDLE_CACHE.ts,
+ *              MARKET_STORE.ts, DATA_HUB_COORDINATOR.ts, and all UI tabs
  * ============================================================================
  */
 
@@ -31,10 +58,15 @@ export type BuildupType =
   | 'Neutral';
 
 /**
- * Existing normalized spot quote contract used by current consumers.
- * Numeric fields do not express unavailable values. Some existing consumers
- * currently use zero as a fallback; migrate those consumers before changing
- * this interface to nullable fields. See ServerSpotQuote for the wire shape.
+ * Numeric value reported by the server that may be absent or explicitly null.
+ * Never coerce null/undefined to zero without an explicit display policy.
+ */
+export type NullableMarketNumber = number | null;
+
+/**
+ * Normalized spot quote contract used across DATA_HUB and UI consumers.
+ * `changePctAvailable` and `prevCloseAvailable` flag whether numeric values
+ * came from verified market data vs legacy numeric fallback.
  */
 export interface Quote {
   symbol: string;
@@ -44,9 +76,9 @@ export interface Quote {
   low: number;
   prevClose: number;
   changePct: number;
-  /** False means the numeric changePct is a legacy fallback, not market data. */
+  /** False means numeric changePct is a legacy fallback, not market data. */
   changePctAvailable?: boolean;
-  /** False means the numeric prevClose is a legacy fallback, not market data. */
+  /** False means numeric prevClose is a legacy fallback, not market data. */
   prevCloseAvailable?: boolean;
   changePts?: number;
   volume: number;
@@ -58,18 +90,12 @@ export interface Quote {
   volumeSurgeRatio?: number;
   buildup?: BuildupType;
   lastTradeAt?: number;
+  /** Server-side normalization timestamp (epoch ms) matching MARKET_FILE.mjs. */
+  updatedAt?: number;
 }
 
 /**
- * A number reported by the server may be missing or explicitly null.
- * Do not convert null/undefined to zero without an explicit display policy.
- */
-export type NullableMarketNumber = number | null;
-
-/**
- * Expected spot quote values before runtime validation/normalization.
- * Optional fields accommodate partial payloads; actual untrusted HTTP/SSE
- * input must still be parsed from unknown and checked for finite numbers.
+ * Expected raw spot quote wire shape before runtime validation/normalization.
  */
 export interface ServerSpotQuote {
   symbol?: string;
@@ -88,11 +114,11 @@ export interface ServerSpotQuote {
   avgVolume?: NullableMarketNumber;
   volumeSurgeRatio?: NullableMarketNumber;
   lastTradeAt?: NullableMarketNumber;
+  updatedAt?: NullableMarketNumber;
 }
 
 /**
- * Server option-premium values may be absent or null when a leg is missing.
- * This wire shape is not proof that a quote is live, fresh or valid.
+ * Expected raw ATM & 1-Step ITM option record wire shape from /api/options/atm.
  */
 export interface ServerAtmOptionRecord {
   symbol?: string;
@@ -134,7 +160,7 @@ export type ConnectionStatus =
   | 'no-token';
 
 /**
- * Canonical store source mode (synced across MARKET_STORE & Header badges).
+ * Canonical store source mode synced across MARKET_STORE and Header badges.
  */
 export type MarketSource = 'live' | 'disconnected';
 
@@ -148,10 +174,13 @@ export interface ActiveChartItem {
   instrumentKey?: string;
   isIndex?: boolean;
 }
-
+/** Option contract side. */
 export type OptionSide = 'CE' | 'PE';
+
+/** Option selection rule: 1-Step ITM for Indices, exact ATM for Stocks. */
 export type OptionSelectionMode = 'ITM1' | 'ATM';
 
+/** Provenance indicator for an OptionLegSnapshot price. */
 export type OptionLegSource =
   | 'chain+live'
   | 'chain'
@@ -159,9 +188,7 @@ export type OptionLegSource =
   | 'unavailable';
 
 /**
- * Existing normalized ATM & 1-step ITM option record for DATA_HUB consumers.
- * The server may send missing/null legs; see ServerAtmOptionRecord for its
- * expected wire shape. The consuming service must validate freshness.
+ * Normalized ATM & 1-Step ITM option record cached by OPTIONS_ATM_API.
  */
 export interface AtmOptionRecord {
   symbol: string;
@@ -196,8 +223,7 @@ export type LiveAtmExtended = AtmOptionRecord;
 export type AtmOptionPremium = AtmOptionRecord;
 
 /**
- * Option leg snapshot contract. Real values and freshness require runtime checks.
- * May carry Delta, Gamma, Theta, Vega and liquidity metadata:
+ * Real option leg snapshot consumed by strategies and option setup cards.
  * - Index: 1-Step ITM (ITM1)
  * - Stock: Exact ATM (ATM)
  */
@@ -232,9 +258,119 @@ export interface OptionLegSnapshot {
   source: OptionLegSource;
 }
 
+/** Dealer Gamma Exposure regime derived by FLOW_ENGINE.mjs. */
+export type GexRegime = 'positive-gamma' | 'negative-gamma' | 'neutral' | null;
+
+/** Single Open Interest resistance/support wall entry. */
+export interface OiWallLevel {
+  readonly strike: number;
+  readonly oi: number;
+  readonly oiChange: NullableMarketNumber;
+}
+
+/** Real Put-Call Ratio and aggregate chain OI/Volume totals. */
+export interface PcrMetrics {
+  readonly oi: NullableMarketNumber;
+  readonly volume: NullableMarketNumber;
+  readonly oiChange: NullableMarketNumber;
+  readonly totalCallOi: number;
+  readonly totalPutOi: number;
+  readonly totalCallVolume: number;
+  readonly totalPutVolume: number;
+  readonly callOiChange: NullableMarketNumber;
+  readonly putOiChange: NullableMarketNumber;
+}
+
+/** Top Call/Put OI walls and exact expiry Max Pain. */
+export interface OiWallsSnapshot {
+  readonly callWall: NullableMarketNumber;
+  readonly callWallOi: NullableMarketNumber;
+  readonly putWall: NullableMarketNumber;
+  readonly putWallOi: NullableMarketNumber;
+  readonly maxPain: NullableMarketNumber;
+  readonly topCallStrikes: readonly OiWallLevel[];
+  readonly topPutStrikes: readonly OiWallLevel[];
+}
+
+/** Dealer GEX and Zero-Gamma Flip strike (computed from real gamma only). */
+export interface GexSnapshot {
+  readonly netGex: NullableMarketNumber;
+  readonly callGex: NullableMarketNumber;
+  readonly putGex: NullableMarketNumber;
+  readonly flipStrike: NullableMarketNumber;
+  readonly regime: GexRegime;
+}
+
+/** Intraday ATM drift relative to session open and ATM straddle % of spot. */
+export interface AtmDriftSnapshot {
+  readonly openAtm: number;
+  readonly currentAtm: number;
+  readonly driftPts: number;
+  readonly straddlePremium: NullableMarketNumber;
+  readonly straddlePct: NullableMarketNumber;
+}
+
 /**
- * Base static instrument identity (Indices & F&O Stocks).
+ * Full server-computed option-chain analytics for one underlying expiry,
+ * matching server/ROUTES/MARKET.mjs (`/api/market/analytics`).
  */
+export interface SeriesAnalyticsSnapshot {
+  readonly symbol: string;
+  readonly expiry: string;
+  readonly spot: number;
+  readonly pcr: PcrMetrics;
+  readonly oiWalls: OiWallsSnapshot;
+  readonly gex: GexSnapshot;
+  readonly atmDrift: AtmDriftSnapshot;
+}
+
+/**
+ * Canonical 6-column spot-only OHLCV tuple returned by CANDLES.mjs.
+ * Format: [timestampMs, open, high, low, close, volume] (no Futures OI).
+ */
+export type SpotCandleTuple = readonly [
+  number,
+  number,
+  number,
+  number,
+  number,
+  NullableMarketNumber
+];
+
+/** Object projection of a spot-only OHLCV candle bar. */
+export interface SpotCandleObject {
+  readonly time: number;
+  readonly open: number;
+  readonly high: number;
+  readonly low: number;
+  readonly close: number;
+  readonly volume: NullableMarketNumber;
+}
+
+/** Corporate announcement & market news category matching NEWS_FEED.mjs. */
+export type NewsCategory =
+  | 'earnings'
+  | 'dividend'
+  | 'order-win'
+  | 'regulatory'
+  | 'block-deal'
+  | 'm&a'
+  | 'macro'
+  | 'general';
+
+/** Sanitized news headline contract matching /api/news responses. */
+export interface NewsHeadline {
+  readonly title: string;
+  readonly source: string;
+  readonly link: string;
+  readonly time: number;
+  readonly category: NewsCategory;
+}
+
+/** Instrument classification matching INSTRUMENTS.mjs. */
+export type InstrumentCategory = 'core-index' | 'sector-index' | 'stock';
+
+/** Base static instrument identity (Indices & F&O Stocks). */
 export interface InstrumentInfo {
   readonly symbol: string;
   readonly name: string;
@@ -243,8 +379,7 @@ export interface InstrumentInfo {
 }
 
 /**
- * Catalogue instrument with lot, optional strike step and sector link.
- * This type alone does not verify lot size or source freshness.
+ * Catalogue instrument with lot size, optional strike step, and sector link.
  */
 export interface MasterInstrument extends InstrumentInfo {
   readonly lot: number;
@@ -255,8 +390,7 @@ export interface MasterInstrument extends InstrumentInfo {
 }
 
 /**
- * Application sector definition and related index display metadata.
- * stockSymbols are application grouping data, not proof of official index membership.
+ * Application sector definition and related benchmark index metadata.
  */
 export interface MasterSector {
   readonly id: string;

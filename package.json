@@ -1,5 +1,5 @@
 {
-  "name": "Stock-Pulse",
+  "name": "stock-pulse",
   "private": true,
   "sideEffects": ["*.css"],
   "type": "module",
@@ -7,7 +7,7 @@
     "node": ">=22.6.0"
   },
   "scripts": {
-    "dev": "vite dev",
+    "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",

@@ -1,7 +1,7 @@
 {
-  "name": "stock-pulse",
+  "name": "Stock-Pulse",
   "private": true,
-  "sideEffects": false,
+  "sideEffects": ["*.css"],
   "type": "module",
   "engines": {
     "node": ">=22.6.0"
@@ -10,8 +10,11 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "server": "node server/index.mjs",
-    "start": "node server/index.mjs"
+    "typecheck": "tsc --noEmit",
+    "server": "node server/INDEX.mjs",
+    "start": "node server/INDEX.mjs",
+    "server:check": "find server -name '*.mjs' -exec node --check {} +",
+    "check": "npm run server:check && npm run typecheck"
   },
   "dependencies": {
     "react": "^19.2.0",

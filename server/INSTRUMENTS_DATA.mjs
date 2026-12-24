@@ -8,19 +8,23 @@
  * Single Responsibility:
  *   Maintain the canonical spot-only instrument registry (6 Core Benchmark
  *   Indices, 22 NSE Sectoral Indices, and active NSE F&O equity underlyings),
- *   expose O(1) symbol/key/ISIN resolvers, persist validated snapshots to disk,
- *   and auto-sync daily F&O additions/exclusions from official Upstox master
- *   archives at 06:00 AM IST (primary) and 08:00 AM IST (re-scan) + boot catch-up.
+ *   map verified primary sectors and reverse-indexed search aliases, expose
+ *   O(1) symbol/key/ISIN resolvers, persist validated snapshots to disk, and
+ *   auto-sync daily F&O additions/exclusions + live exchange lot sizes from
+ *   official Upstox master archives at 06:00 AM IST (primary) and 08:00 AM
+ *   IST (re-scan) + boot catch-up using non-blocking async gzip decompression.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  server/CONFIG.mjs (INSTRUMENTS_URLS, CACHE_DIR, IST helpers)
  *              Official Upstox NSE.json.gz instrument master (public, no token needed)
  *   - Exports: TRACKED_INDICES, TRACKED_SECTOR_INDICES, TRACKED_STOCKS,
- *              ALL_INSTRUMENTS, FNO_SYNC_SCHEDULE, isSpotInstrumentKey,
- *              extractIsin, resolveInstrumentSymbol, getInstrument,
- *              hasInstrument, resolveInstrumentKey, isIndexSymbol,
- *              isCoreIndexSymbol, isSectorIndexSymbol, isStockSymbol,
- *              getTrackedSpotKeys, getCatalogueSnapshot, searchInstruments,
+ *              ALL_INSTRUMENTS, FNO_SYNC_SCHEDULE, STOCK_SECTOR_MAP,
+ *              SECTOR_INDEX_BY_SECTOR, resolveStockSector,
+ *              getInstrumentAliases, isSpotInstrumentKey, extractIsin,
+ *              resolveInstrumentSymbol, getInstrument, hasInstrument,
+ *              resolveInstrumentKey, isIndexSymbol, isCoreIndexSymbol,
+ *              isSectorIndexSymbol, isStockSymbol, getTrackedSpotKeys,
+ *              getCatalogueSnapshot, searchInstruments,
  *              getInstrumentCatalogueStatus, subscribeCatalogue,
  *              replaceStockUniverse, loadUniverseSnapshotFromDisk,
  *              saveUniverseSnapshotToDisk, syncFnoUniverseFromUpstox,
@@ -40,8 +44,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import { CONFIG, getIstDateKey, getIstMinutesOfDay } from './CONFIG.mjs';
+
+const gunzipAsync = promisify(gunzip);
 
 const SPOT_KEY_RE = /^(NSE_EQ|BSE_EQ|NSE_INDEX|BSE_INDEX)\|[^|/]+$/i;
 const NSE_EQUITY_KEY_RE = /^NSE_EQ\|([A-Z0-9]+)$/;
@@ -72,6 +79,8 @@ export const FNO_SYNC_SCHEDULE = Object.freeze({
  * @property {boolean} isIndex
  * @property {'core-index' | 'sector-index' | 'stock'} category
  * @property {string} [sector]
+ * @property {number} [lotSize]
+ * @property {readonly string[]} [aliases]
  */
 
 /**
@@ -87,7 +96,394 @@ export const FNO_SYNC_SCHEDULE = Object.freeze({
  */
 
 /**
- * Creates a frozen, strictly shaped spot instrument descriptor.
+ * Primary NSE benchmark sector index linked to each canonical stock sector.
+ *
+ * @type {Readonly<Record<string, string>>}
+ */
+export const SECTOR_INDEX_BY_SECTOR = Object.freeze({
+  Auto: 'NIFTY_AUTO',
+  'Cement & Construction': 'NIFTY_COMMODITIES',
+  Chemicals: 'NIFTY_COMMODITIES',
+  'Consumer Durables': 'NIFTY_CONSR_DURBL',
+  'Consumer Tech & Retail': 'NIFTY_CONSUMPTION',
+  Defence: 'NIFTY_DEFENCE',
+  'Energy & Power': 'NIFTY_ENERGY',
+  'Financial Services': 'FINNIFTY',
+  FMCG: 'NIFTY_FMCG',
+  Healthcare: 'NIFTY_HEALTHCARE',
+  'Infra & Capital Goods': 'NIFTY_INFRA',
+  IT: 'NIFTY_IT',
+  'Metals & Mining': 'NIFTY_METAL',
+  'Oil & Gas': 'NIFTY_OIL_GAS',
+  Pharma: 'NIFTY_PHARMA',
+  'Private Bank': 'NIFTY_PVT_BANK',
+  'PSU Bank': 'NIFTY_PSU_BANK',
+  Realty: 'NIFTY_REALTY',
+  'Services & Logistics': 'NIFTY_SERVICES',
+  Telecom: 'NIFTY_SERVICES',
+});
+
+/**
+ * Canonical verified primary sector registry for tracked NSE F&O stocks.
+ * Used for bootstrap tagging and automatic backfill across disk restores &
+ * daily Upstox master syncs. Unknown future additions stay untagged rather
+ * than guessed.
+ *
+ * @type {Readonly<Record<string, string>>}
+ */
+export const STOCK_SECTOR_MAP = Object.freeze({
+  '360ONE': 'Financial Services',
+  ABB: 'Infra & Capital Goods',
+  ABCAPITAL: 'Financial Services',
+  ACUTAAS: 'Chemicals',
+  ADANIENSOL: 'Energy & Power',
+  ADANIENT: 'Metals & Mining',
+  ADANIGREEN: 'Energy & Power',
+  ADANIPORTS: 'Infra & Capital Goods',
+  ADANIPOWER: 'Energy & Power',
+  ALKEM: 'Pharma',
+  AMBER: 'Consumer Durables',
+  AMBUJACEM: 'Cement & Construction',
+  ANANDRATHI: 'Financial Services',
+  ANGELONE: 'Financial Services',
+  APARINDS: 'Infra & Capital Goods',
+  APLAPOLLO: 'Metals & Mining',
+  APOLLOHOSP: 'Healthcare',
+  ASHOKLEY: 'Auto',
+  ASIANPAINT: 'Consumer Durables',
+  ASTRAL: 'Infra & Capital Goods',
+  ATHERENERG: 'Auto',
+  AUBANK: 'Private Bank',
+  AUROPHARMA: 'Pharma',
+  AXISBANK: 'Private Bank',
+  'BAJAJ-AUTO': 'Auto',
+  BAJAJFINSV: 'Financial Services',
+  BAJFINANCE: 'Financial Services',
+  BANDHANBNK: 'Private Bank',
+  BANKBARODA: 'PSU Bank',
+  BANKINDIA: 'PSU Bank',
+  BDL: 'Defence',
+  BEL: 'Defence',
+  BHARATFORG: 'Auto',
+  BHARTIARTL: 'Telecom',
+  BHEL: 'Infra & Capital Goods',
+  BIOCON: 'Pharma',
+  BLUESTARCO: 'Consumer Durables',
+  BOSCHLTD: 'Auto',
+  BPCL: 'Oil & Gas',
+  BRITANNIA: 'FMCG',
+  BSE: 'Financial Services',
+  CAMS: 'Financial Services',
+  CANBK: 'PSU Bank',
+  CDSL: 'Financial Services',
+  CGPOWER: 'Infra & Capital Goods',
+  CHOLAFIN: 'Financial Services',
+  CIPLA: 'Pharma',
+  COALINDIA: 'Metals & Mining',
+  COCHINSHIP: 'Defence',
+  COFORGE: 'IT',
+  COLPAL: 'FMCG',
+  CONCOR: 'Services & Logistics',
+  COROMANDEL: 'Chemicals',
+  CROMPTON: 'Consumer Durables',
+  CUB: 'Private Bank',
+  CUMMINSIND: 'Infra & Capital Goods',
+  DABUR: 'FMCG',
+  DATAPATTNS: 'Defence',
+  DELHIVERY: 'Services & Logistics',
+  DIVISLAB: 'Pharma',
+  DIXON: 'Consumer Durables',
+  DLF: 'Realty',
+  DMART: 'Consumer Tech & Retail',
+  DRREDDY: 'Pharma',
+  EICHERMOT: 'Auto',
+  ENRIN: 'Infra & Capital Goods',
+  ETERNAL: 'Consumer Tech & Retail',
+  FEDERALBNK: 'Private Bank',
+  FORCEMOT: 'Auto',
+  FORTIS: 'Healthcare',
+  GAIL: 'Oil & Gas',
+  GLENMARK: 'Pharma',
+  GMRAIRPORT: 'Infra & Capital Goods',
+  GODFRYPHLP: 'FMCG',
+  GODREJCP: 'FMCG',
+  GODREJPROP: 'Realty',
+  GRASIM: 'Cement & Construction',
+  'GVT&D': 'Infra & Capital Goods',
+  HAL: 'Defence',
+  HAVELLS: 'Consumer Durables',
+  HCLTECH: 'IT',
+  HDFCAMC: 'Financial Services',
+  HDFCBANK: 'Private Bank',
+  HDFCLIFE: 'Financial Services',
+  HEROMOTOCO: 'Auto',
+  HINDALCO: 'Metals & Mining',
+  HINDPETRO: 'Oil & Gas',
+  HINDUNILVR: 'FMCG',
+  HINDZINC: 'Metals & Mining',
+  HYUNDAI: 'Auto',
+  ICICIBANK: 'Private Bank',
+  ICICIGI: 'Financial Services',
+  ICICILIFE: 'Financial Services',
+  IDEA: 'Telecom',
+  IDFCFIRSTB: 'Private Bank',
+  INDHOTEL: 'Services & Logistics',
+  INDIANB: 'PSU Bank',
+  INDIGO: 'Services & Logistics',
+  INDUSINDBK: 'Private Bank',
+  INDUSTOWER: 'Telecom',
+  INFY: 'IT',
+  INOXWIND: 'Energy & Power',
+  IOC: 'Oil & Gas',
+  IRFC: 'Financial Services',
+  ITC: 'FMCG',
+  JINDALSTEL: 'Metals & Mining',
+  JIOFIN: 'Financial Services',
+  JSWENERGY: 'Energy & Power',
+  JSWSTEEL: 'Metals & Mining',
+  JUBLFOOD: 'Consumer Tech & Retail',
+  KALYANKJIL: 'Consumer Durables',
+  KARURVYSYA: 'Private Bank',
+  KAYNES: 'Infra & Capital Goods',
+  KEI: 'Infra & Capital Goods',
+  KFINTECH: 'Financial Services',
+  KOTAKBANK: 'Private Bank',
+  KPITTECH: 'IT',
+  LAURUSLABS: 'Pharma',
+  LICHSGFIN: 'Financial Services',
+  LICI: 'Financial Services',
+  LODHA: 'Realty',
+  LT: 'Infra & Capital Goods',
+  LTF: 'Financial Services',
+  LTM: 'IT',
+  LUPIN: 'Pharma',
+  'M&M': 'Auto',
+  MAHABANK: 'PSU Bank',
+  MANAPPURAM: 'Financial Services',
+  MANKIND: 'Pharma',
+  MARICO: 'FMCG',
+  MARUTI: 'Auto',
+  MAXHEALTH: 'Healthcare',
+  MAZDOCK: 'Defence',
+  MCX: 'Financial Services',
+  MFSL: 'Financial Services',
+  MOTHERSON: 'Auto',
+  MOTILALOFS: 'Financial Services',
+  MPHASIS: 'IT',
+  MUTHOOTFIN: 'Financial Services',
+  'NAM-INDIA': 'Financial Services',
+  NATIONALUM: 'Metals & Mining',
+  NAUKRI: 'Consumer Tech & Retail',
+  NAVINFLUOR: 'Chemicals',
+  NBCC: 'Infra & Capital Goods',
+  NESTLEIND: 'FMCG',
+  NHPC: 'Energy & Power',
+  NMDC: 'Metals & Mining',
+  NTPC: 'Energy & Power',
+  NYKAA: 'Consumer Tech & Retail',
+  OBEROIRLTY: 'Realty',
+  OFSS: 'IT',
+  OIL: 'Oil & Gas',
+  ONGC: 'Oil & Gas',
+  PAGEIND: 'Consumer Tech & Retail',
+  PATANJALI: 'FMCG',
+  PAYTM: 'Financial Services',
+  PERSISTENT: 'IT',
+  PETRONET: 'Oil & Gas',
+  PFC: 'Financial Services',
+  PGEL: 'Consumer Durables',
+  PHOENIXLTD: 'Realty',
+  PIDILITIND: 'Chemicals',
+  PIIND: 'Chemicals',
+  PNB: 'PSU Bank',
+  PNBHOUSING: 'Financial Services',
+  POLICYBZR: 'Financial Services',
+  POLYCAB: 'Infra & Capital Goods',
+  POWERGRID: 'Energy & Power',
+  POWERINDIA: 'Infra & Capital Goods',
+  PREMIERENE: 'Energy & Power',
+  PRESTIGE: 'Realty',
+  RADICO: 'FMCG',
+  RBLBANK: 'Private Bank',
+  RECLTD: 'Financial Services',
+  RELIANCE: 'Oil & Gas',
+  RVNL: 'Infra & Capital Goods',
+  SAGILITY: 'IT',
+  SAIL: 'Metals & Mining',
+  SBICARD: 'Financial Services',
+  SBILIFE: 'Financial Services',
+  SBIN: 'PSU Bank',
+  SHREECEM: 'Cement & Construction',
+  SHRIRAMFIN: 'Financial Services',
+  SIEMENS: 'Infra & Capital Goods',
+  SOLARINDS: 'Defence',
+  SONACOMS: 'Auto',
+  SRF: 'Chemicals',
+  SUNPHARMA: 'Pharma',
+  SUPREMEIND: 'Infra & Capital Goods',
+  SUZLON: 'Energy & Power',
+  SWIGGY: 'Consumer Tech & Retail',
+  SYRMA: 'Infra & Capital Goods',
+  TATACONSUM: 'FMCG',
+  TATAELXSI: 'IT',
+  TATAPOWER: 'Energy & Power',
+  TATASTEEL: 'Metals & Mining',
+  TCS: 'IT',
+  TECHM: 'IT',
+  TIINDIA: 'Auto',
+  TITAN: 'Consumer Durables',
+  TMPV: 'Auto',
+  TORNTPHARM: 'Pharma',
+  TRENT: 'Consumer Tech & Retail',
+  TVSMOTOR: 'Auto',
+  UJJIVANSFB: 'Private Bank',
+  ULTRACEMCO: 'Cement & Construction',
+  UNIONBANK: 'PSU Bank',
+  UNITDSPR: 'FMCG',
+  UNOMINDA: 'Auto',
+  UPL: 'Chemicals',
+  VBL: 'FMCG',
+  VEDL: 'Metals & Mining',
+  VMM: 'Consumer Tech & Retail',
+  VOLTAS: 'Consumer Durables',
+  WAAREEENER: 'Energy & Power',
+  WIPRO: 'IT',
+  YESBANK: 'Private Bank',
+  ZYDUSLIFE: 'Pharma',
+});
+
+/** @type {Readonly<Record<string, string>>} */
+const ALIAS_MAP = Object.freeze({
+  // Core 6 Benchmark Aliases
+  'NIFTY 50': 'NIFTY',
+  NIFTY50: 'NIFTY',
+  NIFTY_50: 'NIFTY',
+  'BANK NIFTY': 'BANKNIFTY',
+  'NIFTY BANK': 'BANKNIFTY',
+  BANK_NIFTY: 'BANKNIFTY',
+  'NSE BANK': 'BANKNIFTY',
+  'FIN NIFTY': 'FINNIFTY',
+  FIN_NIFTY: 'FINNIFTY',
+  'NIFTY FIN SERVICE': 'FINNIFTY',
+  'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
+  'NSE FINANCIAL SERVICES': 'FINNIFTY',
+  NIFTY_FIN_SERVICE: 'FINNIFTY',
+  NSE_FIN_SERVICE: 'FINNIFTY',
+  'MIDCAP NIFTY': 'MIDCPNIFTY',
+  MIDCAP_NIFTY: 'MIDCPNIFTY',
+  'NIFTY MID SELECT': 'MIDCPNIFTY',
+  'BSE SENSEX': 'SENSEX',
+  'INDIA VIX': 'INDIAVIX',
+  INDIA_VIX: 'INDIAVIX',
+
+  // NSE Sector Display & Underscore Aliases
+  'NSE IT': 'NIFTY_IT',
+  NSE_IT: 'NIFTY_IT',
+  'NSE AUTO': 'NIFTY_AUTO',
+  NSE_AUTO: 'NIFTY_AUTO',
+  'NSE PHARMA': 'NIFTY_PHARMA',
+  NSE_PHARMA: 'NIFTY_PHARMA',
+  'NSE PVT BANK': 'NIFTY_PVT_BANK',
+  NSE_PVT_BANK: 'NIFTY_PVT_BANK',
+  'NSE PSU BANK': 'NIFTY_PSU_BANK',
+  NSE_PSU_BANK: 'NIFTY_PSU_BANK',
+  'NSE FINSRV 25/50': 'NIFTY_FINSRV_25_50',
+  NSE_FINSRV_25_50: 'NIFTY_FINSRV_25_50',
+  'NSE FMCG': 'NIFTY_FMCG',
+  NSE_FMCG: 'NIFTY_FMCG',
+  'NSE METAL': 'NIFTY_METAL',
+  NSE_METAL: 'NIFTY_METAL',
+  'NSE ENERGY': 'NIFTY_ENERGY',
+  NSE_ENERGY: 'NIFTY_ENERGY',
+  'NSE OIL & GAS': 'NIFTY_OIL_GAS',
+  NSE_OIL_GAS: 'NIFTY_OIL_GAS',
+  'NSE REALTY': 'NIFTY_REALTY',
+  NSE_REALTY: 'NIFTY_REALTY',
+  'NSE MEDIA': 'NIFTY_MEDIA',
+  NSE_MEDIA: 'NIFTY_MEDIA',
+  'NSE HEALTHCARE': 'NIFTY_HEALTHCARE',
+  NSE_HEALTHCARE: 'NIFTY_HEALTHCARE',
+  'NSE CONSUMER DURABLES': 'NIFTY_CONSR_DURBL',
+  NSE_CONSR_DURBL: 'NIFTY_CONSR_DURBL',
+  'NSE CONSUMPTION': 'NIFTY_CONSUMPTION',
+  NSE_CONSUMPTION: 'NIFTY_CONSUMPTION',
+  'NSE INFRA': 'NIFTY_INFRA',
+  NSE_INFRA: 'NIFTY_INFRA',
+  'NSE PSE': 'NIFTY_PSE',
+  NSE_PSE: 'NIFTY_PSE',
+  'NSE INDIA DEFENCE': 'NIFTY_DEFENCE',
+  NSE_DEFENCE: 'NIFTY_DEFENCE',
+  'NSE SERVICES': 'NIFTY_SERVICES',
+  NSE_SERVICES: 'NIFTY_SERVICES',
+  'NSE INDIA MFG': 'NIFTY_INDIA_MFG',
+  NSE_INDIA_MFG: 'NIFTY_INDIA_MFG',
+  'NSE COMMODITIES': 'NIFTY_COMMODITIES',
+  NSE_COMMODITIES: 'NIFTY_COMMODITIES',
+
+  // Historical Equity Ticker Renames
+  TATAMOTORS: 'TMPV',
+  ZOMATO: 'ETERNAL',
+  LTIM: 'LTM',
+  'MCDOWELL-N': 'UNITDSPR',
+  MOTHERSUMI: 'MOTHERSON',
+  ICICIPRULI: 'ICICILIFE',
+  GMRINFRA: 'GMRAIRPORT',
+  ADANITRANS: 'ADANIENSOL',
+});
+
+/** @type {ReadonlyMap<string, readonly string[]>} */
+const ALIASES_BY_SYMBOL = (() => {
+  /** @type {Map<string, string[]>} */
+  const grouped = new Map();
+  for (const [alias, target] of Object.entries(ALIAS_MAP)) {
+    let list = grouped.get(target);
+    if (!list) {
+      list = [];
+      grouped.set(target, list);
+    }
+    list.push(alias);
+  }
+  /** @type {Map<string, readonly string[]>} */
+  const frozen = new Map();
+  for (const [sym, list] of grouped.entries()) {
+    list.sort((a, b) => a.localeCompare(b));
+    frozen.set(sym, Object.freeze(list));
+  }
+  return frozen;
+})();
+
+const EMPTY_ALIASES = Object.freeze([]);
+
+/**
+ * Returns the canonical verified sector for a stock symbol, or null if unknown.
+ *
+ * @param {unknown} symbol
+ * @returns {string | null}
+ */
+export function resolveStockSector(symbol) {
+  if (typeof symbol !== 'string' || !symbol.trim()) {
+    return null;
+  }
+  const upper = symbol.trim().toUpperCase();
+  return Object.hasOwn(STOCK_SECTOR_MAP, upper) ? STOCK_SECTOR_MAP[upper] : null;
+}
+
+/**
+ * Returns the frozen list of search/ticker aliases for a canonical symbol.
+ *
+ * @param {unknown} symbol
+ * @returns {readonly string[]}
+ */
+export function getInstrumentAliases(symbol) {
+  if (typeof symbol !== 'string' || !symbol.trim()) {
+    return EMPTY_ALIASES;
+  }
+  return ALIASES_BY_SYMBOL.get(symbol.trim().toUpperCase()) || EMPTY_ALIASES;
+}
+
+/**
+ * Creates a frozen, strictly shaped spot instrument descriptor with automatic
+ * sector backfill (for stocks) and reverse-indexed search aliases.
  *
  * @param {string} symbol
  * @param {string} name
@@ -95,14 +491,32 @@ export const FNO_SYNC_SCHEDULE = Object.freeze({
  * @param {boolean} isIndex
  * @param {'core-index' | 'sector-index' | 'stock'} category
  * @param {string} [sector]
+ * @param {number} [lotSize]
  * @returns {Readonly<InstrumentRecord>}
  */
-function defineInstrument(symbol, name, instrumentKey, isIndex, category, sector) {
+function defineInstrument(symbol, name, instrumentKey, isIndex, category, sector, lotSize) {
   /** @type {InstrumentRecord} */
   const item = { symbol, name, instrumentKey, isIndex, category };
-  if (sector !== undefined) {
-    item.sector = sector;
+
+  const resolvedSector =
+    typeof sector === 'string' && sector.trim()
+      ? sector.trim()
+      : category === 'stock'
+        ? resolveStockSector(symbol)
+        : null;
+  if (resolvedSector) {
+    item.sector = resolvedSector;
   }
+
+  if (typeof lotSize === 'number' && Number.isInteger(lotSize) && lotSize > 0) {
+    item.lotSize = lotSize;
+  }
+
+  const aliases = ALIASES_BY_SYMBOL.get(symbol);
+  if (aliases && aliases.length > 0) {
+    item.aliases = aliases;
+  }
+
   return Object.freeze(item);
 }
 
@@ -124,28 +538,28 @@ export const TRACKED_INDICES = Object.freeze([
 // ============================================================================
 
 export const TRACKED_SECTOR_INDICES = Object.freeze([
-  defineInstrument('NIFTY_IT', 'NSE IT', 'NSE_INDEX|Nifty IT', true, 'sector-index'),
-  defineInstrument('NIFTY_AUTO', 'NSE Auto', 'NSE_INDEX|Nifty Auto', true, 'sector-index'),
-  defineInstrument('NIFTY_PHARMA', 'NSE Pharma', 'NSE_INDEX|Nifty Pharma', true, 'sector-index'),
-  defineInstrument('NIFTY_PVT_BANK', 'NSE Pvt Bank', 'NSE_INDEX|Nifty Pvt Bank', true, 'sector-index'),
-  defineInstrument('NIFTY_PSU_BANK', 'NSE PSU Bank', 'NSE_INDEX|Nifty PSU Bank', true, 'sector-index'),
-  defineInstrument('NIFTY_FIN_SERVICE', 'NSE Financial Services', 'NSE_INDEX|Nifty Fin Service', true, 'sector-index'),
-  defineInstrument('NIFTY_FINSRV_25_50', 'NSE FinSrv 25/50', 'NSE_INDEX|Nifty FinSrv25 50', true, 'sector-index'),
-  defineInstrument('NIFTY_FMCG', 'NSE FMCG', 'NSE_INDEX|Nifty FMCG', true, 'sector-index'),
-  defineInstrument('NIFTY_METAL', 'NSE Metal', 'NSE_INDEX|Nifty Metal', true, 'sector-index'),
-  defineInstrument('NIFTY_ENERGY', 'NSE Energy', 'NSE_INDEX|Nifty Energy', true, 'sector-index'),
-  defineInstrument('NIFTY_OIL_GAS', 'NSE Oil & Gas', 'NSE_INDEX|NIFTY OIL AND GAS', true, 'sector-index'),
-  defineInstrument('NIFTY_REALTY', 'NSE Realty', 'NSE_INDEX|Nifty Realty', true, 'sector-index'),
-  defineInstrument('NIFTY_MEDIA', 'NSE Media', 'NSE_INDEX|Nifty Media', true, 'sector-index'),
-  defineInstrument('NIFTY_HEALTHCARE', 'NSE Healthcare', 'NSE_INDEX|NIFTY HEALTHCARE', true, 'sector-index'),
-  defineInstrument('NIFTY_CONSR_DURBL', 'NSE Consumer Durables', 'NSE_INDEX|NIFTY CONSR DURBL', true, 'sector-index'),
-  defineInstrument('NIFTY_CONSUMPTION', 'NSE Consumption', 'NSE_INDEX|Nifty Consumption', true, 'sector-index'),
-  defineInstrument('NIFTY_INFRA', 'NSE Infra', 'NSE_INDEX|Nifty Infra', true, 'sector-index'),
-  defineInstrument('NIFTY_PSE', 'NSE PSE', 'NSE_INDEX|Nifty PSE', true, 'sector-index'),
-  defineInstrument('NIFTY_DEFENCE', 'NSE India Defence', 'NSE_INDEX|Nifty Ind Defence', true, 'sector-index'),
-  defineInstrument('NIFTY_SERVICES', 'NSE Services', 'NSE_INDEX|Nifty Serv Sector', true, 'sector-index'),
-  defineInstrument('NIFTY_INDIA_MFG', 'NSE India Mfg', 'NSE_INDEX|NIFTY INDIA MFG', true, 'sector-index'),
-  defineInstrument('NIFTY_COMMODITIES', 'NSE Commodities', 'NSE_INDEX|Nifty Commodities', true, 'sector-index'),
+  defineInstrument('NIFTY_IT', 'NSE IT', 'NSE_INDEX|Nifty IT', true, 'sector-index', 'IT'),
+  defineInstrument('NIFTY_AUTO', 'NSE Auto', 'NSE_INDEX|Nifty Auto', true, 'sector-index', 'Auto'),
+  defineInstrument('NIFTY_PHARMA', 'NSE Pharma', 'NSE_INDEX|Nifty Pharma', true, 'sector-index', 'Pharma'),
+  defineInstrument('NIFTY_PVT_BANK', 'NSE Pvt Bank', 'NSE_INDEX|Nifty Pvt Bank', true, 'sector-index', 'Private Bank'),
+  defineInstrument('NIFTY_PSU_BANK', 'NSE PSU Bank', 'NSE_INDEX|Nifty PSU Bank', true, 'sector-index', 'PSU Bank'),
+  defineInstrument('NIFTY_FIN_SERVICE', 'NSE Financial Services', 'NSE_INDEX|Nifty Fin Service', true, 'sector-index', 'Financial Services'),
+  defineInstrument('NIFTY_FINSRV_25_50', 'NSE FinSrv 25/50', 'NSE_INDEX|Nifty FinSrv25 50', true, 'sector-index', 'Financial Services'),
+  defineInstrument('NIFTY_FMCG', 'NSE FMCG', 'NSE_INDEX|Nifty FMCG', true, 'sector-index', 'FMCG'),
+  defineInstrument('NIFTY_METAL', 'NSE Metal', 'NSE_INDEX|Nifty Metal', true, 'sector-index', 'Metals & Mining'),
+  defineInstrument('NIFTY_ENERGY', 'NSE Energy', 'NSE_INDEX|Nifty Energy', true, 'sector-index', 'Energy & Power'),
+  defineInstrument('NIFTY_OIL_GAS', 'NSE Oil & Gas', 'NSE_INDEX|NIFTY OIL AND GAS', true, 'sector-index', 'Oil & Gas'),
+  defineInstrument('NIFTY_REALTY', 'NSE Realty', 'NSE_INDEX|Nifty Realty', true, 'sector-index', 'Realty'),
+  defineInstrument('NIFTY_MEDIA', 'NSE Media', 'NSE_INDEX|Nifty Media', true, 'sector-index', 'Media'),
+  defineInstrument('NIFTY_HEALTHCARE', 'NSE Healthcare', 'NSE_INDEX|NIFTY HEALTHCARE', true, 'sector-index', 'Healthcare'),
+  defineInstrument('NIFTY_CONSR_DURBL', 'NSE Consumer Durables', 'NSE_INDEX|NIFTY CONSR DURBL', true, 'sector-index', 'Consumer Durables'),
+  defineInstrument('NIFTY_CONSUMPTION', 'NSE Consumption', 'NSE_INDEX|Nifty Consumption', true, 'sector-index', 'Consumer Tech & Retail'),
+  defineInstrument('NIFTY_INFRA', 'NSE Infra', 'NSE_INDEX|Nifty Infra', true, 'sector-index', 'Infra & Capital Goods'),
+  defineInstrument('NIFTY_PSE', 'NSE PSE', 'NSE_INDEX|Nifty PSE', true, 'sector-index', 'PSE'),
+  defineInstrument('NIFTY_DEFENCE', 'NSE India Defence', 'NSE_INDEX|Nifty Ind Defence', true, 'sector-index', 'Defence'),
+  defineInstrument('NIFTY_SERVICES', 'NSE Services', 'NSE_INDEX|Nifty Serv Sector', true, 'sector-index', 'Services & Logistics'),
+  defineInstrument('NIFTY_INDIA_MFG', 'NSE India Mfg', 'NSE_INDEX|NIFTY INDIA MFG', true, 'sector-index', 'Manufacturing'),
+  defineInstrument('NIFTY_COMMODITIES', 'NSE Commodities', 'NSE_INDEX|Nifty Commodities', true, 'sector-index', 'Commodities'),
 ]);
 
 // ============================================================================
@@ -373,7 +787,6 @@ export let TRACKED_STOCKS = Object.freeze([
   defineInstrument('YESBANK', 'YES BANK LIMITED', 'NSE_EQ|INE528G01035', false, 'stock'),
   defineInstrument('ZYDUSLIFE', 'ZYDUS LIFESCIENCES LTD', 'NSE_EQ|INE010B01027', false, 'stock'),
 ]);
-
 // ============================================================================
 // 4. ATOMIC MULTI-INDEX REGISTRY & PUB/SUB STATE
 // ============================================================================
@@ -392,7 +805,7 @@ let STOCK_SYMBOL_SET = new Set();
 /** @type {readonly string[]} */
 let TRACKED_SPOT_KEYS = Object.freeze([]);
 
-/** @type {Set<(event: { meta: Readonly<CatalogueMeta>, diff: { added: readonly string[], removed: readonly string[], keyChanged: readonly string[] } }) => void>} */
+/** @type {Set<(event: { meta: Readonly<CatalogueMeta>, diff: { added: readonly string[], removed: readonly string[], keyChanged: readonly string[], metaChanged: readonly string[] } }) => void>} */
 const catalogueListeners = new Set();
 
 /** @type {Readonly<CatalogueMeta>} */
@@ -495,7 +908,8 @@ function buildCatalogue(stocks) {
 }
 
 /**
- * Computes added, removed, and key-changed symbols between two stock snapshots.
+ * Computes added, removed, key-changed, and metadata-changed (sector/lotSize)
+ * symbols between two stock snapshots.
  *
  * @param {readonly Readonly<InstrumentRecord>[]} prevStocks
  * @param {readonly Readonly<InstrumentRecord>[]} nextStocks
@@ -503,12 +917,13 @@ function buildCatalogue(stocks) {
  *   readonly changed: boolean,
  *   readonly added: readonly string[],
  *   readonly removed: readonly string[],
- *   readonly keyChanged: readonly string[]
+ *   readonly keyChanged: readonly string[],
+ *   readonly metaChanged: readonly string[]
  * }}
  */
 function computeStockDiff(prevStocks, nextStocks) {
-  const prevMap = new Map(prevStocks.map((s) => [s.symbol, s.instrumentKey.toUpperCase()]));
-  const nextMap = new Map(nextStocks.map((s) => [s.symbol, s.instrumentKey.toUpperCase()]));
+  const prevMap = new Map(prevStocks.map((s) => [s.symbol, s]));
+  const nextMap = new Map(nextStocks.map((s) => [s.symbol, s]));
 
   /** @type {string[]} */
   const added = [];
@@ -516,13 +931,20 @@ function computeStockDiff(prevStocks, nextStocks) {
   const removed = [];
   /** @type {string[]} */
   const keyChanged = [];
+  /** @type {string[]} */
+  const metaChanged = [];
 
-  for (const [sym, key] of nextMap.entries()) {
-    const oldKey = prevMap.get(sym);
-    if (!oldKey) {
+  for (const [sym, nextRec] of nextMap.entries()) {
+    const prevRec = prevMap.get(sym);
+    if (!prevRec) {
       added.push(sym);
-    } else if (oldKey !== key) {
+    } else if (prevRec.instrumentKey.toUpperCase() !== nextRec.instrumentKey.toUpperCase()) {
       keyChanged.push(sym);
+    } else if (
+      (prevRec.sector || null) !== (nextRec.sector || null) ||
+      (prevRec.lotSize || null) !== (nextRec.lotSize || null)
+    ) {
+      metaChanged.push(sym);
     }
   }
 
@@ -535,12 +957,18 @@ function computeStockDiff(prevStocks, nextStocks) {
   added.sort();
   removed.sort();
   keyChanged.sort();
+  metaChanged.sort();
 
   return Object.freeze({
-    changed: added.length > 0 || removed.length > 0 || keyChanged.length > 0,
+    changed:
+      added.length > 0 ||
+      removed.length > 0 ||
+      keyChanged.length > 0 ||
+      metaChanged.length > 0,
     added: Object.freeze(added),
     removed: Object.freeze(removed),
     keyChanged: Object.freeze(keyChanged),
+    metaChanged: Object.freeze(metaChanged),
   });
 }
 
@@ -549,7 +977,7 @@ function computeStockDiff(prevStocks, nextStocks) {
  *
  * @param {readonly Readonly<InstrumentRecord>[]} stocks
  * @param {CatalogueMeta} meta
- * @param {{ readonly added: readonly string[], readonly removed: readonly string[], readonly keyChanged: readonly string[] }} [diff]
+ * @param {{ readonly added: readonly string[], readonly removed: readonly string[], readonly keyChanged: readonly string[], readonly metaChanged: readonly string[] }} [diff]
  */
 function publishCatalogue(stocks, meta, diff) {
   const next = buildCatalogue(stocks);
@@ -577,9 +1005,10 @@ function publishCatalogue(stocks, meta, diff) {
 publishCatalogue(TRACKED_STOCKS, catalogueMeta);
 
 /**
- * Subscribes to atomic F&O catalogue updates (called when stocks are added/removed).
+ * Subscribes to atomic F&O catalogue updates (called when stocks, keys,
+ * sectors, or exchange lot sizes rotate).
  *
- * @param {(event: { meta: Readonly<CatalogueMeta>, diff: { added: readonly string[], removed: readonly string[], keyChanged: readonly string[] } }) => void} listener
+ * @param {(event: { meta: Readonly<CatalogueMeta>, diff: { added: readonly string[], removed: readonly string[], keyChanged: readonly string[], metaChanged: readonly string[] } }) => void} listener
  * @returns {() => void}
  */
 export function subscribeCatalogue(listener) {
@@ -591,6 +1020,7 @@ export function subscribeCatalogue(listener) {
     catalogueListeners.delete(listener);
   };
 }
+
 /**
  * Validates calendar date formatting (YYYY-MM-DD).
  *
@@ -606,7 +1036,8 @@ function isValidDateString(value) {
 }
 
 /**
- * Validates and normalizes an incoming stock array into frozen InstrumentRecords.
+ * Validates and normalizes an incoming stock array into frozen InstrumentRecords,
+ * automatically backfilling verified sectors from STOCK_SECTOR_MAP when omitted.
  *
  * @param {unknown} rows
  * @returns {readonly Readonly<InstrumentRecord>[]}
@@ -649,9 +1080,23 @@ function normalizeStockRows(rows) {
         throw new Error(`[Instruments] Invalid sector value for ${symbol}`);
       }
       sector = rec.sector.trim();
+    } else {
+      const canonicalSector = resolveStockSector(symbol);
+      if (canonicalSector) {
+        sector = canonicalSector;
+      }
     }
 
-    normalized.push(defineInstrument(symbol, name, key, false, 'stock', sector));
+    /** @type {number | undefined} */
+    let lotSize;
+    if (rec.lotSize !== undefined && rec.lotSize !== null) {
+      const parsedLot = Number(rec.lotSize);
+      if (Number.isInteger(parsedLot) && parsedLot > 0 && parsedLot <= 1_000_000) {
+        lotSize = parsedLot;
+      }
+    }
+
+    normalized.push(defineInstrument(symbol, name, key, false, 'stock', sector, lotSize));
   }
 
   normalized.sort((a, b) => a.symbol.localeCompare(b.symbol));
@@ -662,7 +1107,7 @@ function normalizeStockRows(rows) {
  * Atomically publishes a validated F&O equity snapshot and returns updated metadata.
  * Rejects older source dates or older same-date timestamps to prevent stale rollbacks.
  *
- * @param {Array<{ symbol: string, name: string, instrumentKey: string, sector?: string }>} rows
+ * @param {Array<{ symbol: string, name: string, instrumentKey: string, sector?: string, lotSize?: number }>} rows
  * @param {{ sourceDate: string, updatedAt: number, source?: string, pass?: string | null }} meta
  * @returns {Readonly<CatalogueMeta>}
  */
@@ -728,85 +1173,6 @@ export function replaceStockUniverse(rows, meta) {
 export function getInstrumentCatalogueStatus() {
   return catalogueMeta;
 }
-
-/** @type {Readonly<Record<string, string>>} */
-const ALIAS_MAP = Object.freeze({
-  // Core 6 Benchmark Aliases
-  'NIFTY 50': 'NIFTY',
-  NIFTY50: 'NIFTY',
-  NIFTY_50: 'NIFTY',
-  'BANK NIFTY': 'BANKNIFTY',
-  'NIFTY BANK': 'BANKNIFTY',
-  BANK_NIFTY: 'BANKNIFTY',
-  'NSE BANK': 'BANKNIFTY',
-  'FIN NIFTY': 'FINNIFTY',
-  FIN_NIFTY: 'FINNIFTY',
-  'NIFTY FIN SERVICE': 'FINNIFTY',
-  'NIFTY FINANCIAL SERVICES': 'FINNIFTY',
-  'NSE FINANCIAL SERVICES': 'FINNIFTY',
-  NIFTY_FIN_SERVICE: 'FINNIFTY',
-  NSE_FIN_SERVICE: 'FINNIFTY',
-  'MIDCAP NIFTY': 'MIDCPNIFTY',
-  MIDCAP_NIFTY: 'MIDCPNIFTY',
-  'NIFTY MID SELECT': 'MIDCPNIFTY',
-  'BSE SENSEX': 'SENSEX',
-  'INDIA VIX': 'INDIAVIX',
-  INDIA_VIX: 'INDIAVIX',
-
-  // NSE Sector Display & Underscore Aliases
-  'NSE IT': 'NIFTY_IT',
-  NSE_IT: 'NIFTY_IT',
-  'NSE AUTO': 'NIFTY_AUTO',
-  NSE_AUTO: 'NIFTY_AUTO',
-  'NSE PHARMA': 'NIFTY_PHARMA',
-  NSE_PHARMA: 'NIFTY_PHARMA',
-  'NSE PVT BANK': 'NIFTY_PVT_BANK',
-  NSE_PVT_BANK: 'NIFTY_PVT_BANK',
-  'NSE PSU BANK': 'NIFTY_PSU_BANK',
-  NSE_PSU_BANK: 'NIFTY_PSU_BANK',
-  'NSE FINSRV 25/50': 'NIFTY_FINSRV_25_50',
-  NSE_FINSRV_25_50: 'NIFTY_FINSRV_25_50',
-  'NSE FMCG': 'NIFTY_FMCG',
-  NSE_FMCG: 'NIFTY_FMCG',
-  'NSE METAL': 'NIFTY_METAL',
-  NSE_METAL: 'NIFTY_METAL',
-  'NSE ENERGY': 'NIFTY_ENERGY',
-  NSE_ENERGY: 'NIFTY_ENERGY',
-  'NSE OIL & GAS': 'NIFTY_OIL_GAS',
-  NSE_OIL_GAS: 'NIFTY_OIL_GAS',
-  'NSE REALTY': 'NIFTY_REALTY',
-  NSE_REALTY: 'NIFTY_REALTY',
-  'NSE MEDIA': 'NIFTY_MEDIA',
-  NSE_MEDIA: 'NIFTY_MEDIA',
-  'NSE HEALTHCARE': 'NIFTY_HEALTHCARE',
-  NSE_HEALTHCARE: 'NIFTY_HEALTHCARE',
-  'NSE CONSUMER DURABLES': 'NIFTY_CONSR_DURBL',
-  NSE_CONSR_DURBL: 'NIFTY_CONSR_DURBL',
-  'NSE CONSUMPTION': 'NIFTY_CONSUMPTION',
-  NSE_CONSUMPTION: 'NIFTY_CONSUMPTION',
-  'NSE INFRA': 'NIFTY_INFRA',
-  NSE_INFRA: 'NIFTY_INFRA',
-  'NSE PSE': 'NIFTY_PSE',
-  NSE_PSE: 'NIFTY_PSE',
-  'NSE INDIA DEFENCE': 'NIFTY_DEFENCE',
-  NSE_DEFENCE: 'NIFTY_DEFENCE',
-  'NSE SERVICES': 'NIFTY_SERVICES',
-  NSE_SERVICES: 'NIFTY_SERVICES',
-  'NSE INDIA MFG': 'NIFTY_INDIA_MFG',
-  NSE_INDIA_MFG: 'NIFTY_INDIA_MFG',
-  'NSE COMMODITIES': 'NIFTY_COMMODITIES',
-  NSE_COMMODITIES: 'NIFTY_COMMODITIES',
-
-  // Historical Equity Ticker Renames
-  TATAMOTORS: 'TMPV',
-  ZOMATO: 'ETERNAL',
-  LTIM: 'LTM',
-  'MCDOWELL-N': 'UNITDSPR',
-  MOTHERSUMI: 'MOTHERSON',
-  ICICIPRULI: 'ICICILIFE',
-  GMRINFRA: 'GMRAIRPORT',
-  ADANITRANS: 'ADANIENSOL',
-});
 
 /**
  * Resolves a known alias only if its target exists in the active catalogue.
@@ -970,7 +1336,7 @@ export function getCatalogueSnapshot() {
 }
 
 /**
- * Ranks instruments matching a symbol or company-name prefix/substring query.
+ * Ranks instruments matching a symbol, alias, sector, or company-name query.
  *
  * @param {string} query
  * @param {number} [limit]
@@ -988,16 +1354,20 @@ export function searchInstruments(query, limit = 20) {
   for (const item of ALL_INSTRUMENTS) {
     const sym = item.symbol.toUpperCase();
     const name = item.name.toUpperCase();
+    const sector = item.sector ? item.sector.toUpperCase() : '';
+    const aliases = item.aliases || EMPTY_ALIASES;
     let score = 0;
     if (sym === clean) {
       score = 100;
     } else if (sym.startsWith(clean)) {
       score = 80;
+    } else if (aliases.some((a) => a === clean || a.startsWith(clean))) {
+      score = 70;
     } else if (name.startsWith(clean)) {
       score = 60;
     } else if (sym.includes(clean)) {
       score = 40;
-    } else if (name.includes(clean)) {
+    } else if (name.includes(clean) || (sector && sector.includes(clean))) {
       score = 20;
     }
     if (score > 0) {
@@ -1010,7 +1380,8 @@ export function searchInstruments(query, limit = 20) {
 }
 
 /**
- * Atomically saves the active F&O stock universe to disk for fast Render restarts.
+ * Atomically saves the active F&O stock universe (with verified sectors and
+ * live exchange lot sizes) to disk for fast Render restarts.
  *
  * @param {string} [cacheDir]
  * @returns {boolean}
@@ -1033,7 +1404,7 @@ export function saveUniverseSnapshotToDisk(cacheDir = CONFIG.PATHS.CACHE_DIR) {
       sourceDate: catalogueMeta.sourceDate,
       updatedAt: catalogueMeta.updatedAt || Date.now(),
       stocks: TRACKED_STOCKS.map((item) => {
-        /** @type {{ symbol: string, name: string, instrumentKey: string, sector?: string }} */
+        /** @type {{ symbol: string, name: string, instrumentKey: string, sector?: string, lotSize?: number }} */
         const row = {
           symbol: item.symbol,
           name: item.name,
@@ -1041,6 +1412,9 @@ export function saveUniverseSnapshotToDisk(cacheDir = CONFIG.PATHS.CACHE_DIR) {
         };
         if (item.sector) {
           row.sector = item.sector;
+        }
+        if (typeof item.lotSize === 'number' && item.lotSize > 0) {
+          row.lotSize = item.lotSize;
         }
         return row;
       }),
@@ -1064,7 +1438,8 @@ export function saveUniverseSnapshotToDisk(cacheDir = CONFIG.PATHS.CACHE_DIR) {
 
 /**
  * Restores a newer validated F&O stock snapshot from disk if present.
- * Never rolls back to a snapshot older than the bundled baseline.
+ * Never rolls back to a snapshot older than the bundled baseline, and
+ * automatically backfills sectors via normalizeStockRows().
  *
  * @param {string} [cacheDir]
  * @returns {boolean}
@@ -1129,11 +1504,12 @@ function resolveNseMasterUrl() {
 
 /**
  * Parses official Upstox NSE.json.gz rows to extract all currently active
- * NSE_FO equity option underlyings (100% spot NSE_EQ|ISIN keys; zero futures).
+ * NSE_FO equity option underlyings (100% spot NSE_EQ|ISIN keys; zero futures),
+ * preserving verified primary sectors and capturing real exchange lot sizes.
  *
  * @param {unknown} rows
  * @param {string} todayIst
- * @returns {Array<{ symbol: string, name: string, instrumentKey: string, sector?: string }>}
+ * @returns {Array<{ symbol: string, name: string, instrumentKey: string, sector?: string, lotSize?: number }>}
  */
 function extractActiveFnoEquities(rows, todayIst) {
   if (!Array.isArray(rows) || rows.length === 0) {
@@ -1167,7 +1543,7 @@ function extractActiveFnoEquities(rows, todayIst) {
   }
 
   // Pass B: Identify every NSE_EQ spot underlying with active CE/PE option contracts (expiry >= todayIst).
-  /** @type {Map<string, { symbol: string, name: string, instrumentKey: string, sector?: string }>} */
+  /** @type {Map<string, { symbol: string, name: string, instrumentKey: string, sector?: string, lotSize?: number }>} */
   const activeByKey = new Map();
 
   for (const raw of rows) {
@@ -1198,7 +1574,21 @@ function extractActiveFnoEquities(rows, todayIst) {
     const underlyingKey = typeof row.underlying_key === 'string'
       ? row.underlying_key.trim().toUpperCase()
       : '';
-    if (!NSE_EQUITY_KEY_RE.test(underlyingKey) || activeByKey.has(underlyingKey)) {
+    if (!NSE_EQUITY_KEY_RE.test(underlyingKey)) {
+      continue;
+    }
+
+    const parsedLot = Number(row.lot_size);
+    const validLot =
+      Number.isInteger(parsedLot) && parsedLot > 0 && parsedLot <= 1_000_000
+        ? parsedLot
+        : undefined;
+
+    const already = activeByKey.get(underlyingKey);
+    if (already) {
+      if (already.lotSize === undefined && validLot !== undefined) {
+        already.lotSize = validLot;
+      }
       continue;
     }
 
@@ -1211,14 +1601,18 @@ function extractActiveFnoEquities(rows, todayIst) {
       continue;
     }
 
-    // Preserve any previously attached verified metadata/sector; never invent unknown sectors.
+    // Preserve verified sector from active record or canonical STOCK_SECTOR_MAP; never guess unknown tickers.
     const existing = BY_KEY_MAP.get(underlyingKey) || BY_SYMBOL_MAP.get(symbol);
     const name = cashMeta?.name || existing?.name || symbol;
+    const verifiedSector = existing?.sector || resolveStockSector(symbol) || undefined;
 
-    /** @type {{ symbol: string, name: string, instrumentKey: string, sector?: string }} */
+    /** @type {{ symbol: string, name: string, instrumentKey: string, sector?: string, lotSize?: number }} */
     const entry = { symbol, name, instrumentKey: underlyingKey };
-    if (existing?.sector) {
-      entry.sector = existing.sector;
+    if (verifiedSector) {
+      entry.sector = verifiedSector;
+    }
+    if (validLot !== undefined) {
+      entry.lotSize = validLot;
     }
 
     activeByKey.set(underlyingKey, entry);
@@ -1244,8 +1638,9 @@ let syncInFlight = null;
 
 /**
  * Downloads the official public Upstox NSE instrument master (no OAuth token required),
- * validates active NSE F&O equity underlyings, diffs against the current catalogue,
- * publishes atomically only on real changes, and persists to disk.
+ * decompresses asynchronously off the main thread, validates active NSE F&O equity
+ * underlyings + exchange lot sizes, diffs against the current catalogue, publishes
+ * atomically on real changes, and persists to disk.
  *
  * @param {{ pass?: string, persistToDisk?: boolean }} [options]
  * @returns {Promise<{
@@ -1283,7 +1678,8 @@ export async function syncFnoUniverseFromUpstox({
       }
 
       const compressed = Buffer.from(await response.arrayBuffer());
-      const rows = JSON.parse(gunzipSync(compressed).toString('utf8'));
+      const decompressed = await gunzipAsync(compressed);
+      const rows = JSON.parse(decompressed.toString('utf8'));
       const activeEquities = extractActiveFnoEquities(rows, todayIst);
 
       const prevRevision = catalogueMeta.revision;
@@ -1302,7 +1698,7 @@ export async function syncFnoUniverseFromUpstox({
 
       console.log(
         `[Instruments] F&O sync (${pass}) OK: ${TRACKED_STOCKS.length} stocks | ` +
-        `changed=${changed} (+${diff.added.length}/-${diff.removed.length}) | rev=${updatedMeta.revision}.`
+        `changed=${changed} (+${diff.added.length}/-${diff.removed.length}/~${diff.metaChanged.length}) | rev=${updatedMeta.revision}.`
       );
 
       return {
@@ -1439,6 +1835,9 @@ export function startDailyFnoUniverseScheduler({
   }
 
   const timer = setInterval(evaluateSchedule, FNO_SYNC_SCHEDULE.POLL_INTERVAL_MS);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
 
   return {
     stop() {

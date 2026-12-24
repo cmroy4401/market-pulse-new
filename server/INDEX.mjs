@@ -14,12 +14,14 @@
  *     - Uses CONFIG.resolveCorsOrigin() for exact, multi-origin & *.pages.dev
  *       allowlisting with ETag / Retry-After / X-Refresh-Throttled exposed.
  *     - Render-tuned HTTP keep-alive & header timeouts (SSE exempted from
- *       requestTimeout), URL length guard, and security headers.
- *     - Overlap-safe background schedulers (session-aware ATM sweep with
- *       marketCache.replaceAtmPremiums + SSE fan-out, Flow Engine refresh,
- *       and daily IST catalogue rotation propagating to provider & cache).
+ *       requestTimeout), URL length guard, pathname write-back normalization,
+ *       and security headers.
+ *     - Overlap-safe background schedulers with per-task auto-clearing error
+ *       state, dirty-checked disk persistence, session-aware ATM sweep, Flow
+ *       Engine refresh, and structural-only catalogue rotation propagation.
  *     - Single-source SSE tick broadcast via provider.onTickBatch(batch, entry)
- *       using entry.seq (no duplicate push inside startFeed).
+ *       using entry.seq plus cold-boot broadcastSnapshot({ onlyAwaiting: true })
+ *       promotion after initial REST spot snapshot hydration.
  *     - Two-phase SIGINT/SIGTERM graceful drain (503 /health -> SSE shutdown
  *       event -> HTTP close -> disk snapshot save -> subsystem teardown).
  *     - Main-module entry guard so Termux can import/test createAppServer()
@@ -32,8 +34,8 @@
  *              server/PROVIDERS/INDEX.mjs, server/ROUTES/*
  *   - Exports: createAppServer, startServer
  *   - State:   http.Server handle, shuttingDown flag, scheduler timer handle
- *              with inFlight guards, daily F&O scheduler object, catalogue
- *              unsubscribe handle, and safety shutdown timer.
+ *              with inFlight guards & per-task error state, daily F&O scheduler
+ *              object, catalogue unsubscribe handle, and safety shutdown timer.
  *
  * Connected Modules:
  *   - Imports: All 17 modular files under server/
@@ -88,7 +90,6 @@ const FLOW_REFRESH_OPEN_MS = 45_000;
 const FLOW_REFRESH_CLOSED_MS = 10 * 60_000;
 const SCHEDULER_TICK_MS = 5_000;
 const DISK_SAVE_INTERVAL_MS = 30_000;
-
 
 const BASE_SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -214,7 +215,8 @@ function writeJson(req, res, statusCode, payload, extraHeaders = {}) {
 }
 
 /**
- * Normalizes request pathname safely (collapses trailing/double slashes).
+ * Normalizes request pathname safely (collapses trailing/double slashes and
+ * writes the canonical pathname back onto `url` for downstream route parsers).
  *
  * @param {string} rawUrl
  * @returns {{ ok: true, url: URL, pathname: string } | { ok: false, status: number, code: string, error: string }}
@@ -242,6 +244,7 @@ function parseSafeRequestUrl(rawUrl) {
     const collapsed = parsed.pathname.replace(/\/{2,}/g, '/');
     const normalized =
       collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+    parsed.pathname = normalized;
     return { ok: true, url: parsed, pathname: normalized };
   } catch {
     return {
@@ -287,7 +290,13 @@ export function createAppServer(overrides = {}) {
   /** @type {{ stop?: () => void, triggerNow?: (reason?: string) => Promise<unknown>, getSyncState?: () => Record<string, unknown> } | null} */
   let fnoScheduler = null;
 
-    const schedulerState = {
+  const taskErrors = {
+    atm: /** @type {string | null} */ (null),
+    flow: /** @type {string | null} */ (null),
+    disk: /** @type {string | null} */ (null),
+  };
+
+  const schedulerState = {
     lastAtmSweepAt: /** @type {number | null} */ (null),
     lastFlowRefreshAt: /** @type {number | null} */ (null),
     lastDiskSaveAt: /** @type {number | null} */ (null),
@@ -297,6 +306,19 @@ export function createAppServer(overrides = {}) {
     lastError: /** @type {string | null} */ (null),
   };
 
+  /**
+   * Records or clears one background task's error and recomputes `lastError`
+   * so recovered sweeps never leave stale boot errors in `/api/status`.
+   *
+   * @param {'atm' | 'flow' | 'disk'} task
+   * @param {unknown} err
+   */
+  function setTaskError(task, err) {
+    taskErrors[task] =
+      err === null ? null : err instanceof Error ? err.message : String(err);
+    schedulerState.lastError =
+      taskErrors.flow || taskErrors.atm || taskErrors.disk || null;
+  }
 
   // 1. Core state stores & engines (exact CONFIG.PATHS.CACHE_DIR & contracts)
   const marketCache =
@@ -355,11 +377,10 @@ export function createAppServer(overrides = {}) {
   });
 
   // Real daily F&O universe sync hook wired to scheduler & POST /api/instruments/sync
-    const runFnoSync = async (opts) => {
+  const runFnoSync = async (opts) => {
     const reason = opts?.reason || 'manual-api';
     return syncFnoUniverseFromUpstox({ pass: reason });
   };
-
 
   const instrumentsRoute = createInstrumentsRoute({
     getSchedulerState: () => ({ ...schedulerState }),
@@ -417,31 +438,42 @@ export function createAppServer(overrides = {}) {
     }
   }
 
-  // Propagate daily catalogue rotations into provider, marketCache & SSE clients
+  // Propagate structural daily catalogue rotations into provider & marketCache;
+  // metadata-only updates (lotSize / sector backfill) keep WS & option maps warm.
   const unsubCatalogue = subscribeCatalogue((event) => {
-    if (hasMethod(provider, 'setUniverse')) {
-      try {
-        /** @type {Function} */ (provider.setUniverse)(ALL_INSTRUMENTS);
-      } catch {
-        // Keep active universe if provider swap throws.
+    const diff = event?.diff;
+    const isStructural =
+      !diff ||
+      (Array.isArray(diff.added) && diff.added.length > 0) ||
+      (Array.isArray(diff.removed) && diff.removed.length > 0) ||
+      (Array.isArray(diff.keyChanged) && diff.keyChanged.length > 0);
+
+    if (isStructural) {
+      if (hasMethod(provider, 'setUniverse')) {
+        try {
+          /** @type {Function} */ (provider.setUniverse)(ALL_INSTRUMENTS);
+        } catch {
+          // Keep active universe if provider swap throws.
+        }
+      }
+      if (hasMethod(marketCache, 'setUniverse')) {
+        try {
+          marketCache.setUniverse(ALL_INSTRUMENTS);
+        } catch {
+          // Keep active cache universe if swap throws.
+        }
       }
     }
-    if (hasMethod(marketCache, 'setUniverse')) {
-      try {
-        marketCache.setUniverse(ALL_INSTRUMENTS);
-      } catch {
-        // Keep active cache universe if swap throws.
-      }
-    }
+
     streamRoute.broadcastStatus({
       event: 'catalogue-rotated',
+      structural: isStructural,
       revision: event?.meta?.revision ?? null,
       totalUniqueSpotCount: ALL_INSTRUMENTS.length,
     });
   });
   unsubscribers.push(unsubCatalogue);
-
-  // 4. Overlap-safe background scheduler loop (ATM sweep + Flow Engine refresh)
+  // 4. Overlap-safe background scheduler loop (ATM sweep + Flow Engine + dirty disk save)
   /** @type {NodeJS.Timeout | null} */
   let schedulerTimer = null;
 
@@ -466,21 +498,21 @@ export function createAppServer(overrides = {}) {
       Promise.resolve()
         .then(() => /** @type {Function} */ (provider.refreshAtmOptionPremiums)())
         .then((premiums) => {
+          setTaskError('atm', null);
           if (premiums && typeof premiums === 'object' && Object.keys(premiums).length > 0) {
             marketCache.replaceAtmPremiums(premiums);
             streamRoute.broadcastAtmPremiums(premiums, Date.now());
           }
         })
         .catch((err) => {
-          schedulerState.lastError =
-            err instanceof Error ? err.message : String(err);
+          setTaskError('atm', err);
         })
         .finally(() => {
           schedulerState.atmInFlight = false;
         });
     }
 
-        if (
+    if (
       !schedulerState.flowInFlight &&
       hasMethod(flowEngine, 'getMarket') &&
       (schedulerState.lastFlowRefreshAt === null ||
@@ -490,16 +522,23 @@ export function createAppServer(overrides = {}) {
       schedulerState.lastFlowRefreshAt = now;
       Promise.resolve()
         .then(() => flowEngine.getMarket({ force: false }))
+        .then(() => {
+          setTaskError('flow', null);
+        })
         .catch((err) => {
-          schedulerState.lastError =
-            err instanceof Error ? err.message : String(err);
+          setTaskError('flow', err);
         })
         .finally(() => {
           schedulerState.flowInFlight = false;
         });
     }
 
+    const hasUnsavedChanges = hasMethod(marketCache, 'getSummary')
+      ? Boolean(marketCache.getSummary()?.unsavedChanges)
+      : true;
+
     if (
+      hasUnsavedChanges &&
       !schedulerState.diskSaveInFlight &&
       hasMethod(marketCache, 'saveToDiskAsync') &&
       (schedulerState.lastDiskSaveAt === null ||
@@ -509,16 +548,17 @@ export function createAppServer(overrides = {}) {
       schedulerState.lastDiskSaveAt = now;
       Promise.resolve()
         .then(() => /** @type {Function} */ (marketCache.saveToDiskAsync)())
+        .then(() => {
+          setTaskError('disk', null);
+        })
         .catch((err) => {
-          schedulerState.lastError =
-            err instanceof Error ? err.message : String(err);
+          setTaskError('disk', err);
         })
         .finally(() => {
           schedulerState.diskSaveInFlight = false;
         });
     }
   }
-
 
   // 5. Primary HTTP Request Dispatcher (O(1) prefix routing)
   const server = http.createServer(async (req, res) => {
@@ -666,7 +706,8 @@ export function createAppServer(overrides = {}) {
 
   /**
    * Starts non-blocking background warm-up (news pool, daily F&O scheduler,
-   * initial REST quote snapshot, Upstox WS startFeed, and ATM/Flow schedulers).
+   * initial REST quote snapshot + SSE promotion, Upstox WS startFeed, and
+   * ATM/Flow schedulers).
    */
   function startBackgroundServices() {
     if (started || shuttingDown) {
@@ -695,8 +736,11 @@ export function createAppServer(overrides = {}) {
         Promise.resolve()
           .then(() => /** @type {Function} */ (provider.fetchSnapshotQuotes)())
           .then((quotes) => {
-            if (quotes && typeof quotes === 'object') {
+            if (quotes && typeof quotes === 'object' && Object.keys(quotes).length > 0) {
               marketCache.mergeQuotes(quotes);
+              if (hasMethod(streamRoute, 'broadcastSnapshot')) {
+                streamRoute.broadcastSnapshot({ onlyAwaiting: true });
+              }
             }
           })
           .catch((err) => {

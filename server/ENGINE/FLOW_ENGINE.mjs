@@ -6,13 +6,14 @@
  * ============================================================================
  *
  * Single Responsibility:
- *   Download official Upstox NSE/BSE gzip option metadata, sweep real Upstox
- *   v2 option chains across tracked spot indices and F&O equities via the
- *   shared pooled HTTP client (<= 4 workers, auth fail-fast, circuit breaker),
- *   encode Schema-1 snapshots using MARKET_FILE, and compute zero-fabrication
- *   server-side institutional analytics (Dealer GEX & Zero-Gamma Flip,
- *   Call/Put OI Walls & Max Pain, OI/Volume/OI-Change PCR, and Intraday ATM
- *   Drift + Straddle %) with session-aware same-day SWR caching.
+ *   Download official Upstox NSE/BSE gzip option metadata asynchronously off
+ *   the main thread, sweep real Upstox v2 option chains across tracked spot
+ *   indices and F&O equities via the shared pooled HTTP client (<= 4 workers,
+ *   auth fail-fast, circuit breaker), encode Schema-1 snapshots using
+ *   MARKET_FILE, and compute zero-fabrication server-side institutional
+ *   analytics (Spot-Shift Dealer GEX & Zero-Gamma Flip, Call/Put OI Walls &
+ *   Max Pain, OI/Volume/OI-Change PCR, and Session-Locked Intraday ATM Drift
+ *   + Straddle %) with session-aware same-day SWR caching.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  server/CONFIG.mjs (CONFIG, getIstDateKey, hasUpstoxToken, isIstMarketSession)
@@ -24,10 +25,10 @@
  *              server/UTILS/CACHE_STORE.mjs (resolveSessionTtlMs)
  *              server/ENGINE/MARKET_FILE.mjs (encodeOptionSeries, validateSchema1Snapshot)
  *   - Exports: computeSeriesAnalytics, createFlowEngine
- *   - State:   Per-instance option-contract master Map, revision-locked Schema-1
- *              snapshot + O(1) series/analytics Maps, same-day open-ATM drift
- *              Map, bounded 390-slot IST minutes ring buffer, in-flight promises,
- *              and daily catalogue rotation subscription.
+ *   - State:   Per-instance option-contract master Map, structural-revision-
+ *              locked Schema-1 snapshot + O(1) series/analytics Maps, session-
+ *              locked open-ATM drift Map, session-gated 390-slot IST minutes
+ *              ring buffer, in-flight promises, and catalogue subscription.
  *
  * Connected Modules:
  *   - Imports: server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
@@ -38,7 +39,8 @@
  * ============================================================================
  */
 
-import { gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import {
   CONFIG,
   getIstDateKey,
@@ -65,6 +67,8 @@ import {
   validateSchema1Snapshot,
 } from './MARKET_FILE.mjs';
 
+const gunzipAsync = promisify(gunzip);
+
 const IST_OFFSET_MS = CONFIG.MARKET_SESSION.IST_OFFSET_MINUTES * 60_000;
 const MASTER_MAX_GZIP_BYTES = 24 * 1024 * 1024; // 24 MB streaming cap
 const CLOSED_FRESH_TTL_MS = 5 * 60_000;
@@ -72,6 +76,14 @@ const OPEN_SWR_MAX_STALE_MS = 5 * 60_000;
 const CLOSED_SWR_MAX_STALE_MS = 15 * 60_000;
 const MAX_MINUTES_HISTORY = 390;
 const TOP_WALL_LIMIT = 3;
+
+const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
+const YEAR_MS = 365 * 24 * 60 * 60_000;
+const MIN_TTX_YEARS = 1 / (365 * 24); // 1-hour floor for 0DTE numerical stability
+const FLIP_GRID_STEPS = 48;
+const FLIP_BISECT_ITERS = 12;
+const FLIP_SPOT_BAND_PCT = 0.12;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * Priority order for core option indices so benchmark indices always lead sweeps.
@@ -175,6 +187,174 @@ function round3(value) {
 }
 
 /**
+ * Normalizes Upstox option IV (percentage e.g. 14.5 or decimal e.g. 0.145)
+ * into a bounded decimal volatility [0.01, 5.0] or null.
+ *
+ * @param {unknown} rawIv
+ * @returns {number | null}
+ */
+function normalizeIvDecimal(rawIv) {
+  const n = toPositive(rawIv);
+  if (n === null) {
+    return null;
+  }
+  const dec = n > 1 ? n / 100 : n;
+  return dec >= 0.01 && dec <= 5.0 ? dec : null;
+}
+
+/**
+ * Computes annualized time-to-expiry in years until NSE/BSE 15:30 IST close
+ * (10:00 UTC) on the expiry date, floored at 1 hour for 0DTE stability.
+ *
+ * @param {unknown} expiryDateStr
+ * @param {number} nowMs
+ * @returns {number | null}
+ */
+function resolveTimeToExpiryYears(expiryDateStr, nowMs) {
+  if (typeof expiryDateStr !== 'string' || !ISO_DATE_RE.test(expiryDateStr)) {
+    return null;
+  }
+  const closeUtcMs = Date.parse(`${expiryDateStr}T10:00:00.000Z`);
+  if (!Number.isFinite(closeUtcMs)) {
+    return null;
+  }
+  const remainingMs = closeUtcMs - nowMs;
+  if (remainingMs <= 0) {
+    return MIN_TTX_YEARS;
+  }
+  return Math.max(MIN_TTX_YEARS, remainingMs / YEAR_MS);
+}
+
+/**
+ * Zero-drift Black-Scholes gamma evaluated at hypothetical spot `spotPrice`.
+ *
+ * @param {number} spotPrice
+ * @param {number} strike
+ * @param {number} sqrtT
+ * @param {number} sigma
+ * @returns {number}
+ */
+function bsGamma(spotPrice, strike, sqrtT, sigma) {
+  const denom = sigma * sqrtT;
+  if (spotPrice <= 0 || strike <= 0 || denom <= 0) {
+    return 0;
+  }
+  const d1 = (Math.log(spotPrice / strike) + 0.5 * denom * denom) / denom;
+  const pdf = INV_SQRT_2PI * Math.exp(-0.5 * d1 * d1);
+  return pdf / (spotPrice * denom);
+}
+
+/**
+ * Solves for the institutional Spot-Shift Zero-Gamma Flip Strike where total
+ * dealer NetGEX(S') crosses 0, choosing the root closest to current spot.
+ * Uses only real Upstox OI and IV legs; returns null if no crossing exists.
+ *
+ * @param {Array<{ strike: number, ceOi: number, ceSigma: number | null, peOi: number, peSigma: number | null }>} bsLegs
+ * @param {number} spot
+ * @param {number} lot
+ * @param {number} ttxYears
+ * @returns {number | null}
+ */
+function solveZeroGammaFlip(bsLegs, spot, lot, ttxYears) {
+  if (bsLegs.length < 2 || spot <= 0 || lot <= 0 || ttxYears <= 0) {
+    return null;
+  }
+
+  const minStrike = bsLegs[0].strike;
+  const maxStrike = bsLegs[bsLegs.length - 1].strike;
+  const lo = Math.max(minStrike, spot * (1 - FLIP_SPOT_BAND_PCT));
+  const hi = Math.min(maxStrike, spot * (1 + FLIP_SPOT_BAND_PCT));
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo >= hi) {
+    return null;
+  }
+
+  const sqrtT = Math.sqrt(ttxYears);
+
+  /**
+   * Evaluates total dealer Net GEX at hypothetical spot level `s`.
+   *
+   * @param {number} s
+   * @returns {number}
+   */
+  function evalNetGex(s) {
+    const scale = lot * s * s * 0.01;
+    let total = 0;
+    for (const leg of bsLegs) {
+      if (leg.ceOi > 0 && leg.ceSigma !== null) {
+        total += leg.ceOi * bsGamma(s, leg.strike, sqrtT, leg.ceSigma) * scale;
+      }
+      if (leg.peOi > 0 && leg.peSigma !== null) {
+        total -= leg.peOi * bsGamma(s, leg.strike, sqrtT, leg.peSigma) * scale;
+      }
+    }
+    return total;
+  }
+
+  /** @type {number[]} */
+  const probes = [];
+  const step = (hi - lo) / FLIP_GRID_STEPS;
+  for (let i = 0; i <= FLIP_GRID_STEPS; i += 1) {
+    probes.push(lo + step * i);
+  }
+  if (spot > lo && spot < hi) {
+    probes.push(spot);
+    probes.sort((a, b) => a - b);
+  }
+
+  let bestFlip = /** @type {number | null} */ (null);
+  let bestDist = Number.POSITIVE_INFINITY;
+
+  let prevS = probes[0];
+  let prevVal = evalNetGex(prevS);
+
+  for (let i = 1; i < probes.length; i += 1) {
+    const currS = probes[i];
+    if (currS <= prevS) {
+      continue;
+    }
+    const currVal = evalNetGex(currS);
+
+    let root = /** @type {number | null} */ (null);
+    if (prevVal === 0) {
+      root = prevS;
+    } else if ((prevVal < 0 && currVal > 0) || (prevVal > 0 && currVal < 0)) {
+      let a = prevS;
+      let b = currS;
+      let fa = prevVal;
+      for (let iter = 0; iter < FLIP_BISECT_ITERS; iter += 1) {
+        const mid = 0.5 * (a + b);
+        const fm = evalNetGex(mid);
+        if (fm === 0) {
+          a = mid;
+          b = mid;
+          break;
+        }
+        if ((fa < 0 && fm > 0) || (fa > 0 && fm < 0)) {
+          b = mid;
+        } else {
+          a = mid;
+          fa = fm;
+        }
+      }
+      root = 0.5 * (a + b);
+    }
+
+    if (root !== null) {
+      const dist = Math.abs(root - spot);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestFlip = root;
+      }
+    }
+
+    prevS = currS;
+    prevVal = currVal;
+  }
+
+  return bestFlip !== null ? round2(bestFlip) : null;
+}
+
+/**
  * Builds the active optionable spot universe with Core Indices prioritized first,
  * followed by F&O equities. Strictly excludes India VIX and non-spot keys.
  *
@@ -206,19 +386,18 @@ function currentUniverse() {
 
   return [...indices, ...stocks];
 }
-
 /**
  * Computes institutional server-side analytics for one real option chain:
  *   - PCR (OI, Volume, and real OI-Change ratios + raw totals)
  *   - OI Walls (Primary Call Resistance, Put Support, Top-3 Walls & Max Pain)
  *   - Dealer GEX (SpotGamma sign convention: Call GEX >= 0, Put GEX <= 0,
- *     Net GEX = Call + Put, linear Zero-Gamma Flip strike) — strictly computed
- *     only when Upstox supplies real `option_greeks.gamma`; null otherwise.
+ *     Net GEX = Call + Put, and Spot-Shift BS Zero-Gamma Flip strike using
+ *     real Upstox IV + OI with local strike-GEX sign-change fallback).
  *   - Intraday ATM Drift vs session opening ATM + real ATM Straddle % of spot.
  *
  * @param {unknown[]} rows
  * @param {{ s: string, sp: number, atm: number, lot: number, e: string }} series
- * @param {{ openAtm?: number | null }} [sessionBaseline]
+ * @param {{ openAtm?: number | null, nowMs?: number }} [sessionBaseline]
  */
 export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
   const spot = toPositive(series?.sp);
@@ -231,6 +410,8 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
 
   /** @type {Array<{ strike: number, ceOi: number, peOi: number, ceOiChg: number | null, peOiChg: number | null, netGex: number | null }>} */
   const strikeProfiles = [];
+  /** @type {Array<{ strike: number, ceOi: number, ceSigma: number | null, peOi: number, peSigma: number | null }>} */
+  const bsLegs = [];
 
   let totalCallOi = 0;
   let totalPutOi = 0;
@@ -301,6 +482,8 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
 
     const ceGamma = toPositive(callGreeks?.gamma);
     const peGamma = toPositive(putGreeks?.gamma);
+    const ceSigma = normalizeIvDecimal(callGreeks?.iv);
+    const peSigma = normalizeIvDecimal(putGreeks?.iv);
     let strikeNetGex = /** @type {number | null} */ (null);
 
     if (ceGamma !== null || peGamma !== null) {
@@ -322,6 +505,10 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
       }
     }
 
+    if ((ceOi > 0 && ceSigma !== null) || (peOi > 0 && peSigma !== null)) {
+      bsLegs.push({ strike, ceOi, ceSigma, peOi, peSigma });
+    }
+
     if (ceOi > 0 || peOi > 0 || strikeNetGex !== null) {
       strikeProfiles.push({
         strike,
@@ -335,6 +522,7 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
   }
 
   strikeProfiles.sort((a, b) => a.strike - b.strike);
+  bsLegs.sort((a, b) => a.strike - b.strike);
 
   // 1. OI Walls (Top Call Resistance & Top Put Support)
   const callWalls = strikeProfiles
@@ -371,7 +559,7 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
     }
   }
 
-  // 3. Dealer GEX & Cumulative Zero-Gamma Flip Strike (real gamma only)
+  // 3. Dealer GEX & True Spot-Shift Zero-Gamma Flip Strike (real gamma/IV only)
   let netGex = /** @type {number | null} */ (null);
   let callGex = /** @type {number | null} */ (null);
   let putGex = /** @type {number | null} */ (null);
@@ -390,31 +578,34 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
           ? 'negative-gamma'
           : 'neutral';
 
-    // Build cumulative dealer GEX curve and locate the zero crossing closest to spot.
-    let running = 0;
-    /** @type {Array<{ strike: number, cumGex: number }>} */
-    const cumPoints = [];
-    for (const p of strikeProfiles) {
-      if (p.netGex !== null) {
-        running += p.netGex;
-        cumPoints.push({ strike: p.strike, cumGex: running });
-      }
-    }
+    const nowMs =
+      typeof sessionBaseline.nowMs === 'number' && Number.isFinite(sessionBaseline.nowMs)
+        ? sessionBaseline.nowMs
+        : Date.now();
+    const ttxYears = resolveTimeToExpiryYears(series.e, nowMs);
 
-    let bestDistance = Number.POSITIVE_INFINITY;
-    for (let i = 1; i < cumPoints.length; i += 1) {
-      const prev = cumPoints[i - 1];
-      const curr = cumPoints[i];
-      const crossed =
-        (prev.cumGex <= 0 && curr.cumGex >= 0) ||
-        (prev.cumGex >= 0 && curr.cumGex <= 0);
-      if (crossed && prev.cumGex !== curr.cumGex) {
-        const fraction = Math.abs(prev.cumGex) / Math.abs(curr.cumGex - prev.cumGex);
-        const zeroPoint = prev.strike + (curr.strike - prev.strike) * fraction;
-        const dist = Math.abs(zeroPoint - spot);
-        if (dist < bestDistance) {
-          bestDistance = dist;
-          flipStrike = round2(zeroPoint);
+    if (bsLegs.length >= 2 && ttxYears !== null) {
+      flipStrike = solveZeroGammaFlip(bsLegs, spot, lot, ttxYears);
+    } else {
+      // Fallback when real gamma exists without IV: nearest local strike-GEX sign crossing.
+      const gexPoints = strikeProfiles.filter((p) => p.netGex !== null);
+      let bestDistance = Number.POSITIVE_INFINITY;
+      for (let i = 1; i < gexPoints.length; i += 1) {
+        const prev = gexPoints[i - 1];
+        const curr = gexPoints[i];
+        const prevG = /** @type {number} */ (prev.netGex);
+        const currG = /** @type {number} */ (curr.netGex);
+        const crossed =
+          (prevG <= 0 && currG >= 0) ||
+          (prevG >= 0 && currG <= 0);
+        if (crossed && prevG !== currG) {
+          const fraction = Math.abs(prevG) / Math.abs(currG - prevG);
+          const zeroPoint = prev.strike + (curr.strike - prev.strike) * fraction;
+          const dist = Math.abs(zeroPoint - spot);
+          if (dist < bestDistance) {
+            bestDistance = dist;
+            flipStrike = round2(zeroPoint);
+          }
         }
       }
     }
@@ -478,6 +669,7 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
     },
   };
 }
+
 /**
  * Creates one isolated Flow Engine instance backed by the shared Upstox HTTP
  * client, bounded 4-worker concurrency pool, and Schema-1 encoder.
@@ -493,8 +685,9 @@ export function createFlowEngine({
 } = {}) {
   /** @type {Map<string, Map<string, number | null>>} */
   let master = new Map();
-  let masterRevision = -1;
-  let marketRevision = -1;
+  let structuralRevision = 0;
+  let masterStructuralRevision = -1;
+  let marketStructuralRevision = -1;
   let masterDay = '';
   let masterAt = 0;
 
@@ -511,11 +704,11 @@ export function createFlowEngine({
   /** @type {Promise<Record<string, unknown>> | null} */
   let marketBuilding = null;
 
-  // Bounded intraday minutes ring buffer & same-day session open-ATM tracker.
+  // Session-gated intraday minutes ring buffer & session-locked open-ATM tracker.
   let sessionDay = '';
   /** @type {Array<[string, number]>} */
   let minutesHistory = [];
-  /** @type {Map<string, number>} */
+  /** @type {Map<string, { atm: number, lockedInSession: boolean }>} */
   const openAtmBySymbol = new Map();
 
   let destroyed = false;
@@ -546,39 +739,53 @@ export function createFlowEngine({
   }
 
   /**
-   * Invalidates cached market snapshot whenever the F&O universe rotates.
+   * Invalidates cached market snapshot whenever tracked symbols structurally rotate.
    */
   function invalidateSnapshot() {
     cachedMarket = null;
     cachedSeriesBySymbol = new Map();
     cachedAnalyticsBySymbol = new Map();
     marketAt = 0;
-    marketRevision = -1;
+    marketStructuralRevision = -1;
   }
 
-  const unsubscribeCatalogue = subscribeCatalogue(() => {
+  // Only invalidate and abort on real symbol additions/removals/key changes;
+  // metadata-only updates (lotSize / sector backfill) keep active builds warm.
+  const unsubscribeCatalogue = subscribeCatalogue((event) => {
     if (destroyed) {
       return;
     }
+    const diff = event?.diff;
+    const isStructural =
+      !diff ||
+      (Array.isArray(diff.added) && diff.added.length > 0) ||
+      (Array.isArray(diff.removed) && diff.removed.length > 0) ||
+      (Array.isArray(diff.keyChanged) && diff.keyChanged.length > 0);
+
+    if (!isStructural) {
+      return;
+    }
+
+    structuralRevision += 1;
     invalidateSnapshot();
-    masterRevision = -1;
+    masterStructuralRevision = -1;
   });
 
   /**
    * Downloads official public NSE/BSE gzip instrument masters (streaming
-   * byte-capped) and indexes active CE/PE expiry & lot-size metadata.
-   * Conflicting lot sizes for the same expiry are marked unavailable (never guessed).
+   * byte-capped, decompressed asynchronously) and indexes active CE/PE expiry
+   * & lot-size metadata. Conflicting lot sizes are marked null (never guessed).
    *
    * @param {boolean} [force]
    * @returns {Promise<void>}
    */
   async function refreshMaster(force = false) {
     const today = getIstDateKey();
-    const revision = getInstrumentCatalogueStatus().revision;
+    const targetStructRev = structuralRevision;
     const ttlMs = CONFIG.TIMERS.INSTRUMENT_MASTER_TTL_MS;
 
     const masterIsFresh =
-      masterRevision === revision &&
+      masterStructuralRevision === targetStructRev &&
       masterDay === today &&
       master.size > 0 &&
       Date.now() - masterAt < ttlMs;
@@ -611,7 +818,8 @@ export function createFlowEngine({
             maxBytes: MASTER_MAX_GZIP_BYTES,
           });
 
-          const rows = JSON.parse(gunzipSync(buffer).toString('utf8'));
+          const decompressed = await gunzipAsync(buffer);
+          const rows = JSON.parse(decompressed.toString('utf8'));
           if (!Array.isArray(rows) || rows.length === 0) {
             throw new Error('Instrument master archive is empty or invalid');
           }
@@ -668,12 +876,12 @@ export function createFlowEngine({
           throw new Error('No matching current option contracts found');
         }
 
-        if (getInstrumentCatalogueStatus().revision !== revision) {
+        if (structuralRevision !== targetStructRev) {
           throw new Error('Catalogue changed during master refresh');
         }
 
         master = next;
-        masterRevision = revision;
+        masterStructuralRevision = targetStructRev;
         masterDay = today;
         masterAt = Date.now();
         invalidateSnapshot();
@@ -702,7 +910,6 @@ export function createFlowEngine({
 
     return refreshPromise;
   }
-
   /**
    * Fetches one real option chain via the shared pooled Upstox HTTP client.
    *
@@ -723,7 +930,8 @@ export function createFlowEngine({
   }
 
   /**
-   * Appends or updates the bounded IST minute bucket ring buffer.
+   * Appends or updates the bounded IST minute bucket ring buffer ONLY during
+   * active IST market trading sessions (prevents midnight / off-market buckets).
    *
    * @param {string} date
    * @param {number} now
@@ -732,23 +940,260 @@ export function createFlowEngine({
   function recordMinuteStamp(date, now) {
     ensureSessionDay(date);
 
-    const hhmm = hhmmIST(now);
-    const last = minutesHistory[minutesHistory.length - 1];
-    if (last && last[0] === hhmm) {
-      last[1] = now;
-    } else {
-      minutesHistory.push([hhmm, now]);
-      if (minutesHistory.length > MAX_MINUTES_HISTORY) {
-        minutesHistory.shift();
+    if (isIstMarketSession(now)) {
+      const hhmm = hhmmIST(now);
+      const last = minutesHistory[minutesHistory.length - 1];
+      if (last && last[0] === hhmm) {
+        last[1] = now;
+      } else {
+        minutesHistory.push([hhmm, now]);
+        if (minutesHistory.length > MAX_MINUTES_HISTORY) {
+          minutesHistory.shift();
+        }
       }
     }
 
     return minutesHistory.map((pair) => [pair[0], pair[1]]);
   }
+
   /**
-   * Sweeps active spot underlyings via bounded 4-worker pool (Core Indices first),
-   * encodes Schema-1 series + institutional analytics, validates the envelope,
-   * and publishes atomically. Aborts immediately on 401/403 token errors.
+   * Resolves the session-locked opening ATM strike for intraday drift tracking.
+   * Pre-market builds keep a provisional ATM; the first live-session build
+   * locks the true opening ATM for the remainder of the IST trading day.
+   *
+   * @param {string} symbol
+   * @param {number} currentAtm
+   * @param {boolean} marketOpen
+   * @returns {number}
+   */
+  function resolveSessionOpenAtm(symbol, currentAtm, marketOpen) {
+    const existing = openAtmBySymbol.get(symbol);
+    if (!existing) {
+      openAtmBySymbol.set(symbol, {
+        atm: currentAtm,
+        lockedInSession: marketOpen,
+      });
+      return currentAtm;
+    }
+
+    if (!existing.lockedInSession) {
+      existing.atm = currentAtm;
+      if (marketOpen) {
+        existing.lockedInSession = true;
+      }
+    }
+
+    return existing.atm;
+  }
+
+  /**
+   * Executes one full Schema-1 option-chain sweep, retrying once cleanly if a
+   * structural F&O catalogue rotation landed mid-sweep.
+   *
+   * @param {number} attempt
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  async function executeMarketBuild(attempt = 0) {
+    const startedAt = Date.now();
+    const targetStructRev = structuralRevision;
+
+    if (!hasUpstoxToken()) {
+      const authErr = new HttpClientError('UPSTOX_ACCESS_TOKEN is not configured.', {
+        status: 401,
+        code: 'NO_TOKEN',
+        isAuthError: true,
+      });
+      lastStatus = { ...lastStatus, error: authErr.message };
+      throw authErr;
+    }
+
+    await refreshMaster();
+
+    if (structuralRevision !== targetStructRev) {
+      if (attempt < 1) {
+        return executeMarketBuild(attempt + 1);
+      }
+      throw new Error('Catalogue changed during market build');
+    }
+
+    const now = Date.now();
+    const date = getIstDateKey(now);
+    const marketOpen = isIstMarketSession(now);
+    ensureSessionDay(date);
+
+    const universe = currentUniverse();
+    const quotes = typeof getQuoteCache === 'function' ? getQuoteCache() : new Map();
+
+    /** @type {Array<{ underlying: (typeof universe)[number], nearestExpiry: string, lot: number }>} */
+    const tasks = [];
+    /** @type {Record<string, string[]>} */
+    const ladders = {};
+    /** @type {string[]} */
+    const failures = [];
+
+    for (const underlying of universe) {
+      const held = master.get(underlying.symbol);
+      /** @type {string[]} */
+      const expiries = [];
+      if (held) {
+        for (const [exp, lotVal] of held.entries()) {
+          if (exp >= date && typeof lotVal === 'number' && lotVal > 0) {
+            expiries.push(exp);
+          }
+        }
+        expiries.sort();
+      }
+
+      if (expiries.length === 0) {
+        failures.push(underlying.symbol);
+        continue;
+      }
+
+      ladders[underlying.symbol] = expiries;
+      const nearestExpiry = expiries[0];
+      const lot = held ? held.get(nearestExpiry) : null;
+
+      if (typeof lot !== 'number' || lot <= 0) {
+        failures.push(underlying.symbol);
+        continue;
+      }
+
+      tasks.push({ underlying, nearestExpiry, lot });
+    }
+
+    let poolResults;
+    try {
+      poolResults = await runBoundedPool(
+        tasks,
+        async (task) => {
+          if (destroyed) {
+            throw new Error('Flow engine destroyed');
+          }
+          const rows = await fetchChain(task.underlying, task.nearestExpiry);
+          const quote = quotes instanceof Map ? quotes.get(task.underlying.symbol) : undefined;
+          const legNow = Date.now();
+          const encoded = encodeOptionSeries(
+            task.underlying,
+            task.nearestExpiry,
+            task.lot,
+            rows,
+            quote,
+            legNow
+          );
+
+          if (!encoded) {
+            return null;
+          }
+
+          const openAtm = resolveSessionOpenAtm(encoded.s, encoded.atm, marketOpen);
+          const analytics = computeSeriesAnalytics(rows, encoded, {
+            openAtm,
+            nowMs: legNow,
+          });
+
+          return { encoded, analytics };
+        },
+        {
+          concurrency: CONFIG.UPSTOX.MAX_WORKERS,
+          stopOnAuthError: true,
+        }
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      lastStatus = { ...lastStatus, error: message };
+      throw err;
+    }
+
+    if (structuralRevision !== targetStructRev) {
+      if (attempt < 1) {
+        return executeMarketBuild(attempt + 1);
+      }
+      throw new Error('Catalogue changed during market build');
+    }
+
+    /** @type {Array<Record<string, unknown>>} */
+    const series = [];
+    /** @type {Record<string, Record<string, unknown>>} */
+    const analyticsByObj = {};
+
+    for (let i = 0; i < poolResults.length; i += 1) {
+      const outcome = poolResults[i];
+      const sym = tasks[i].underlying.symbol;
+
+      if (!outcome || !outcome.ok || !outcome.value) {
+        failures.push(sym);
+        continue;
+      }
+
+      series.push(outcome.value.encoded);
+      if (outcome.value.analytics) {
+        analyticsByObj[sym] = outcome.value.analytics;
+      }
+    }
+
+    if (series.length === 0) {
+      const errMsg = 'No real option-chain data available';
+      lastStatus = {
+        ...lastStatus,
+        error: errMsg,
+        lastMissingCount: failures.length,
+        lastBuildDurationMs: Date.now() - startedAt,
+      };
+      throw new Error(errMsg);
+    }
+
+    series.sort((a, b) => String(a.s).localeCompare(String(b.s)));
+
+    /** @type {Map<string, Record<string, unknown>>} */
+    const nextSeriesMap = new Map();
+    for (const item of series) {
+      if (typeof item.s === 'string') {
+        nextSeriesMap.set(item.s, item);
+      }
+    }
+
+    /** @type {Map<string, Record<string, unknown>>} */
+    const nextAnalyticsMap = new Map(Object.entries(analyticsByObj));
+    const minutes = recordMinuteStamp(date, now);
+
+    const snapshot = {
+      schema: 1,
+      t: now,
+      date,
+      series,
+      analytics: analyticsByObj,
+      minutes,
+      ladders,
+      status: failures.length > 0 ? 'partial' : 'complete',
+      missingCount: failures.length,
+    };
+
+    if (!validateSchema1Snapshot(snapshot)) {
+      throw new Error('Generated Schema-1 market snapshot failed structural validation.');
+    }
+
+    cachedMarket = snapshot;
+    cachedSeriesBySymbol = nextSeriesMap;
+    cachedAnalyticsBySymbol = nextAnalyticsMap;
+    marketAt = Date.now();
+    marketStructuralRevision = targetStructRev;
+
+    lastStatus = {
+      ...lastStatus,
+      ready: true,
+      error: null,
+      lastMarketAt: marketAt,
+      lastBuildDurationMs: marketAt - startedAt,
+      lastSeriesCount: series.length,
+      lastAnalyticsCount: nextAnalyticsMap.size,
+      lastMissingCount: failures.length,
+    };
+
+    return snapshot;
+  }
+
+  /**
+   * Singleflight wrapper for Schema-1 option-chain sweeps.
    *
    * @returns {Promise<Record<string, unknown>>}
    */
@@ -757,198 +1202,7 @@ export function createFlowEngine({
       return marketBuilding;
     }
 
-    marketBuilding = (async () => {
-      const startedAt = Date.now();
-      const revision = getInstrumentCatalogueStatus().revision;
-
-      if (!hasUpstoxToken()) {
-        const authErr = new HttpClientError('UPSTOX_ACCESS_TOKEN is not configured.', {
-          status: 401,
-          code: 'NO_TOKEN',
-          isAuthError: true,
-        });
-        lastStatus = { ...lastStatus, error: authErr.message };
-        throw authErr;
-      }
-
-      await refreshMaster();
-
-      if (getInstrumentCatalogueStatus().revision !== revision) {
-        throw new Error('Catalogue changed during market build');
-      }
-
-      const now = Date.now();
-      const date = getIstDateKey(now);
-      ensureSessionDay(date);
-
-      const universe = currentUniverse();
-      const quotes = typeof getQuoteCache === 'function' ? getQuoteCache() : new Map();
-
-      /** @type {Array<{ underlying: (typeof universe)[number], nearestExpiry: string, lot: number }>} */
-      const tasks = [];
-      /** @type {Record<string, string[]>} */
-      const ladders = {};
-      /** @type {string[]} */
-      const failures = [];
-
-      for (const underlying of universe) {
-        const held = master.get(underlying.symbol);
-        /** @type {string[]} */
-        const expiries = [];
-        if (held) {
-          for (const [exp, lotVal] of held.entries()) {
-            if (exp >= date && typeof lotVal === 'number' && lotVal > 0) {
-              expiries.push(exp);
-            }
-          }
-          expiries.sort();
-        }
-
-        if (expiries.length === 0) {
-          failures.push(underlying.symbol);
-          continue;
-        }
-
-        ladders[underlying.symbol] = expiries;
-        const nearestExpiry = expiries[0];
-        const lot = held ? held.get(nearestExpiry) : null;
-
-        if (typeof lot !== 'number' || lot <= 0) {
-          failures.push(underlying.symbol);
-          continue;
-        }
-
-        tasks.push({ underlying, nearestExpiry, lot });
-      }
-
-      let poolResults;
-      try {
-        poolResults = await runBoundedPool(
-          tasks,
-          async (task) => {
-            if (destroyed) {
-              throw new Error('Flow engine destroyed');
-            }
-            const rows = await fetchChain(task.underlying, task.nearestExpiry);
-            const quote = quotes instanceof Map ? quotes.get(task.underlying.symbol) : undefined;
-            const encoded = encodeOptionSeries(
-              task.underlying,
-              task.nearestExpiry,
-              task.lot,
-              rows,
-              quote,
-              Date.now()
-            );
-
-            if (!encoded) {
-              return null;
-            }
-
-            if (!openAtmBySymbol.has(encoded.s)) {
-              openAtmBySymbol.set(encoded.s, encoded.atm);
-            }
-
-            const analytics = computeSeriesAnalytics(rows, encoded, {
-              openAtm: openAtmBySymbol.get(encoded.s) ?? encoded.atm,
-            });
-
-            return { encoded, analytics };
-          },
-          {
-            concurrency: CONFIG.UPSTOX.MAX_WORKERS,
-            stopOnAuthError: true,
-          }
-        );
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        lastStatus = { ...lastStatus, error: message };
-        throw err;
-      }
-
-      if (getInstrumentCatalogueStatus().revision !== revision) {
-        throw new Error('Catalogue changed during market build');
-      }
-
-      /** @type {Array<Record<string, unknown>>} */
-      const series = [];
-      /** @type {Record<string, Record<string, unknown>>} */
-      const analyticsByObj = {};
-
-      for (let i = 0; i < poolResults.length; i += 1) {
-        const outcome = poolResults[i];
-        const sym = tasks[i].underlying.symbol;
-
-        if (!outcome || !outcome.ok || !outcome.value) {
-          failures.push(sym);
-          continue;
-        }
-
-        series.push(outcome.value.encoded);
-        if (outcome.value.analytics) {
-          analyticsByObj[sym] = outcome.value.analytics;
-        }
-      }
-
-      if (series.length === 0) {
-        const errMsg = 'No real option-chain data available';
-        lastStatus = {
-          ...lastStatus,
-          error: errMsg,
-          lastMissingCount: failures.length,
-          lastBuildDurationMs: Date.now() - startedAt,
-        };
-        throw new Error(errMsg);
-      }
-
-      series.sort((a, b) => String(a.s).localeCompare(String(b.s)));
-
-      /** @type {Map<string, Record<string, unknown>>} */
-      const nextSeriesMap = new Map();
-      for (const item of series) {
-        if (typeof item.s === 'string') {
-          nextSeriesMap.set(item.s, item);
-        }
-      }
-
-      /** @type {Map<string, Record<string, unknown>>} */
-      const nextAnalyticsMap = new Map(Object.entries(analyticsByObj));
-      const minutes = recordMinuteStamp(date, now);
-
-      const snapshot = {
-        schema: 1,
-        t: now,
-        date,
-        series,
-        analytics: analyticsByObj,
-        minutes,
-        ladders,
-        status: failures.length > 0 ? 'partial' : 'complete',
-        missingCount: failures.length,
-      };
-
-      if (!validateSchema1Snapshot(snapshot)) {
-        throw new Error('Generated Schema-1 market snapshot failed structural validation.');
-      }
-
-      cachedMarket = snapshot;
-      cachedSeriesBySymbol = nextSeriesMap;
-      cachedAnalyticsBySymbol = nextAnalyticsMap;
-      marketAt = Date.now();
-      marketRevision = revision;
-
-      lastStatus = {
-        ...lastStatus,
-        ready: true,
-        error: null,
-        lastMarketAt: marketAt,
-        lastBuildDurationMs: marketAt - startedAt,
-        lastSeriesCount: series.length,
-        lastAnalyticsCount: nextAnalyticsMap.size,
-        lastMissingCount: failures.length,
-      };
-
-      return snapshot;
-    })().finally(() => {
+    marketBuilding = executeMarketBuild(0).finally(() => {
       marketBuilding = null;
     });
 
@@ -973,7 +1227,6 @@ export function createFlowEngine({
   async function getMarket({ force = false } = {}) {
     const now = Date.now();
     const today = getIstDateKey(now);
-    const currentRevision = getInstrumentCatalogueStatus().revision;
 
     const freshTtlMs = resolveSessionTtlMs({
       openTtlMs: CONFIG.CACHE.MARKET_CHAIN_TTL_MS,
@@ -987,7 +1240,7 @@ export function createFlowEngine({
     const sameDayValid =
       cachedMarket !== null &&
       cachedMarket.date === today &&
-      marketRevision === currentRevision;
+      marketStructuralRevision === structuralRevision;
 
     if (!force && sameDayValid) {
       const ageMs = now - marketAt;
@@ -1071,6 +1324,7 @@ export function createFlowEngine({
     const circuit = httpClient.getDiagnostics().circuit;
     return {
       ...lastStatus,
+      catalogueRevision: getInstrumentCatalogueStatus().revision,
       circuitState: circuit.state,
       circuitOpenUntil: circuit.openUntil,
       building: marketBuilding !== null,

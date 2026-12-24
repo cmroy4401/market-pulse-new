@@ -15,7 +15,7 @@
  *     - GET/HEAD /api/news/:symbol (alias-aware path lookup, including
  *       encoded tickers like /api/news/M%26M and MARKET/ALL/GENERAL).
  *     - GET/HEAD /api/news/sources (16 direct source descriptors, 2 aggregator
- *       descriptors, and live health telemetry from getNewsFeedStatus()).
+ *       descriptors, and live health telemetry + lastFeedErrors).
  *     - Content-fingerprint weak ETag 304 Not Modified, adaptive gzip (>= 1 KB,
  *       Vary: Accept-Encoding), 30s bounded per-key ?refresh=1 cooldown,
  *       client-disconnect AbortSignal propagation, and honest 503 on outage.
@@ -26,12 +26,11 @@
  *                resolveInstrumentSymbol)
  *              server/UTILS/HTTP_CLIENT.mjs (runBoundedPool)
  *              server/ENGINE/NEWS_FEED.mjs (DIRECT_NEWS_FEEDS,
- *                fetchMarketNews, fetchSymbolNews, getNewsFeedStatus)
+ *                fetchMarketNews, fetchSymbolNews, getNewsFeedStatus,
+ *                getSymbolNewsStatus)
  *              server/ROUTES/QUOTES.mjs (acceptsGzip, isEtagFresh,
  *                parseSymbolsParam)
- *              Optional injected overrides for deterministic testing
- *              (fetchMarketNews, fetchSymbolNews, getNewsFeedStatus,
- *              isShuttingDown, refreshCooldownMs)
+ *              Optional injected overrides for deterministic testing.
  *   - Exports: NEWS_CATEGORIES, MAX_NEWS_LIMIT, MAX_MARKET_NEWS_LIMIT,
  *              MAX_MULTI_SYMBOLS, MAX_SINCE_HOURS, DEFAULT_REFRESH_COOLDOWN_MS,
  *              parseNewsRoutePath, parseCategoriesParam, filterNewsHeadlines,
@@ -60,6 +59,7 @@ import {
   fetchMarketNews as defaultFetchMarketNews,
   fetchSymbolNews as defaultFetchSymbolNews,
   getNewsFeedStatus as defaultGetNewsFeedStatus,
+  getSymbolNewsStatus as defaultGetSymbolNewsStatus,
 } from '../ENGINE/NEWS_FEED.mjs';
 import {
   acceptsGzip,
@@ -87,6 +87,7 @@ export const DEFAULT_REFRESH_COOLDOWN_MS = 30_000;
 const NEWS_PREFIX = '/api/news';
 const DEFAULT_MARKET_LIMIT = 25;
 const DEFAULT_SYMBOL_LIMIT = 10;
+const SYMBOL_RECENT_HOURS = 168; // 7 days default symbol window
 const MULTI_POOL_CONCURRENCY = 3;
 const MAX_COOLDOWN_KEYS = 256;
 const GZIP_MIN_BYTES = 1_024;
@@ -143,7 +144,6 @@ const BASE_SECURITY_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'X-Content-Type-Options': 'nosniff',
   Vary: 'Origin, Accept-Encoding',
-
 });
 
 const ERROR_CACHE_HEADERS = Object.freeze({
@@ -400,6 +400,7 @@ function parseLimitParam(rawLimit, fallback, maxVal) {
  * Parses optional `?sinceHours=` recency window (0 < hours <= MAX_SINCE_HOURS).
  *
  * @param {string | null} rawHours
+ * @param {number} [now]
  * @returns {{ ok: true, hours: number | null, sinceMs: number | null } | { ok: false, error: string }}
  */
 function parseSinceHoursParam(rawHours, now = Date.now()) {
@@ -493,9 +494,10 @@ export function filterNewsHeadlines(items, options = {}) {
   filtered.sort((a, b) => b.time - a.time);
   return limit !== null ? filtered.slice(0, limit) : filtered;
 }
+
 /**
- * Builds a deterministic weak ETag from the headline content set rather than
- * wall-clock time so unchanged polling windows reliably return 304.
+ * Builds a deterministic weak ETag from headline content rather than wall-clock
+ * time so unchanged polling windows reliably return 304.
  *
  * @param {string} scopeTag
  * @param {readonly NewsItem[]} items
@@ -601,7 +603,6 @@ function sendNewsResponse(req, res, options) {
       ...cacheHeaders,
       ETag: options.etag,
       Vary: 'Origin, Accept-Encoding',
-
       ...extra,
     });
     res.end();
@@ -639,7 +640,7 @@ function sendNewsResponse(req, res, options) {
 
 /**
  * Merges multi-symbol headline arrays, deduplicating by canonical link and
- * tracking which requested symbols matched each shared headline.
+ * normalized title while tracking which requested symbols matched.
  *
  * @param {Array<{ symbol: string, items: readonly NewsItem[] }>} buckets
  * @returns {NewsItem[]}
@@ -647,6 +648,8 @@ function sendNewsResponse(req, res, options) {
 function mergeSymbolNewsBuckets(buckets) {
   /** @type {Map<string, { item: NewsItem, symbolSet: Set<string> }>} */
   const byKey = new Map();
+  /** @type {Map<string, string>} */
+  const titleToKey = new Map();
 
   for (const bucket of buckets) {
     for (const raw of bucket.items) {
@@ -660,15 +663,23 @@ function mergeSymbolNewsBuckets(buckets) {
         continue;
       }
 
-      const dedupKey = link.split('#')[0].toLowerCase();
-      const existing = byKey.get(dedupKey);
+      const linkKey = link.split('#')[0].replace(/\/+$/, '').toLowerCase();
+      const titleKey = title
+        .replace(/[\u2018\u2019]/g, "'")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+
+      const existingKey = byKey.has(linkKey) ? linkKey : titleToKey.get(titleKey);
+      const existing = existingKey ? byKey.get(existingKey) : undefined;
+
       if (existing) {
         existing.symbolSet.add(bucket.symbol);
         if (time > existing.item.time) {
           existing.item.time = time;
         }
       } else {
-        byKey.set(dedupKey, {
+        byKey.set(linkKey, {
           item: {
             title,
             source: typeof raw.source === 'string' ? raw.source : 'Market Wire',
@@ -679,6 +690,9 @@ function mergeSymbolNewsBuckets(buckets) {
           },
           symbolSet: new Set([bucket.symbol]),
         });
+        if (titleKey) {
+          titleToKey.set(titleKey, linkKey);
+        }
       }
     }
   }
@@ -716,6 +730,7 @@ function isAbortError(err) {
  *   fetchMarketNews?: typeof defaultFetchMarketNews,
  *   fetchSymbolNews?: typeof defaultFetchSymbolNews,
  *   getNewsFeedStatus?: typeof defaultGetNewsFeedStatus,
+ *   getSymbolNewsStatus?: typeof defaultGetSymbolNewsStatus,
  *   isShuttingDown?: () => boolean,
  *   refreshCooldownMs?: number
  * }} [deps]
@@ -733,6 +748,12 @@ export function createNewsRoute(deps = {}) {
     typeof deps.getNewsFeedStatus === 'function'
       ? deps.getNewsFeedStatus
       : defaultGetNewsFeedStatus;
+  const getSymbolStatusFn =
+    typeof deps.getSymbolNewsStatus === 'function'
+      ? deps.getSymbolNewsStatus
+      : typeof deps.fetchSymbolNews === 'function'
+        ? () => null
+        : defaultGetSymbolNewsStatus;
   const isShuttingDown = deps.isShuttingDown;
 
   const cooldownMs = Math.max(
@@ -742,7 +763,6 @@ export function createNewsRoute(deps = {}) {
       : DEFAULT_REFRESH_COOLDOWN_MS
   );
 
-  // Precomputed read-only descriptor list for /api/news/sources.
   const directFeedDescriptors = Object.freeze(
     DIRECT_NEWS_FEEDS.map((feed) =>
       Object.freeze({
@@ -843,9 +863,11 @@ export function createNewsRoute(deps = {}) {
       },
     };
   }
+
   /**
    * Serves GET/HEAD `/api/news/sources` exposing the 16 direct feeds,
-   * 2 per-symbol aggregators, allowed categories, and live feed telemetry.
+   * 2 per-symbol aggregators, allowed categories, and live feed telemetry
+   * including exact failure codes per feed.
    *
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
@@ -856,9 +878,14 @@ export function createNewsRoute(deps = {}) {
 
     const lastPoolAt =
       typeof feedStatus?.lastPoolAt === 'number' ? feedStatus.lastPoolAt : 0;
-    const etag =
-      `W/"news-src-${directFeedDescriptors.length}-` +
-      `${feedStatus?.sourcesOk ?? 0}-${feedStatus?.sourcesFailed ?? 0}-${lastPoolAt}"`;
+    const failedIdsTag = Array.isArray(feedStatus?.failedSourceIds)
+      ? feedStatus.failedSourceIds.join(',')
+      : '';
+    const hash = createHash('sha1')
+      .update(`${directFeedDescriptors.length}|${feedStatus?.sourcesOk ?? 0}|${failedIdsTag}|${lastPoolAt}`)
+      .digest('hex')
+      .slice(0, 12);
+    const etag = `W/"news-src-${hash}"`;
 
     sendNewsResponse(req, res, {
       etag,
@@ -926,17 +953,36 @@ export function createNewsRoute(deps = {}) {
         `c:${opts.categories.join(',')}|h:${opts.sinceHours ?? 'all'}|l:${opts.limit}`;
       const etag = buildContentEtag('market', items, filterTag);
 
+      const poolSize = typeof feedStatus?.poolSize === 'number' && feedStatus.poolSize > 0
+        ? feedStatus.poolSize
+        : Array.isArray(rawItems)
+          ? rawItems.length
+          : 0;
+      const failedSourceIds = Array.isArray(feedStatus?.failedSourceIds)
+        ? feedStatus.failedSourceIds
+        : [];
+      const fetchedAt =
+        typeof feedStatus?.lastPoolAt === 'number' && feedStatus.lastPoolAt > 0
+          ? feedStatus.lastPoolAt
+          : null;
+
       /** @type {Record<string, unknown>} */
       const payload = {
         schema: 1,
         mode: 'market',
         date: getIstDateKey(),
-        at: resolvePayloadTimestamp(items, feedStatus?.lastPoolAt ?? null),
+        at: resolvePayloadTimestamp(items, fetchedAt),
+        fetchedAt,
         count: items.length,
-        totalScanned: Array.isArray(rawItems) ? rawItems.length : 0,
+        totalScanned: hasFilter
+          ? Array.isArray(rawItems) ? rawItems.length : 0
+          : poolSize,
+        poolSize,
         limit: opts.limit,
         sourcesOk: feedStatus?.sourcesOk ?? 0,
+        sourcesFailed: feedStatus?.sourcesFailed ?? failedSourceIds.length,
         sourcesTotal: feedStatus?.sourcesTotal ?? directFeedDescriptors.length,
+        failedSourceIds,
         items,
       };
       if (opts.categories.length > 0) {
@@ -1022,6 +1068,7 @@ export function createNewsRoute(deps = {}) {
     const fetchLimit = hasFilter
       ? MAX_NEWS_LIMIT
       : Math.min(MAX_NEWS_LIMIT, opts.limit);
+    const includeStale = opts.sinceHours !== null && opts.sinceHours > SYMBOL_RECENT_HOURS;
 
     const abortCtx = attachClientAbort(res);
     try {
@@ -1032,6 +1079,7 @@ export function createNewsRoute(deps = {}) {
         {
           signal: abortCtx.signal,
           forceRefresh: forceState.shouldForce,
+          includeStale,
         }
       );
 
@@ -1046,22 +1094,39 @@ export function createNewsRoute(deps = {}) {
       });
 
       const feedStatus = getFeedStatusFn();
+      const symbolStatus = getSymbolStatusFn(canonical);
       const extraHeaders = forceState.throttled ? { 'X-Refresh-Throttled': '1' } : {};
       const filterTag =
         `c:${opts.categories.join(',')}|h:${opts.sinceHours ?? 'all'}|l:${opts.limit}`;
       const etag = buildContentEtag(`sym:${canonical}`, items, filterTag);
+
+      const fetchedAt =
+        typeof symbolStatus?.fetchedAt === 'number' && symbolStatus.fetchedAt > 0
+          ? symbolStatus.fetchedAt
+          : typeof feedStatus?.lastPoolAt === 'number' && feedStatus.lastPoolAt > 0
+            ? feedStatus.lastPoolAt
+            : null;
 
       /** @type {Record<string, unknown>} */
       const payload = {
         schema: 1,
         mode: 'symbol',
         date: getIstDateKey(),
-        at: resolvePayloadTimestamp(items, feedStatus?.lastPoolAt ?? null),
+        at: resolvePayloadTimestamp(items, fetchedAt),
+        fetchedAt,
         symbol: canonical,
         name: meta.name || canonical,
         count: items.length,
         totalScanned: Array.isArray(rawItems) ? rawItems.length : 0,
         limit: opts.limit,
+        sourcesOk: symbolStatus?.sourcesOk ?? feedStatus?.sourcesOk ?? 0,
+        sourcesFailed: symbolStatus?.sourcesFailed ?? feedStatus?.sourcesFailed ?? 0,
+        sourcesTotal: symbolStatus?.sourcesTotal ?? feedStatus?.sourcesTotal ?? directFeedDescriptors.length,
+        failedSourceIds: Array.isArray(symbolStatus?.failedSources)
+          ? symbolStatus.failedSources
+          : Array.isArray(feedStatus?.failedSourceIds)
+            ? feedStatus.failedSourceIds
+            : [],
         items,
       };
       if (opts.categories.length > 0) {
@@ -1111,7 +1176,7 @@ export function createNewsRoute(deps = {}) {
 
   /**
    * Serves bounded multi-symbol watchlist news (`?symbols=NIFTY,RELIANCE,...`,
-   * max 10 symbols) via pooled 3-worker execution with link deduplication.
+   * max 10 symbols) via pooled 3-worker execution with deduplication.
    *
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
@@ -1141,6 +1206,7 @@ export function createNewsRoute(deps = {}) {
     const perSymbolLimit = opts.categories.length > 0 || opts.sinceMs !== null
       ? 25
       : Math.min(20, opts.limit);
+    const includeStale = opts.sinceHours !== null && opts.sinceHours > SYMBOL_RECENT_HOURS;
 
     const abortCtx = attachClientAbort(res);
     try {
@@ -1155,6 +1221,7 @@ export function createNewsRoute(deps = {}) {
             {
               signal: abortCtx.signal,
               forceRefresh: forceState.shouldForce,
+              includeStale,
             }
           );
           return {
@@ -1218,12 +1285,18 @@ export function createNewsRoute(deps = {}) {
         `s:${sortedKey}|c:${opts.categories.join(',')}|h:${opts.sinceHours ?? 'all'}|l:${opts.limit}`;
       const etag = buildContentEtag('multi', items, filterTag);
 
+      const fetchedAt =
+        typeof feedStatus?.lastPoolAt === 'number' && feedStatus.lastPoolAt > 0
+          ? feedStatus.lastPoolAt
+          : null;
+
       /** @type {Record<string, unknown>} */
       const payload = {
         schema: 1,
         mode: 'watchlist',
         date: getIstDateKey(),
-        at: resolvePayloadTimestamp(items, feedStatus?.lastPoolAt ?? null),
+        at: resolvePayloadTimestamp(items, fetchedAt),
+        fetchedAt,
         status: failedSymbols.length > 0 ? 'partial' : 'complete',
         symbols: parsed.resolved,
         count: items.length,

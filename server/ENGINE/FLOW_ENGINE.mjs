@@ -13,7 +13,8 @@
  *   MARKET_FILE, and compute zero-fabrication server-side institutional
  *   analytics (Spot-Shift Dealer GEX & Zero-Gamma Flip, Call/Put OI Walls &
  *   Max Pain, OI/Volume/OI-Change PCR, and Session-Locked Intraday ATM Drift
- *   + Straddle %) with session-aware same-day SWR caching.
+ *   + Straddle %) with session-aware same-day SWR caching and self-healing
+ *   structural-rotation retries.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  server/CONFIG.mjs (CONFIG, getIstDateKey, hasUpstoxToken, isIstMarketSession)
@@ -25,10 +26,11 @@
  *              server/UTILS/CACHE_STORE.mjs (resolveSessionTtlMs)
  *              server/ENGINE/MARKET_FILE.mjs (encodeOptionSeries, validateSchema1Snapshot)
  *   - Exports: computeSeriesAnalytics, createFlowEngine
- *   - State:   Per-instance option-contract master Map, structural-revision-
- *              locked Schema-1 snapshot + O(1) series/analytics Maps, session-
- *              locked open-ATM drift Map, session-gated 390-slot IST minutes
- *              ring buffer, in-flight promises, and catalogue subscription.
+ *   - State:   Per-instance option-contract master Map, signature-guarded
+ *              structural-revision-locked Schema-1 snapshot + O(1) series /
+ *              analytics Maps, session-locked open-ATM drift Map, session-
+ *              gated 390-slot IST minutes ring buffer, in-flight promises,
+ *              and catalogue subscription.
  *
  * Connected Modules:
  *   - Imports: server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
@@ -386,6 +388,20 @@ function currentUniverse() {
 
   return [...indices, ...stocks];
 }
+
+/**
+ * Computes a deterministic structural signature across all optionable symbols
+ * and their Upstox spot instrument keys so metadata-only catalogue updates
+ * never falsely invalidate active builds or option master maps.
+ *
+ * @returns {string}
+ */
+function computeUniverseSignature() {
+  return currentUniverse()
+    .map((item) => `${item.symbol}=${item.instrumentKey.trim().toUpperCase()}`)
+    .sort()
+    .join('|');
+}
 /**
  * Computes institutional server-side analytics for one real option chain:
  *   - PCR (OI, Volume, and real OI-Change ratios + raw totals)
@@ -685,6 +701,7 @@ export function createFlowEngine({
 } = {}) {
   /** @type {Map<string, Map<string, number | null>>} */
   let master = new Map();
+  let lastUniverseSignature = computeUniverseSignature();
   let structuralRevision = 0;
   let masterStructuralRevision = -1;
   let marketStructuralRevision = -1;
@@ -749,27 +766,138 @@ export function createFlowEngine({
     marketStructuralRevision = -1;
   }
 
-  // Only invalidate and abort on real symbol additions/removals/key changes;
-  // metadata-only updates (lotSize / sector backfill) keep active builds warm.
-  const unsubscribeCatalogue = subscribeCatalogue((event) => {
+  // Signature-verified structural guard: metadata-only updates (lotSize / sector
+  // backfill) leave active builds and option master intact with zero abort noise.
+  const unsubscribeCatalogue = subscribeCatalogue(() => {
     if (destroyed) {
       return;
     }
-    const diff = event?.diff;
-    const isStructural =
-      !diff ||
-      (Array.isArray(diff.added) && diff.added.length > 0) ||
-      (Array.isArray(diff.removed) && diff.removed.length > 0) ||
-      (Array.isArray(diff.keyChanged) && diff.keyChanged.length > 0);
-
-    if (!isStructural) {
+    const nextSignature = computeUniverseSignature();
+    if (nextSignature === lastUniverseSignature) {
       return;
     }
 
+    lastUniverseSignature = nextSignature;
     structuralRevision += 1;
     invalidateSnapshot();
     masterStructuralRevision = -1;
   });
+
+  /**
+   * Executes one async gzip master download & indexing pass, retrying once
+   * cleanly if a real structural F&O universe rotation landed mid-download.
+   *
+   * @param {number} attempt
+   * @returns {Promise<void>}
+   */
+  async function loadMasterAttempt(attempt = 0) {
+    if (destroyed) {
+      throw new Error('Flow engine destroyed');
+    }
+
+    const today = getIstDateKey();
+    const targetStructRev = structuralRevision;
+    const universe = currentUniverse();
+    const wanted = new Map(
+      universe.map((item) => [item.instrumentKey.toUpperCase(), item.symbol])
+    );
+    /** @type {Map<string, Map<string, number | null>>} */
+    const next = new Map();
+
+    const urls = CONFIG.UPSTOX.INSTRUMENTS_URLS;
+    if (!Array.isArray(urls) || urls.length === 0) {
+      throw new Error('Instrument master URLs missing');
+    }
+
+    for (const url of urls) {
+      if (destroyed) {
+        throw new Error('Flow engine destroyed');
+      }
+
+      const { buffer } = await fetchBoundedBuffer(url, {
+        timeoutMs: CONFIG.UPSTOX.INSTRUMENTS_DOWNLOAD_TIMEOUT_MS,
+        maxBytes: MASTER_MAX_GZIP_BYTES,
+      });
+
+      const decompressed = await gunzipAsync(buffer);
+      const rows = JSON.parse(decompressed.toString('utf8'));
+      if (!Array.isArray(rows) || rows.length === 0) {
+        throw new Error('Instrument master archive is empty or invalid');
+      }
+
+      for (const raw of rows) {
+        if (!isPlainObject(raw)) {
+          continue;
+        }
+        if (raw.segment !== 'NSE_FO' && raw.segment !== 'BSE_FO') {
+          continue;
+        }
+
+        const instrumentType =
+          typeof raw.instrument_type === 'string'
+            ? raw.instrument_type.trim().toUpperCase()
+            : '';
+        if (instrumentType !== 'CE' && instrumentType !== 'PE') {
+          continue;
+        }
+
+        const key =
+          typeof raw.underlying_key === 'string'
+            ? raw.underlying_key.trim().toUpperCase()
+            : '';
+        const symbol = wanted.get(key);
+        const expiryMs = toPositive(raw.expiry);
+        const lot = toPositive(raw.lot_size);
+
+        if (!symbol || expiryMs === null || lot === null || !Number.isInteger(lot)) {
+          continue;
+        }
+
+        const expiry = getIstDateKey(expiryMs);
+        if (expiry < today) {
+          continue;
+        }
+
+        let held = next.get(symbol);
+        if (!held) {
+          held = new Map();
+          next.set(symbol, held);
+        }
+
+        const prior = held.get(expiry);
+        if (prior === undefined) {
+          held.set(expiry, lot);
+        } else if (prior !== lot) {
+          held.set(expiry, null);
+        }
+      }
+    }
+
+    if (next.size === 0) {
+      throw new Error('No matching current option contracts found');
+    }
+
+    if (structuralRevision !== targetStructRev) {
+      if (attempt < 1 && !destroyed) {
+        return loadMasterAttempt(attempt + 1);
+      }
+      throw new Error('Catalogue changed during master refresh');
+    }
+
+    master = next;
+    masterStructuralRevision = targetStructRev;
+    masterDay = today;
+    masterAt = Date.now();
+    invalidateSnapshot();
+
+    lastStatus = {
+      ...lastStatus,
+      ready: true,
+      error: null,
+      refreshedAt: masterAt,
+      mapped: master.size,
+    };
+  }
 
   /**
    * Downloads official public NSE/BSE gzip instrument masters (streaming
@@ -798,102 +926,8 @@ export function createFlowEngine({
       return refreshPromise;
     }
 
-    refreshPromise = (async () => {
-      const universe = currentUniverse();
-      const wanted = new Map(
-        universe.map((item) => [item.instrumentKey.toUpperCase(), item.symbol])
-      );
-      /** @type {Map<string, Map<string, number | null>>} */
-      const next = new Map();
-
-      try {
-        const urls = CONFIG.UPSTOX.INSTRUMENTS_URLS;
-        if (!Array.isArray(urls) || urls.length === 0) {
-          throw new Error('Instrument master URLs missing');
-        }
-
-        for (const url of urls) {
-          const { buffer } = await fetchBoundedBuffer(url, {
-            timeoutMs: CONFIG.UPSTOX.INSTRUMENTS_DOWNLOAD_TIMEOUT_MS,
-            maxBytes: MASTER_MAX_GZIP_BYTES,
-          });
-
-          const decompressed = await gunzipAsync(buffer);
-          const rows = JSON.parse(decompressed.toString('utf8'));
-          if (!Array.isArray(rows) || rows.length === 0) {
-            throw new Error('Instrument master archive is empty or invalid');
-          }
-
-          for (const raw of rows) {
-            if (!isPlainObject(raw)) {
-              continue;
-            }
-            if (raw.segment !== 'NSE_FO' && raw.segment !== 'BSE_FO') {
-              continue;
-            }
-
-            const instrumentType =
-              typeof raw.instrument_type === 'string'
-                ? raw.instrument_type.trim().toUpperCase()
-                : '';
-            if (instrumentType !== 'CE' && instrumentType !== 'PE') {
-              continue;
-            }
-
-            const key =
-              typeof raw.underlying_key === 'string'
-                ? raw.underlying_key.trim().toUpperCase()
-                : '';
-            const symbol = wanted.get(key);
-            const expiryMs = toPositive(raw.expiry);
-            const lot = toPositive(raw.lot_size);
-
-            if (!symbol || expiryMs === null || lot === null || !Number.isInteger(lot)) {
-              continue;
-            }
-
-            const expiry = getIstDateKey(expiryMs);
-            if (expiry < today) {
-              continue;
-            }
-
-            let held = next.get(symbol);
-            if (!held) {
-              held = new Map();
-              next.set(symbol, held);
-            }
-
-            const prior = held.get(expiry);
-            if (prior === undefined) {
-              held.set(expiry, lot);
-            } else if (prior !== lot) {
-              held.set(expiry, null);
-            }
-          }
-        }
-
-        if (next.size === 0) {
-          throw new Error('No matching current option contracts found');
-        }
-
-        if (structuralRevision !== targetStructRev) {
-          throw new Error('Catalogue changed during master refresh');
-        }
-
-        master = next;
-        masterStructuralRevision = targetStructRev;
-        masterDay = today;
-        masterAt = Date.now();
-        invalidateSnapshot();
-
-        lastStatus = {
-          ...lastStatus,
-          ready: true,
-          error: null,
-          refreshedAt: masterAt,
-          mapped: master.size,
-        };
-      } catch (err) {
+    refreshPromise = loadMasterAttempt(0)
+      .catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         lastStatus = {
           ...lastStatus,
@@ -903,10 +937,10 @@ export function createFlowEngine({
           mapped: master.size,
         };
         throw new Error(`Option instrument master unavailable: ${message}`);
-      }
-    })().finally(() => {
-      refreshPromise = null;
-    });
+      })
+      .finally(() => {
+        refreshPromise = null;
+      });
 
     return refreshPromise;
   }
@@ -988,7 +1022,7 @@ export function createFlowEngine({
 
   /**
    * Executes one full Schema-1 option-chain sweep, retrying once cleanly if a
-   * structural F&O catalogue rotation landed mid-sweep.
+   * structural F&O catalogue rotation landed during master refresh or sweep.
    *
    * @param {number} attempt
    * @returns {Promise<Record<string, unknown>>}
@@ -1007,10 +1041,22 @@ export function createFlowEngine({
       throw authErr;
     }
 
-    await refreshMaster();
+    try {
+      await refreshMaster();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (
+        attempt < 1 &&
+        !destroyed &&
+        (structuralRevision !== targetStructRev || message.includes('Catalogue changed'))
+      ) {
+        return executeMarketBuild(attempt + 1);
+      }
+      throw err;
+    }
 
     if (structuralRevision !== targetStructRev) {
-      if (attempt < 1) {
+      if (attempt < 1 && !destroyed) {
         return executeMarketBuild(attempt + 1);
       }
       throw new Error('Catalogue changed during market build');
@@ -1105,7 +1151,7 @@ export function createFlowEngine({
     }
 
     if (structuralRevision !== targetStructRev) {
-      if (attempt < 1) {
+      if (attempt < 1 && !destroyed) {
         return executeMarketBuild(attempt + 1);
       }
       throw new Error('Catalogue changed during market build');

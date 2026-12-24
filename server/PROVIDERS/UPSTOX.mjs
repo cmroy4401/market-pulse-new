@@ -12,23 +12,27 @@
  *     - Upstox V3 WebSocket binary Protobuf live spot feed with staggered
  *       subscriptions, generation guards, exponential backoff + full jitter,
  *       and 401/403 auth fail-fast.
+ *     - Structural-diff universe swaps (metadata-only rotations preserve live
+ *       WebSocket, quotes, premiums, and optionMaster without reset).
+ *     - Non-blocking async gzip decompression for NSE/BSE instrument masters.
  *     - Batched REST spot snapshots (/v2/market-quote/quotes).
  *     - Sub-second batched ATM + 1-Step ITM option premium sweeps via binary-
- *       searched strike ladders & bounded 4-worker pool.
+ *       searched strike ladders, bounded 4-worker pool & missing-symbol stats.
  *     - On-demand real option-chain fetching (/v2/option/chain).
  *     - Official Upstox V3 historical & intraday spot candles.
- *     - Cached OAuth token verification (/v2/user/profile with lightweight
- *       spot-quote fallback on 401/403 for market-data-scoped tokens).
+ *     - Cached OAuth token verification via direct lightweight market-quote
+ *       probe (eliminates 401 noise on market-data-scoped tokens).
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
- *              server/UTILS/HTTP_CLIENT.mjs, protobufjs, node:zlib
+ *              server/UTILS/HTTP_CLIENT.mjs, protobufjs, node:zlib, node:util
  *   - Exports: upstoxThrottle, isDomesticMarketOpen, mapIntervalToV3,
  *              createUpstoxProvider
  *   - State:   Per-provider spot universe maps (bySymbol, byKey), option
  *              contract strike-ladder master (optionMaster), same-day spot
- *              quotes & ATM/ITM premiums Maps, WebSocket connection state,
- *              tick micro-batch buffer, and cached token probe state.
+ *              quotes & ATM/ITM premiums Maps, bounded atmMissingSymbols list,
+ *              WebSocket connection state, tick micro-batch buffer, and cached
+ *              token probe state.
  *
  * Connected Modules:
  *   - Imports: server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
@@ -39,7 +43,8 @@
  * ============================================================================
  */
 
-import { gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import protobuf from 'protobufjs';
 import {
   CONFIG,
@@ -62,10 +67,13 @@ import {
 
 export { upstoxThrottle };
 
+const gunzipAsync = promisify(gunzip);
+
 const MASTER_MAX_GZIP_BYTES = 24 * 1024 * 1024; // 24 MB cap for gzipped exchange archives
 const QUOTE_CHUNK_SIZE = 300;
 const OPTION_QUOTE_CHUNK_SIZE = 80;
 const TOKEN_VERIFY_TTL_MS = 60_000;
+const MAX_ATM_MISSING_REPORT = 10;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const INDEX_OPTIONS = new Set([
@@ -377,6 +385,8 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
   const quotes = new Map();
   /** @type {Map<string, Record<string, unknown>>} */
   const premiums = new Map();
+  /** @type {string[]} */
+  let atmMissingSymbols = [];
 
   /** @type {WebSocket | null} */
   let ws = null;
@@ -412,7 +422,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
   let lastFrameAt = null;
   let quoteDay = getIstDateKey();
 
-  // Cached /v2/user/profile (+ market-quote fallback) token probe state.
+  // Cached lightweight spot-quote token probe state.
   let tokenProbe = {
     checkedAt: /** @type {number | null} */ (null),
     valid: /** @type {boolean | null} */ (null),
@@ -450,6 +460,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
     if (today !== quoteDay) {
       quotes.clear();
       premiums.clear();
+      atmMissingSymbols = [];
       tickBuffer = {};
       quoteDay = today;
     }
@@ -457,9 +468,11 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
 
   /**
    * Installs or atomically swaps the tracked spot universe (zero futures allowed).
-   * Reconnects the WebSocket cleanly when the live feed is already running.
+   * Metadata-only updates (same symbols & spot instrumentKeys) refresh descriptors
+   * in-place without wiping optionMaster/quotes/premiums or bouncing WebSocket.
    *
    * @param {Array<{ symbol: string, name?: string, instrumentKey: string, isIndex?: boolean }>} items
+   * @returns {boolean} True when symbols/keys structurally changed; false for metadata-only no-op.
    */
   function setUniverse(items) {
     if (!Array.isArray(items)) {
@@ -505,6 +518,22 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       throw new Error('[UpstoxProvider] No valid spot instruments in universe.');
     }
 
+    const structurallyUnchanged =
+      universe.length > 0 &&
+      next.length === universe.length &&
+      next.every((rec) => {
+        const prev = bySymbol.get(rec.symbol);
+        return Boolean(
+          prev && prev.instrumentKey.toUpperCase() === rec.instrumentKey.toUpperCase()
+        );
+      });
+
+    if (structurallyUnchanged) {
+      universe = next;
+      bySymbol = syms;
+      return false;
+    }
+
     generation += 1;
     universeRevision += 1;
 
@@ -518,6 +547,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
 
     quotes.clear();
     premiums.clear();
+    atmMissingSymbols = [];
     tickBuffer = {};
     quoteDay = getIstDateKey();
 
@@ -534,6 +564,8 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       reconnectAttempts = 0;
       void connectWebSocket();
     }
+
+    return true;
   }
 
   if (Array.isArray(initialUniverse) && initialUniverse.length > 0) {
@@ -581,7 +613,8 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
 
   /**
    * Downloads official NSE/BSE gzip instrument masters (public URLs, streaming
-   * byte-capped) and indexes active CE/PE option contract keys per expiry & strike.
+   * byte-capped, decompressed asynchronously off the main thread) and indexes
+   * active CE/PE option contract keys per expiry & strike.
    *
    * @param {boolean} [force]
    * @returns {Promise<void>}
@@ -618,7 +651,8 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
           maxBytes: MASTER_MAX_GZIP_BYTES,
         });
 
-        const rows = JSON.parse(gunzipSync(buffer).toString('utf8'));
+        const decompressed = await gunzipAsync(buffer);
+        const rows = JSON.parse(decompressed.toString('utf8'));
         if (!Array.isArray(rows) || rows.length === 0) {
           throw new Error('[UpstoxProvider] Downloaded instrument master is empty.');
         }
@@ -779,6 +813,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
     quotes.set(sym, next);
     return next;
   }
+
   /**
    * Flushes micro-batched live spot ticks to the server orchestrator every 50ms.
    */
@@ -923,7 +958,6 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
         maxAttempts: 2,
       });
 
-
       const authObj = isPlainObject(authData) ? authData : {};
       const wsUrl =
         typeof authObj.authorized_redirect_uri === 'string'
@@ -1067,7 +1101,6 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       scheduleReconnect();
     }
   }
-
   /**
    * Fetches batched REST spot quotes across the entire spot universe (chunks of 300).
    * Never mixes futures OI or fabricates missing prevClose/OHLC fields.
@@ -1155,6 +1188,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
 
     return output;
   }
+
   /**
    * Refreshes real ATM (stocks + indices) and 1-Step ITM (core indices) option
    * premiums in ~6 batched /v2/market-quote/quotes calls (<1s) using O(log K)
@@ -1178,13 +1212,10 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
     const requests = [];
     /** @type {Map<string, { strike: number, expiryMs: number, ceKey: string, peKey: string }>} */
     const baseMetaBySymbol = new Map();
+    /** @type {string[]} */
+    const eligibleSymbols = [];
 
     for (const [symbol, byExpiry] of optionMaster.entries()) {
-      const spot = toPos(quotes.get(symbol)?.ltp);
-      if (spot === null) {
-        continue;
-      }
-
       let nearestDate = '';
       for (const exp of byExpiry.keys()) {
         if (exp >= today) {
@@ -1198,6 +1229,13 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
 
       const ladder = byExpiry.get(nearestDate);
       if (!ladder || ladder.sortedStrikes.length === 0) {
+        continue;
+      }
+
+      eligibleSymbols.push(symbol);
+
+      const spot = toPos(quotes.get(symbol)?.ltp);
+      if (spot === null) {
         continue;
       }
 
@@ -1259,6 +1297,10 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
     }
 
     if (requests.length === 0) {
+      atmMissingSymbols = eligibleSymbols
+        .filter((sym) => !premiums.has(sym))
+        .sort()
+        .slice(0, MAX_ATM_MISSING_REPORT);
       return Object.fromEntries(premiums);
     }
 
@@ -1428,6 +1470,11 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       }
     }
 
+    atmMissingSymbols = eligibleSymbols
+      .filter((sym) => !premiums.has(sym))
+      .sort()
+      .slice(0, MAX_ATM_MISSING_REPORT);
+
     return Object.fromEntries(premiums);
   }
 
@@ -1546,7 +1593,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       `${CONFIG.UPSTOX.ENDPOINTS.HISTORICAL_CANDLE_V3}/` +
       `${encodeURIComponent(key)}/${spec.unit}/${spec.interval}/${toDate}/${fromDate}`;
 
-        const data = await httpClient.get(reqPath, { apiVersion: '3.0', signal });
+    const data = await httpClient.get(reqPath, { apiVersion: '3.0', signal });
 
     const candles = isPlainObject(data) && Array.isArray(data.candles) ? data.candles : [];
     return candles;
@@ -1581,17 +1628,16 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       `${CONFIG.UPSTOX.ENDPOINTS.INTRADAY_CANDLE_V3}/` +
       `${encodeURIComponent(key)}/${spec.unit}/${spec.interval}`;
 
-        const data = await httpClient.get(reqPath, { apiVersion: '3.0', signal });
+    const data = await httpClient.get(reqPath, { apiVersion: '3.0', signal });
 
     const candles = isPlainObject(data) && Array.isArray(data.candles) ? data.candles : [];
     return candles;
   }
 
   /**
-   * Probes Upstox OAuth token validity via /v2/user/profile (cached 60s).
-   * If /v2/user/profile returns 401/403 (common for market-data/analytics-only
-   * tokens), falls back to a lightweight spot-quote probe before declaring
-   * the token expired. Never exposes user PII or token values.
+   * Probes Upstox OAuth token validity via a single lightweight market-quote
+   * call (cached 60s). Works uniformly for both full-scope and market-data-only
+   * tokens with zero 401 noise and zero user PII exposure.
    *
    * @param {{ force?: boolean }} [options]
    */
@@ -1615,71 +1661,49 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       return { ...tokenProbe };
     }
 
+    const probeKey =
+      resolveInstrumentKey('NIFTY') ||
+      universe[0]?.instrumentKey ||
+      'NSE_INDEX|Nifty 50';
+
     try {
-      await httpClient.get(CONFIG.UPSTOX.ENDPOINTS.USER_PROFILE, { maxAttempts: 1 });
-      tokenProbe = {
-        checkedAt: Date.now(),
-        valid: true,
-        status: 'valid',
-        errorCode: null,
-        scope: 'full',
-      };
+      const quoteData = await httpClient.get(
+        `${CONFIG.UPSTOX.ENDPOINTS.MARKET_QUOTES}?instrument_key=${encodeURIComponent(probeKey)}`,
+        { maxAttempts: 1 }
+      );
+
+      const hasValidQuote =
+        isPlainObject(quoteData) &&
+        Object.values(quoteData).some(
+          (row) => isPlainObject(row) && toPos(row.last_price) !== null
+        );
+
+      if (hasValidQuote) {
+        tokenProbe = {
+          checkedAt: Date.now(),
+          valid: true,
+          status: 'valid',
+          errorCode: null,
+          scope: 'market-data',
+        };
+      } else {
+        tokenProbe = {
+          checkedAt: Date.now(),
+          valid: null,
+          status: 'unknown',
+          errorCode: 'EMPTY_PROBE_QUOTE',
+          scope: null,
+        };
+      }
     } catch (err) {
       if (err instanceof HttpClientError && err.isAuthError) {
-        const probeKey =
-          resolveInstrumentKey('NIFTY') ||
-          universe[0]?.instrumentKey ||
-          'NSE_INDEX|Nifty 50';
-
-        try {
-          const quoteData = await httpClient.get(
-            `${CONFIG.UPSTOX.ENDPOINTS.MARKET_QUOTES}?instrument_key=${encodeURIComponent(probeKey)}`,
-            { maxAttempts: 1 }
-          );
-
-          const hasValidQuote =
-            isPlainObject(quoteData) &&
-            Object.values(quoteData).some(
-              (row) => isPlainObject(row) && toPos(row.last_price) !== null
-            );
-
-          if (hasValidQuote) {
-            tokenProbe = {
-              checkedAt: Date.now(),
-              valid: true,
-              status: 'valid',
-              errorCode: null,
-              scope: 'market-data',
-            };
-          } else {
-            tokenProbe = {
-              checkedAt: Date.now(),
-              valid: null,
-              status: 'unknown',
-              errorCode: 'EMPTY_PROBE_QUOTE',
-              scope: null,
-            };
-          }
-        } catch (probeErr) {
-          if (probeErr instanceof HttpClientError && probeErr.isAuthError) {
-            tokenProbe = {
-              checkedAt: Date.now(),
-              valid: false,
-              status: 'expired',
-              errorCode: probeErr.code,
-              scope: null,
-            };
-          } else {
-            tokenProbe = {
-              checkedAt: Date.now(),
-              valid: null,
-              status: 'unknown',
-              errorCode:
-                probeErr instanceof HttpClientError ? probeErr.code : 'PROBE_FAILED',
-              scope: null,
-            };
-          }
-        }
+        tokenProbe = {
+          checkedAt: Date.now(),
+          valid: false,
+          status: 'expired',
+          errorCode: err.code,
+          scope: null,
+        };
       } else {
         tokenProbe = {
           checkedAt: Date.now(),
@@ -1796,6 +1820,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
         quotesCount: quotes.size,
         optionChainsMapped: optionMaster.size,
         atmPremiumsCount: premiums.size,
+        atmMissingSymbols: [...atmMissingSymbols],
         instrumentsLoadedAt: masterAt || null,
         tokenHealth: { ...tokenProbe },
       };

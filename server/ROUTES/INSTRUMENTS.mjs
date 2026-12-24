@@ -13,20 +13,23 @@
  *       lazy gzip Buffer cache, RFC 9110 weak ETag 304, ?category=, ?sector=,
  *       ?compact=1, ?includeKeys=0).
  *     - GET/HEAD /api/instruments/search?q=...&limit=...&category=...
- *       (pre-normalized ranked search: exact symbol -> resolved alias ->
- *       symbol prefix -> alias match -> word start -> substring / multi-token).
- *     - GET/HEAD /api/instruments/sectors[/:sector] (grouped sector counts,
- *       slug-safe matching, optional member records).
+ *       (pre-normalized ranked search with variant-safe SHA-1 ETag: exact
+ *       symbol -> resolved alias -> symbol prefix -> alias match -> word
+ *       start -> substring / multi-token).
+ *     - GET/HEAD /api/instruments/sectors[/:sector] (stock-only grouped sector
+ *       counts + linked benchmark indexSymbol, slug-safe matching, optional
+ *       member records).
  *     - GET/HEAD /api/instruments/status (live revision, dynamic counts,
- *       catalogue metadata & scheduler sync state).
+ *       catalogue metadata & scheduler sync state with telemetry-bound ETag).
  *     - GET/HEAD /api/instruments/:symbol (O(1) single-instrument record +
- *       optional ?peers=1 same-sector peers).
+ *       optional ?peers=1 pure same-sector stock peers).
  *     - POST /api/instruments/sync (singleflight + cooldown-guarded rotation
  *       hook with optional constant-time SHA-256 INSTRUMENTS_SYNC_KEY auth).
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  server/CONFIG.mjs (getIstDateKey)
- *              server/INSTRUMENTS_DATA.mjs (ALL_INSTRUMENTS, TRACKED_INDICES,
+ *              server/INSTRUMENTS_DATA.mjs (ALL_INSTRUMENTS,
+ *                SECTOR_INDEX_BY_SECTOR, TRACKED_INDICES,
  *                TRACKED_SECTOR_INDICES, TRACKED_STOCKS, getInstrument,
  *                getInstrumentCatalogueStatus, isSpotInstrumentKey,
  *                resolveInstrumentSymbol, subscribeCatalogue)
@@ -54,6 +57,7 @@ import { gzipSync } from 'node:zlib';
 import { getIstDateKey } from '../CONFIG.mjs';
 import {
   ALL_INSTRUMENTS,
+  SECTOR_INDEX_BY_SECTOR,
   TRACKED_INDICES,
   TRACKED_SECTOR_INDICES,
   TRACKED_STOCKS,
@@ -95,7 +99,6 @@ const BASE_SECURITY_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'X-Content-Type-Options': 'nosniff',
   Vary: 'Origin, Accept-Encoding',
-
 });
 
 const ERROR_CACHE_HEADERS = Object.freeze({
@@ -148,6 +151,16 @@ const CATALOGUE_CACHE_HEADERS = Object.freeze({
  * @property {readonly string[]} aliasesLower
  * @property {readonly string[]} nameWords
  * @property {string} haystack
+ */
+
+/**
+ * @typedef {Object} SectorGroup
+ * @property {string} sector
+ * @property {string} slug
+ * @property {string | null} indexSymbol
+ * @property {number} count
+ * @property {string[]} symbols
+ * @property {NormalizedInstrument[]} items
  */
 
 /**
@@ -226,6 +239,18 @@ function decodePathSegment(rawSegment) {
   } catch {
     return { value: '', invalid: true };
   }
+}
+
+/**
+ * Builds a deterministic weak SHA-1 ETag from a tag string.
+ *
+ * @param {string} prefix
+ * @param {string} fingerprint
+ * @returns {string}
+ */
+function buildWeakEtag(prefix, fingerprint) {
+  const hash = createHash('sha1').update(fingerprint).digest('hex').slice(0, 14);
+  return `W/"${prefix}-${hash}"`;
 }
 
 /**
@@ -484,61 +509,56 @@ function matchesCategory(item, category) {
 }
 
 /**
- * Groups normalized instruments by canonical sector label (keeping untagged
- * equities honestly inside "Unclassified" so totals never silently drop rows).
+ * Groups equity instruments by canonical sector label (keeping untagged
+ * equities honestly inside "Unclassified" so totals never silently drop rows)
+ * and links each group's primary benchmark `indexSymbol` without polluting
+ * stock member lists or peer counts.
  *
  * @param {readonly NormalizedInstrument[]} instruments
  * @returns {{
- *   groups: Array<{
- *     sector: string,
- *     slug: string,
- *     count: number,
- *     symbols: string[],
- *     items: NormalizedInstrument[]
- *   }>,
- *   bySlug: Map<string, {
- *     sector: string,
- *     slug: string,
- *     count: number,
- *     symbols: string[],
- *     items: NormalizedInstrument[]
- *   }>
+ *   groups: SectorGroup[],
+ *   bySlug: Map<string, SectorGroup>
  * }}
  */
 export function buildSectorGroups(instruments) {
-  /**
-   * @type {Map<string, {
-   *   sector: string,
-   *   slug: string,
-   *   count: number,
-   *   symbols: string[],
-   *   items: NormalizedInstrument[]
-   * }>}
-   */
+  /** @type {Map<string, string>} */
+  const indexBySlug = new Map();
+  for (const [sectorLabel, idxSym] of Object.entries(SECTOR_INDEX_BY_SECTOR)) {
+    const slug = slugifySector(sectorLabel);
+    if (slug) {
+      indexBySlug.set(slug, idxSym);
+    }
+  }
+
+  for (const item of instruments) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      item.category === 'sector-index' &&
+      item.sectorSlug &&
+      !indexBySlug.has(item.sectorSlug)
+    ) {
+      indexBySlug.set(item.sectorSlug, item.symbol);
+    }
+  }
+
+  /** @type {Map<string, SectorGroup>} */
   const bySlug = new Map();
 
   for (const item of instruments) {
-    if (!item || typeof item !== 'object') {
+    if (!item || typeof item !== 'object' || item.category !== 'stock') {
       continue;
     }
 
-    let label = item.sector;
-    let slug = item.sectorSlug;
-
-    if (!label || !slug) {
-      if (item.category === 'stock') {
-        label = UNCLASSIFIED_SECTOR;
-        slug = UNCLASSIFIED_SLUG;
-      } else {
-        continue;
-      }
-    }
+    const label = item.sector || UNCLASSIFIED_SECTOR;
+    const slug = item.sectorSlug || UNCLASSIFIED_SLUG;
 
     let group = bySlug.get(slug);
     if (!group) {
       group = {
         sector: label,
         slug,
+        indexSymbol: slug === UNCLASSIFIED_SLUG ? null : indexBySlug.get(slug) || null,
         count: 0,
         symbols: [],
         items: [],
@@ -568,7 +588,6 @@ export function buildSectorGroups(instruments) {
 
   return { groups, bySlug };
 }
-
 /**
  * Pure ranked search across pre-normalized instrument index entries.
  * Tiers: exact symbol (1000) -> resolved alias (900) -> symbol prefix (750) ->
@@ -672,6 +691,7 @@ export function rankInstrumentSearch(indexEntries, rawQuery, options = {}) {
 
   return matches.slice(0, limit);
 }
+
 /**
  * Constant-time SHA-256 comparison for optional INSTRUMENTS_SYNC_KEY protection.
  * When INSTRUMENTS_SYNC_KEY is not configured in the environment, returns ok=true
@@ -780,6 +800,8 @@ function readCatalogueMeta() {
 /**
  * Builds the live normalized snapshot & pre-lowercased search index from
  * INSTRUMENTS_DATA.mjs arrays. Strictly spot-only.
+ *
+ * @param {number} revision
  */
 function buildCatalogueSnapshot(revision) {
   /** @type {Map<string, InstrumentCategory>} */
@@ -1092,7 +1114,6 @@ export function createInstrumentsRoute(deps = {}) {
         ...cacheHeaders,
         ETag: payload.etag,
         Vary: 'Origin, Accept-Encoding',
-
       });
       res.end();
       return;
@@ -1149,8 +1170,12 @@ export function createInstrumentsRoute(deps = {}) {
       scheduler: readSchedulerState(),
     };
 
+    const statusFingerprint =
+      `r${snapshot.revision}|s${syncInFlight ? 1 : 0}|g${snapshot.sectors.length}|` +
+      `v${meta.lastVerifiedAt ?? 0}|p${meta.lastSyncPass ?? ''}|e${meta.lastSyncError ?? ''}`;
+
     sendCachedBuffer(req, res, {
-      etag: `W/"inst-st-r${snapshot.revision}-${syncInFlight ? 1 : 0}"`,
+      etag: buildWeakEtag('inst-st', statusFingerprint),
       rawBuf: Buffer.from(JSON.stringify(payload), 'utf8'),
       cacheHeaders: ERROR_CACHE_HEADERS,
     });
@@ -1196,6 +1221,7 @@ export function createInstrumentsRoute(deps = {}) {
         date: getIstDateKey(),
         sector: group.sector,
         slug: group.slug,
+        indexSymbol: group.indexSymbol,
         count: group.count,
         symbols: group.symbols,
         items: group.items.map((item) =>
@@ -1220,7 +1246,6 @@ export function createInstrumentsRoute(deps = {}) {
         ...CATALOGUE_CACHE_HEADERS,
         ETag: etag,
         Vary: 'Origin, Accept-Encoding',
-
       });
       res.end();
       return;
@@ -1236,6 +1261,7 @@ export function createInstrumentsRoute(deps = {}) {
         const entry = {
           sector: g.sector,
           slug: g.slug,
+          indexSymbol: g.indexSymbol,
           count: g.count,
           symbols: g.symbols,
         };
@@ -1301,10 +1327,11 @@ export function createInstrumentsRoute(deps = {}) {
 
     stats.searchServedCount += 1;
 
+    const queryClipped = rawQuery.slice(0, MAX_QUERY_LENGTH);
     const payload = {
       schema: 1,
       revision: snapshot.revision,
-      query: rawQuery.slice(0, MAX_QUERY_LENGTH),
+      query: queryClipped,
       category: catParsed.value,
       limit,
       count: ranked.length,
@@ -1314,14 +1341,19 @@ export function createInstrumentsRoute(deps = {}) {
       })),
     };
 
+    const searchFingerprint =
+      `r${snapshot.revision}|q:${queryClipped.toLowerCase()}|cat:${catParsed.value}|` +
+      `l:${limit}|c:${compact ? 1 : 0}|k:${includeKeys ? 1 : 0}|n:${ranked.length}`;
+
     sendCachedBuffer(req, res, {
-      etag: `W/"inst-q-r${snapshot.revision}-${slugifySector(rawQuery) || 'raw'}-${catParsed.value}-${limit}-${ranked.length}"`,
+      etag: buildWeakEtag('inst-q', searchFingerprint),
       rawBuf: Buffer.from(JSON.stringify(payload), 'utf8'),
     });
   }
 
   /**
-   * Serves O(1) GET/HEAD `/api/instruments/:symbol` with optional `?peers=1`.
+   * Serves O(1) GET/HEAD `/api/instruments/:symbol` with optional `?peers=1`
+   * (strictly same-sector stock peers — never polluted by index entries).
    *
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
@@ -1552,7 +1584,15 @@ export function createInstrumentsRoute(deps = {}) {
         return;
       }
 
-      const filtered = group.items.filter((item) => matchesCategory(item, catParsed.value));
+      const filtered =
+        catParsed.value === 'sector-index' || catParsed.value === 'indices'
+          ? snapshot.instruments.filter(
+              (item) =>
+                item.sectorSlug === group.slug &&
+                matchesCategory(item, catParsed.value)
+            )
+          : group.items.filter((item) => matchesCategory(item, catParsed.value));
+
       const etag =
         `W/"inst-secf-r${snapshot.revision}-${group.slug}-${catParsed.value}-` +
         `c${compact ? 1 : 0}-k${includeKeys ? 1 : 0}"`;
@@ -1564,6 +1604,7 @@ export function createInstrumentsRoute(deps = {}) {
         category: catParsed.value,
         sector: group.sector,
         sectorSlug: group.slug,
+        indexSymbol: group.indexSymbol,
         count: filtered.length,
         counts: snapshot.counts,
         instruments: filtered.map((item) =>
@@ -1588,7 +1629,6 @@ export function createInstrumentsRoute(deps = {}) {
         ...CATALOGUE_CACHE_HEADERS,
         ETag: etag,
         Vary: 'Origin, Accept-Encoding',
-
       });
       res.end();
       return;

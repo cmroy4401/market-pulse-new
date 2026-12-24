@@ -9,10 +9,12 @@
  *   Expose the strict provider factory registry and wrap active market-data
  *   providers with an institutional ingestion orchestrator:
  *     - Fixed-capacity O(1) circular tick ring buffer with monotonic sequence
- *       IDs (zero GC spikes, SSE Last-Event-ID delta replay & gap detection).
+ *       IDs (zero GC spikes, SSE Last-Event-ID delta replay & gap detection,
+ *       preserved across metadata-only catalogue updates).
  *     - Fixed 60-slot rolling throughput telemetry (ticks/sec & batches/min).
  *     - Session-aware zombie-socket stale watchdog (09:15–15:30 IST) with
- *       reconnect cooldown and automatic pause on missing/expired tokens.
+ *       reconnect cooldown, unref'd timer, and automatic pause on missing or
+ *       expired tokens.
  *     - Error-isolated multi-listener tick fan-out and deterministic teardown.
  *
  * Inputs / Exports / In-Memory State:
@@ -315,6 +317,7 @@ export function createTickRingBuffer({ capacity = DEFAULT_RING_CAPACITY } = {}) 
     getStats,
   };
 }
+
 /**
  * Fixed 60-second circular bucket tracker computing live ticks/sec (10s window)
  * and batches/min (60s window) with O(1) memory footprint.
@@ -407,7 +410,6 @@ function createThroughputTracker() {
     getStats,
   };
 }
-
 /**
  * Creates a session-aware zombie-socket stale feed watchdog.
  * During active IST trading hours (09:15–15:30 IST), if no live frame or tick
@@ -565,6 +567,9 @@ export function createStaleFeedWatchdog({
     lastActivityAt = startedAt;
     isFeedStale = false;
     timer = setInterval(() => evaluate(), intervalMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
   }
 
   /**
@@ -606,6 +611,7 @@ export function createStaleFeedWatchdog({
     getStatus,
   };
 }
+
 /**
  * Wraps a raw market-data provider with the O(1) tick ring buffer, rolling
  * throughput telemetry, isolated multi-listener fan-out, and stale watchdog.
@@ -740,8 +746,11 @@ export function createProviderOrchestrator(provider, options = {}) {
     },
 
     setUniverse(items) {
-      provider.setUniverse(items);
-      ringBuffer.clear();
+      const changed = provider.setUniverse(items);
+      if (changed !== false) {
+        ringBuffer.clear();
+      }
+      return changed;
     },
 
     ensureInstrumentMaps: (force) => provider.ensureInstrumentMaps(force),

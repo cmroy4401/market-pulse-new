@@ -11,9 +11,10 @@
  *     - GET/HEAD /api/market (full snapshot with bounded 4-slot LRU UTF-8 +
  *       lazy gzip Buffer cache, RFC 9110 weak ETag 304, ?compact=1 dropping
  *       idle `z` tuples without mutating cache, optional ?strikes=N ATM-
- *       centered strike window [1..30 each side], ?analytics=0/?minutes=0/
- *       ?ladders=0 toggles, ?symbols= & ?category= slicing with SHA-1 ETag
- *       fingerprints, and 30s cooldown-guarded ?refresh=1).
+ *       centered unique-strike window [1..30 each side] preserving complete
+ *       CE+PE row pairs, ?analytics=0/?minutes=0/?ladders=0 toggles, ?symbols=
+ *       & ?category= slicing with SHA-1 ETag fingerprints, and 30s cooldown-
+ *       guarded ?refresh=1).
  *     - GET/HEAD /api/market/analytics[/:symbol] (Dealer GEX, Zero-Gamma Flip,
  *       OI Walls, Max Pain, PCR, ATM Drift & Straddle %).
  *     - GET/HEAD /api/market/ladders[/:symbol] (active expiry ladders).
@@ -345,8 +346,9 @@ function extractRowStrike(row) {
 }
 
 /**
- * Slices a strike array cleanly around the nearest ATM strike (`+/- strikesWindow`)
- * without mutating the cached array.
+ * Slices a Schema-1 strike tuple array cleanly by UNIQUE strike prices
+ * (`+/- strikesWindow` around the nearest ATM strike) so every kept strike
+ * retains both its CE (0) and PE (1) rows intact without splitting pairs.
  *
  * @param {readonly unknown[]} rows
  * @param {number} atm
@@ -354,18 +356,25 @@ function extractRowStrike(row) {
  * @returns {unknown[]}
  */
 function sliceAroundAtm(rows, atm, strikesWindow) {
-  if (rows.length <= strikesWindow * 2 + 1) {
+  /** @type {Set<number>} */
+  const strikeSet = new Set();
+  for (const row of rows) {
+    const strike = extractRowStrike(row);
+    if (strike !== null) {
+      strikeSet.add(strike);
+    }
+  }
+
+  if (strikeSet.size === 0 || strikeSet.size <= strikesWindow * 2 + 1) {
     return [...rows];
   }
 
+  const uniqueStrikes = [...strikeSet].sort((a, b) => a - b);
+
   let bestIdx = 0;
   let bestDist = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < rows.length; i += 1) {
-    const strike = extractRowStrike(rows[i]);
-    if (strike === null) {
-      continue;
-    }
-    const dist = Math.abs(strike - atm);
+  for (let i = 0; i < uniqueStrikes.length; i += 1) {
+    const dist = Math.abs(uniqueStrikes[i] - atm);
     if (dist < bestDist) {
       bestDist = dist;
       bestIdx = i;
@@ -373,14 +382,19 @@ function sliceAroundAtm(rows, atm, strikesWindow) {
   }
 
   const start = Math.max(0, bestIdx - strikesWindow);
-  const end = Math.min(rows.length, bestIdx + strikesWindow + 1);
-  return rows.slice(start, end);
+  const end = Math.min(uniqueStrikes.length, bestIdx + strikesWindow + 1);
+  const allowed = new Set(uniqueStrikes.slice(start, end));
+
+  return rows.filter((row) => {
+    const strike = extractRowStrike(row);
+    return strike !== null && allowed.has(strike);
+  });
 }
 
 /**
  * Projects one Schema-1 option series entry without mutating the cached object.
  * - `compact`: drops idle `z` strike tuples while keeping active `r` intact.
- * - `strikesWindow`: optionally trims `r` to `+/- N` strikes around `atm`.
+ * - `strikesWindow`: optionally trims `r` to `+/- N` unique strikes around `atm`.
  *
  * @param {unknown} entry
  * @param {boolean} compact

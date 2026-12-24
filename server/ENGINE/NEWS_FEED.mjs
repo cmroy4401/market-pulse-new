@@ -22,9 +22,10 @@
  *              fetchSymbolNews, warmNewsPool, getNewsFeedStatus,
  *              getSymbolNewsStatus, clearNewsCache
  *   - State:   Scoped LRU/SWR store ('news') in serverCacheRegistry, bounded
- *              per-symbol telemetry Map (max 256), and factual direct-feed
- *              health telemetry (sourcesOk, sourcesFailed, failedSourceIds,
- *              lastFeedErrors, poolSize, lastPoolAt, lastError).
+ *              per-symbol telemetry Map (max 256), and factual direct-feed +
+ *              aggregator health telemetry (sourcesOk, sourcesFailed,
+ *              failedSourceIds, lastFeedErrors, lastAggregatorErrors,
+ *              poolSize, lastPoolAt, lastError).
  *
  * Connected Modules:
  *   - Imports: server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
@@ -67,8 +68,9 @@ const PARTIAL_RESULT_TTL_MS = 60_000;
 const MAX_POOL_ITEMS = 450;
 const MAX_ITEMS_PER_FEED = 35;
 const JACCARD_DEDUP_THRESHOLD = 0.58;
-const OVERLAP_DEDUP_THRESHOLD = 0.78;
+const OVERLAP_DEDUP_THRESHOLD = 0.68;
 const EVENT_DEDUP_WINDOW_MS = 6 * 60 * 60_000;
+const LIVEBLOG_DEDUP_WINDOW_MS = 2 * 60 * 60_000;
 const SYMBOL_RECENT_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const MAX_HEADLINE_AGE_MS = 14 * 24 * 60 * 60_000;
 
@@ -80,7 +82,7 @@ const FEED_HEADERS = Object.freeze({
 });
 
 /**
- * 16 direct Indian business & market RSS feeds across major domestic portals.
+ * 16 direct Indian business & market RSS feeds across verified domestic portals.
  */
 export const DIRECT_NEWS_FEEDS = Object.freeze([
   Object.freeze({ id: 'et-stocks', source: 'Economic Times', url: 'https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms' }),
@@ -98,7 +100,7 @@ export const DIRECT_NEWS_FEEDS = Object.freeze([
   Object.freeze({ id: 'bl-markets', source: 'Hindu BusinessLine', url: 'https://www.thehindubusinessline.com/markets/feeder/default.rss' }),
   Object.freeze({ id: 'bl-companies', source: 'Hindu BusinessLine', url: 'https://www.thehindubusinessline.com/companies/feeder/default.rss' }),
   Object.freeze({ id: 'cnbc-market', source: 'CNBC TV18', url: 'https://www.cnbctv18.com/commonfeeds/v1/cne/rss/market.xml' }),
-  Object.freeze({ id: 'zee-market', source: 'Zee Business', url: 'https://www.zeebiz.com/market-news.xml' }),
+  Object.freeze({ id: 'cnbc-business', source: 'CNBC TV18', url: 'https://www.cnbctv18.com/commonfeeds/v1/cne/rss/business.xml' }),
 ]);
 
 /**
@@ -150,6 +152,11 @@ const QUOTE_PAGE_NOISE_PATTERNS = Object.freeze([
   /stock\s+price\s+live\s+(?:nse\s*\/\s*bse|bse\s*\/\s*nse|chart|updates?\s*$)/i,
   /\b(?:share|stock)\s+price\s+(?:today|live)\s*[-|–—]?\s*(?:nse|bse)(?:\s*\/\s*(?:nse|bse))?\s*$/i,
   /\blive\s+(?:share|stock)\s+price\s+(?:today\s+)?(?:nse|bse)\b/i,
+  /\b(?:share|stock)\s+price\s*[-|–—:]\s*live\b/i,
+  /\bstock\s+price\s*(?:&|and)\s*chart\b/i,
+  /\boption\s+chain\s*[-|–—:]\s*live\b/i,
+  /\boption\s+chain\s+data\b/i,
+  /\bmarket\s+cap\s*[-|–—:]\s*(?:nse|bse)\s*:/i,
   /^.{2,65}\b(?:share|stock)\s+price(?:\s+today|\s+live)?\s*$/i,
 ]);
 
@@ -158,14 +165,20 @@ const NON_MARKET_TITLE_PATTERNS = Object.freeze([
   /\btrain\s+routes?,?\s+timings?\b/i,
   /\btimings?\s+and\s+fares?\b/i,
   /\bhow\s+to\s+book\s+tickets?\b/i,
+  /^how\s+much\s+does\s+.{2,40}\s+pay\b/i,
+  /\bsalary\s+reaches\b/i,
   /\ba\s+new\s+picture\s+of\s+healthcare\b/i,
   /\bbring(?:s|ing)?\s+relief\s+to\s+ordinary\s+families\b/i,
+  /\b(?:bitcoin|ethereum|dogecoin|solana|crypto(?:currency)?)\b/i,
+  /\b(?:arabica\s+coffee|robusta\s+coffee|grains?\s+and\s+soybeans?|soybean\s+futures?|cocoa\s+futures?)\b/i,
+  /\bsports\s+streamer\b/i,
+  /\bneeds\s+to\s+shrink\s+or\s+die\b/i,
   /\b(?:horoscope|zodiac|astrology|box\s+office|movie\s+review|web\s+series\s+review|cricket\s+score|ipl\s+schedule|recipe)\b/i,
   /\b(?:sponsored|advertorial|brand\s+connect|brand\s+story|partner\s+content)\b/i,
 ]);
 
 const NON_MARKET_URL_RE =
-  /\/(?:brand-connect|advertorial|partner-content|sponsored|lifestyle|travel|entertainment|sports|astrology|recipes|horoscope)\//i;
+  /\/(?:brand-connect|advertorial|partner-content|sponsored|lifestyle|travel|entertainment|sports|astrology|recipes|horoscope|cryptocurrency|crypto)\//i;
 
 const INDIAN_EQUITY_CONTEXT_RE =
   /\b(nse|bse|nifty|sensex|dalal\s+street|auto\s+stocks?|bank\s+stocks?|it\s+stocks?|pharma\s+stocks?|metal\s+stocks?|shares?|stocks?|equities|gain(?:s|ed)?|fall(?:s|ed)?|rally|rallies|surge[sd]?|slump(?:s|ed)?|top\s+gainers?|top\s+losers?|q[1-4]|fy\d{2}|results?|earnings|crore|lakh|rs\.?|₹|sebi|rbi|tamo|eicher|tata)\b/i;
@@ -298,7 +311,8 @@ function looksLikeXmlFeed(text) {
 }
 
 /**
- * Detects static ticker/live-quote landing pages while keeping genuine news.
+ * Detects static ticker/live-quote/option-chain/market-cap SEO pages while
+ * keeping genuine market news intact.
  *
  * @param {string} title
  * @returns {boolean}
@@ -308,7 +322,8 @@ function isQuotePageNoise(title) {
 }
 
 /**
- * Detects obvious non-market lifestyle, viral-travel, or advertorial PR items.
+ * Detects obvious non-market lifestyle, crypto, global soft-commodity, viral,
+ * or advertorial PR items for the general Indian equity market pool.
  *
  * @param {string} title
  * @param {string} link
@@ -415,7 +430,7 @@ function classifyHeadline(title) {
   if (/\b(order\s+win|bagged|wins?\s+order|contract\s+worth|letter\s+of\s+award|\bloa\b|deal\s+worth|secures?\s+order)\b/.test(text)) {
     return 'order-win';
   }
-  if (/\b(sebi|rbi|usfda|cci|nclt|high\s+court|supreme\s+court|\bhc\b|tribunal|securities\s+appellate|tax\s+notice|service\s+tax|gst\s+notice|regulatory|penalty|approval|clearance|licen[cs]e|debars?|probe|quashes?)\b/.test(text)) {
+  if (/\b(sebi|rbi|usfda|cci|nclt|high\s+court|supreme\s+court|\bhc\b|tribunal|securities\s+appellate|tax\s+notice|service\s+tax|gst\s+notice|reform\s+bill|fdi\s+limit|banking\s+laws?|ordinance|regulatory|penalty|approval|clearance|licen[cs]e|debars?|probe|quashes?)\b/.test(text)) {
     return 'regulatory';
   }
   if (/\b(block\s+deal|bulk\s+deal|stake\s+sale|promoter|qip|fii|dii|fundraise|preferential)\b/.test(text)) {
@@ -464,8 +479,7 @@ function normalizeTitleAndSource(title, explicitSource, fallbackSource) {
 
 /**
  * Pure RSS 2.0, RDF, and Atom 1.0 XML parser & sanitizer.
- * Drops malformed, undated, non-http(s), or static quote-page entries rather
- * than fabricating fields.
+ * Drops malformed, undated, non-http(s), or static SEO/quote-page entries.
  *
  * @param {string} xml
  * @param {string} fallbackSource
@@ -542,7 +556,6 @@ export function parseFeedXml(
 
   return items;
 }
-
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'after',
   'amid', 'says', 'said', 'news', 'live', 'update', 'updates', 'today', 'india',
@@ -630,7 +643,7 @@ const SYMBOL_EXTRA_TERMS = Object.freeze({
   NIFTY_REALTY: ['NIFTY REALTY', 'REALTY STOCKS', 'REAL ESTATE'],
   NIFTY_DEFENCE: ['DEFENCE STOCKS', 'DEFENSE STOCKS', 'NIFTY DEFENCE'],
   LT: ['L&T', 'LARSEN & TOUBRO', 'LARSEN AND TOUBRO'],
-  'M&M': ['MAHINDRA & MAHINDRA', 'MAHINDRA AND MAHINDRA', 'MAHINDRA'],
+  'M&M': ['MAHINDRA & MAHINDRA', 'MAHINDRA AND MAHINDRA'],
   'GVT&D': ['GVT&D', 'GE VERNOVA T&D', 'GE T&D'],
   TMPV: ['TATA MOTORS', 'TMPV'],
   ETERNAL: ['ETERNAL', 'ZOMATO'],
@@ -654,12 +667,26 @@ const SYMBOL_EXTRA_TERMS = Object.freeze({
 });
 
 /**
- * Known foreign/unrelated collision patterns for ambiguous tickers.
+ * Guarded brand-root matchers for conglomerate flagships: allows shorthand
+ * brand mentions (e.g. "Mahindra EV Unit" for M&M) while rejecting listed
+ * sister companies (e.g. "Tech Mahindra", "Kotak Mahindra").
+ *
+ * @type {Readonly<Record<string, { root: string, exclude: RegExp }>>}
+ */
+const SYMBOL_BRAND_ROOTS = Object.freeze({
+  'M&M': Object.freeze({
+    root: 'MAHINDRA',
+    exclude: /\b(?:tech\s+mahindra|kotak\s+mahindra|mahindra\s+(?:logistics|holidays|lifespace|finance|financial|epc|cie|accenture))\b/i,
+  }),
+});
+
+/**
+ * Known foreign/sister collision patterns for ambiguous raw tickers.
  *
  * @type {Readonly<Record<string, RegExp>>}
  */
 const SYMBOL_FOREIGN_COLLISIONS = Object.freeze({
-  'M&M': /\bm&m(?:'s|\s+industr|\s+cand|\s+chocol|\s+mars|\s+packaging)\b/i,
+  'M&M': /\bm&m(?:'s|\s+industr|\s+cand|\s+chocol|\s+mars|\s+packaging|\s+financial)\b/i,
 });
 
 /**
@@ -734,13 +761,16 @@ function extractRareEntities(title) {
 }
 
 /**
- * Maps a headline to a coarse event bucket for same-window entity dedup.
+ * Maps a headline to a coarse event bucket for same-window dedup.
  *
  * @param {string} title
  * @returns {string | null}
  */
 function getEventSignature(title) {
   const t = title.toLowerCase();
+  if (/\bstock\s+market\s+live\b|\b(?:sensex|nifty)\s+today\b.*\blive\b|\bmarket\s+live\s+updates?\b/.test(t)) {
+    return 'market-liveblog';
+  }
   if (/\b(ceo|cfo|coo|cto|managing\s+director|chairman|leadership|takes\s+charge|appointed|appoints|names?|taps|resigns?|steps\s+down)\b/.test(t)) {
     return 'leadership';
   }
@@ -782,8 +812,8 @@ function countIntersection(a, b) {
 
 /**
  * Deduplicates headlines by canonical URL, exact normalized title, Jaccard /
- * overlap similarity, and 6-hour rare-entity + event-signature matching.
- * Keeps the newest item first.
+ * overlap similarity, 2-hour liveblog collapse, and 6-hour rare-entity +
+ * event-signature matching. Keeps the newest item first.
  *
  * @param {NewsHeadline[]} items
  * @param {number} [limit]
@@ -826,6 +856,17 @@ function deduplicateHeadlines(items, limit = MAX_POOL_ITEMS) {
 
     let duplicate = false;
     for (const prev of accepted) {
+      const timeGap = Math.abs(item.time - prev.item.time);
+
+      if (
+        eventSig === 'market-liveblog' &&
+        prev.eventSig === 'market-liveblog' &&
+        timeGap <= LIVEBLOG_DEDUP_WINDOW_MS
+      ) {
+        duplicate = true;
+        break;
+      }
+
       if (tokens.size >= 3 && prev.tokens.size >= 3) {
         const shared = countIntersection(tokens, prev.tokens);
         const union = tokens.size + prev.tokens.size - shared;
@@ -833,7 +874,7 @@ function deduplicateHeadlines(items, limit = MAX_POOL_ITEMS) {
         const overlap = shared / Math.min(tokens.size, prev.tokens.size);
         if (
           jaccard >= JACCARD_DEDUP_THRESHOLD ||
-          (shared >= 4 && overlap >= OVERLAP_DEDUP_THRESHOLD)
+          (shared >= 4 && overlap >= OVERLAP_DEDUP_THRESHOLD && timeGap <= EVENT_DEDUP_WINDOW_MS)
         ) {
           duplicate = true;
           break;
@@ -843,7 +884,7 @@ function deduplicateHeadlines(items, limit = MAX_POOL_ITEMS) {
       if (
         entities.size >= 2 &&
         prev.entities.size >= 2 &&
-        Math.abs(item.time - prev.item.time) <= EVENT_DEDUP_WINDOW_MS
+        timeGap <= EVENT_DEDUP_WINDOW_MS
       ) {
         const sharedEntities = countIntersection(entities, prev.entities);
         if (
@@ -872,7 +913,7 @@ function deduplicateHeadlines(items, limit = MAX_POOL_ITEMS) {
  * Compiles a boundary-safe regex term (handles M&M, GVT&D, BAJAJ-AUTO safely).
  *
  * @param {string} term
- * @param {string} flags
+ * @param {string} [flags]
  * @returns {RegExp | null}
  */
 function compileBoundaryRegex(term, flags = 'i') {
@@ -901,13 +942,14 @@ function cleanCompanyName(companyName) {
 }
 
 /**
- * Builds strict (unambiguous) vs context-gated (ambiguous raw ticker) matchers
- * so tickers like M&M, IDEA, and OIL do not pull unrelated stories.
+ * Builds strict, sister-guarded brand-root, and context-gated matchers so
+ * tickers like M&M, IDEA, and OIL do not pull sister-firm or foreign stories.
  *
  * @param {string} symbol
  * @param {string} companyName
  * @returns {{
  *   strictPatterns: RegExp[],
+ *   brandRoot: { pattern: RegExp, exclude: RegExp } | null,
  *   ambiguousPatterns: RegExp[],
  *   foreignCollisionRe: RegExp | null,
  *   searchPhrase: string,
@@ -945,7 +987,6 @@ function buildSymbolMatchers(symbol, companyName) {
     if (cleanCompany.includes('&')) {
       strictTerms.add(cleanCompany.replace(/\s*&\s*/g, ' AND '));
     }
-    // Preserve ampersands/meaningful prefixes; skip preposition-ended fragments like "BANK OF".
     const words = cleanCompany.split(' ').filter(Boolean);
     if (
       words.length >= 2 &&
@@ -980,6 +1021,16 @@ function buildSymbolMatchers(symbol, companyName) {
     ambiguousPatterns.push(exactCaseRe);
   }
 
+  /** @type {{ pattern: RegExp, exclude: RegExp } | null} */
+  let brandRoot = null;
+  if (Object.hasOwn(SYMBOL_BRAND_ROOTS, symbol)) {
+    const spec = SYMBOL_BRAND_ROOTS[symbol];
+    const rootRe = compileBoundaryRegex(spec.root, 'i');
+    if (rootRe) {
+      brandRoot = { pattern: rootRe, exclude: spec.exclude };
+    }
+  }
+
   const foreignCollisionRe = Object.hasOwn(SYMBOL_FOREIGN_COLLISIONS, symbol)
     ? SYMBOL_FOREIGN_COLLISIONS[symbol]
     : null;
@@ -987,6 +1038,7 @@ function buildSymbolMatchers(symbol, companyName) {
   const searchPhrase = cleanCompany.length >= 4 ? cleanCompany : symbol;
   return {
     strictPatterns,
+    brandRoot,
     ambiguousPatterns,
     foreignCollisionRe,
     searchPhrase,
@@ -996,7 +1048,7 @@ function buildSymbolMatchers(symbol, companyName) {
 
 /**
  * Checks whether a headline genuinely belongs to the tracked symbol.
- * Blocks static quote pages and foreign collisions (e.g. Yahoo "M&M Industries").
+ * Blocks static SEO pages, sister-company leaks, and foreign homonyms.
  *
  * @param {NewsHeadline} item
  * @param {ReturnType<typeof buildSymbolMatchers>} matchers
@@ -1013,7 +1065,15 @@ function matchesSymbolHeadline(item, matchers, channelSource) {
     return true;
   }
 
-  // Yahoo Finance `.NS` feeds occasionally leak US homonym tickers; require strict anchor.
+  if (
+    matchers.brandRoot &&
+    matchers.brandRoot.pattern.test(title) &&
+    !matchers.brandRoot.exclude.test(title)
+  ) {
+    return true;
+  }
+
+  // Yahoo Finance `.NS` feeds occasionally leak US homonym tickers; require strict/brand anchor.
   if (channelSource === 'Yahoo Finance') {
     return false;
   }
@@ -1027,7 +1087,6 @@ function matchesSymbolHeadline(item, matchers, channelSource) {
     INDIAN_EQUITY_CONTEXT_RE.test(title)
   );
 }
-
 /**
  * Formats a concise factual failure code for feed telemetry without leaking secrets.
  *
@@ -1062,7 +1121,7 @@ function formatFeedError(err) {
 }
 
 /**
- * Determines whether a direct-feed failure merits a single quick retry.
+ * Determines whether a feed failure merits a single quick retry.
  * Never retries 401/403/404 or non-XML WAF blocks.
  *
  * @param {unknown} err
@@ -1144,6 +1203,7 @@ const feedTelemetry = {
   sourcesFailed: 0,
   failedSourceIds: /** @type {string[]} */ ([]),
   lastFeedErrors: /** @type {Record<string, string>} */ ({}),
+  lastAggregatorErrors: /** @type {Record<string, { error: string, symbol: string, at: number }>} */ ({}),
   poolSize: 0,
   lastPoolAt: /** @type {number | null} */ (null),
   lastPoolDurationMs: /** @type {number | null} */ (null),
@@ -1158,6 +1218,7 @@ const feedTelemetry = {
  *   sourcesTotal: number,
  *   sourcesFailed: number,
  *   failedSources: string[],
+ *   failedFeedErrors: Record<string, string>,
  *   fetchedAt: number,
  *   poolSourcesOk: number,
  *   poolSourcesTotal: number
@@ -1166,7 +1227,7 @@ const feedTelemetry = {
 const symbolTelemetry = new Map();
 
 /**
- * Stores bounded per-symbol telemetry using simple insertion-order eviction.
+ * Stores bounded per-symbol telemetry using insertion-order eviction.
  *
  * @param {string} symbol
  * @param {{
@@ -1174,6 +1235,7 @@ const symbolTelemetry = new Map();
  *   sourcesTotal: number,
  *   sourcesFailed: number,
  *   failedSources: string[],
+ *   failedFeedErrors: Record<string, string>,
  *   fetchedAt: number,
  *   poolSourcesOk: number,
  *   poolSourcesTotal: number
@@ -1192,13 +1254,14 @@ function recordSymbolTelemetry(symbol, entry) {
 }
 
 /**
- * Fetches, validates XML, and parses one direct RSS feed with 1 transient retry.
+ * Fetches, validates XML, and parses a feed with 1 transient retry.
  *
  * @param {{ id: string, source: string, url: string }} feed
  * @param {AbortSignal | undefined} loadSignal
+ * @param {{ maxItems: number, filterMarketNoise: boolean, requireItems: boolean }} opts
  * @returns {Promise<NewsHeadline[]>}
  */
-async function fetchSingleDirectFeed(feed, loadSignal) {
+async function fetchSingleXmlFeed(feed, loadSignal, opts) {
   let attempt = 0;
   while (true) {
     try {
@@ -1215,14 +1278,14 @@ async function fetchSingleDirectFeed(feed, loadSignal) {
         throw err;
       }
 
-      if (!XML_ITEM_OR_ENTRY_RE.test(text)) {
+      if (opts.requireItems && !XML_ITEM_OR_ENTRY_RE.test(text)) {
         const err = new Error('EMPTY_FEED');
         err.code = 'EMPTY_FEED';
         throw err;
       }
 
-      return parseFeedXml(text, feed.source, MAX_ITEMS_PER_FEED, {
-        filterMarketNoise: true,
+      return parseFeedXml(text, feed.source, opts.maxItems, {
+        filterMarketNoise: opts.filterMarketNoise,
       });
     } catch (err) {
       if (attempt === 0 && isTransientFeedError(err, loadSignal)) {
@@ -1257,7 +1320,12 @@ async function getDirectNewsPool({ signal, forceRefresh = false } = {}) {
       const startedAt = Date.now();
       const outcomes = await runBoundedPool(
         DIRECT_NEWS_FEEDS,
-        async (feed) => fetchSingleDirectFeed(feed, loadSignal),
+        async (feed) =>
+          fetchSingleXmlFeed(feed, loadSignal, {
+            maxItems: MAX_ITEMS_PER_FEED,
+            filterMarketNoise: true,
+            requireItems: true,
+          }),
         {
           concurrency: Math.min(4, Math.max(1, CONFIG.UPSTOX?.MAX_WORKERS ?? 4)),
           signal: loadSignal,
@@ -1430,6 +1498,8 @@ export async function fetchSymbolNews(
       let totalChannels = 1;
       /** @type {string[]} */
       const failedSources = [];
+      /** @type {Record<string, string>} */
+      const failedFeedErrors = {};
       let partialFailure = false;
       let poolSourcesOk = feedTelemetry.sourcesOk;
       let poolSourcesTotal = DIRECT_NEWS_FEEDS.length;
@@ -1448,9 +1518,10 @@ export async function fetchSymbolNews(
             matched.push(item);
           }
         }
-      } catch {
+      } catch (err) {
         partialFailure = true;
         failedSources.push('direct-pool');
+        failedFeedErrors['direct-pool'] = formatFeedError(err);
       }
 
       // 2. Supplement with on-demand Google News India + Yahoo Finance NSE if needed.
@@ -1465,20 +1536,12 @@ export async function fetchSymbolNews(
 
         const aggOutcomes = await runBoundedPool(
           aggregators,
-          async (agg) => {
-            const { text } = await fetchBoundedText(agg.url, {
-              headers: FEED_HEADERS,
-              timeoutMs: FEED_TIMEOUT_MS,
-              maxBytes: MAX_XML_BYTES,
-              signal: loadSignal,
-            });
-            if (!looksLikeXmlFeed(text)) {
-              const err = new Error('NON_XML_RESPONSE');
-              err.code = 'NON_XML_RESPONSE';
-              throw err;
-            }
-            return parseFeedXml(text, agg.source, 25);
-          },
+          async (agg) =>
+            fetchSingleXmlFeed(agg, loadSignal, {
+              maxItems: 25,
+              filterMarketNoise: false,
+              requireItems: false,
+            }),
           {
             concurrency: 2,
             signal: loadSignal,
@@ -1486,11 +1549,13 @@ export async function fetchSymbolNews(
           }
         );
 
+        const aggAt = Date.now();
         for (let i = 0; i < aggOutcomes.length; i += 1) {
           const outcome = aggOutcomes[i];
           const agg = aggregators[i];
           if (outcome && outcome.ok) {
             succeededChannels += 1;
+            delete feedTelemetry.lastAggregatorErrors[agg.id];
             for (const item of outcome.value) {
               if (matchesSymbolHeadline(item, matchers, agg.source)) {
                 matched.push(item);
@@ -1498,7 +1563,14 @@ export async function fetchSymbolNews(
             }
           } else {
             partialFailure = true;
+            const errTag = formatFeedError(outcome?.error);
             failedSources.push(agg.id);
+            failedFeedErrors[agg.id] = errTag;
+            feedTelemetry.lastAggregatorErrors[agg.id] = {
+              error: errTag,
+              symbol: canonicalSym,
+              at: aggAt,
+            };
           }
         }
       }
@@ -1515,6 +1587,7 @@ export async function fetchSymbolNews(
         sourcesTotal: totalChannels,
         sourcesFailed: failedSources.length,
         failedSources,
+        failedFeedErrors,
         fetchedAt,
         poolSourcesOk,
         poolSourcesTotal,
@@ -1593,12 +1666,19 @@ export async function warmNewsPool() {
  * /api/news/sources.
  */
 export function getNewsFeedStatus() {
+  /** @type {Record<string, { error: string, symbol: string, at: number }>} */
+  const aggErrors = {};
+  for (const [id, info] of Object.entries(feedTelemetry.lastAggregatorErrors)) {
+    aggErrors[id] = { ...info };
+  }
+
   return {
     sourcesTotal: feedTelemetry.sourcesTotal,
     sourcesOk: feedTelemetry.sourcesOk,
     sourcesFailed: feedTelemetry.sourcesFailed,
     failedSourceIds: [...feedTelemetry.failedSourceIds],
     lastFeedErrors: { ...feedTelemetry.lastFeedErrors },
+    lastAggregatorErrors: aggErrors,
     poolSize: feedTelemetry.poolSize,
     lastPoolAt: feedTelemetry.lastPoolAt,
     lastPoolDurationMs: feedTelemetry.lastPoolDurationMs,
@@ -1625,6 +1705,7 @@ export function getSymbolNewsStatus(sym) {
   return {
     ...entry,
     failedSources: [...entry.failedSources],
+    failedFeedErrors: { ...entry.failedFeedErrors },
   };
 }
 
@@ -1633,5 +1714,6 @@ export function getSymbolNewsStatus(sym) {
  */
 export function clearNewsCache() {
   symbolTelemetry.clear();
+  feedTelemetry.lastAggregatorErrors = {};
   newsCache.clear();
 }

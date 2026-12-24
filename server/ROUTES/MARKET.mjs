@@ -10,15 +10,17 @@
  *   built by ENGINE/FLOW_ENGINE.mjs with minimal CPU and bandwidth overhead:
  *     - GET/HEAD /api/market (full snapshot with bounded 4-slot LRU UTF-8 +
  *       lazy gzip Buffer cache, RFC 9110 weak ETag 304, ?compact=1 dropping
- *       idle `z` tuples without mutating cache, ?analytics=0/?minutes=0/
- *       ?ladders=0 toggles, ?symbols= & ?category= slicing, and 30s
- *       cooldown-guarded ?refresh=1).
+ *       idle `z` tuples without mutating cache, optional ?strikes=N ATM-
+ *       centered strike window [1..30 each side], ?analytics=0/?minutes=0/
+ *       ?ladders=0 toggles, ?symbols= & ?category= slicing with SHA-1 ETag
+ *       fingerprints, and 30s cooldown-guarded ?refresh=1).
  *     - GET/HEAD /api/market/analytics[/:symbol] (Dealer GEX, Zero-Gamma Flip,
  *       OI Walls, Max Pain, PCR, ATM Drift & Straddle %).
  *     - GET/HEAD /api/market/ladders[/:symbol] (active expiry ladders).
  *     - GET/HEAD /api/market/minutes (intraday IST minute buckets).
  *     - GET/HEAD /api/market/:symbol (O(1) single-underlying slice via a
- *       revision-keyed series Map index).
+ *       revision-keyed series Map index, with early symbol validation before
+ *       triggering cold sweeps).
  *     - Strict validateSchema1Snapshot() gate and honest 503/429 errors on
  *       missing/expired token, open circuit breaker, or cold/invalid snapshot.
  *
@@ -33,7 +35,8 @@
  *                acceptsGzip, isEtagFresh, parseSymbolsParam)
  *              Injected runtime instances (flowEngine, isShuttingDown)
  *   - Exports: DEFAULT_REFRESH_COOLDOWN_MS, MAX_BUFFER_SLOTS,
- *              parseMarketRoutePath, projectSeriesEntry, createMarketRoute
+ *              MAX_STRIKES_WINDOW, parseMarketRoutePath, projectSeriesEntry,
+ *              createMarketRoute
  *   - State:   Bounded 4-slot LRU serialized Buffer Map (rawBuf + lazy gzipBuf),
  *              1-slot snapshot-keyed O(1) series Map index, 30s force-refresh
  *              cooldown timestamp, and factual route telemetry counters.
@@ -46,6 +49,7 @@
  * ============================================================================
  */
 
+import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import {
   getIstDateKey,
@@ -70,6 +74,7 @@ import {
 
 export const DEFAULT_REFRESH_COOLDOWN_MS = 30_000;
 export const MAX_BUFFER_SLOTS = 4;
+export const MAX_STRIKES_WINDOW = 30;
 
 const MARKET_PREFIX = '/api/market';
 const GZIP_MIN_BYTES = 1_024;
@@ -80,7 +85,6 @@ const BASE_SECURITY_HEADERS = Object.freeze({
   'Content-Type': 'application/json; charset=utf-8',
   'X-Content-Type-Options': 'nosniff',
   Vary: 'Origin, Accept-Encoding',
-
 });
 
 const ERROR_CACHE_HEADERS = Object.freeze({
@@ -148,6 +152,33 @@ function isFalsyParam(value) {
   }
   const normalized = value.trim().toLowerCase();
   return normalized === '0' || normalized === 'false' || normalized === 'no';
+}
+
+/**
+ * Parses optional `?strikes=N` ATM-centered window (integer 1..MAX_STRIKES_WINDOW).
+ *
+ * @param {string | null} rawStrikes
+ * @returns {{ ok: true, value: number | null } | { ok: false, error: string }}
+ */
+function parseStrikesParam(rawStrikes) {
+  if (rawStrikes === null || rawStrikes.trim() === '') {
+    return { ok: true, value: null };
+  }
+  const trimmed = rawStrikes.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: `Invalid "strikes" parameter (expected integer 1..${MAX_STRIKES_WINDOW}).`,
+    };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_STRIKES_WINDOW) {
+    return {
+      ok: false,
+      error: `Invalid "strikes" parameter (expected integer 1..${MAX_STRIKES_WINDOW}).`,
+    };
+  }
+  return { ok: true, value: parsed };
 }
 
 /**
@@ -295,24 +326,95 @@ export function parseMarketRoutePath(pathname) {
 }
 
 /**
+ * Extracts numeric strike from a Schema-1 tuple (`[strike, ...]`) or record.
+ *
+ * @param {unknown} row
+ * @returns {number | null}
+ */
+function extractRowStrike(row) {
+  if (Array.isArray(row) && row.length > 0) {
+    const n = Number(row[0]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  if (isPlainObject(row)) {
+    const raw = row.k ?? row.strike ?? row.strike_price;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Slices a strike array cleanly around the nearest ATM strike (`+/- strikesWindow`)
+ * without mutating the cached array.
+ *
+ * @param {readonly unknown[]} rows
+ * @param {number} atm
+ * @param {number} strikesWindow
+ * @returns {unknown[]}
+ */
+function sliceAroundAtm(rows, atm, strikesWindow) {
+  if (rows.length <= strikesWindow * 2 + 1) {
+    return [...rows];
+  }
+
+  let bestIdx = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < rows.length; i += 1) {
+    const strike = extractRowStrike(rows[i]);
+    if (strike === null) {
+      continue;
+    }
+    const dist = Math.abs(strike - atm);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+
+  const start = Math.max(0, bestIdx - strikesWindow);
+  const end = Math.min(rows.length, bestIdx + strikesWindow + 1);
+  return rows.slice(start, end);
+}
+
+/**
  * Projects one Schema-1 option series entry without mutating the cached object.
- * When `compact` is true, drops idle `z` strike tuples to shrink mobile payloads.
+ * - `compact`: drops idle `z` strike tuples while keeping active `r` intact.
+ * - `strikesWindow`: optionally trims `r` to `+/- N` strikes around `atm`.
  *
  * @param {unknown} entry
  * @param {boolean} compact
+ * @param {number | null} [strikesWindow]
  * @returns {Record<string, unknown> | null}
  */
-export function projectSeriesEntry(entry, compact) {
+export function projectSeriesEntry(entry, compact, strikesWindow = null) {
   if (!isPlainObject(entry)) {
     return null;
   }
-  if (!compact) {
+
+  const hasWindow =
+    typeof strikesWindow === 'number' &&
+    Number.isInteger(strikesWindow) &&
+    strikesWindow > 0;
+
+  if (!compact && !hasWindow) {
     return entry;
   }
-  return {
-    ...entry,
-    z: [],
-  };
+
+  /** @type {Record<string, unknown>} */
+  const out = { ...entry };
+  if (compact) {
+    out.z = [];
+  }
+
+  if (hasWindow && Array.isArray(entry.r) && entry.r.length > 0) {
+    const atm = Number(entry.atm);
+    if (Number.isFinite(atm) && atm > 0) {
+      out.r = sliceAroundAtm(entry.r, atm, strikesWindow);
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -342,9 +444,10 @@ function resolveCategoryUniverse(rawCategory) {
 }
 
 /**
- * Builds a short deterministic cache-key fragment for a filtered symbol list.
+ * Builds a collision-resistant SHA-1 ETag fragment for any filtered symbol set.
+ * Sorting canonical symbols guarantees identical ETags regardless of query order.
  *
- * @param {string[]} symbols
+ * @param {readonly string[]} symbols
  * @param {string | null} category
  * @returns {string}
  */
@@ -352,8 +455,9 @@ function buildFilterTag(symbols, category) {
   if (category) {
     return `cat-${category}`;
   }
-  const sample = symbols.slice(0, 3).join('-');
-  return `sym-${symbols.length}-${sample}`;
+  const canonicalKey = [...symbols].sort((a, b) => a.localeCompare(b)).join(',');
+  const hash = createHash('sha1').update(canonicalKey).digest('hex').slice(0, 12);
+  return `sym-${symbols.length}-${hash}`;
 }
 
 /**
@@ -616,7 +720,6 @@ export function createMarketRoute(deps) {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: payload.etag,
         Vary: 'Origin, Accept-Encoding',
-
         ...extra,
       });
       res.end();
@@ -782,30 +885,21 @@ export function createMarketRoute(deps) {
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
    * @param {Record<string, unknown>} snapshot
-   * @param {ParsedMarketPath} pathInfo
-   * @param {URL} url
+   * @param {string | null} canonicalSymbol
+   * @param {ReturnType<typeof parseUniverseFilter> | null} preFilter
    * @param {Record<string, string>} extraHeaders
    */
-  function handleAnalytics(req, res, snapshot, pathInfo, url, extraHeaders) {
+  function handleAnalytics(req, res, snapshot, canonicalSymbol, preFilter, extraHeaders) {
     const analyticsMap = isPlainObject(snapshot.analytics)
       ? /** @type {Record<string, unknown>} */ (snapshot.analytics)
       : {};
     const dateStr = String(snapshot.date);
     const snapTime = Number(snapshot.t);
 
-    if (pathInfo.hasSegment) {
-      const canonical = resolveInstrumentSymbol(pathInfo.rawSymbol);
-      const meta = canonical ? getInstrument(canonical) : null;
-      if (!canonical || !meta) {
-        writeErrorJson(req, res, 404, {
-          ok: false,
-          code: 'UNKNOWN_SYMBOL',
-          error: `Unknown or untracked spot instrument: ${pathInfo.rawSymbol.slice(0, 48)}`,
-        });
-        return;
-      }
-
-      const item = Object.hasOwn(analyticsMap, canonical) ? analyticsMap[canonical] : null;
+    if (canonicalSymbol !== null) {
+      const item = Object.hasOwn(analyticsMap, canonicalSymbol)
+        ? analyticsMap[canonicalSymbol]
+        : null;
       if (!item) {
         writeErrorJson(
           req,
@@ -814,8 +908,8 @@ export function createMarketRoute(deps) {
           {
             ok: false,
             code: 'ANALYTICS_NOT_FOUND',
-            error: `Analytics for ${canonical} are not available in the current snapshot.`,
-            symbol: canonical,
+            error: `Analytics for ${canonicalSymbol} are not available in the current snapshot.`,
+            symbol: canonicalSymbol,
             date: dateStr,
           },
           extraHeaders
@@ -823,7 +917,7 @@ export function createMarketRoute(deps) {
         return;
       }
 
-      const etag = `W/"mkt-an-${dateStr}-t${snapTime}-${canonical}"`;
+      const etag = `W/"mkt-an-${dateStr}-t${snapTime}-${canonicalSymbol}"`;
       stats.analyticsServedCount += 1;
       sendCachedBuffer(req, res, {
         etag,
@@ -832,7 +926,7 @@ export function createMarketRoute(deps) {
             schema: 1,
             t: snapTime,
             date: dateStr,
-            symbol: canonical,
+            symbol: canonicalSymbol,
             analytics: item,
           }),
           'utf8'
@@ -842,16 +936,13 @@ export function createMarketRoute(deps) {
       return;
     }
 
-    const filter = parseUniverseFilter(url);
-    if (filter.errorStatus) {
-      writeErrorJson(req, res, filter.errorStatus, {
-        ok: false,
-        code: filter.errorCode,
-        error: filter.errorMessage,
-        ...(filter.errorExtra || {}),
-      });
-      return;
-    }
+    const filter = preFilter || {
+      active: false,
+      targetSymbols: [],
+      unknownSymbols: [],
+      truncated: false,
+      category: null,
+    };
 
     if (!filter.active) {
       const etag = `W/"mkt-an-${dateStr}-t${snapTime}-all"`;
@@ -863,7 +954,6 @@ export function createMarketRoute(deps) {
           ...LIVE_REVALIDATE_HEADERS,
           ETag: etag,
           Vary: 'Origin, Accept-Encoding',
-
           ...extraHeaders,
         });
         res.end();
@@ -888,12 +978,13 @@ export function createMarketRoute(deps) {
       return;
     }
 
+    const sortedTargets = [...filter.targetSymbols].sort((a, b) => a.localeCompare(b));
     /** @type {Record<string, unknown>} */
     const selected = {};
     /** @type {string[]} */
     const missing = [];
 
-    for (const sym of filter.targetSymbols) {
+    for (const sym of sortedTargets) {
       if (Object.hasOwn(analyticsMap, sym)) {
         selected[sym] = analyticsMap[sym];
       } else {
@@ -901,7 +992,7 @@ export function createMarketRoute(deps) {
       }
     }
 
-    const filterTag = buildFilterTag(filter.targetSymbols, filter.category);
+    const filterTag = buildFilterTag(sortedTargets, filter.category);
     const etag = `W/"mkt-an-${dateStr}-t${snapTime}-${filterTag}"`;
     /** @type {Record<string, unknown>} */
     const payload = {
@@ -909,7 +1000,7 @@ export function createMarketRoute(deps) {
       t: snapTime,
       date: dateStr,
       count: Object.keys(selected).length,
-      requestedCount: filter.targetSymbols.length,
+      requestedCount: sortedTargets.length,
       analytics: selected,
     };
     if (filter.category) {
@@ -940,30 +1031,21 @@ export function createMarketRoute(deps) {
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
    * @param {Record<string, unknown>} snapshot
-   * @param {ParsedMarketPath} pathInfo
-   * @param {URL} url
+   * @param {string | null} canonicalSymbol
+   * @param {ReturnType<typeof parseUniverseFilter> | null} preFilter
    * @param {Record<string, string>} extraHeaders
    */
-  function handleLadders(req, res, snapshot, pathInfo, url, extraHeaders) {
+  function handleLadders(req, res, snapshot, canonicalSymbol, preFilter, extraHeaders) {
     const laddersMap = isPlainObject(snapshot.ladders)
       ? /** @type {Record<string, unknown>} */ (snapshot.ladders)
       : {};
     const dateStr = String(snapshot.date);
     const snapTime = Number(snapshot.t);
 
-    if (pathInfo.hasSegment) {
-      const canonical = resolveInstrumentSymbol(pathInfo.rawSymbol);
-      const meta = canonical ? getInstrument(canonical) : null;
-      if (!canonical || !meta) {
-        writeErrorJson(req, res, 404, {
-          ok: false,
-          code: 'UNKNOWN_SYMBOL',
-          error: `Unknown or untracked spot instrument: ${pathInfo.rawSymbol.slice(0, 48)}`,
-        });
-        return;
-      }
-
-      const rawList = Object.hasOwn(laddersMap, canonical) ? laddersMap[canonical] : null;
+    if (canonicalSymbol !== null) {
+      const rawList = Object.hasOwn(laddersMap, canonicalSymbol)
+        ? laddersMap[canonicalSymbol]
+        : null;
       if (!Array.isArray(rawList) || rawList.length === 0) {
         writeErrorJson(
           req,
@@ -972,8 +1054,8 @@ export function createMarketRoute(deps) {
           {
             ok: false,
             code: 'LADDERS_NOT_FOUND',
-            error: `Active expiry ladder for ${canonical} is not available in the current snapshot.`,
-            symbol: canonical,
+            error: `Active expiry ladder for ${canonicalSymbol} is not available in the current snapshot.`,
+            symbol: canonicalSymbol,
             date: dateStr,
           },
           extraHeaders
@@ -981,7 +1063,7 @@ export function createMarketRoute(deps) {
         return;
       }
 
-      const etag = `W/"mkt-ld-${dateStr}-t${snapTime}-${canonical}"`;
+      const etag = `W/"mkt-ld-${dateStr}-t${snapTime}-${canonicalSymbol}"`;
       stats.laddersServedCount += 1;
       sendCachedBuffer(req, res, {
         etag,
@@ -990,7 +1072,7 @@ export function createMarketRoute(deps) {
             schema: 1,
             t: snapTime,
             date: dateStr,
-            symbol: canonical,
+            symbol: canonicalSymbol,
             nearest: rawList[0],
             count: rawList.length,
             expiries: rawList,
@@ -1002,16 +1084,13 @@ export function createMarketRoute(deps) {
       return;
     }
 
-    const filter = parseUniverseFilter(url);
-    if (filter.errorStatus) {
-      writeErrorJson(req, res, filter.errorStatus, {
-        ok: false,
-        code: filter.errorCode,
-        error: filter.errorMessage,
-        ...(filter.errorExtra || {}),
-      });
-      return;
-    }
+    const filter = preFilter || {
+      active: false,
+      targetSymbols: [],
+      unknownSymbols: [],
+      truncated: false,
+      category: null,
+    };
 
     if (!filter.active) {
       const etag = `W/"mkt-ld-${dateStr}-t${snapTime}-all"`;
@@ -1033,12 +1112,13 @@ export function createMarketRoute(deps) {
       return;
     }
 
+    const sortedTargets = [...filter.targetSymbols].sort((a, b) => a.localeCompare(b));
     /** @type {Record<string, unknown>} */
     const selected = {};
     /** @type {string[]} */
     const missing = [];
 
-    for (const sym of filter.targetSymbols) {
+    for (const sym of sortedTargets) {
       if (Object.hasOwn(laddersMap, sym)) {
         selected[sym] = laddersMap[sym];
       } else {
@@ -1046,7 +1126,7 @@ export function createMarketRoute(deps) {
       }
     }
 
-    const filterTag = buildFilterTag(filter.targetSymbols, filter.category);
+    const filterTag = buildFilterTag(sortedTargets, filter.category);
     const etag = `W/"mkt-ld-${dateStr}-t${snapTime}-${filterTag}"`;
     /** @type {Record<string, unknown>} */
     const payload = {
@@ -1054,7 +1134,7 @@ export function createMarketRoute(deps) {
       t: snapTime,
       date: dateStr,
       count: Object.keys(selected).length,
-      requestedCount: filter.targetSymbols.length,
+      requestedCount: sortedTargets.length,
       ladders: selected,
     };
     if (filter.category) {
@@ -1109,29 +1189,18 @@ export function createMarketRoute(deps) {
       extraHeaders,
     });
   }
-
   /**
    * Serves O(1) single-underlying `/api/market/:symbol` slice.
    *
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
    * @param {Record<string, unknown>} snapshot
-   * @param {string} rawSymbol
+   * @param {string} canonical
    * @param {URL} url
+   * @param {number | null} strikesWindow
    * @param {Record<string, string>} extraHeaders
    */
-  function handleSingleSymbol(req, res, snapshot, rawSymbol, url, extraHeaders) {
-    const canonical = resolveInstrumentSymbol(rawSymbol);
-    const meta = canonical ? getInstrument(canonical) : null;
-    if (!canonical || !meta) {
-      writeErrorJson(req, res, 404, {
-        ok: false,
-        code: 'UNKNOWN_SYMBOL',
-        error: `Unknown or untracked spot instrument: ${rawSymbol.slice(0, 48)}`,
-      });
-      return;
-    }
-
+  function handleSingleSymbol(req, res, snapshot, canonical, url, strikesWindow, extraHeaders) {
     const index = getSeriesIndex(snapshot);
     const rawSeries = index.get(canonical) ?? null;
     if (!rawSeries) {
@@ -1159,7 +1228,8 @@ export function createMarketRoute(deps) {
 
     const etag =
       `W/"mkt-s-${dateStr}-t${snapTime}-${canonical}-` +
-      `c${compact ? 1 : 0}-a${includeAnalytics ? 1 : 0}-m${includeMinutes ? 1 : 0}"`;
+      `c${compact ? 1 : 0}-s${strikesWindow ?? 0}-` +
+      `a${includeAnalytics ? 1 : 0}-m${includeMinutes ? 1 : 0}"`;
 
     if (isEtagFresh(req.headers['if-none-match'], etag)) {
       stats.notModified304Count += 1;
@@ -1167,7 +1237,6 @@ export function createMarketRoute(deps) {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: etag,
         Vary: 'Origin, Accept-Encoding',
-
         ...extraHeaders,
       });
       res.end();
@@ -1188,10 +1257,13 @@ export function createMarketRoute(deps) {
       date: dateStr,
       symbol: canonical,
       compact,
-      series: projectSeriesEntry(rawSeries, compact),
+      series: projectSeriesEntry(rawSeries, compact, strikesWindow),
       expiries: Object.hasOwn(laddersMap, canonical) ? laddersMap[canonical] : [],
     };
 
+    if (strikesWindow !== null) {
+      payload.strikes = strikesWindow;
+    }
     if (includeAnalytics) {
       payload.analytics = Object.hasOwn(analyticsMap, canonical)
         ? analyticsMap[canonical]
@@ -1208,6 +1280,7 @@ export function createMarketRoute(deps) {
       extraHeaders,
     });
   }
+
   /**
    * Serves `?symbols=` or `?category=` sliced `/api/market` responses without
    * mutating the cached Flow Engine snapshot.
@@ -1223,6 +1296,7 @@ export function createMarketRoute(deps) {
    * }} filter
    * @param {{
    *   compact: boolean,
+   *   strikesWindow: number | null,
    *   includeAnalytics: boolean,
    *   includeMinutes: boolean,
    *   includeLadders: boolean
@@ -1232,11 +1306,13 @@ export function createMarketRoute(deps) {
   function handleFilteredMarket(req, res, snapshot, filter, opts, extraHeaders) {
     const dateStr = String(snapshot.date);
     const snapTime = Number(snapshot.t);
-    const filterTag = buildFilterTag(filter.targetSymbols, filter.category);
+    const sortedTargets = [...filter.targetSymbols].sort((a, b) => a.localeCompare(b));
+    const filterTag = buildFilterTag(sortedTargets, filter.category);
     const etag =
       `W/"mktf-${dateStr}-t${snapTime}-${filterTag}-` +
-      `c${opts.compact ? 1 : 0}-a${opts.includeAnalytics ? 1 : 0}-` +
-      `m${opts.includeMinutes ? 1 : 0}-l${opts.includeLadders ? 1 : 0}"`;
+      `c${opts.compact ? 1 : 0}-s${opts.strikesWindow ?? 0}-` +
+      `a${opts.includeAnalytics ? 1 : 0}-m${opts.includeMinutes ? 1 : 0}-` +
+      `l${opts.includeLadders ? 1 : 0}"`;
 
     if (isEtagFresh(req.headers['if-none-match'], etag)) {
       stats.notModified304Count += 1;
@@ -1244,7 +1320,6 @@ export function createMarketRoute(deps) {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: etag,
         Vary: 'Origin, Accept-Encoding',
-
         ...extraHeaders,
       });
       res.end();
@@ -1268,14 +1343,14 @@ export function createMarketRoute(deps) {
     /** @type {string[]} */
     const missing = [];
 
-    for (const sym of filter.targetSymbols) {
+    for (const sym of sortedTargets) {
       const seriesItem = index.get(sym);
       if (!seriesItem) {
         missing.push(sym);
         continue;
       }
 
-      const projected = projectSeriesEntry(seriesItem, opts.compact);
+      const projected = projectSeriesEntry(seriesItem, opts.compact, opts.strikesWindow);
       if (projected) {
         selectedSeries.push(projected);
       }
@@ -1298,10 +1373,13 @@ export function createMarketRoute(deps) {
       compact: opts.compact,
       status: missing.length > 0 ? 'partial' : (snapshot.status ?? 'complete'),
       missingCount: missing.length,
-      requestedCount: filter.targetSymbols.length,
+      requestedCount: sortedTargets.length,
       series: selectedSeries,
     };
 
+    if (opts.strikesWindow !== null) {
+      payload.strikes = opts.strikesWindow;
+    }
     if (filter.category) {
       payload.category = filter.category;
     }
@@ -1342,6 +1420,7 @@ export function createMarketRoute(deps) {
    * @param {Record<string, unknown>} snapshot
    * @param {{
    *   compact: boolean,
+   *   strikesWindow: number | null,
    *   includeAnalytics: boolean,
    *   includeMinutes: boolean,
    *   includeLadders: boolean
@@ -1352,8 +1431,9 @@ export function createMarketRoute(deps) {
     const dateStr = String(snapshot.date);
     const snapTime = Number(snapshot.t);
     const variant =
-      `c${opts.compact ? 1 : 0}-a${opts.includeAnalytics ? 1 : 0}-` +
-      `m${opts.includeMinutes ? 1 : 0}-l${opts.includeLadders ? 1 : 0}`;
+      `c${opts.compact ? 1 : 0}-s${opts.strikesWindow ?? 0}-` +
+      `a${opts.includeAnalytics ? 1 : 0}-m${opts.includeMinutes ? 1 : 0}-` +
+      `l${opts.includeLadders ? 1 : 0}`;
     const cacheKey = `${dateStr}:t${snapTime}:${variant}`;
     const etag = `W/"mkt-${dateStr}-t${snapTime}-${variant}"`;
 
@@ -1365,7 +1445,6 @@ export function createMarketRoute(deps) {
         ...LIVE_REVALIDATE_HEADERS,
         ETag: etag,
         Vary: 'Origin, Accept-Encoding',
-
         ...extraHeaders,
       });
       res.end();
@@ -1375,8 +1454,11 @@ export function createMarketRoute(deps) {
     let entry = getBufferedEntry(cacheKey);
     if (!entry) {
       const rawSeries = Array.isArray(snapshot.series) ? snapshot.series : [];
-      const seriesOut = opts.compact
-        ? rawSeries.map((item) => projectSeriesEntry(item, true)).filter(Boolean)
+      const needsProjection = opts.compact || opts.strikesWindow !== null;
+      const seriesOut = needsProjection
+        ? rawSeries
+            .map((item) => projectSeriesEntry(item, opts.compact, opts.strikesWindow))
+            .filter(Boolean)
         : rawSeries;
 
       /** @type {Record<string, unknown>} */
@@ -1392,6 +1474,9 @@ export function createMarketRoute(deps) {
 
       if (opts.compact) {
         payload.compact = true;
+      }
+      if (opts.strikesWindow !== null) {
+        payload.strikes = opts.strikesWindow;
       }
       if (opts.includeAnalytics && isPlainObject(snapshot.analytics)) {
         payload.analytics = snapshot.analytics;
@@ -1432,6 +1517,9 @@ export function createMarketRoute(deps) {
    *   - `/api/market/ladders[/:symbol]`
    *   - `/api/market/minutes`
    *   - `/api/market/:symbol`
+   *
+   * Validates symbols, filters, and `?strikes=` strictly BEFORE loading
+   * snapshots so invalid requests never trigger cold Upstox sweeps.
    *
    * @param {import('node:http').IncomingMessage} req
    * @param {import('node:http').ServerResponse} res
@@ -1483,16 +1571,58 @@ export function createMarketRoute(deps) {
       return;
     }
 
-    // Validate root universe filter early to avoid triggering unnecessary sweeps on 400s.
-    const rootFilter = pathInfo.route === 'root' ? parseUniverseFilter(url) : null;
-    if (rootFilter && rootFilter.errorStatus) {
-      writeErrorJson(req, res, rootFilter.errorStatus, {
-        ok: false,
-        code: rootFilter.errorCode,
-        error: rootFilter.errorMessage,
-        ...(rootFilter.errorExtra || {}),
-      });
-      return;
+    // 1. Validate path :symbol early across symbol, analytics/:symbol & ladders/:symbol.
+    /** @type {string | null} */
+    let canonicalSymbol = null;
+    if (pathInfo.hasSegment) {
+      const resolved = resolveInstrumentSymbol(pathInfo.rawSymbol);
+      const meta = resolved ? getInstrument(resolved) : null;
+      if (!resolved || !meta) {
+        writeErrorJson(req, res, 404, {
+          ok: false,
+          code: 'UNKNOWN_SYMBOL',
+          error: `Unknown or untracked spot instrument: ${pathInfo.rawSymbol.slice(0, 48)}`,
+        });
+        return;
+      }
+      canonicalSymbol = resolved;
+    }
+
+    // 2. Validate ?symbols= / ?category= early across root, analytics & ladders.
+    /** @type {ReturnType<typeof parseUniverseFilter> | null} */
+    let universeFilter = null;
+    if (
+      !pathInfo.hasSegment &&
+      (pathInfo.route === 'root' ||
+        pathInfo.route === 'analytics' ||
+        pathInfo.route === 'ladders')
+    ) {
+      universeFilter = parseUniverseFilter(url);
+      if (universeFilter.errorStatus) {
+        writeErrorJson(req, res, universeFilter.errorStatus, {
+          ok: false,
+          code: universeFilter.errorCode,
+          error: universeFilter.errorMessage,
+          ...(universeFilter.errorExtra || {}),
+        });
+        return;
+      }
+    }
+
+    // 3. Validate optional ?strikes=N window early for root & single-symbol routes.
+    /** @type {number | null} */
+    let strikesWindow = null;
+    if (pathInfo.route === 'root' || pathInfo.route === 'symbol') {
+      const strikesParsed = parseStrikesParam(url.searchParams.get('strikes'));
+      if (!strikesParsed.ok) {
+        writeErrorJson(req, res, 400, {
+          ok: false,
+          code: 'INVALID_STRIKES',
+          error: strikesParsed.error,
+        });
+        return;
+      }
+      strikesWindow = strikesParsed.value;
     }
 
     try {
@@ -1517,12 +1647,12 @@ export function createMarketRoute(deps) {
       const { snapshot, extraHeaders } = loaded;
 
       if (pathInfo.route === 'analytics') {
-        handleAnalytics(req, res, snapshot, pathInfo, url, extraHeaders);
+        handleAnalytics(req, res, snapshot, canonicalSymbol, universeFilter, extraHeaders);
         return;
       }
 
       if (pathInfo.route === 'ladders') {
-        handleLadders(req, res, snapshot, pathInfo, url, extraHeaders);
+        handleLadders(req, res, snapshot, canonicalSymbol, universeFilter, extraHeaders);
         return;
       }
 
@@ -1531,20 +1661,29 @@ export function createMarketRoute(deps) {
         return;
       }
 
-      if (pathInfo.route === 'symbol') {
-        handleSingleSymbol(req, res, snapshot, pathInfo.rawSymbol, url, extraHeaders);
+      if (pathInfo.route === 'symbol' && canonicalSymbol !== null) {
+        handleSingleSymbol(
+          req,
+          res,
+          snapshot,
+          canonicalSymbol,
+          url,
+          strikesWindow,
+          extraHeaders
+        );
         return;
       }
 
       const opts = {
         compact: isTruthyParam(url.searchParams.get('compact')),
+        strikesWindow,
         includeAnalytics: !isFalsyParam(url.searchParams.get('analytics')),
         includeMinutes: !isFalsyParam(url.searchParams.get('minutes')),
         includeLadders: !isFalsyParam(url.searchParams.get('ladders')),
       };
 
-      if (rootFilter && rootFilter.active) {
-        handleFilteredMarket(req, res, snapshot, rootFilter, opts, extraHeaders);
+      if (universeFilter && universeFilter.active) {
+        handleFilteredMarket(req, res, snapshot, universeFilter, opts, extraHeaders);
         return;
       }
 

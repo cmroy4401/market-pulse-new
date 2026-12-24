@@ -2,7 +2,7 @@
 /**
  * ============================================================================
  * FILE: server/ROUTES/STREAM.mjs — STEP 00 (FILE 12/18)
- * LIVE SSE /api/stream WITH Last-Event-ID REPLAY & BACKPRESSURE PROTECTION
+ * LIVE SSE /api/stream WITH EPOCH-SCOPED Last-Event-ID REPLAY & BACKPRESSURE
  * ============================================================================
  *
  * Single Responsibility:
@@ -10,8 +10,12 @@
  *   over Server-Sent Events (GET /api/stream) with low latency and bounded
  *   memory usage under Render 512MB RAM constraints:
  *     - Spec-compliant WHATWG SSE framing (id, event, retry, data).
- *     - Last-Event-ID / ?lastEventId= delta replay via the Provider ring
- *       buffer with automatic full-snapshot reset on sequence gaps.
+ *     - Epoch-scoped Last-Event-ID (`<YYYYMMDD>-<bootToken>:<seq>`) delta
+ *       replay via the Provider ring buffer with guaranteed full-snapshot
+ *       reset across server restarts, IST date rollovers, or sequence gaps.
+ *     - Honest cold-boot / off-market status (`MARKET_CLOSED_NO_QUOTES` vs
+ *       `QUOTES_WARMING`) with automatic snapshot promotion when quotes land
+ *       plus explicit `broadcastSnapshot()` support.
  *     - Zero-copy single-frame broadcast Buffers for unfiltered subscribers
  *       plus alias-aware ?symbols= filtering (reusing QUOTES.mjs parser).
  *     - Per-socket backpressure guard (writableNeedDrain & byte ceiling) that
@@ -23,17 +27,16 @@
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  server/CONFIG.mjs (CONFIG, getIstDateKey, hasUpstoxToken,
  *                isIstMarketSession)
- *              server/INSTRUMENTS_DATA.mjs (getInstrument,
- *                resolveInstrumentSymbol)
+ *              server/INSTRUMENTS_DATA.mjs (resolveInstrumentSymbol)
  *              server/ROUTES/QUOTES.mjs (MAX_SYMBOLS_PARAM, parseSymbolsParam)
  *              Injected runtime instances (marketCache, provider,
  *                isShuttingDown)
  *   - Exports: DEFAULT_RETRY_MS, DEFAULT_HEARTBEAT_MS,
- *              DEFAULT_MAX_BUFFERED_BYTES, formatSseFrame, parseLastEventId,
- *              createStreamRoute
+ *              DEFAULT_MAX_BUFFERED_BYTES, formatSseFrame,
+ *              parseLastEventCursor, parseLastEventId, createStreamRoute
  *   - State:   Active subscriber Set (clients), per-IP count Map (clientsByIp),
- *              heartbeat interval handle, last observed ring-buffer sequence,
- *              and factual streaming telemetry counters.
+ *              per-boot stream token, heartbeat interval handle, last observed
+ *              ring-buffer sequence, and factual streaming telemetry counters.
  *
  * Connected Modules:
  *   - Imports: server/CONFIG.mjs, server/INSTRUMENTS_DATA.mjs,
@@ -42,16 +45,14 @@
  * ============================================================================
  */
 
+import { randomBytes } from 'node:crypto';
 import {
   CONFIG,
   getIstDateKey,
   hasUpstoxToken,
   isIstMarketSession,
 } from '../CONFIG.mjs';
-import {
-  getInstrument,
-  resolveInstrumentSymbol,
-} from '../INSTRUMENTS_DATA.mjs';
+import { resolveInstrumentSymbol } from '../INSTRUMENTS_DATA.mjs';
 import {
   MAX_SYMBOLS_PARAM,
   parseSymbolsParam,
@@ -69,6 +70,9 @@ const STREAM_PATH = '/api/stream';
 const MAX_IP_LENGTH = 64;
 const MAX_EVENT_FIELD_LENGTH = 64;
 const HEARTBEAT_FALLBACK_SEC = '5';
+
+const EPOCH_SEQ_RE = /^([a-zA-Z0-9._-]{1,32}):(\d+)$/;
+const PLAIN_SEQ_RE = /^\d+$/;
 
 const SSE_HEADERS = Object.freeze({
   'Content-Type': 'text/event-stream; charset=utf-8',
@@ -93,6 +97,7 @@ const ERROR_HEADERS = Object.freeze({
  * @property {string} ip
  * @property {Set<string> | null} symbolSet
  * @property {boolean} includeAtm
+ * @property {boolean} awaitingSnapshot
  * @property {number} connectedAt
  * @property {number} lastWriteAt
  * @property {number} consecutiveDrops
@@ -102,6 +107,12 @@ const ERROR_HEADERS = Object.freeze({
  * @property {() => void} onClose
  * @property {(err?: Error) => void} onError
  * @property {() => void} onDrain
+ */
+
+/**
+ * @typedef {Object} LastEventCursor
+ * @property {string | null} epoch
+ * @property {number} seq
  */
 
 /**
@@ -211,14 +222,15 @@ export function formatSseFrame({ event, id, data, retryMs }) {
 }
 
 /**
- * Parses a strictly non-negative integer sequence ID from the `Last-Event-ID`
- * header (priority) or `?lastEventId=` query parameter.
+ * Parses either an epoch-scoped cursor (`<epoch>:<seq>`) or a legacy plain
+ * non-negative integer sequence from `Last-Event-ID` (priority) or
+ * `?lastEventId=` query parameter.
  *
  * @param {import('node:http').IncomingMessage} req
  * @param {URL | null | undefined} parsedUrl
- * @returns {number | null}
+ * @returns {LastEventCursor | null}
  */
-export function parseLastEventId(req, parsedUrl) {
+export function parseLastEventCursor(req, parsedUrl) {
   const headerVal = req?.headers?.['last-event-id'];
   const rawHeader = Array.isArray(headerVal) ? headerVal[0] : headerVal;
   const url = parsedUrl instanceof URL ? parsedUrl : null;
@@ -231,12 +243,52 @@ export function parseLastEventId(req, parsedUrl) {
         ? rawQuery.trim()
         : '';
 
-  if (!/^\d+$/.test(candidate)) {
+  if (!candidate) {
+    return null;
+  }
+
+  const epochMatch = EPOCH_SEQ_RE.exec(candidate);
+  if (epochMatch) {
+    const seq = Number(epochMatch[2]);
+    return Number.isSafeInteger(seq) && seq >= 0
+      ? { epoch: epochMatch[1], seq }
+      : null;
+  }
+
+  if (!PLAIN_SEQ_RE.test(candidate)) {
     return null;
   }
 
   const parsed = Number(candidate);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  return Number.isSafeInteger(parsed) && parsed >= 0
+    ? { epoch: null, seq: parsed }
+    : null;
+}
+
+/**
+ * Backward-compatible integer sequence parser accepting both `<epoch>:<seq>`
+ * and plain non-negative integer `Last-Event-ID` values.
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {URL | null | undefined} parsedUrl
+ * @returns {number | null}
+ */
+export function parseLastEventId(req, parsedUrl) {
+  const cursor = parseLastEventCursor(req, parsedUrl);
+  return cursor ? cursor.seq : null;
+}
+
+/**
+ * Formats an epoch-scoped SSE `id:` value when sequence > 0.
+ *
+ * @param {string} epoch
+ * @param {number} seq
+ * @returns {string | undefined}
+ */
+function formatEventId(epoch, seq) {
+  return typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0
+    ? `${epoch}:${seq}`
+    : undefined;
 }
 
 /**
@@ -330,6 +382,7 @@ function writeErrorJson(res, statusCode, payload, extraHeaders = {}) {
  *     getStatus?: () => Record<string, unknown>
  *   } | null,
  *   isShuttingDown?: () => boolean,
+ *   bootToken?: string,
  *   maxClients?: number,
  *   maxPerIp?: number,
  *   heartbeatMs?: number,
@@ -345,6 +398,11 @@ export function createStreamRoute(deps) {
   }
 
   const { marketCache, provider = null, isShuttingDown } = deps;
+
+  const bootToken =
+    typeof deps.bootToken === 'string' && /^[a-zA-Z0-9._-]{1,16}$/.test(deps.bootToken.trim())
+      ? deps.bootToken.trim()
+      : randomBytes(4).toString('hex');
 
   const maxClientsCap = Math.max(
     1,
@@ -410,12 +468,26 @@ export function createStreamRoute(deps) {
     replayBatchesSent: 0,
     fullBootstrapCount: 0,
     gapResetsCount: 0,
+    epochMismatchesCount: 0,
+    promotedSnapshotsCount: 0,
     backpressureDrops: 0,
     slowClientDisconnects: 0,
     framesBroadcast: 0,
     heartbeatPings: 0,
     lastBroadcastAt: /** @type {number | null} */ (null),
   };
+
+  /**
+   * Builds the active stream epoch identifier (`YYYYMMDD-<bootToken>`).
+   * Rotates automatically on every server restart and every IST midnight.
+   *
+   * @param {string} [dateKey]
+   * @returns {string}
+   */
+  function resolveStreamEpoch(dateKey = getIstDateKey()) {
+    const compactDate = String(dateKey || getIstDateKey()).replace(/[^0-9]/g, '').slice(0, 8) || '00000000';
+    return `${compactDate}-${bootToken}`;
+  }
 
   /**
    * Safely checks whether the server is currently draining for shutdown.
@@ -572,8 +644,50 @@ export function createStreamRoute(deps) {
   }
 
   /**
-   * Builds and sends the initial `event: snapshot` frame, reusing dirty-cached
-   * MARKET_FILE JSON strings directly for unfiltered clients.
+   * Builds a pre-encoded UTF-8 `event: snapshot` frame for unfiltered clients,
+   * reusing dirty-cached MARKET_FILE JSON strings directly.
+   *
+   * @param {{
+   *   at: number | null,
+   *   date: string,
+   *   quotesCount: number,
+   *   atmPremiumsCount: number,
+   *   revision: number
+   * }} summary
+   * @param {number} latestSeq
+   * @param {boolean} gapReset
+   * @param {boolean} includeAtm
+   * @returns {Buffer}
+   */
+  function buildFullSnapshotFrame(summary, latestSeq, gapReset, includeAtm) {
+    const now = Date.now();
+    const marketOpen = isIstMarketSession(now);
+    const atVal = summary.at ?? now;
+    const epoch = resolveStreamEpoch(summary.date);
+    const quotesJson = marketCache.getQuotesJson();
+    const atmSegment = includeAtm
+      ? `,"atmCount":${summary.atmPremiumsCount},"atmPremiums":${marketCache.getAtmPremiumsJson()}`
+      : '';
+    const gapSegment = gapReset ? ',"gapReset":true' : '';
+
+    const jsonPayload =
+      `{"schema":1,"mode":"snapshot","epoch":${JSON.stringify(epoch)},"at":${atVal},` +
+      `"date":${JSON.stringify(summary.date)},"revision":${summary.revision},` +
+      `"seq":${latestSeq},"marketOpen":${marketOpen},"count":${summary.quotesCount}` +
+      `${gapSegment},"quotes":${quotesJson}${atmSegment}}`;
+
+    return Buffer.from(
+      formatSseFrame({
+        event: 'snapshot',
+        id: formatEventId(epoch, latestSeq),
+        data: jsonPayload,
+      }),
+      'utf8'
+    );
+  }
+
+  /**
+   * Builds and sends the initial `event: snapshot` frame for one client.
    *
    * @param {SseClient} client
    * @param {{
@@ -585,28 +699,29 @@ export function createStreamRoute(deps) {
    * }} summary
    * @param {number} latestSeq
    * @param {boolean} gapReset
+   * @param {Buffer | null} [precomputedFullBuf]
+   * @returns {boolean}
    */
-  function sendInitialSnapshot(client, summary, latestSeq, gapReset) {
-    const now = Date.now();
-    const marketOpen = isIstMarketSession(now);
-    const atVal = summary.at ?? now;
-
-    /** @type {string} */
-    let jsonPayload;
+  function sendInitialSnapshot(
+    client,
+    summary,
+    latestSeq,
+    gapReset,
+    precomputedFullBuf = null
+  ) {
+    /** @type {Buffer} */
+    let frameBuf;
 
     if (client.symbolSet === null) {
-      const quotesJson = marketCache.getQuotesJson();
-      const atmSegment = client.includeAtm
-        ? `,"atmCount":${summary.atmPremiumsCount},"atmPremiums":${marketCache.getAtmPremiumsJson()}`
-        : '';
-      const gapSegment = gapReset ? ',"gapReset":true' : '';
-
-      jsonPayload =
-        `{"schema":1,"mode":"snapshot","at":${atVal},` +
-        `"date":${JSON.stringify(summary.date)},"revision":${summary.revision},` +
-        `"seq":${latestSeq},"marketOpen":${marketOpen},"count":${summary.quotesCount}` +
-        `${gapSegment},"quotes":${quotesJson}${atmSegment}}`;
+      frameBuf =
+        precomputedFullBuf ||
+        buildFullSnapshotFrame(summary, latestSeq, gapReset, client.includeAtm);
     } else {
+      const now = Date.now();
+      const marketOpen = isIstMarketSession(now);
+      const atVal = summary.at ?? now;
+      const epoch = resolveStreamEpoch(summary.date);
+
       /** @type {Record<string, Record<string, unknown>>} */
       const quotesOut = {};
       /** @type {Record<string, Record<string, unknown>>} */
@@ -629,6 +744,7 @@ export function createStreamRoute(deps) {
       const body = {
         schema: 1,
         mode: 'snapshot',
+        epoch,
         at: atVal,
         date: summary.date,
         revision: summary.revision,
@@ -644,36 +760,53 @@ export function createStreamRoute(deps) {
         body.atmCount = Object.keys(atmOut).length;
         body.atmPremiums = atmOut;
       }
-      jsonPayload = JSON.stringify(body);
+
+      frameBuf = Buffer.from(
+        formatSseFrame({
+          event: 'snapshot',
+          id: formatEventId(epoch, latestSeq),
+          data: JSON.stringify(body),
+        }),
+        'utf8'
+      );
     }
 
-    const frameBuf = Buffer.from(
-      formatSseFrame({
-        event: 'snapshot',
-        id: latestSeq > 0 ? latestSeq : undefined,
-        data: jsonPayload,
-      }),
-      'utf8'
-    );
-
-    stats.fullBootstrapCount += 1;
-    if (gapReset) {
-      stats.gapResetsCount += 1;
+    const ok = writeFrame(client, frameBuf, { critical: true });
+    if (ok) {
+      client.awaitingSnapshot = false;
+      stats.fullBootstrapCount += 1;
+      if (gapReset) {
+        stats.gapResetsCount += 1;
+      }
     }
-    writeFrame(client, frameBuf, { critical: true });
+    return ok;
   }
 
   /**
    * Attempts delta replay from the Provider O(1) ring buffer when a client
-   * reconnects with `Last-Event-ID`. Returns `true` if delta replay succeeded,
-   * or `false` when the caller should fall back to a full snapshot.
+   * reconnects with `Last-Event-ID`. Forces a clean `gapReset: true` snapshot
+   * whenever the stream epoch changed (server restart / IST date rollover) or
+   * ring slots were overwritten.
    *
    * @param {SseClient} client
-   * @param {number} sinceSeq
+   * @param {LastEventCursor} cursor
    * @param {{ date: string, quotesCount: number }} summary
    * @returns {{ replayed: boolean, latestSeq: number, gapDetected: boolean }}
    */
-  function tryReplayMissedTicks(client, sinceSeq, summary) {
+  function tryReplayMissedTicks(client, cursor, summary) {
+    const currentEpoch = resolveStreamEpoch(summary.date);
+
+    // Reject stale cursor from a prior server boot or previous IST trading day.
+    if (cursor.epoch !== null && cursor.epoch !== currentEpoch) {
+      stats.epochMismatchesCount += 1;
+      return {
+        replayed: false,
+        latestSeq: readProviderLatestSeq(),
+        gapDetected: true,
+      };
+    }
+
+    const sinceSeq = cursor.seq;
     if (
       sinceSeq <= 0 ||
       summary.quotesCount === 0 ||
@@ -691,8 +824,7 @@ export function createStreamRoute(deps) {
     const latestSeq = replay.latestSeq;
     lastKnownSeq = Math.max(lastKnownSeq, latestSeq);
 
-    // Detect overwritten ring slots, server-restart sequence regressions,
-    // or a cleared ring buffer after a universe swap.
+    // Detect overwritten ring slots, sequence regressions, or cleared buffers.
     const clearedGap = replay.entries.length === 0 && sinceSeq < latestSeq;
     if (replay.gapDetected || sinceSeq > latestSeq || clearedGap) {
       return { replayed: false, latestSeq, gapDetected: true };
@@ -716,9 +848,10 @@ export function createStreamRoute(deps) {
       const frameBuf = Buffer.from(
         formatSseFrame({
           event: 'ticks',
-          id: entry.seq,
+          id: formatEventId(currentEpoch, entry.seq),
           data: {
             schema: 1,
+            epoch: currentEpoch,
             at: entry.at,
             seq: entry.seq,
             count: selected.count,
@@ -740,9 +873,10 @@ export function createStreamRoute(deps) {
       const syncBuf = Buffer.from(
         formatSseFrame({
           event: 'status',
-          id: latestSeq > 0 ? latestSeq : undefined,
+          id: formatEventId(currentEpoch, latestSeq),
           data: {
             mode: 'replay',
+            epoch: currentEpoch,
             synced: true,
             replayed: 0,
             seq: latestSeq,
@@ -761,23 +895,34 @@ export function createStreamRoute(deps) {
   }
 
   /**
-   * Sends an honest cold-boot status event without fabricating spot quotes.
+   * Sends an honest cold-boot or off-market status event without fabricating
+   * spot quotes. Differentiates `MARKET_CLOSED_NO_QUOTES` (e.g. midnight
+   * rollover) from live-session `QUOTES_WARMING` and auth/token outages.
    *
    * @param {SseClient} client
    */
   function sendColdStatus(client) {
+    const now = Date.now();
+    const dateKey = getIstDateKey(now);
+    const marketOpen = isIstMarketSession(now);
+    const epoch = resolveStreamEpoch(dateKey);
     const providerStatus =
       provider && typeof provider.getStatus === 'function' ? provider.getStatus() : null;
     const connStatus = String(providerStatus?.connectionStatus || 'disconnected');
     const tokenConfigured = hasUpstoxToken();
 
-    let code = 'QUOTES_WARMING';
-    let message = 'Live spot stream connected; awaiting initial quotes for today.';
+    let mode = marketOpen ? 'warming' : 'closed';
+    let code = marketOpen ? 'QUOTES_WARMING' : 'MARKET_CLOSED_NO_QUOTES';
+    let message = marketOpen
+      ? 'Live spot stream connected; awaiting initial quotes for today.'
+      : 'Market is currently closed; awaiting next IST session or snapshot quotes.';
 
     if (!tokenConfigured || connStatus === 'no-token') {
+      mode = 'unavailable';
       code = 'NO_UPSTOX_TOKEN';
       message = 'Upstox access token is not configured on the server.';
     } else if (connStatus === 'token-expired') {
+      mode = 'unavailable';
       code = 'TOKEN_EXPIRED';
       message = 'Upstox access token has expired and must be refreshed.';
     }
@@ -786,13 +931,14 @@ export function createStreamRoute(deps) {
       formatSseFrame({
         event: 'status',
         data: {
-          mode: 'warming',
+          mode,
           code,
           message,
+          epoch,
           connectionStatus: connStatus,
-          date: getIstDateKey(),
-          marketOpen: isIstMarketSession(),
-          at: Date.now(),
+          date: dateKey,
+          marketOpen,
+          at: now,
         },
       }),
       'utf8'
@@ -880,7 +1026,7 @@ export function createStreamRoute(deps) {
     }
 
     const includeAtm = isTruthyParam(url.searchParams.get('includeAtm'));
-    const lastEventId = parseLastEventId(req, url);
+    const lastCursor = parseLastEventCursor(req, url);
 
     // Disable Nagle's algorithm and flush anti-buffering headers immediately.
     if (req.socket && typeof req.socket.setNoDelay === 'function') {
@@ -898,6 +1044,7 @@ export function createStreamRoute(deps) {
       ip,
       symbolSet,
       includeAtm,
+      awaitingSnapshot: false,
       connectedAt: Date.now(),
       lastWriteAt: Date.now(),
       consecutiveDrops: 0,
@@ -938,12 +1085,13 @@ export function createStreamRoute(deps) {
 
     const summary = marketCache.getSummary();
     if (summary.quotesCount === 0) {
+      client.awaitingSnapshot = true;
       sendColdStatus(client);
       return;
     }
 
-    if (lastEventId !== null) {
-      const result = tryReplayMissedTicks(client, lastEventId, summary);
+    if (lastCursor !== null) {
+      const result = tryReplayMissedTicks(client, lastCursor, summary);
       if (result.replayed) {
         return;
       }
@@ -955,8 +1103,75 @@ export function createStreamRoute(deps) {
   }
 
   /**
+   * Pushes a fresh `event: snapshot` frame to active clients (or exclusively
+   * to warming/off-market clients awaiting their first snapshot via
+   * `{ onlyAwaiting: true }`). Reuses zero-copy Buffers for unfiltered clients.
+   *
+   * @param {{ onlyAwaiting?: boolean, gapReset?: boolean }} [options]
+   * @returns {number}
+   */
+  function broadcastSnapshot({ onlyAwaiting = false, gapReset = false } = {}) {
+    if (destroyed || clients.size === 0) {
+      return 0;
+    }
+
+    const summary = marketCache.getSummary();
+    if (summary.quotesCount === 0) {
+      return 0;
+    }
+
+    const latestSeq = readProviderLatestSeq();
+    /** @type {Buffer | null} */
+    let fullNoAtmBuf = null;
+    /** @type {Buffer | null} */
+    let fullWithAtmBuf = null;
+    let delivered = 0;
+
+    for (const client of [...clients]) {
+      if (client.closed) {
+        continue;
+      }
+      if (onlyAwaiting && !client.awaitingSnapshot) {
+        continue;
+      }
+
+      const wasAwaiting = client.awaitingSnapshot;
+      let sharedBuf = null;
+
+      if (client.symbolSet === null) {
+        if (client.includeAtm) {
+          if (!fullWithAtmBuf) {
+            fullWithAtmBuf = buildFullSnapshotFrame(summary, latestSeq, gapReset, true);
+          }
+          sharedBuf = fullWithAtmBuf;
+        } else {
+          if (!fullNoAtmBuf) {
+            fullNoAtmBuf = buildFullSnapshotFrame(summary, latestSeq, gapReset, false);
+          }
+          sharedBuf = fullNoAtmBuf;
+        }
+      }
+
+      if (sendInitialSnapshot(client, summary, latestSeq, gapReset, sharedBuf)) {
+        delivered += 1;
+        if (wasAwaiting) {
+          stats.promotedSnapshotsCount += 1;
+        }
+      }
+    }
+
+    if (delivered > 0) {
+      stats.framesBroadcast += 1;
+      stats.lastBroadcastAt = Date.now();
+    }
+
+    return delivered;
+  }
+
+  /**
    * Broadcasts one micro-batched live tick update to all active subscribers.
-   * Unfiltered clients share a single pre-encoded UTF-8 Buffer.
+   * Unfiltered clients share a single pre-encoded UTF-8 Buffer, and any
+   * cold-boot clients still awaiting their first snapshot are promoted cleanly.
    *
    * @param {Readonly<Record<string, Record<string, unknown>>>} batch
    * @param {number} [seq]
@@ -973,6 +1188,7 @@ export function createStreamRoute(deps) {
     }
 
     const now = Date.now();
+    const currentEpoch = resolveStreamEpoch(getIstDateKey(now));
     let effectiveSeq = 0;
     if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0) {
       effectiveSeq = seq;
@@ -981,8 +1197,11 @@ export function createStreamRoute(deps) {
       effectiveSeq = readProviderLatestSeq();
     }
 
+    const eventId = formatEventId(currentEpoch, effectiveSeq);
     /** @type {Buffer | null} */
     let fullFrameBuf = null;
+    /** @type {ReturnType<typeof marketCache.getSummary> | null} */
+    let lazySummary = null;
     let delivered = 0;
 
     for (const client of [...clients]) {
@@ -990,14 +1209,29 @@ export function createStreamRoute(deps) {
         continue;
       }
 
+      // Promote cold/midnight clients with a full snapshot before streaming deltas.
+      if (client.awaitingSnapshot) {
+        if (!lazySummary) {
+          lazySummary = marketCache.getSummary();
+        }
+        if (lazySummary.quotesCount > 0) {
+          if (sendInitialSnapshot(client, lazySummary, effectiveSeq, false)) {
+            stats.promotedSnapshotsCount += 1;
+            delivered += 1;
+          }
+          continue;
+        }
+      }
+
       if (client.symbolSet === null) {
         if (!fullFrameBuf) {
           fullFrameBuf = Buffer.from(
             formatSseFrame({
               event: 'ticks',
-              id: effectiveSeq > 0 ? effectiveSeq : undefined,
+              id: eventId,
               data: {
                 schema: 1,
+                epoch: currentEpoch,
                 at: now,
                 seq: effectiveSeq > 0 ? effectiveSeq : null,
                 count: keys.length,
@@ -1018,9 +1252,10 @@ export function createStreamRoute(deps) {
         const filteredBuf = Buffer.from(
           formatSseFrame({
             event: 'ticks',
-            id: effectiveSeq > 0 ? effectiveSeq : undefined,
+            id: eventId,
             data: {
               schema: 1,
+              epoch: currentEpoch,
               at: now,
               seq: effectiveSeq > 0 ? effectiveSeq : null,
               count: selected.count,
@@ -1132,13 +1367,16 @@ export function createStreamRoute(deps) {
     }
 
     const now = Date.now();
+    const dateKey =
+      typeof statusPayload.date === 'string' ? statusPayload.date : getIstDateKey(now);
     const frameBuf = Buffer.from(
       formatSseFrame({
         event: 'status',
         data: {
           ...statusPayload,
+          epoch: resolveStreamEpoch(dateKey),
           at: typeof statusPayload.at === 'number' ? statusPayload.at : now,
-          date: typeof statusPayload.date === 'string' ? statusPayload.date : getIstDateKey(now),
+          date: dateKey,
           marketOpen:
             typeof statusPayload.marketOpen === 'boolean'
               ? statusPayload.marketOpen
@@ -1213,7 +1451,7 @@ export function createStreamRoute(deps) {
   }
 
   /**
-   * Returns factual streaming, replay, and backpressure diagnostics.
+   * Returns factual streaming, replay, epoch, and backpressure diagnostics.
    */
   function getStreamStats() {
     return {
@@ -1222,6 +1460,7 @@ export function createStreamRoute(deps) {
       peakClients,
       maxClients: maxClientsCap,
       maxPerIp: maxPerIpCap,
+      epoch: resolveStreamEpoch(),
       lastSeq: lastKnownSeq,
       heartbeatMs: heartbeatIntervalMs,
       maxBufferedBytes: bufferedBytesLimit,
@@ -1264,6 +1503,7 @@ export function createStreamRoute(deps) {
 
   return {
     handleStream,
+    broadcastSnapshot,
     broadcastTicks,
     broadcastAtmPremiums,
     broadcastStatus,

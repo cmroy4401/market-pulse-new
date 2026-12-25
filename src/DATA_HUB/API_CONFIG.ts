@@ -2,7 +2,7 @@
 /**
  * ============================================================================
  * FILE: src/DATA_HUB/API_CONFIG.ts — STEP 01 (FILE 01/19)
- * CENTRAL API BASE URL, 23-ROUTE REGISTRY, CORS GUARD, RETRY BUDGET & ABORT
+ * CENTRAL API BASE URL, COMPLETE ROUTE REGISTRY, CORS GUARD, RETRY BUDGET & ABORT
  * ============================================================================
  *
  * Single Responsibility:
@@ -10,7 +10,9 @@
  *   configuration targeting `server/INDEX.mjs`:
  *     - Resolves and normalizes `API_BASE_URL` from Vite client env (`VITE_*`),
  *       stripping trailing slashes and trailing `/api` to prevent `/api/api/*`.
- *     - Declares all 23 live backend endpoints and typed dynamic builders.
+ *     - Declares all live static & dynamic backend endpoints (including
+ *       `/api/options/atm/:symbol`, `/api/instruments/:symbol`, and
+ *       `/api/instruments/sectors/:sector`).
  *     - Enforces backend hard limits (`MAX_URL_LENGTH = 2,048`, timeouts < 30s)
  *       and CORS-approved request/response headers.
  *     - Provides deterministic sorted query serialization, `Retry-After`
@@ -95,7 +97,7 @@ export interface RetryBudgetOptions {
   readonly windowMs?: number;
   /** Number of ring buckets subdividing `windowMs` (default: 12 => 5s buckets). */
   readonly bucketCount?: number;
-  /** Maximum retries as a fraction of total requests in window (default: 0.20 = 20%). */
+  /** Maximum retries as a fraction of total requests in window (default: 0.25 = 25%). */
   readonly maxRetryRatio?: number;
   /** Minimum retries always permitted inside a window before ratio cap engages. */
   readonly minRetriesPerWindow?: number;
@@ -179,7 +181,7 @@ export const API_LIMITS = Object.freeze({
   MAX_URL_LENGTH: 2_048,
   /** Safe target ceiling when batching symbol query lists before splitting chunks. */
   SAFE_BATCH_URL_LENGTH: 1_850,
-  /** Maximum accepted encoded path segment length for a trading symbol. */
+  /** Maximum accepted encoded path segment length for a trading symbol or sector slug. */
   MAX_SYMBOL_LENGTH: 64,
   /** Backend HTTP `server.requestTimeout` ceiling (non-SSE routes). */
   SERVER_REQUEST_TIMEOUT_MS: 30_000,
@@ -274,8 +276,8 @@ const IDEMPOTENT_METHOD_SET: ReadonlySet<string> = new Set(
 );
 
 /**
- * Encodes a single dynamic URL path segment (e.g. NSE symbol) safely while
- * rejecting blank strings, path traversal tokens, and oversized payloads.
+ * Encodes a single dynamic URL path segment (e.g. NSE symbol or sector slug)
+ * safely while rejecting blank strings, path traversal tokens, and oversized payloads.
  */
 export function encodePathSegment(segment: string, label = 'symbol'): string {
   const trimmed = typeof segment === 'string' ? segment.trim() : '';
@@ -294,8 +296,8 @@ export function encodePathSegment(segment: string, label = 'symbol'): string {
 }
 
 /**
- * Complete registry of all 23 live backend endpoints exposed by `server/INDEX.mjs`,
- * plus typed dynamic builders for parameterized symbol routes.
+ * Complete registry of all live backend endpoints exposed by `server/INDEX.mjs`
+ * and modular route handlers, plus typed dynamic builders for parameterized routes.
  */
 export const API_ENDPOINTS = Object.freeze({
   ROOT: '/',
@@ -311,6 +313,8 @@ export const API_ENDPOINTS = Object.freeze({
   STREAM: '/api/stream',
 
   OPTIONS_ATM: '/api/options/atm',
+  optionsAtmBySymbol: (symbol: string): string =>
+    `/api/options/atm/${encodePathSegment(symbol, 'symbol')}`,
   OPTIONS_EXPIRIES_BASE: '/api/options/expiries',
   optionsExpiries: (symbol: string): string =>
     `/api/options/expiries/${encodePathSegment(symbol, 'symbol')}`,
@@ -331,8 +335,12 @@ export const API_ENDPOINTS = Object.freeze({
   INSTRUMENTS: '/api/instruments',
   INSTRUMENTS_SEARCH: '/api/instruments/search',
   INSTRUMENTS_SECTORS: '/api/instruments/sectors',
+  instrumentsBySector: (sectorOrSlug: string): string =>
+    `/api/instruments/sectors/${encodePathSegment(sectorOrSlug, 'sector')}`,
   INSTRUMENTS_STATUS: '/api/instruments/status',
   INSTRUMENTS_SYNC: '/api/instruments/sync',
+  instrumentBySymbol: (symbol: string): string =>
+    `/api/instruments/${encodePathSegment(symbol, 'symbol')}`,
 
   NEWS: '/api/news',
   NEWS_SOURCES: '/api/news/sources',
@@ -742,6 +750,7 @@ export function computeRetryDelayMs(
 
   return computed;
 }
+
 /**
  * Creates a bounded O(1) fixed-bucket sliding-window retry budget.
  * Prevents browser-to-Render retry storms during backend restarts or outages
@@ -771,7 +780,6 @@ export function createRetryBudget(options?: RetryBudgetOptions): RetryBudget {
   const retryBuckets = new Uint32Array(bucketCount);
   let lastBucketId = Math.floor(clock() / bucketDurationMs);
 
-  /** Advances the circular ring buffer to `nowMs`, zeroing expired buckets in O(K). */
   function advanceWindow(nowMs: number): number {
     const currentBucketId = Math.floor(nowMs / bucketDurationMs);
     if (currentBucketId <= lastBucketId) {
@@ -857,13 +865,10 @@ export function createRetryBudget(options?: RetryBudgetOptions): RetryBudget {
 /** Shared singleton retry budget protecting all `DATA_HUB` HTTP fetchers. */
 export const apiRetryBudget: RetryBudget = createRetryBudget();
 
-/** Sentinel reason tag applied when a local request timeout triggers abort. */
 const TIMEOUT_ABORT_NAME = 'TimeoutError';
 
 function createTimeoutAbortReason(timeoutMs: number, message?: string): Error {
-  const err = new Error(
-    message ?? `Request timed out after ${timeoutMs}ms.`
-  );
+  const err = new Error(message ?? `Request timed out after ${timeoutMs}ms.`);
   err.name = TIMEOUT_ABORT_NAME;
   return err;
 }

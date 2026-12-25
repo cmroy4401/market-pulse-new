@@ -528,15 +528,15 @@ export const CANDLE_TIMEFRAMES = Object.freeze([
   '5m',
   '15m',
   '30m',
-  '60m',
+  '1h',
   '1d',
 ] as const);
 
 export type CandleTimeframe = (typeof CANDLE_TIMEFRAMES)[number];
 
 /**
- * 100% spot OHLCV bar (zero futures OI). `time` is UTC epoch seconds aligned
- * with Lightweight Charts `UTCTimestamp` and server candle timestamps.
+ * 100% spot OHLCV bar (zero futures OI). `time` is epoch milliseconds aligned
+ * with `server/ROUTES/CANDLES.mjs` and `CANDLES_API.ts`.
  */
 export interface SpotCandle {
   readonly time: number;
@@ -544,7 +544,7 @@ export interface SpotCandle {
   readonly high: number;
   readonly low: number;
   readonly close: number;
-  readonly volume: number;
+  readonly volume: number | null;
 }
 
 /** Locked IST Opening Range Breakout (ORB) snapshot tracked by `CANDLE_CACHE.ts`. */
@@ -585,9 +585,10 @@ export interface SseSnapshotEvent {
 
 /** Incremental live spot tick batch emitted on SSE `ticks` events. */
 export interface SseTicksEvent {
-  readonly seq?: number;
+  readonly seq?: number | null;
   readonly at: number;
-  readonly quotes: Readonly<Record<string, ServerSpotQuote>>;
+  readonly ticks?: Readonly<Record<string, ServerSpotQuote>>;
+  readonly quotes?: Readonly<Record<string, ServerSpotQuote>>;
 }
 
 /** Incremental ATM/1-step ITM option premium batch emitted on SSE `atm` events. */
@@ -617,11 +618,12 @@ export interface SseShutdownEvent {
 
 /** Normalized market news article returned by `GET /api/news` & `/api/news/:symbol`. */
 export interface NewsItem {
-  readonly id: string;
+  readonly id?: string;
   readonly title: string;
   readonly link: string;
   readonly source: string;
-  readonly publishedAt: number | null;
+  readonly time: number;
+  readonly publishedAt?: number | null;
   readonly summary?: string | null;
   readonly symbols?: readonly string[];
   readonly category?: string | null;
@@ -630,8 +632,12 @@ export interface NewsItem {
 /** News source health descriptor returned by `GET /api/news/sources`. */
 export interface NewsSourceMeta {
   readonly id: string;
-  readonly name: string;
-  readonly ok: boolean;
+  readonly source?: string;
+  readonly name?: string;
+  readonly domain?: string;
+  readonly region?: string;
+  readonly scope?: string;
+  readonly ok?: boolean;
   readonly itemCount?: number;
   readonly lastFetchedAt?: number | null;
 }
@@ -640,9 +646,18 @@ export interface NewsSourceMeta {
 export interface NewsApiResponse {
   readonly ok?: boolean;
   readonly schema?: 1;
+  readonly mode?: string;
+  readonly date?: string;
   readonly at: number;
+  readonly fetchedAt?: number;
+  readonly totalScanned?: number;
   readonly count: number;
+  readonly limit?: number;
   readonly symbol?: string | null;
+  readonly sourcesOk?: number;
+  readonly sourcesFailed?: number;
+  readonly sourcesTotal?: number;
+  readonly failedSourceIds?: readonly string[];
   readonly items: readonly NewsItem[];
 }
 
@@ -812,8 +827,9 @@ export function isValidSpotCandle(value: unknown): value is SpotCandle {
     isPositiveFinite(value.low) &&
     isPositiveFinite(value.close) &&
     value.high >= value.low &&
-    typeof value.volume === 'number' &&
-    Number.isFinite(value.volume) &&
-    value.volume >= 0
+    (value.volume === null ||
+      (typeof value.volume === 'number' &&
+        Number.isFinite(value.volume) &&
+        value.volume >= 0))
   );
 }

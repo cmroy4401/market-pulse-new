@@ -103,6 +103,7 @@ import {
   buildMasterSectorGroups,
   getSectorPeers,
   getStockSectorSlugsForBoardCard,
+  getStockSectorSpec,
   resolveSectorSlug,
   slugifySector,
 } from './MASTER_SECTORS';
@@ -1150,11 +1151,11 @@ export function createUniverseStore(
         }
 
         const applied = applyServerResponse(result.data, 'live-server');
-        if (!applied && state.snapshot.syncStatus !== 'ready') {
+        if (!applied) {
           patchStatus({
-            syncStatus: 'ready',
-            lastSyncedAt: now(),
-            lastError: null,
+            syncStatus:
+              state.snapshot.source === 'live-server' ? 'ready' : 'error',
+            lastError: 'Server returned invalid instrument catalogue payload.',
           });
         }
 
@@ -1183,12 +1184,13 @@ export function createUniverseStore(
     })();
 
     if (!syncOpts?.signal) {
-      syncInFlight = run.finally(() => {
-        if (syncInFlight === run) {
+      const wrapped = run.finally(() => {
+        if (syncInFlight === wrapped) {
           syncInFlight = null;
         }
       });
-      return syncInFlight;
+      syncInFlight = wrapped;
+      return wrapped;
     }
 
     return run;
@@ -1471,15 +1473,20 @@ export function createUniverseStore(
 
     let allowedSectorSlugs: ReadonlySet<string> | null = null;
     if (typeof searchOpts?.sector === 'string' && searchOpts.sector.trim()) {
-      const rolled = getStockSectorSlugsForBoardCard(searchOpts.sector);
-      const direct =
-        resolveSectorSlug(searchOpts.sector) ?? slugifySector(searchOpts.sector);
+      const exactStockSector = getStockSectorSpec(searchOpts.sector);
       const set = new Set<string>();
-      for (const s of rolled) {
-        set.add(s);
-      }
-      if (direct) {
-        set.add(direct);
+      if (exactStockSector) {
+        set.add(exactStockSector.slug);
+      } else {
+        const rolled = getStockSectorSlugsForBoardCard(searchOpts.sector);
+        const direct =
+          resolveSectorSlug(searchOpts.sector) ?? slugifySector(searchOpts.sector);
+        for (const s of rolled) {
+          set.add(s);
+        }
+        if (direct) {
+          set.add(direct);
+        }
       }
       if (set.size > 0) {
         allowedSectorSlugs = set;

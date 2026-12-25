@@ -381,14 +381,12 @@ export function computeIvSkewSnapshot(
   const atmRow = atmIndex >= 0 ? rows[atmIndex] : undefined;
   const atm = atmRow?.strike ?? 0;
 
+  const rawCallIv = atmRow?.call?.iv;
+  const rawPutIv = atmRow?.put?.iv;
   const atmCallIv =
-    atmRow?.call?.iv !== null && atmRow?.call?.iv !== undefined && atmRow.call.iv > 0
-      ? atmRow.call.iv
-      : null;
+    typeof rawCallIv === 'number' && rawCallIv > 0 ? rawCallIv : null;
   const atmPutIv =
-    atmRow?.put?.iv !== null && atmRow?.put?.iv !== undefined && atmRow.put.iv > 0
-      ? atmRow.put.iv
-      : null;
+    typeof rawPutIv === 'number' && rawPutIv > 0 ? rawPutIv : null;
 
   let atmMeanIv: number | null = null;
   if (atmCallIv !== null && atmPutIv !== null) {

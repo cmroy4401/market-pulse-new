@@ -72,13 +72,14 @@ import {
 import type { ApiQueryParams, ServerResponseMeta } from './API_CONFIG';
 import {
   CACHE_TAGS,
+  RequestCacheError,
   cachedGetJson,
   invalidateCacheTag,
   isRequestCacheError,
   prefetchJson,
   symbolTag,
 } from './REQUEST_CACHE';
-import type { CacheDataSource, RequestCacheError } from './REQUEST_CACHE';
+import type { CacheDataSource } from './REQUEST_CACHE';
 import type {
   InstrumentCategoryFilter,
   OptionLegSnapshot,
@@ -1122,6 +1123,16 @@ async function runWithConcurrencyLimit<TItem, TOut>(
   signal: AbortSignal | null | undefined,
   worker: (item: TItem, index: number) => Promise<TOut>
 ): Promise<TOut[]> {
+  if (signal?.aborted) {
+    throw new RequestCacheError({
+      code: 'ABORTED',
+      message: 'Option ATM batch request aborted by caller before dispatch.',
+      url: API_ENDPOINTS.OPTIONS_ATM,
+      attempts: 0,
+      retryable: false,
+      causeError: signal.reason,
+    });
+  }
   if (items.length === 0) {
     return [];
   }
@@ -1133,7 +1144,14 @@ async function runWithConcurrencyLimit<TItem, TOut>(
   async function next(): Promise<void> {
     while (cursor < items.length) {
       if (signal?.aborted) {
-        return;
+        throw new RequestCacheError({
+          code: 'ABORTED',
+          message: 'Option ATM batch request aborted by caller.',
+          url: API_ENDPOINTS.OPTIONS_ATM,
+          attempts: 0,
+          retryable: false,
+          causeError: signal.reason,
+        });
       }
       const idx = cursor;
       cursor += 1;

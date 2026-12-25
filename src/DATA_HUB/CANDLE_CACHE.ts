@@ -1014,6 +1014,9 @@ export function createCandleCache(
         touched.push(key);
       } else {
         slot.expiresAt = 0;
+        slot.staleUntil = 0;
+        slot.cachedEntry = null;
+        touched.push(key);
       }
     }
 
@@ -1084,7 +1087,11 @@ export function createCandleCache(
     slot: InternalSeriesSlot,
     referenceMs: number = now()
   ): CandleSeriesEntry {
-    const stale = slot.expiresAt > 0 && referenceMs >= slot.expiresAt;
+    const stale =
+      slot.expiresAt > 0
+        ? referenceMs >= slot.expiresAt
+        : slot.buffer.size() > 0 &&
+          (slot.fetchedAt > 0 || slot.dateIst !== sessionDate);
     const bufVersion = slot.buffer.version();
 
     if (
@@ -1204,9 +1211,9 @@ export function createCandleCache(
       dateIst = histRes.date;
     }
 
-    if (destroyed) {
+    if (destroyed || hasExplicitRange) {
       const tempBuf = createCandleRingBuffer(
-        CANDLE_CACHE_LIMITS.CAPACITY_BY_INTERVAL[interval]
+        Math.max(CANDLE_CACHE_LIMITS.CAPACITY_BY_INTERVAL[interval], tuples.length)
       );
       tempBuf.replaceAll(tuples);
       return Object.freeze({
@@ -1475,8 +1482,11 @@ export function createCandleCache(
    * symbol (aligned to NSE `09:15 IST`), computing monotonic incremental bar
    * volume from Upstox cumulative day volume without fabricating volumes.
    */
-  function ingestSpotTick(tick: SpotTickIngestInput): number {
-    if (destroyed || !Number.isFinite(tick.ltp) || tick.ltp <= 0) {
+  function ingestSpotTickInternal(
+    tick: SpotTickIngestInput,
+    batchTouchedSet?: Set<string>
+  ): number {
+    if (destroyed || !tick || !Number.isFinite(tick.ltp) || tick.ltp <= 0) {
       return 0;
     }
 
@@ -1575,14 +1585,21 @@ export function createCandleCache(
       slot.updatedAt = tsMs;
       slot.cachedEntry = null;
       touchedKeys.push(key);
+      if (batchTouchedSet) {
+        batchTouchedSet.add(key);
+      }
     }
 
-    if (touchedKeys.length > 0) {
+    if (!batchTouchedSet && touchedKeys.length > 0) {
       ticksFusedCount += 1;
       notify(touchedKeys);
     }
 
     return touchedKeys.length;
+  }
+
+  function ingestSpotTick(tick: SpotTickIngestInput): number {
+    return ingestSpotTickInternal(tick);
   }
 
   /**
@@ -1593,17 +1610,25 @@ export function createCandleCache(
     if (destroyed) {
       return 0;
     }
+    const batchTouched = new Set<string>();
     let updatedSeriesTotal = 0;
     for (const quote of Object.values(quotes)) {
       if (!quote || !Number.isFinite(quote.ltp) || quote.ltp <= 0) {
         continue;
       }
-      updatedSeriesTotal += ingestSpotTick({
-        symbol: quote.symbol,
-        ltp: quote.ltp,
-        volume: quote.volume,
-        updatedAt: quote.updatedAt,
-      });
+      updatedSeriesTotal += ingestSpotTickInternal(
+        {
+          symbol: quote.symbol,
+          ltp: quote.ltp,
+          volume: quote.volume,
+          updatedAt: quote.updatedAt,
+        },
+        batchTouched
+      );
+    }
+    if (batchTouched.size > 0) {
+      ticksFusedCount += 1;
+      notify([...batchTouched]);
     }
     return updatedSeriesTotal;
   }

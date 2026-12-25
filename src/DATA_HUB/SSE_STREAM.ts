@@ -53,6 +53,7 @@ import {
   API_ENDPOINTS,
   API_HEADERS,
   API_TIMEOUTS,
+  ApiUrlLengthError,
   SERVER_CADENCES,
   buildApiUrl,
   buildSafeHeaders,
@@ -1049,10 +1050,16 @@ export function createSseStream(
 
     const epoch = readOptionalString(raw.epoch);
     const seq = readOptionalFiniteInt(raw.seq);
-    if (frameId || seq !== null) {
+    if (seq !== null) {
       updateCursorFromFrame(frameId, epoch, seq);
     } else if (epoch) {
-      cursorEpoch = epoch;
+      if (cursorEpoch !== null && epoch !== cursorEpoch) {
+        cursorEpoch = epoch;
+        cursorSeq = 0;
+        cursorEventId = formatSseEventId(epoch, 0);
+      } else if (cursorEpoch === null) {
+        cursorEpoch = epoch;
+      }
     }
 
     if (typeof raw.marketOpen === 'boolean') {
@@ -1145,7 +1152,10 @@ export function createSseStream(
 
     onGracefulDrain(retryAfter ?? serverRetryMs);
   }
-  function teardownActiveTransport(): void {
+  function teardownActiveTransport(invalidateAttempt = true): void {
+    if (invalidateAttempt) {
+      connectionAttemptToken += 1;
+    }
     clearConnectTimer();
     clearWatchdogTimer();
 
@@ -1331,7 +1341,27 @@ export function createSseStream(
     fetchController = controller;
     activeTransport = 'fetch';
 
-    const url = buildStreamUrl(false);
+    let url: string;
+    try {
+      url = buildStreamUrl(false);
+    } catch (err) {
+      teardownActiveTransport(true);
+      emitError({
+        code: err instanceof ApiUrlLengthError ? 'URI_TOO_LONG' : 'STREAM_URL_ERROR',
+        message:
+          err instanceof Error && err.message
+            ? err.message
+            : 'SSE stream URL exceeded length limit.',
+        status: err instanceof ApiUrlLengthError ? 414 : null,
+        serverCode: err instanceof ApiUrlLengthError ? err.code : null,
+        retryable: false,
+        retryAfterMs: null,
+        at: now(),
+      });
+      shouldBeConnected = false;
+      emitState('error');
+      return;
+    }
     activeUrl = url;
 
     const headerInit: Record<string, string | null | undefined> = {
@@ -1412,7 +1442,7 @@ export function createSseStream(
             at: responseTime,
           });
 
-          teardownActiveTransport();
+          teardownActiveTransport(false);
           if (isFatal) {
             shouldBeConnected = false;
             emitState('error');
@@ -1434,14 +1464,14 @@ export function createSseStream(
             retryAfterMs: null,
             at: responseTime,
           });
-          teardownActiveTransport();
+          teardownActiveTransport(false);
           shouldBeConnected = false;
           emitState('error');
           return;
         }
 
         if (!response.body || typeof response.body.getReader !== 'function') {
-          teardownActiveTransport();
+          teardownActiveTransport(false);
           if (transportMode === 'auto') {
             openEventSourceFallback(token);
             return;
@@ -1489,18 +1519,6 @@ export function createSseStream(
           onRetry: (retryMs) => {
             serverRetryMs = Math.max(500, Math.min(maxReconnectMs, retryMs));
           },
-          onId: (id) => {
-            const parsed = parseSseEventId(id);
-            if (parsed) {
-              if (parsed.epoch) {
-                cursorEpoch = parsed.epoch;
-              }
-              if (parsed.seq >= cursorSeq) {
-                cursorSeq = parsed.seq;
-              }
-              cursorEventId = id;
-            }
-          },
         });
 
         const reader = response.body.getReader();
@@ -1525,7 +1543,7 @@ export function createSseStream(
 
         if (!destroyed && shouldBeConnected && token === connectionAttemptToken) {
           flushPendingTicks();
-          teardownActiveTransport();
+          teardownActiveTransport(false);
           scheduleReconnect(null);
         }
       } catch (err) {
@@ -1535,7 +1553,7 @@ export function createSseStream(
         }
 
         flushPendingTicks();
-        teardownActiveTransport();
+        teardownActiveTransport(false);
 
         if (handshakeTimedOut) {
           emitError({
@@ -1594,7 +1612,27 @@ export function createSseStream(
       return;
     }
 
-    const url = buildStreamUrl(true);
+    let url: string;
+    try {
+      url = buildStreamUrl(true);
+    } catch (err) {
+      teardownActiveTransport(true);
+      emitError({
+        code: err instanceof ApiUrlLengthError ? 'URI_TOO_LONG' : 'STREAM_URL_ERROR',
+        message:
+          err instanceof Error && err.message
+            ? err.message
+            : 'SSE stream URL exceeded length limit.',
+        status: err instanceof ApiUrlLengthError ? 414 : null,
+        serverCode: err instanceof ApiUrlLengthError ? err.code : null,
+        retryable: false,
+        retryAfterMs: null,
+        at: now(),
+      });
+      shouldBeConnected = false;
+      emitState('error');
+      return;
+    }
     activeUrl = url;
     activeTransport = 'eventsource';
 
@@ -1656,7 +1694,7 @@ export function createSseStream(
       }
       clearConnectTimer();
       flushPendingTicks();
-      teardownActiveTransport();
+      teardownActiveTransport(false);
       emitError({
         code: 'EVENTSOURCE_ERROR',
         message: 'EventSource connection interrupted; scheduling reconnect.',
@@ -1697,7 +1735,7 @@ export function createSseStream(
     if (destroyed || !shouldBeConnected) {
       return;
     }
-    if (state !== 'open') {
+    if (state !== 'open' && state !== 'connecting') {
       consecutiveErrors = 0;
       openConnection();
     }

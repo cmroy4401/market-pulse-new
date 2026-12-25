@@ -1325,7 +1325,7 @@ export function createOptionsAtmRoute(deps) {
           ? !isFalsyParam(rawIncludeRows)
           : !(wantsSchema && encodedSeries !== null);
 
-      const quoteTs = quote?.ts ?? quote?.at ?? 0;
+      const quoteTs = quote?.updatedAt ?? quote?.ts ?? quote?.at ?? 0;
       const etag =
         `W/"ch-${canonical}-${cached.expiry}-${cached.fetchedAt}-q${quoteTs}-` +
         `s${wantsSchema ? 1 : 0}-a${wantsAnalytics ? 1 : 0}-r${includeRows ? 1 : 0}"`;

@@ -761,8 +761,8 @@ function assembleDecodedSeries(params: {
     // SpotGamma dealer convention matching FLOW_ENGINE.mjs (real gamma + verified lot only).
     let netGex: number | null = null;
     if (gexScale !== null) {
-      const ceGamma = call?.gamma !== null && call !== null && call.gamma > 0 ? call.gamma : null;
-      const peGamma = put?.gamma !== null && put !== null && put.gamma > 0 ? put.gamma : null;
+      const ceGamma = call !== null && call.gamma !== null && call.gamma > 0 ? call.gamma : null;
+      const peGamma = put !== null && put.gamma !== null && put.gamma > 0 ? put.gamma : null;
       if (ceGamma !== null || peGamma !== null) {
         let localGex = 0;
         let hasContrib = false;

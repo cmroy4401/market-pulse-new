@@ -308,7 +308,17 @@ export function buildRequestCacheKey(
   keySuffix?: string
 ): string {
   const normalizedPath = normalizeEndpointPath(endpointPath);
-  const queryString = serializeQueryParams(query);
+  let keyQuery: ApiQueryParams | undefined = query;
+  if (query && 'refresh' in query) {
+    const filtered: Record<string, ApiQueryParams[string]> = {};
+    for (const [k, v] of Object.entries(query)) {
+      if (k !== 'refresh') {
+        filtered[k] = v;
+      }
+    }
+    keyQuery = filtered;
+  }
+  const queryString = serializeQueryParams(keyQuery);
   const baseKey = queryString ? `${normalizedPath}?${queryString}` : normalizedPath;
   const suffix = typeof keySuffix === 'string' ? keySuffix.trim() : '';
   return suffix ? `${baseKey}::${suffix}` : baseKey;

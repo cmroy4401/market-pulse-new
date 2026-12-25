@@ -51,6 +51,7 @@ import type { MasterInstrument } from './MARKET_TYPES';
 import { extractIsinFromKey } from './MARKET_TYPES';
 import {
   getStockSectorSlugsForBoardCard,
+  getStockSectorSpec,
   resolveSectorSlug,
   slugifySector,
 } from './MASTER_SECTORS';
@@ -696,18 +697,23 @@ export function searchMasterStocksRanked(
     )
   );
 
-  // Optional sector or board-card filter (supports rolled-up sectors too)
+  // Optional sector or board-card filter (exact child sector stays exact; board cards roll up)
   let allowedSectorSlugs: ReadonlySet<string> | null = null;
   if (typeof options?.sector === 'string' && options.sector.trim()) {
-    const rolledSlugs = getStockSectorSlugsForBoardCard(options.sector);
-    const directSlug =
-      resolveSectorSlug(options.sector) ?? slugifySector(options.sector);
+    const exactStockSector = getStockSectorSpec(options.sector);
     const set = new Set<string>();
-    for (const s of rolledSlugs) {
-      set.add(s);
-    }
-    if (directSlug) {
-      set.add(directSlug);
+    if (exactStockSector) {
+      set.add(exactStockSector.slug);
+    } else {
+      const rolledSlugs = getStockSectorSlugsForBoardCard(options.sector);
+      const directSlug =
+        resolveSectorSlug(options.sector) ?? slugifySector(options.sector);
+      for (const s of rolledSlugs) {
+        set.add(s);
+      }
+      if (directSlug) {
+        set.add(directSlug);
+      }
     }
     if (set.size > 0) {
       allowedSectorSlugs = set;

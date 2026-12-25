@@ -214,6 +214,7 @@ function resolveSharedStream(): ResolvedStreamHandle | null {
 async function runUniverseSyncSafe(forceRefresh = false): Promise<boolean> {
   const mod = UniverseStore as Record<string, unknown>;
   const fn =
+    mod.syncUniverseFromServer ??
     mod.syncUniverseFromBackend ??
     mod.syncUniverse ??
     mod.refreshUniverse ??
@@ -267,6 +268,12 @@ function normalizeServerStatusPayload(
   }
 
   const providerObj = isPlainRecord(raw.provider) ? raw.provider : null;
+  const countsObj = isPlainRecord(raw.counts) ? raw.counts : null;
+  const marketCacheObj = isPlainRecord(raw.marketCache) ? raw.marketCache : null;
+  const marketCacheSummary =
+    marketCacheObj && isPlainRecord(marketCacheObj.summary)
+      ? marketCacheObj.summary
+      : null;
   const cacheObj = isPlainRecord(raw.cache) ? raw.cache : null;
   const streamObj = isPlainRecord(raw.stream) ? raw.stream : null;
 
@@ -301,25 +308,37 @@ function normalizeServerStatusPayload(
         : null;
 
   const quotesCount =
-    typeof cacheObj?.quotesCount === 'number'
-      ? cacheObj.quotesCount
-      : typeof raw.quotesCount === 'number'
-        ? raw.quotesCount
-        : 0;
+    typeof countsObj?.quotes === 'number'
+      ? countsObj.quotes
+      : typeof marketCacheSummary?.quotesCount === 'number'
+        ? marketCacheSummary.quotesCount
+        : typeof cacheObj?.quotesCount === 'number'
+          ? cacheObj.quotesCount
+          : typeof raw.quotesCount === 'number'
+            ? raw.quotesCount
+            : 0;
 
   const atmCount =
-    typeof cacheObj?.atmPremiumsCount === 'number'
-      ? cacheObj.atmPremiumsCount
-      : typeof raw.atmCount === 'number'
-        ? raw.atmCount
-        : 0;
+    typeof countsObj?.atmPremiums === 'number'
+      ? countsObj.atmPremiums
+      : typeof marketCacheSummary?.atmPremiumsCount === 'number'
+        ? marketCacheSummary.atmPremiumsCount
+        : typeof cacheObj?.atmPremiumsCount === 'number'
+          ? cacheObj.atmPremiumsCount
+          : typeof raw.atmCount === 'number'
+            ? raw.atmCount
+            : 0;
 
   const sseClients =
-    typeof streamObj?.activeClients === 'number'
-      ? streamObj.activeClients
-      : typeof raw.sseClients === 'number'
-        ? raw.sseClients
-        : null;
+    typeof countsObj?.sseClients === 'number'
+      ? countsObj.sseClients
+      : typeof streamObj?.sseClients === 'number'
+        ? streamObj.sseClients
+        : typeof streamObj?.activeClients === 'number'
+          ? streamObj.activeClients
+          : typeof raw.sseClients === 'number'
+            ? raw.sseClients
+            : null;
 
   const uptimeSec =
     typeof raw.uptimeSec === 'number'
@@ -581,6 +600,7 @@ export function createDataHubCoordinator(
   }
 
   async function syncServerStatus(forceRefresh = false): Promise<boolean> {
+    const activeBoot = bootSeq;
     try {
       const res = await cachedGetJson<Record<string, unknown>>(
         API_ENDPOINTS.STATUS,
@@ -593,6 +613,10 @@ export function createDataHubCoordinator(
           tags: ['status'],
         }
       );
+
+      if (!running || bootSeq !== activeBoot) {
+        return false;
+      }
 
       const summary = normalizeServerStatusPayload(res.data, res.fetchedAt);
       if (summary) {
@@ -608,9 +632,10 @@ export function createDataHubCoordinator(
   }
 
   async function syncQuotesViaRest(forceRefresh = false): Promise<boolean> {
+    const activeBoot = bootSeq;
     try {
       const result = await fetchQuotesSnapshotSafe(forceRefresh);
-      if (!result) {
+      if (!result || !running || bootSeq !== activeBoot) {
         return false;
       }
       store.getState().applyQuotesSnapshot({
@@ -625,7 +650,7 @@ export function createDataHubCoordinator(
       emit();
       return true;
     } catch (err) {
-      if (store.getState().quotesCount === 0) {
+      if (running && bootSeq === activeBoot && store.getState().quotesCount === 0) {
         store.getState().setAvailability(classifyHttpErrorToBanner(err));
       }
       return false;
@@ -633,8 +658,12 @@ export function createDataHubCoordinator(
   }
 
   async function syncAtmViaRest(forceRefresh = false): Promise<boolean> {
+    const activeBoot = bootSeq;
     try {
       const result = await fetchAllAtmPremiums({ forceRefresh });
+      if (!running || bootSeq !== activeBoot) {
+        return false;
+      }
       store.getState().applyAtmSnapshot({
         atmPremiums: result.atmPremiums,
         date: result.date,
@@ -645,6 +674,9 @@ export function createDataHubCoordinator(
       emit();
       return true;
     } catch (err) {
+      if (!running || bootSeq !== activeBoot) {
+        return false;
+      }
       const info = classifyOptionsError(err);
       if (info.state === 'no-token' || info.state === 'token-expired') {
         store.getState().setAvailability({
@@ -860,7 +892,10 @@ export function createDataHubCoordinator(
       online = true;
       if (running) {
         const stream = resolveSharedStream();
-        stream?.reconnect?.({ resetCursor: false });
+        const streamState = stream?.getState?.();
+        if (stream && streamState !== 'open' && streamState !== 'connecting') {
+          stream.reconnect?.({ resetCursor: false });
+        }
         void syncServerStatus(false);
         void syncQuotesViaRest(false);
         resumeAllSchedulers();

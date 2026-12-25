@@ -76,6 +76,12 @@ import type {
 } from './MARKET_TYPES';
 import { isOptionLegSnapshot } from './MARKET_TYPES';
 import {
+  MASTER_SECTOR_BOARD,
+  getStockSectorSlugsForBoardCard,
+  getStockSectorSpec,
+  slugifySector,
+} from './MASTER_SECTORS';
+import {
   getUniverseInstrument,
   isUniverseIndex,
   isUniverseStock,
@@ -259,169 +265,26 @@ export const CORE_INDEX_SYMBOLS: readonly {
   Object.freeze({ symbol: 'INDIAVIX', label: 'INDIA VIX' }),
 ]);
 
-/** Canonical 22 Indian market sectoral board definitions. */
+/** Canonical 22 Indian market sectoral board definitions synced with MASTER_SECTORS & server/INSTRUMENTS_DATA.mjs. */
 export const SECTOR_BOARD_DEFINITIONS: readonly SectorBoardDefinition[] =
-  Object.freeze([
-    Object.freeze({
-      slug: 'bank',
-      label: 'Nifty Bank',
-      primarySymbol: 'BANKNIFTY',
-      aliases: ['BANKNIFTY', 'NIFTY BANK', 'NIFTY_BANK'],
-      sectorKeys: ['bank', 'banking', 'banks', 'nifty bank'],
-    }),
-    Object.freeze({
-      slug: 'it',
-      label: 'Nifty IT',
-      primarySymbol: 'NIFTY_IT',
-      aliases: ['NIFTY_IT', 'NIFTY IT', 'NIFTYIT', 'CNXIT'],
-      sectorKeys: ['it', 'information technology', 'software', 'tech', 'nifty it'],
-    }),
-    Object.freeze({
-      slug: 'auto',
-      label: 'Nifty Auto',
-      primarySymbol: 'NIFTY_AUTO',
-      aliases: ['NIFTY_AUTO', 'NIFTY AUTO', 'NIFTYAUTO'],
-      sectorKeys: ['auto', 'automobile', 'automobiles', 'nifty auto'],
-    }),
-    Object.freeze({
-      slug: 'pharma',
-      label: 'Nifty Pharma',
-      primarySymbol: 'NIFTY_PHARMA',
-      aliases: ['NIFTY_PHARMA', 'NIFTY PHARMA', 'NIFTYPHARMA'],
-      sectorKeys: ['pharma', 'pharmaceuticals', 'nifty pharma'],
-    }),
-    Object.freeze({
-      slug: 'fmcg',
-      label: 'Nifty FMCG',
-      primarySymbol: 'NIFTY_FMCG',
-      aliases: ['NIFTY_FMCG', 'NIFTY FMCG', 'NIFTYFMCG'],
-      sectorKeys: ['fmcg', 'consumer staples', 'nifty fmcg'],
-    }),
-    Object.freeze({
-      slug: 'metal',
-      label: 'Nifty Metal',
-      primarySymbol: 'NIFTY_METAL',
-      aliases: ['NIFTY_METAL', 'NIFTY METAL', 'NIFTYMETAL'],
-      sectorKeys: ['metal', 'metals', 'metals & mining', 'mining', 'nifty metal'],
-    }),
-    Object.freeze({
-      slug: 'realty',
-      label: 'Nifty Realty',
-      primarySymbol: 'NIFTY_REALTY',
-      aliases: ['NIFTY_REALTY', 'NIFTY REALTY', 'NIFTYREALTY'],
-      sectorKeys: ['realty', 'real estate', 'nifty realty'],
-    }),
-    Object.freeze({
-      slug: 'energy',
-      label: 'Nifty Energy',
-      primarySymbol: 'NIFTY_ENERGY',
-      aliases: ['NIFTY_ENERGY', 'NIFTY ENERGY', 'NIFTYENERGY'],
-      sectorKeys: ['energy', 'power', 'nifty energy'],
-    }),
-    Object.freeze({
-      slug: 'infra',
-      label: 'Nifty Infra',
-      primarySymbol: 'NIFTY_INFRA',
-      aliases: ['NIFTY_INFRA', 'NIFTY INFRA', 'NIFTYINFRA'],
-      sectorKeys: ['infra', 'infrastructure', 'capital goods', 'construction', 'nifty infra'],
-    }),
-    Object.freeze({
-      slug: 'psu-bank',
-      label: 'Nifty PSU Bank',
-      primarySymbol: 'NIFTY_PSU_BANK',
-      aliases: ['NIFTY_PSU_BANK', 'NIFTY PSU BANK', 'NIFTYPSUBANK'],
-      sectorKeys: ['psu bank', 'psu-bank', 'public bank', 'nifty psu bank'],
-    }),
-    Object.freeze({
-      slug: 'pvt-bank',
-      label: 'Nifty Pvt Bank',
-      primarySymbol: 'NIFTY_PVT_BANK',
-      aliases: ['NIFTY_PVT_BANK', 'NIFTY PVT BANK', 'NIFTYPVTBANK'],
-      sectorKeys: ['pvt bank', 'pvt-bank', 'private bank', 'nifty pvt bank'],
-    }),
-    Object.freeze({
-      slug: 'fin-service',
-      label: 'Nifty Fin Service',
-      primarySymbol: 'FINNIFTY',
-      aliases: ['FINNIFTY', 'NIFTY FIN SERVICE', 'NIFTY_FIN_SERVICE'],
-      sectorKeys: ['financial services', 'fin-service', 'finance', 'nbfc', 'insurance', 'finnifty'],
-    }),
-    Object.freeze({
-      slug: 'media',
-      label: 'Nifty Media',
-      primarySymbol: 'NIFTY_MEDIA',
-      aliases: ['NIFTY_MEDIA', 'NIFTY MEDIA', 'NIFTYMEDIA'],
-      sectorKeys: ['media', 'entertainment', 'nifty media'],
-    }),
-    Object.freeze({
-      slug: 'consumption',
-      label: 'Nifty Consumption',
-      primarySymbol: 'NIFTY_CONSUME',
-      aliases: ['NIFTY_CONSUME', 'NIFTY CONSUMPTION', 'NIFTY INDIA CONSUMPTION'],
-      sectorKeys: ['consumption', 'india consumption', 'retail', 'nifty consumption'],
-    }),
-    Object.freeze({
-      slug: 'commodities',
-      label: 'Nifty Commodities',
-      primarySymbol: 'NIFTY_COMMODITIES',
-      aliases: ['NIFTY_COMMODITIES', 'NIFTY COMMODITIES', 'NIFTYCOMMODITIES'],
-      sectorKeys: ['commodities', 'cement', 'chemicals', 'nifty commodities'],
-    }),
-    Object.freeze({
-      slug: 'cpse',
-      label: 'Nifty CPSE',
-      primarySymbol: 'NIFTY_CPSE',
-      aliases: ['NIFTY_CPSE', 'NIFTY CPSE', 'NIFTYCPSE'],
-      sectorKeys: ['cpse', 'nifty cpse'],
-    }),
-    Object.freeze({
-      slug: 'pse',
-      label: 'Nifty PSE',
-      primarySymbol: 'NIFTY_PSE',
-      aliases: ['NIFTY_PSE', 'NIFTY PSE', 'NIFTYPSE'],
-      sectorKeys: ['pse', 'psu', 'nifty pse'],
-    }),
-    Object.freeze({
-      slug: 'mnc',
-      label: 'Nifty MNC',
-      primarySymbol: 'NIFTY_MNC',
-      aliases: ['NIFTY_MNC', 'NIFTY MNC', 'NIFTYMNC'],
-      sectorKeys: ['mnc', 'nifty mnc'],
-    }),
-    Object.freeze({
-      slug: 'services',
-      label: 'Nifty Services',
-      primarySymbol: 'NIFTY_SERV_SECTOR',
-      aliases: ['NIFTY_SERV_SECTOR', 'NIFTY SERV SECTOR', 'NIFTY SERVICES SECTOR'],
-      sectorKeys: ['services', 'telecom', 'aviation', 'logistics', 'nifty services'],
-    }),
-    Object.freeze({
-      slug: 'healthcare',
-      label: 'Nifty Healthcare',
-      primarySymbol: 'NIFTY_HEALTHCARE',
-      aliases: ['NIFTY_HEALTHCARE', 'NIFTY HEALTHCARE', 'NIFTY HEALTHCARE INDEX'],
-      sectorKeys: ['healthcare', 'hospitals', 'diagnostics', 'nifty healthcare'],
-    }),
-    Object.freeze({
-      slug: 'oil-gas',
-      label: 'Nifty Oil & Gas',
-      primarySymbol: 'NIFTY_OIL_GAS',
-      aliases: ['NIFTY_OIL_GAS', 'NIFTY OIL AND GAS', 'NIFTY OIL & GAS'],
-      sectorKeys: ['oil & gas', 'oil and gas', 'oil-gas', 'oil', 'gas', 'nifty oil & gas'],
-    }),
-    Object.freeze({
-      slug: 'consumer-durables',
-      label: 'Nifty Consumer Durables',
-      primarySymbol: 'NIFTY_CONSUMER_DURABLES',
-      aliases: [
-        'NIFTY_CONSUMER_DURABLES',
-        'NIFTY CONSUMER DURABLES',
-        'NIFTY_CONSR_DURBL',
-        'NIFTY CONSR DURBL',
-      ],
-      sectorKeys: ['consumer durables', 'consumer-durables', 'durables', 'nifty consumer durables'],
-    }),
-  ]);
+  Object.freeze(
+    MASTER_SECTOR_BOARD.map((card) =>
+      Object.freeze({
+        slug: card.slug,
+        label: card.sector,
+        primarySymbol: card.quoteSymbol,
+        aliases: Object.freeze([
+          ...new Set([
+            card.quoteSymbol,
+            card.indexSymbol,
+            card.displayName,
+            card.sector,
+          ]),
+        ]),
+        sectorKeys: card.stockSectorSlugs,
+      })
+    )
+  );
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
@@ -612,8 +475,8 @@ export function computeSectorBoardSummaries(
   quotes: Readonly<Record<string, Quote>>,
   definitions: readonly SectorBoardDefinition[] = SECTOR_BOARD_DEFINITIONS
 ): readonly SectorBoardSummary[] {
-  // Pre-bucket quoted F&O equities by normalized sector label once in O(N).
-  const stocksBySectorToken = new Map<
+  // Pre-bucket quoted F&O equities by both canonical sector slug and normalized token in O(N).
+  const stocksBySectorKey = new Map<
     string,
     Array<{ readonly symbol: string; readonly quote: Quote }>
   >();
@@ -626,13 +489,18 @@ export function computeSectorBoardSummaries(
     if (!rawSector) {
       continue;
     }
+    const entry = { symbol, quote };
     const token = normalizeSectorToken(rawSector);
-    let list = stocksBySectorToken.get(token);
-    if (!list) {
-      list = [];
-      stocksBySectorToken.set(token, list);
+    const slug = slugifySector(rawSector);
+    const keys = slug && slug !== token ? [slug, token] : [token];
+    for (const key of keys) {
+      let list = stocksBySectorKey.get(key);
+      if (!list) {
+        list = [];
+        stocksBySectorKey.set(key, list);
+      }
+      list.push(entry);
     }
-    list.push({ symbol, quote });
   }
 
   const summaries: SectorBoardSummary[] = definitions.map((def) => {
@@ -652,7 +520,9 @@ export function computeSectorBoardSummaries(
       null;
 
     for (const rawKey of def.sectorKeys) {
-      const bucket = stocksBySectorToken.get(normalizeSectorToken(rawKey));
+      const bucket =
+        stocksBySectorKey.get(rawKey) ??
+        stocksBySectorKey.get(normalizeSectorToken(rawKey));
       if (!bucket) {
         continue;
       }
@@ -722,10 +592,21 @@ export function selectTopMovers(
 ): readonly MarketMoverEntry[] {
   const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 15)));
   const stocksOnly = options.stocksOnly !== false;
-  const sectorFilter =
-    typeof options.sector === 'string' && options.sector.trim()
-      ? normalizeSectorToken(options.sector)
-      : null;
+  let allowedSectorSlugs: ReadonlySet<string> | null = null;
+  let sectorFallbackToken: string | null = null;
+  if (typeof options.sector === 'string' && options.sector.trim()) {
+    const exactSpec = getStockSectorSpec(options.sector);
+    if (exactSpec) {
+      allowedSectorSlugs = new Set([exactSpec.slug]);
+    } else {
+      const boardSlugs = getStockSectorSlugsForBoardCard(options.sector);
+      if (boardSlugs.length > 0) {
+        allowedSectorSlugs = new Set(boardSlugs);
+      } else {
+        sectorFallbackToken = normalizeSectorToken(options.sector);
+      }
+    }
+  }
   const minAbs =
     typeof options.minAbsChangePct === 'number' &&
     Number.isFinite(options.minAbsChangePct)
@@ -741,9 +622,16 @@ export function selectTopMovers(
     if (stocksOnly && isUniverseIndex(symbol)) {
       continue;
     }
-    if (sectorFilter) {
+    if (allowedSectorSlugs || sectorFallbackToken) {
       const sec = readInstrumentSector(symbol);
-      if (!sec || normalizeSectorToken(sec) !== sectorFilter) {
+      if (!sec) {
+        continue;
+      }
+      if (allowedSectorSlugs) {
+        if (!allowedSectorSlugs.has(slugifySector(sec))) {
+          continue;
+        }
+      } else if (normalizeSectorToken(sec) !== sectorFallbackToken) {
         continue;
       }
     }
@@ -1142,8 +1030,19 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
           rolledOver ||
           changedCount > 0 ||
           finalCount !== state.quotesCount;
+        const epochChanged =
+          typeof input.epoch === 'string' &&
+          input.epoch.trim().length > 0 &&
+          input.epoch.trim() !== state.epoch;
+        const shouldClearOffline =
+          state.availability?.code === 'BROWSER_OFFLINE' && finalCount > 0;
 
-        if (!structureChanged && input.marketOpen === undefined && !input.epoch) {
+        if (
+          !structureChanged &&
+          input.marketOpen === undefined &&
+          !epochChanged &&
+          !shouldClearOffline
+        ) {
           return 0;
         }
 
@@ -1166,8 +1065,21 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
           nextPatch.marketOpen = input.marketOpen;
         }
         if (finalCount > 0) {
-          nextPatch.availability = null;
-          nextPatch.connectionStatus = 'live';
+          if (
+            input.epoch ||
+            state.availability?.code === 'BROWSER_OFFLINE' ||
+            state.availability?.kind === 'warming' ||
+            state.availability?.kind === 'error'
+          ) {
+            nextPatch.availability = null;
+          }
+          if (
+            input.epoch ||
+            state.connectionStatus === 'disconnected' ||
+            state.connectionStatus === 'connecting'
+          ) {
+            nextPatch.connectionStatus = 'live';
+          }
         }
 
         if (rolledOver) {
@@ -1360,6 +1272,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
         }
 
         set({
+          sessionDate: incomingDate,
           atmPremiums: finalAtm,
           atmCount: finalCount,
           atmVersion: state.atmVersion + 1,
@@ -1420,7 +1333,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
           seq: snapshot.seq,
           epoch: snapshot.epoch,
           marketOpen: snapshot.marketOpen,
-          replace: snapshot.gapReset || snapshot.count > 0,
+          replace: Boolean(snapshot.gapReset),
         });
 
         if (snapshot.atmCount > 0) {
@@ -1586,10 +1499,20 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
             ? nextDate
             : getTodayIstDateKey(now());
         const prev = get();
+        const preserveOpenSse =
+          prev.sseState === 'open' ||
+          prev.sseState === 'connecting' ||
+          prev.sseState === 'reconnecting';
         set({
           ...createInitialState(dateKey),
           lifecycle: prev.lifecycle,
           universeRevision: prev.universeRevision,
+          ...(preserveOpenSse
+            ? {
+                sseState: prev.sseState,
+                connectionStatus: prev.connectionStatus,
+              }
+            : {}),
         });
       },
     }))

@@ -1616,15 +1616,19 @@ export function createOptionChainService(
         }
 
         recordCooldown(effectiveForce || result.refreshThrottled);
+        const prevSessionDate = sessionDate;
         ensureSessionDay(result.date);
 
-        // Monotonic anti-rollback guard on full-universe snapshots.
+        // Monotonic anti-rollback guard on full-universe and cross-day snapshots.
+        const isStaleDay =
+          prevSessionDate !== null && result.date < prevSessionDate;
         const isStaleFull =
-          !fetchOpts?.symbols &&
-          !fetchOpts?.category &&
-          sessionDate === result.date &&
-          lastSnapshotTimestamp !== null &&
-          result.timestamp < lastSnapshotTimestamp;
+          isStaleDay ||
+          (!fetchOpts?.symbols &&
+            !fetchOpts?.category &&
+            sessionDate === result.date &&
+            lastSnapshotTimestamp !== null &&
+            result.timestamp < lastSnapshotTimestamp);
 
         if (!isStaleFull) {
           if (!fetchOpts?.symbols && !fetchOpts?.category) {
@@ -1701,13 +1705,14 @@ export function createOptionChainService(
     })();
 
     if (isDefaultFullLoad) {
-      inFlightSnapshot = run.finally(() => {
-        if (inFlightSnapshot === run) {
+      const wrapped = run.finally(() => {
+        if (inFlightSnapshot === wrapped) {
           inFlightSnapshot = null;
         }
       });
+      inFlightSnapshot = wrapped;
       notifyListeners();
-      return inFlightSnapshot;
+      return wrapped;
     }
 
     return run;
@@ -1726,15 +1731,21 @@ export function createOptionChainService(
     if (targetExpiry) {
       const fullKey = makeBundleCacheKey(canonical, targetExpiry, true);
       const fullEntry = getLruEntry(fullKey);
-      if (fullEntry) {
+      if (requireFullGreeks) {
         return fullEntry;
       }
-      if (!requireFullGreeks) {
-        const s1Key = makeBundleCacheKey(canonical, targetExpiry, false);
-        const s1Entry = getLruEntry(s1Key);
-        if (s1Entry) {
-          return s1Entry;
-        }
+      const s1Key = makeBundleCacheKey(canonical, targetExpiry, false);
+      const s1Entry = getLruEntry(s1Key);
+      if (
+        fullEntry &&
+        (!s1Entry ||
+          now() < fullEntry.expiresAt ||
+          s1Entry.expiresAt <= fullEntry.expiresAt)
+      ) {
+        return fullEntry;
+      }
+      if (s1Entry) {
+        return s1Entry;
       }
     }
 
@@ -1770,9 +1781,14 @@ export function createOptionChainService(
 
     ensureSessionDay(rawChain.date);
 
+    const fallbackAnalytics = analyticsBySymbol.get(canonical) ?? null;
+    const isSameExpiryAnalytics =
+      fallbackAnalytics !== null && fallbackAnalytics.expiry === rawChain.expiry;
     const seriesAnalytics = isSeriesAnalytics(rawChain.analytics)
       ? rawChain.analytics
-      : (analyticsBySymbol.get(canonical) ?? null);
+      : isSameExpiryAnalytics
+        ? fallbackAnalytics
+        : null;
     const knownExpiries = laddersBySymbol.get(canonical) ?? EMPTY_STRING_ARRAY;
 
     let decoded: DecodedOptionSeries | null = null;
@@ -1964,7 +1980,7 @@ export function createOptionChainService(
         if (currentTs < cached.staleUntil) {
           const flightKey = makeBundleCacheKey(
             canonical,
-            requestedExpiry ?? cached.expiry,
+            requestedExpiry ?? 'nearest',
             requireFullGreeks
           );
           if (!inFlightRequests.has(flightKey)) {
@@ -2037,21 +2053,6 @@ export function createOptionChainService(
       const canonical = resolveCanonicalMarketSymbol(rawSymbol);
       if (!isOptionEligibleSymbol(canonical)) {
         return null;
-      }
-      if (!queryOpts?.requireFullGreeks && !queryOpts?.expiry) {
-        void prefetchJson(
-          `${API_ENDPOINTS.MARKET}/${encodeURIComponent(canonical)}`,
-          {
-            ttlMs: OPTION_CHAIN_SERVICE_LIMITS.SINGLE_TTL_MS,
-            staleWhileRevalidateMs: OPTION_CHAIN_SERVICE_LIMITS.SINGLE_SWR_MS,
-            timeoutMs: API_TIMEOUTS.OPTIONS_CHAIN,
-            tags: [
-              MARKET_CACHE_TAG,
-              CACHE_TAGS.OPTIONS_CHAIN,
-              symbolTag(canonical),
-            ],
-          }
-        );
       }
       return await loadSymbolChain(canonical, queryOpts);
     } catch {

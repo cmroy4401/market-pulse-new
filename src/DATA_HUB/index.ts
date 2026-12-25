@@ -32,36 +32,96 @@
 
 // 01. API Config
 export {
+  API_BASE_URL,
   API_ENDPOINTS,
+  API_HEADERS,
   API_LIMITS,
+  API_RETRY_CONFIG,
   API_TIMEOUTS,
+  ApiUrlLengthError,
+  SERVER_CADENCES,
   buildApiUrl,
+  buildSafeHeaders,
+  composeAbortSignals,
+  computeRetryDelayMs,
+  createRequestSignal,
+  createRetryBudget,
+  extractServerResponseMeta,
+  isAbortError,
 } from './API_CONFIG';
 export type { ApiQueryParams, ServerResponseMeta } from './API_CONFIG';
 
 // 02. Request Cache
 export {
   CACHE_TAGS,
+  RequestCacheError,
+  buildRequestCacheKey,
   cachedGetJson,
+  clearRequestCache,
+  createRequestCache,
+  fetchJsonNoCache,
+  getRequestCacheStats,
+  invalidateCacheKey,
+  invalidateCachePrefix,
   invalidateCacheTag,
   isRequestCacheError,
   prefetchJson,
+  requestCache,
   symbolTag,
 } from './REQUEST_CACHE';
-export type { CacheDataSource, RequestCacheError } from './REQUEST_CACHE';
+export type {
+  CacheDataSource,
+  CacheEntryMeta,
+  CacheFetchOptions,
+  CacheFetchResult,
+  CacheTag,
+  RequestCacheConfig,
+  RequestCacheErrorCode,
+  RequestCacheInstance,
+  RequestCacheStats,
+  UncachedFetchOptions,
+} from './REQUEST_CACHE';
 
 // 03. Market Types
-export { isOptionLegSnapshot, isPlainRecord, isSpotInstrumentKey } from './MARKET_TYPES';
+export {
+  CANDLE_TIMEFRAMES,
+  SERVER_INSTRUMENT_CATEGORIES,
+  SYSTEM_HEALTH_ISSUES,
+  extractIsinFromKey,
+  isMasterInstrument,
+  isOptionLegSnapshot,
+  isPlainRecord,
+  isServerSpotQuote,
+  isSpotInstrumentKey,
+  isValidSpotCandle,
+} from './MARKET_TYPES';
 export type {
+  CandleTimeframe,
+  CompactStatusApiResponse,
   ConnectionStatus,
+  FullStatusApiResponse,
+  HealthProbeResponse,
   InstrumentCategoryFilter,
+  InstrumentsApiResponse,
+  InstrumentsStatusApiResponse,
+  InstrumentsSyncApiResponse,
   MasterInstrument,
   MasterSector,
+  NewsApiResponse,
+  NewsItem,
+  NewsSourceMeta,
   OptionLegSnapshot,
   Quote,
   QuoteInstrumentSummary,
+  QuotesApiResponse,
   ServerSpotQuote,
+  SingleQuoteApiResponse,
+  SseAtmEvent,
   SseConnectionState,
+  SseShutdownEvent,
+  SseSnapshotEvent,
+  SseStatusEvent,
+  SseTicksEvent,
 } from './MARKET_TYPES';
 
 // 04–07. Master Universes & Runtime Universe Store
@@ -72,12 +132,40 @@ export * from './UNIVERSE_STORE';
 
 // 08. Quotes API
 export {
+  QUOTES_API_LIMITS,
+  classifyQuotesError,
+  createQuoteBatchLoader,
   fetchAllQuotes,
+  fetchCompactStatus,
+  fetchFullStatus,
+  fetchHealthProbe,
+  fetchQuotesByBoardCard,
   fetchQuotesByCategory,
+  fetchQuotesBySector,
   fetchQuotesBySymbols,
   fetchSingleQuote,
+  getQuotesRevisionWatermark,
+  invalidateQuotesCache,
+  partitionQuoteSymbolBatches,
+  prefetchAllQuotes,
+  resetQuotesRevisionWatermark,
   sanitizeAtmPremiumsMap,
   sanitizeQuotesMap,
+} from './QUOTES_API';
+export type {
+  ChunkedQuotesFetchOptions,
+  NormalizedQuotesResult,
+  NormalizedSingleQuoteResult,
+  QuoteBatchItemResult,
+  QuoteBatchLoader,
+  QuoteBatchLoaderOptions,
+  QuotesAvailabilityInfo,
+  QuotesAvailabilityState,
+  QuotesFetchOptions,
+  QuotesRevisionWatermark,
+  SectorQuotesFetchOptions,
+  SingleQuoteFetchOptions,
+  StatusFetchOptions,
 } from './QUOTES_API';
 
 // 09. SSE Stream
@@ -349,6 +437,7 @@ export {
   computeIstOrbLocks,
   computeSessionAnchors,
   createCandleCache,
+  createCandleRingBuffer,
   enqueueCandleWarmup,
   getCachedCandleColumns,
   getCachedCandles,
@@ -420,6 +509,7 @@ export type {
   CreateMarketStoreOptions,
   DataHubLifecycleState,
   MarketAvailabilityBanner,
+  MarketBreadthSummary,
   MarketMoverEntry,
   MarketMoverKind,
   MarketMoverQueryOptions,

@@ -1,1405 +1,2031 @@
 // src/DATA_HUB/CANDLE_CACHE.ts
+/**
+ * ============================================================================
+ * FILE: src/DATA_HUB/CANDLE_CACHE.ts — STEP 01 (FILE 16/19)
+ * SHARED RING BUFFERS, LIVE TICK-TO-BAR ENGINE, 4-WORKER QUEUE & IST ORB LOCK
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Provide the single shared, bounded-memory OHLCV candle cache for all
+ *   charts, scanners, and strategies across the application:
+ *     - Fixed-capacity O(1) circular ring buffers (`createCandleRingBuffer`)
+ *       with dirty-cached immutable `SpotCandleTuple[]`, `SpotCandle[]`, and
+ *       60fps `Float64Array` `CandleColumnarArrays` views.
+ *     - Real-time spot tick-to-candle fusion (`ingestSpotTick`,
+ *       `ingestSpotQuotes`) updating active forming intraday bars aligned to
+ *       the NSE/BSE `09:15 IST` session anchor with monotonic cumulative-to-bar
+ *       volume delta tracking (zero fabricated volumes on indices).
+ *     - IST session-locked ORB engine (`computeIstOrbLocks`) for `5m`, `15m`,
+ *       `30m`, and `60m` windows plus `computeSessionAnchors()` (Session
+ *       Open/High/Low, real volume-weighted Intraday VWAP, and PDH/PDL/PDC).
+ *     - Zero-network derived timeframe synthesis (`getDerivedCandles`) via
+ *       `resampleSpotCandles()` whenever a finer warm buffer exists.
+ *     - Bounded O(1) LRU eviction (`maxSeriesEntries = 300`, benchmark indices
+ *       prioritized), singleflight + SWR hydration, 3-tier priority 4-worker
+ *       background warmup queue (`critical | high | normal`), tear-free
+ *       global/per-series subscriptions, IST midnight rollover reset, and
+ *       `UNIVERSE_STORE` structural rotation pruning.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  `./MARKET_TYPES`, `./UNIVERSE_STORE`, `./OPTIONS_ATM_API`,
+ *              `./CANDLES_API`.
+ *   - Exports: `CANDLE_CACHE_LIMITS`, `ORB_WINDOWS_MINUTES`,
+ *              `CandleCacheInterval`, `CandleWarmupPriority`,
+ *              `OrbWindowMinutes`, `OrbWindowLock`, `IntradaySessionAnchors`,
+ *              `CandleRingBuffer`, `CandleSeriesEntry`, `CandleLoadOptions`,
+ *              `SpotTickIngestInput`, `CandleWarmupJobResult`,
+ *              `CandleWarmupOptions`, `CandleCacheStats`,
+ *              `CandleCacheSnapshot`, `CandleCacheOptions`,
+ *              `CandleCacheInstance`, `createCandleRingBuffer`,
+ *              `computeIstOrbLocks`, `computeSessionAnchors`,
+ *              `createCandleCache`, `candleCache`, `loadCachedCandles`,
+ *              `getCachedCandles`, `getCachedCandleColumns`,
+ *              `getDerivedCachedCandles`, `getIntradayOrbLocks`,
+ *              `getCachedSessionAnchors`, `ingestSpotTickIntoCandleCache`,
+ *              `ingestSpotQuotesIntoCandleCache`, `enqueueCandleWarmup`,
+ *              `subscribeCandleCache`, `subscribeCandleSeries`,
+ *              `getCandleCacheSnapshot`, `invalidateCandleCache`.
+ *   - State:   Lazy singleton `candleCache` holding bounded LRU ring buffers,
+ *              per-symbol cumulative day-volume baselines, singleflight map,
+ *              3-tier priority warmup queue, and subscriber registries (zero
+ *              network traffic until an explicit load or warmup call).
+ *
+ * Connected Modules:
+ *   - Imports: `./MARKET_TYPES`, `./UNIVERSE_STORE`, `./OPTIONS_ATM_API`,
+ *              `./CANDLES_API`
+ *   - Used by: `MARKET_STORE.ts`, `DATA_HUB_COORDINATOR.ts`,
+ *              `STRATEGIES_LIB/`, `INTRADAY_BOOSTER/`, `AI_AGENTS/`,
+ *              `CHART_PAGE/`, and `STEP 10 Market Tab Bridge` (`spotCandles.ts`).
+ * ============================================================================
+ */
 
-import { isAbortError, isBrowserOnline } from './API_CONFIG';
-
+import type { Quote } from './MARKET_TYPES';
 import {
-  fetchHistoryCandles,
+  isUniverseIndex,
+  resolveUniverseQuoteSymbol,
+  subscribeUniverseRotation,
+} from './UNIVERSE_STORE';
+import { getTodayIstDateKey, isValidExpiryDate } from './OPTIONS_ATM_API';
+import {
+  CANDLES_API_LIMITS,
+  CANDLE_INTERVAL_SPECS,
+  buildCandleColumnarArrays,
+  classifyCandlesError,
+  fetchHistoricalCandles,
   fetchIntradayCandles,
-  type RawCandleTuple,
+  fetchStitchedIntradaySeries,
+  invalidateCandlesCache,
+  isIntradayInterval,
+  mergeSpotCandleSeries,
+  normalizeCandleInterval,
+  resampleSpotCandles,
+  tuplesToSpotCandles,
+} from './CANDLES_API';
+import type {
+  CandleColumnarArrays,
+  CandlesAvailabilityInfo,
+  CanonicalCandleInterval,
+  IntradayCandleInterval,
+  SpotCandle,
+  SpotCandleTuple,
 } from './CANDLES_API';
 
-import {
-  CORE_EXPRESS_INDEX_SYMBOLS,
-  resolveIndexSymbol,
-} from './MASTER_INDICES';
+export type CandleCacheInterval = CanonicalCandleInterval;
+export type CandleWarmupPriority = 'critical' | 'high' | 'normal';
+export type OrbWindowMinutes = 5 | 15 | 30 | 60;
 
-import { resolveStockSymbol } from './MASTER_STOCKS';
-import { universeStore } from './UNIVERSE_STORE';
+/** Canonical NSE/BSE Opening Range Breakout windows anchored at `09:15 IST`. */
+export const ORB_WINDOWS_MINUTES: readonly OrbWindowMinutes[] = Object.freeze([
+  5, 15, 30, 60,
+]);
 
-import type {
-  Quote,
-  SessionActivePredicate,
-} from './MARKET_TYPES';
+/** Ring-buffer capacities, LRU ceilings, TTLs, and worker limits. */
+export const CANDLE_CACHE_LIMITS = Object.freeze({
+  MAX_SERIES_ENTRIES: 300,
+  DEFAULT_WARMUP_WORKERS: 4,
+  MAX_WARMUP_WORKERS: 6,
+  CAPACITY_BY_INTERVAL: Object.freeze({
+    '1m': 1_500,
+    '3m': 1_200,
+    '5m': 1_200,
+    '15m': 600,
+    '30m': 500,
+    '1h': 500,
+    '1d': 400,
+    '1w': 300,
+    '1M': 180,
+  } as Readonly<Record<CanonicalCandleInterval, number>>),
+  INTRADAY_TTL_MS: CANDLES_API_LIMITS.INTRADAY_TTL_MS,
+  INTRADAY_SWR_MS: CANDLES_API_LIMITS.INTRADAY_SWR_MS,
+  DAILY_TTL_MS: CANDLES_API_LIMITS.TODAY_HISTORY_TTL_MS,
+  DAILY_SWR_MS: CANDLES_API_LIMITS.TODAY_HISTORY_SWR_MS,
+} as const);
 
-import {
-  isMarketSessionTime,
-  marketParts,
-  MARKET_OPEN_MINUTE,
-} from '../SHARED_LIB/SESSION';
-
-export type ResampleTimeframeMin =
-  | 1
-  | 3
-  | 5
-  | 15
-  | 30
-  | 60
-  | 1440;
-
-export interface CachedCandle {
-  time: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
+export interface OrbWindowLock {
+  readonly windowMinutes: OrbWindowMinutes;
+  readonly dateIst: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  /** `true` strictly once the exact closing minute has elapsed with >= 1 real bar. */
+  readonly locked: boolean;
+  readonly barCount: number;
+  readonly open: number | null;
+  readonly high: number | null;
+  readonly low: number | null;
+  readonly close: number | null;
+  readonly mid: number | null;
+  readonly rangePts: number | null;
+  readonly rangePct: number | null;
+  readonly volume: number | null;
 }
 
-export interface OrbRange {
-  readonly high: number;
-  readonly low: number;
-  readonly locked: boolean;
-  readonly dateKey: string;
+export interface IntradaySessionAnchors {
+  readonly dateIst: string;
+  readonly sessionOpenMs: number;
+  readonly sessionCloseMs: number;
+  readonly barCount: number;
+  readonly sessionOpen: number | null;
+  readonly sessionHigh: number | null;
+  readonly sessionLow: number | null;
+  readonly sessionClose: number | null;
+  readonly sessionVolume: number | null;
+  /** Real volume-weighted intraday VWAP (`null` when volume is absent/zero). */
+  readonly intradayVwap: number | null;
+  readonly prevDayDate: string | null;
+  readonly pdh: number | null;
+  readonly pdl: number | null;
+  readonly pdc: number | null;
+  readonly orb: Readonly<Record<OrbWindowMinutes, OrbWindowLock>>;
+}
+
+export interface CandleRingBuffer {
+  readonly capacity: number;
+  size: () => number;
+  version: () => number;
+  getFirst: () => SpotCandleTuple | null;
+  getLast: () => SpotCandleTuple | null;
+  getAt: (index: number) => SpotCandleTuple | null;
+  replaceAll: (tuples: readonly SpotCandleTuple[]) => number;
+  upsertBar: (
+    bar: SpotCandleTuple
+  ) => 'appended' | 'updated' | 'merged' | 'ignored';
+  toTuples: () => readonly SpotCandleTuple[];
+  toCandles: () => readonly SpotCandle[];
+  toColumns: () => CandleColumnarArrays;
+  sliceLast: (count: number) => readonly SpotCandleTuple[];
+  clear: () => void;
+}
+
+export interface CandleSeriesEntry {
+  readonly key: string;
+  readonly symbol: string;
+  readonly interval: CanonicalCandleInterval;
+  readonly dateIst: string;
+  readonly stitched: boolean;
+  readonly fetchedAt: number;
+  readonly updatedAt: number;
+  readonly version: number;
+  readonly count: number;
+  readonly tuples: readonly SpotCandleTuple[];
+  readonly candles: readonly SpotCandle[];
+  readonly columns: CandleColumnarArrays;
+  readonly stale: boolean;
+}
+
+export interface CandleLoadOptions {
+  /** Candle interval (`1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `1d`, `1w`, `1M`). */
+  readonly interval?: string;
+  /** Stitch multi-day historical bars + today's live intraday bars (default: `false`). */
+  readonly stitched?: boolean;
+  /** Historical lookback days when `stitched: true` or non-intraday interval. */
+  readonly lookbackDays?: number | null;
+  readonly from?: string | null;
+  readonly to?: string | null;
+  readonly limit?: number | null;
+  readonly forceRefresh?: boolean;
+  readonly signal?: AbortSignal | null;
+  readonly timeoutMs?: number;
+}
+
+export interface SpotTickIngestInput {
+  readonly symbol: string;
+  readonly ltp: number;
+  readonly volume?: number | null;
+  readonly updatedAt?: number;
+  /** If `true`, seeds a forming `1m`/`5m` buffer even before HTTP hydration (default: `false`). */
+  readonly createIfMissing?: boolean;
+}
+
+export interface CandleWarmupJobResult {
+  readonly symbol: string;
+  readonly interval: CanonicalCandleInterval;
+  readonly ok: boolean;
+  readonly count: number;
+  readonly error: CandlesAvailabilityInfo | null;
+}
+
+export interface CandleWarmupOptions {
+  readonly interval?: string;
+  readonly stitched?: boolean;
+  readonly lookbackDays?: number | null;
+  readonly priority?: CandleWarmupPriority;
+  readonly signal?: AbortSignal | null;
 }
 
 export interface CandleCacheStats {
-  readonly symbols1m: number;
-  readonly symbols5m: number;
-  readonly queuedExpress: number;
-  readonly queuedNormal: number;
-  readonly activeWorkers: number;
-  readonly orbLockedCount: number;
+  readonly cachedSeriesCount: number;
+  readonly totalBarsStored: number;
+  readonly inFlightLoads: number;
+  readonly queuedWarmups: number;
+  readonly activeWarmupWorkers: number;
+  readonly ticksFusedCount: number;
+  readonly cacheHits: number;
+  readonly cacheMisses: number;
+  readonly evictionsCount: number;
 }
 
-type CandleUpdateListener = (symbol: string) => void;
+export interface CandleCacheSnapshot {
+  readonly version: number;
+  readonly sessionDate: string;
+  readonly stats: CandleCacheStats;
+  readonly lastError: CandlesAvailabilityInfo | null;
+}
 
-const IST_OFFSET_SEC = 330 * 60;
+export interface CandleCacheOptions {
+  readonly maxSeriesEntries?: number;
+  readonly warmupWorkers?: number;
+  readonly intradayTtlMs?: number;
+  readonly intradaySwrMs?: number;
+  readonly dailyTtlMs?: number;
+  readonly dailySwrMs?: number;
+  readonly autoSyncUniverse?: boolean;
+  readonly now?: () => number;
+}
+
+export interface CandleCacheInstance {
+  getSnapshot: () => Readonly<CandleCacheSnapshot>;
+  subscribe: (listener: () => void) => () => void;
+  subscribeSeries: (
+    symbol: string,
+    interval: string,
+    listener: () => void
+  ) => () => void;
+  loadCandles: (
+    symbol: string,
+    options?: CandleLoadOptions
+  ) => Promise<CandleSeriesEntry>;
+  getSeries: (
+    symbol: string,
+    interval?: string
+  ) => CandleSeriesEntry | null;
+  getTuples: (
+    symbol: string,
+    interval?: string
+  ) => readonly SpotCandleTuple[];
+  getColumns: (
+    symbol: string,
+    interval?: string
+  ) => CandleColumnarArrays | null;
+  getDerivedCandles: (
+    symbol: string,
+    targetInterval: IntradayCandleInterval | '1d'
+  ) => readonly SpotCandleTuple[] | null;
+  getOrbLocks: (
+    symbol: string,
+    preferredInterval?: IntradayCandleInterval
+  ) => Readonly<Record<OrbWindowMinutes, OrbWindowLock>> | null;
+  getSessionAnchors: (
+    symbol: string,
+    preferredInterval?: IntradayCandleInterval
+  ) => IntradaySessionAnchors | null;
+  ingestSpotTick: (tick: SpotTickIngestInput) => number;
+  ingestSpotQuotes: (quotes: Readonly<Record<string, Quote>>) => number;
+  enqueueWarmup: (
+    symbols: readonly string[],
+    options?: CandleWarmupOptions
+  ) => Promise<readonly CandleWarmupJobResult[]>;
+  invalidateSymbol: (symbol: string) => number;
+  invalidateAll: () => void;
+  destroy: () => void;
+}
+
 const DAY_MS = 86_400_000;
-const MARKET_OPEN_MIN = MARKET_OPEN_MINUTE;
-const ORB_LOCK_MIN = 9 * 60 + 30;
-const STALE_TRADE_WINDOW_MS = 300_000;
-const FUTURE_CLOCK_SKEW_MS = 30_000;
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1_000;
+const NSE_OPEN_OFFSET_MS = (9 * 60 + 15) * 60_000;
+const NSE_CLOSE_OFFSET_MS = (15 * 60 + 30) * 60_000;
 
-const MAX_1M_BARS = 2250;
-const MAX_5M_BARS = 450;
+const EMPTY_TUPLES: readonly SpotCandleTuple[] = Object.freeze([]);
+const EMPTY_CANDLES: readonly SpotCandle[] = Object.freeze([]);
 
-const MAX_WORKERS = 4;
-const WORKER_SPACING_MS = 120;
-const RATE_LIMIT_PAUSE_MS = 4_000;
-const SEED_FRESH_MS = 15 * 60_000;
-const SEED_COOLDOWN_MS = 60_000;
-
-const ORB_STORAGE_PREFIX = 'sp_orb_range_v3_';
-
-const EXPRESS_INDICES_SET = new Set<string>(
-  CORE_EXPRESS_INDEX_SYMBOLS
-);
-
-class CandleRingBuffer {
-  private buffer: CachedCandle[];
-  private head = 0;
-  private tail = 0;
-  private isFull = false;
-
-  constructor(private capacity: number) {
-    this.buffer = new Array<CachedCandle>(capacity);
-  }
-
-  public push(item: CachedCandle): void {
-    this.buffer[this.head] = item;
-    this.head = (this.head + 1) % this.capacity;
-
-    if (this.isFull) {
-      this.tail = this.head;
-    } else if (this.head === 0) {
-      this.isFull = true;
-    }
-  }
-
-  public updateLast(item: CachedCandle): void {
-    if (this.length() === 0) {
-      this.push(item);
-      return;
-    }
-
-    const lastIndex =
-      this.head === 0
-        ? this.capacity - 1
-        : this.head - 1;
-
-    this.buffer[lastIndex] = item;
-  }
-
-  public getLast(): CachedCandle | undefined {
-    if (this.length() === 0) return undefined;
-
-    const lastIndex =
-      this.head === 0
-        ? this.capacity - 1
-        : this.head - 1;
-
-    return this.buffer[lastIndex];
-  }
-
-  public length(): number {
-    return this.isFull ? this.capacity : this.head;
-  }
-
-  public toArray(): CachedCandle[] {
-    const length = this.length();
-    const output = new Array<CachedCandle>(length);
-
-    if (!this.isFull) {
-      for (let i = 0; i < this.head; i++) {
-        output[i] = { ...this.buffer[i] };
-      }
-
-      return output;
-    }
-
-    let index = 0;
-
-    for (let i = this.tail; i < this.capacity; i++) {
-      output[index++] = { ...this.buffer[i] };
-    }
-
-    for (let i = 0; i < this.tail; i++) {
-      output[index++] = { ...this.buffer[i] };
-    }
-
-    return output;
-  }
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
-function canonicalizeSymbol(symbol: string): string {
-  const clean = (symbol || '').trim();
-
-  if (!clean) return '';
-
-  return (
-    universeStore.getInstrument(clean)?.symbol ??
-    resolveIndexSymbol(clean) ??
-    resolveStockSymbol(clean) ??
-    clean.toUpperCase()
-  );
+function getIstSessionBoundsMs(dateIst: string): {
+  readonly istDayStartUtcMs: number;
+  readonly sessionOpenMs: number;
+  readonly sessionCloseMs: number;
+} {
+  const utcMidnightMs = Date.parse(`${dateIst}T00:00:00Z`);
+  const istDayStartUtcMs = utcMidnightMs - IST_OFFSET_MS;
+  return {
+    istDayStartUtcMs,
+    sessionOpenMs: istDayStartUtcMs + NSE_OPEN_OFFSET_MS,
+    sessionCloseMs: istDayStartUtcMs + NSE_CLOSE_OFFSET_MS,
+  };
 }
 
-function normalizeTimestampMs(
-  rawTimestamp: string | number
+function alignTimestampToIstBar(
+  tsMs: number,
+  interval: IntradayCandleInterval
 ): number {
-  if (typeof rawTimestamp === 'number') {
-    return rawTimestamp > 1e12
-      ? rawTimestamp
-      : rawTimestamp * 1000;
-  }
+  const istMs = tsMs + IST_OFFSET_MS;
+  const istDayStartUtcMs = Math.floor(istMs / DAY_MS) * DAY_MS - IST_OFFSET_MS;
+  const stepMs = CANDLE_INTERVAL_SPECS[interval].stepMs;
+  const sessionAnchorMs = istDayStartUtcMs + NSE_OPEN_OFFSET_MS;
 
-  if (
-    typeof rawTimestamp === 'string' &&
-    rawTimestamp.trim() !== '' &&
-    Number.isFinite(Number(rawTimestamp))
-  ) {
-    const value = Number(rawTimestamp);
-
-    return value > 1e12 ? value : value * 1000;
-  }
-
-  const parsed = Date.parse(String(rawTimestamp));
-
-  return Number.isFinite(parsed) ? parsed : Number.NaN;
-}
-
-function sessionBucketStartSec(
-  timeSec: number,
-  timeframe: ResampleTimeframeMin
-): number {
-  if (timeframe === 1) {
-    return Math.floor(timeSec / 60) * 60;
-  }
-
-  const istSeconds = timeSec + IST_OFFSET_SEC;
-
-  const istDayStart =
-    Math.floor(istSeconds / 86_400) * 86_400;
-
-  if (timeframe === 1440) {
-    return istDayStart - IST_OFFSET_SEC;
-  }
-
-  const stepSeconds = timeframe * 60;
-  const sessionOpenIst =
-    istDayStart + MARKET_OPEN_MIN * 60;
-
-  const offset = istSeconds - sessionOpenIst;
-
-  if (offset <= 0) {
-    return sessionOpenIst - IST_OFFSET_SEC;
-  }
-
-  return (
-    sessionOpenIst +
-    Math.floor(offset / stepSeconds) * stepSeconds -
-    IST_OFFSET_SEC
-  );
-}
-
-const sleep = (ms: number): Promise<void> =>
-  new Promise<void>((resolve) => {
-    globalThis.setTimeout(resolve, ms);
-  });
-
-class SharedCandleCacheEngine {
-  private buffers1m = new Map<string, CandleRingBuffer>();
-  private buffers5m = new Map<string, CandleRingBuffer>();
-
-  private bufferVersionBySymbol =
-    new Map<string, number>();
-
-  private resampledMemo = new Map<
-    string,
-    {
-      version: number;
-      candles: CachedCandle[];
-    }
-  >();
-
-  private orbRanges = new Map<string, OrbRange>();
-
-  private instrumentKeyMap = new Map<string, string>();
-
-  private seededAt = new Map<string, number>();
-  private lastTickAt = new Map<string, number>();
-
-  private cumVolumeBySymbol = new Map<
-    string,
-    {
-      dateKey: string;
-      vol: number;
-    }
-  >();
-
-  private retried429 = new Set<string>();
-
-  private expressQueue: string[] = [];
-  private normalQueue: string[] = [];
-
-  private inFlightSeeds = new Map<
-    string,
-    {
-      promise: Promise<void>;
-      resolve: () => void;
-    }
-  >();
-
-  private activeWorkers = 0;
-  private rateLimitUntilMs = 0;
-  private seedAbortController = new AbortController();
-
-  private sessionPredicate: SessionActivePredicate =
-    isMarketSessionTime;
-
-  private listeners = new Set<CandleUpdateListener>();
-
-  private orbPersistTimer:
-    | ReturnType<typeof globalThis.setTimeout>
-    | null = null;
-
-  private todayDateKey = marketParts(Date.now()).dateKey;
-
-  constructor() {
-    this.cleanupOldOrbStorage();
-    this.loadPersistedOrbs();
-  }
-
-  public setSessionActivePredicate(
-    predicate: SessionActivePredicate
-  ): void {
-    this.sessionPredicate = predicate;
-  }
-
-  private bumpBufferVersion(symbol: string): number {
-    const next =
-      (this.bufferVersionBySymbol.get(symbol) ?? 0) + 1;
-
-    this.bufferVersionBySymbol.set(symbol, next);
-
-    return next;
-  }
-
-  public registerInstrumentKeys(
-    entries: ReadonlyArray<{
-      symbol: string;
-      instrumentKey: string;
-    }>
-  ): void {
-    for (const entry of entries) {
-      const symbol = canonicalizeSymbol(entry.symbol);
-      const key = (entry.instrumentKey || '').trim();
-
-      if (symbol && key) {
-        this.instrumentKeyMap.set(symbol, key);
-      }
-    }
-  }
-
-  public getInstrumentKey(symbol: string): string | null {
+  if (tsMs >= sessionAnchorMs) {
     return (
-      this.instrumentKeyMap.get(
-        canonicalizeSymbol(symbol)
-      ) ?? null
+      sessionAnchorMs + Math.floor((tsMs - sessionAnchorMs) / stepMs) * stepMs
     );
   }
+  const preOpen = Math.max(0, tsMs - istDayStartUtcMs);
+  return istDayStartUtcMs + Math.floor(preOpen / stepMs) * stepMs;
+}
 
-  public subscribe(
-    listener: CandleUpdateListener
-  ): () => void {
-    this.listeners.add(listener);
+/**
+ * Creates a fixed-capacity O(1) circular OHLCV ring buffer with dirty-cached
+ * immutable `SpotCandleTuple[]`, `SpotCandle[]`, and `Float64Array` columnar
+ * projections so 60fps Canvas & strategy scans allocate zero transient arrays.
+ */
+export function createCandleRingBuffer(capacity: number): CandleRingBuffer {
+  const cap = Math.max(16, Math.min(5_000, Math.floor(capacity)));
+  const ring = new Array<SpotCandleTuple | undefined>(cap);
 
-    return () => {
-      this.listeners.delete(listener);
-    };
+  let head = 0;
+  let length = 0;
+  let versionNum = 0;
+
+  let tuplesDirty = true;
+  let candlesDirty = true;
+  let columnsDirty = true;
+
+  let cachedTuples: readonly SpotCandleTuple[] = EMPTY_TUPLES;
+  let cachedCandles: readonly SpotCandle[] = EMPTY_CANDLES;
+  let cachedColumns: CandleColumnarArrays = buildCandleColumnarArrays(EMPTY_TUPLES);
+
+  function markMutated(): void {
+    versionNum += 1;
+    tuplesDirty = true;
+    candlesDirty = true;
+    columnsDirty = true;
   }
 
-  private notify(symbol: string): void {
-    this.listeners.forEach((listener) => {
-      try {
-        listener(symbol);
-      } catch {
-        // Isolate subscriber failures.
+  function physicalIndex(logicalIdx: number): number {
+    return (head + logicalIdx) % cap;
+  }
+
+  function getFirst(): SpotCandleTuple | null {
+    if (length === 0) {
+      return null;
+    }
+    return ring[head] ?? null;
+  }
+
+  function getLast(): SpotCandleTuple | null {
+    if (length === 0) {
+      return null;
+    }
+    return ring[physicalIndex(length - 1)] ?? null;
+  }
+
+  function getAt(index: number): SpotCandleTuple | null {
+    if (!Number.isInteger(index) || index < 0 || index >= length) {
+      return null;
+    }
+    return ring[physicalIndex(index)] ?? null;
+  }
+
+  function toTuples(): readonly SpotCandleTuple[] {
+    if (!tuplesDirty) {
+      return cachedTuples;
+    }
+    if (length === 0) {
+      cachedTuples = EMPTY_TUPLES;
+      tuplesDirty = false;
+      return cachedTuples;
+    }
+    const out = new Array<SpotCandleTuple>(length);
+    for (let i = 0; i < length; i += 1) {
+      out[i] = ring[physicalIndex(i)]!;
+    }
+    cachedTuples = Object.freeze(out);
+    tuplesDirty = false;
+    return cachedTuples;
+  }
+
+  function toCandles(): readonly SpotCandle[] {
+    if (!candlesDirty) {
+      return cachedCandles;
+    }
+    cachedCandles = tuplesToSpotCandles(toTuples());
+    candlesDirty = false;
+    return cachedCandles;
+  }
+
+  function toColumns(): CandleColumnarArrays {
+    if (!columnsDirty) {
+      return cachedColumns;
+    }
+    cachedColumns = buildCandleColumnarArrays(toTuples());
+    columnsDirty = false;
+    return cachedColumns;
+  }
+
+  function replaceAll(tuples: readonly SpotCandleTuple[]): number {
+    ring.fill(undefined);
+    head = 0;
+
+    if (tuples.length === 0) {
+      length = 0;
+      markMutated();
+      return 0;
+    }
+
+    const start = tuples.length > cap ? tuples.length - cap : 0;
+    const count = tuples.length - start;
+    for (let i = 0; i < count; i += 1) {
+      ring[i] = tuples[start + i];
+    }
+    length = count;
+    markMutated();
+    return length;
+  }
+
+  function upsertBar(
+    bar: SpotCandleTuple
+  ): 'appended' | 'updated' | 'merged' | 'ignored' {
+    if (length === 0) {
+      head = 0;
+      ring[0] = bar;
+      length = 1;
+      markMutated();
+      return 'appended';
+    }
+
+    const lastIdx = physicalIndex(length - 1);
+    const last = ring[lastIdx]!;
+
+    if (bar[0] === last[0]) {
+      ring[lastIdx] = bar;
+      markMutated();
+      return 'updated';
+    }
+
+    if (bar[0] > last[0]) {
+      if (length < cap) {
+        ring[physicalIndex(length)] = bar;
+        length += 1;
+      } else {
+        ring[head] = bar;
+        head = (head + 1) % cap;
       }
+      markMutated();
+      return 'appended';
+    }
+
+    // Out-of-order historical bar: drop if older than full ring tail.
+    const first = ring[head]!;
+    if (length === cap && bar[0] < first[0]) {
+      return 'ignored';
+    }
+
+    const merged = mergeSpotCandleSeries(toTuples(), [bar], cap);
+    replaceAll(merged.tuples);
+    return 'merged';
+  }
+
+  function sliceLast(count: number): readonly SpotCandleTuple[] {
+    const safeCount = Math.max(0, Math.floor(count));
+    if (safeCount === 0 || length === 0) {
+      return EMPTY_TUPLES;
+    }
+    if (safeCount >= length) {
+      return toTuples();
+    }
+    const start = length - safeCount;
+    const out = new Array<SpotCandleTuple>(safeCount);
+    for (let i = 0; i < safeCount; i += 1) {
+      out[i] = ring[physicalIndex(start + i)]!;
+    }
+    return Object.freeze(out);
+  }
+
+  function clear(): void {
+    if (length === 0) {
+      return;
+    }
+    ring.fill(undefined);
+    head = 0;
+    length = 0;
+    markMutated();
+  }
+
+  return {
+    capacity: cap,
+    size: () => length,
+    version: () => versionNum,
+    getFirst,
+    getLast,
+    getAt,
+    replaceAll,
+    upsertBar,
+    toTuples,
+    toCandles,
+    toColumns,
+    sliceLast,
+    clear,
+  };
+}
+
+/**
+ * Computes exact IST `09:15`-anchored Opening Range Breakout locks (`5m`,
+ * `15m`, `30m`, `60m`) from intraday spot bars. A window is marked `locked: true`
+ * strictly after its closing boundary elapses (or a later bar arrives) with at
+ * least one real bar inside the window.
+ */
+export function computeIstOrbLocks(
+  intradayTuples: readonly SpotCandleTuple[],
+  dateIst: string = getTodayIstDateKey(),
+  nowMs: number = Date.now()
+): Readonly<Record<OrbWindowMinutes, OrbWindowLock>> {
+  const safeDate = isValidExpiryDate(dateIst)
+    ? dateIst
+    : getTodayIstDateKey(nowMs);
+  const { sessionOpenMs, sessionCloseMs } = getIstSessionBoundsMs(safeDate);
+  const todayKey = getTodayIstDateKey(nowMs);
+
+  let latestSessionBarMs = -1;
+  for (const bar of intradayTuples) {
+    if (bar[0] >= sessionOpenMs && bar[0] <= sessionCloseMs && bar[0] > latestSessionBarMs) {
+      latestSessionBarMs = bar[0];
+    }
+  }
+
+  const out = {} as Record<OrbWindowMinutes, OrbWindowLock>;
+
+  for (const win of ORB_WINDOWS_MINUTES) {
+    const startMs = sessionOpenMs;
+    const endMs = sessionOpenMs + win * 60_000;
+
+    let barCount = 0;
+    let open: number | null = null;
+    let high = Number.NEGATIVE_INFINITY;
+    let low = Number.POSITIVE_INFINITY;
+    let close: number | null = null;
+    let volSum = 0;
+    let hasVol = false;
+
+    for (const bar of intradayTuples) {
+      const ts = bar[0];
+      if (ts < startMs || ts >= endMs) {
+        continue;
+      }
+      if (barCount === 0) {
+        open = bar[1];
+      }
+      if (bar[2] > high) {
+        high = bar[2];
+      }
+      if (bar[3] < low) {
+        low = bar[3];
+      }
+      close = bar[4];
+      if (bar[5] !== null) {
+        volSum += bar[5];
+        hasVol = true;
+      }
+      barCount += 1;
+    }
+
+    const hasBars = barCount > 0 && open !== null && Number.isFinite(high) && Number.isFinite(low);
+    const roundedHigh = hasBars ? round2(high) : null;
+    const roundedLow = hasBars ? round2(low) : null;
+    const mid =
+      roundedHigh !== null && roundedLow !== null
+        ? round2((roundedHigh + roundedLow) / 2)
+        : null;
+    const rangePts =
+      roundedHigh !== null && roundedLow !== null
+        ? round2(roundedHigh - roundedLow)
+        : null;
+    const rangePct =
+      rangePts !== null && open !== null && open > 0
+        ? round2((rangePts / open) * 100)
+        : null;
+
+    const locked =
+      hasBars &&
+      (nowMs >= endMs || latestSessionBarMs >= endMs || todayKey > safeDate);
+
+    out[win] = Object.freeze({
+      windowMinutes: win,
+      dateIst: safeDate,
+      startMs,
+      endMs,
+      locked,
+      barCount,
+      open,
+      high: roundedHigh,
+      low: roundedLow,
+      close,
+      mid,
+      rangePts,
+      rangePct,
+      volume: hasBars && hasVol ? Math.round(volSum) : null,
     });
   }
 
-  private checkDayRollover(): void {
-    const currentKey = marketParts(Date.now()).dateKey;
+  return Object.freeze(out);
+}
 
-    if (currentKey !== this.todayDateKey) {
-      this.todayDateKey = currentKey;
+/**
+ * Computes institutional intraday session anchors (`sessionOpen/High/Low/Close`,
+ * real volume-weighted `intradayVwap`, `PDH`/`PDL`/`PDC`, and all 4 IST ORB
+ * locks) without fabricating volume or prior-day levels when absent.
+ */
+export function computeSessionAnchors(
+  intradayTuples: readonly SpotCandleTuple[],
+  dailyTuples?: readonly SpotCandleTuple[] | null,
+  dateIst: string = getTodayIstDateKey(),
+  nowMs: number = Date.now()
+): IntradaySessionAnchors {
+  const safeDate = isValidExpiryDate(dateIst)
+    ? dateIst
+    : getTodayIstDateKey(nowMs);
+  const { sessionOpenMs, sessionCloseMs } = getIstSessionBoundsMs(safeDate);
 
-      this.orbRanges.clear();
-      this.cumVolumeBySymbol.clear();
-      this.lastTickAt.clear();
-      this.seededAt.clear();
-      this.retried429.clear();
+  let barCount = 0;
+  let sessionOpen: number | null = null;
+  let sessionHigh = Number.NEGATIVE_INFINITY;
+  let sessionLow = Number.POSITIVE_INFINITY;
+  let sessionClose: number | null = null;
+  let sessionVolSum = 0;
+  let hasSessionVol = false;
+  let vwapNum = 0;
+  let vwapDen = 0;
 
-      this.cleanupOldOrbStorage();
+  for (const bar of intradayTuples) {
+    if (bar[0] < sessionOpenMs || bar[0] > sessionCloseMs) {
+      continue;
+    }
+    if (barCount === 0) {
+      sessionOpen = bar[1];
+    }
+    if (bar[2] > sessionHigh) {
+      sessionHigh = bar[2];
+    }
+    if (bar[3] < sessionLow) {
+      sessionLow = bar[3];
+    }
+    sessionClose = bar[4];
+
+    const vol = bar[5];
+    if (vol !== null) {
+      sessionVolSum += vol;
+      hasSessionVol = true;
+      if (vol > 0) {
+        const typicalPrice = (bar[2] + bar[3] + bar[4]) / 3;
+        vwapNum += typicalPrice * vol;
+        vwapDen += vol;
+      }
+    }
+    barCount += 1;
+  }
+
+  // Resolve PDH / PDL / PDC from daily bars first, falling back to latest prior session in stitched intraday bars.
+  let prevDayDate: string | null = null;
+  let pdh: number | null = null;
+  let pdl: number | null = null;
+  let pdc: number | null = null;
+
+  if (dailyTuples && dailyTuples.length > 0) {
+    for (let i = dailyTuples.length - 1; i >= 0; i -= 1) {
+      const dBar = dailyTuples[i];
+      if (!dBar) {
+        continue;
+      }
+      const barDate = getTodayIstDateKey(dBar[0]);
+      if (barDate < safeDate) {
+        prevDayDate = barDate;
+        pdh = dBar[2];
+        pdl = dBar[3];
+        pdc = dBar[4];
+        break;
+      }
     }
   }
 
-  private cleanupOldOrbStorage(): void {
-    if (typeof window === 'undefined') return;
+  if (prevDayDate === null && intradayTuples.length > 0) {
+    let targetPrevDate: string | null = null;
+    for (let i = intradayTuples.length - 1; i >= 0; i -= 1) {
+      const bar = intradayTuples[i];
+      if (!bar) {
+        continue;
+      }
+      const barDate = getTodayIstDateKey(bar[0]);
+      if (barDate < safeDate) {
+        targetPrevDate = barDate;
+        break;
+      }
+    }
 
-    try {
-      const keepKey =
-        `${ORB_STORAGE_PREFIX}${this.todayDateKey}`;
+    if (targetPrevDate !== null) {
+      let hi = Number.NEGATIVE_INFINITY;
+      let lo = Number.POSITIVE_INFINITY;
+      let cl: number | null = null;
+      for (const bar of intradayTuples) {
+        if (getTodayIstDateKey(bar[0]) !== targetPrevDate) {
+          continue;
+        }
+        if (bar[2] > hi) {
+          hi = bar[2];
+        }
+        if (bar[3] < lo) {
+          lo = bar[3];
+        }
+        cl = bar[4];
+      }
+      if (Number.isFinite(hi) && Number.isFinite(lo) && cl !== null) {
+        prevDayDate = targetPrevDate;
+        pdh = round2(hi);
+        pdl = round2(lo);
+        pdc = cl;
+      }
+    }
+  }
 
-      const stale: string[] = [];
+  const orb = computeIstOrbLocks(intradayTuples, safeDate, nowMs);
 
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
+  return Object.freeze({
+    dateIst: safeDate,
+    sessionOpenMs,
+    sessionCloseMs,
+    barCount,
+    sessionOpen,
+    sessionHigh: barCount > 0 && Number.isFinite(sessionHigh) ? round2(sessionHigh) : null,
+    sessionLow: barCount > 0 && Number.isFinite(sessionLow) ? round2(sessionLow) : null,
+    sessionClose,
+    sessionVolume: barCount > 0 && hasSessionVol ? Math.round(sessionVolSum) : null,
+    intradayVwap: vwapDen > 0 ? round2(vwapNum / vwapDen) : null,
+    prevDayDate,
+    pdh,
+    pdl,
+    pdc,
+    orb,
+  });
+}
+interface InternalSeriesSlot {
+  readonly key: string;
+  readonly symbol: string;
+  readonly interval: CanonicalCandleInterval;
+  readonly buffer: CandleRingBuffer;
+  dateIst: string;
+  stitched: boolean;
+  fetchedAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  staleUntil: number;
+  cachedEntryVersion: number;
+  cachedEntryStale: boolean;
+  cachedEntry: CandleSeriesEntry | null;
+}
 
-        if (
-          key &&
-          key.startsWith(ORB_STORAGE_PREFIX) &&
-          key !== keepKey
-        ) {
-          stale.push(key);
+interface PendingWarmupJob {
+  readonly key: string;
+  readonly symbol: string;
+  readonly interval: CanonicalCandleInterval;
+  readonly stitched: boolean;
+  readonly lookbackDays: number | null;
+  priorityRank: number;
+  readonly waiters: Array<{
+    readonly resolve: (result: CandleWarmupJobResult) => void;
+    readonly signal?: AbortSignal | null;
+    readonly detachAbort: () => void;
+    settled: boolean;
+  }>;
+}
+
+const PRIORITY_RANK: Readonly<Record<CandleWarmupPriority, number>> =
+  Object.freeze({
+    critical: 0,
+    high: 1,
+    normal: 2,
+  });
+
+const FINER_SOURCE_ORDER: Readonly<
+  Record<IntradayCandleInterval | '1d', readonly IntradayCandleInterval[]>
+> = Object.freeze({
+  '1m': Object.freeze([]),
+  '3m': Object.freeze(['1m']),
+  '5m': Object.freeze(['1m']),
+  '15m': Object.freeze(['5m', '3m', '1m']),
+  '30m': Object.freeze(['15m', '5m', '3m', '1m']),
+  '1h': Object.freeze(['30m', '15m', '5m', '3m', '1m']),
+  '1d': Object.freeze(['1h', '30m', '15m', '5m', '1m']),
+});
+
+const INTRADAY_INTERVAL_LIST: readonly IntradayCandleInterval[] = Object.freeze([
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+]);
+
+function makeSeriesKey(
+  symbol: string,
+  interval: CanonicalCandleInterval
+): string {
+  return `${symbol}::${interval}`;
+}
+
+function resolveCanonicalSymbolOrThrow(rawSymbol: string): string {
+  const trimmed = typeof rawSymbol === 'string' ? rawSymbol.trim() : '';
+  const canonical = resolveUniverseQuoteSymbol(trimmed) ?? trimmed.toUpperCase();
+  if (!canonical) {
+    throw new TypeError('CandleCache requires a non-empty tracked spot symbol.');
+  }
+  return canonical;
+}
+
+/**
+ * Creates an isolated `CandleCacheInstance` backed by O(1) circular ring
+ * buffers, bounded LRU eviction, live spot tick-to-bar aggregation, 4-worker
+ * priority warmup scheduling, and IST `09:15` ORB / VWAP anchors.
+ */
+export function createCandleCache(
+  options?: CandleCacheOptions
+): CandleCacheInstance {
+  const maxSeriesEntries = Math.max(
+    24,
+    Math.min(
+      1_000,
+      Math.floor(
+        options?.maxSeriesEntries ?? CANDLE_CACHE_LIMITS.MAX_SERIES_ENTRIES
+      )
+    )
+  );
+  const maxWarmupWorkers = Math.max(
+    1,
+    Math.min(
+      CANDLE_CACHE_LIMITS.MAX_WARMUP_WORKERS,
+      Math.floor(
+        options?.warmupWorkers ?? CANDLE_CACHE_LIMITS.DEFAULT_WARMUP_WORKERS
+      )
+    )
+  );
+  const intradayTtlMs = Math.max(
+    3_000,
+    Math.floor(options?.intradayTtlMs ?? CANDLE_CACHE_LIMITS.INTRADAY_TTL_MS)
+  );
+  const intradaySwrMs = Math.max(
+    0,
+    Math.floor(options?.intradaySwrMs ?? CANDLE_CACHE_LIMITS.INTRADAY_SWR_MS)
+  );
+  const dailyTtlMs = Math.max(
+    5_000,
+    Math.floor(options?.dailyTtlMs ?? CANDLE_CACHE_LIMITS.DAILY_TTL_MS)
+  );
+  const dailySwrMs = Math.max(
+    0,
+    Math.floor(options?.dailySwrMs ?? CANDLE_CACHE_LIMITS.DAILY_SWR_MS)
+  );
+  const autoSyncUniverse = options?.autoSyncUniverse !== false;
+  const now = options?.now ?? Date.now;
+
+  /** Bounded O(1) LRU Map ordered oldest -> newest. */
+  const slots = new Map<string, InternalSeriesSlot>();
+  /** Per-symbol cumulative day-volume watermark for accurate incremental bar volume. */
+  const lastDayVolumeBySymbol = new Map<string, number>();
+  /** Singleflight map deduplicating concurrent network hydrations per series key. */
+  const inFlightLoads = new Map<string, Promise<CandleSeriesEntry>>();
+
+  /** Priority warmup queue state (bounded 4-worker concurrency). */
+  const warmupQueue: PendingWarmupJob[] = [];
+  const warmupByKey = new Map<string, PendingWarmupJob>();
+  let activeWarmupWorkers = 0;
+
+  let version = 1;
+  let sessionDate = getTodayIstDateKey(now());
+  let ticksFusedCount = 0;
+  let cacheHits = 0;
+  let cacheMisses = 0;
+  let evictionsCount = 0;
+  let lastError: CandlesAvailabilityInfo | null = null;
+  let destroyed = false;
+
+  const globalListeners = new Set<() => void>();
+  const seriesListeners = new Map<string, Set<() => void>>();
+
+  let cachedSnapshot: Readonly<CandleCacheSnapshot> = buildSnapshot();
+
+  function computeTotalBarsStored(): number {
+    let total = 0;
+    for (const slot of slots.values()) {
+      total += slot.buffer.size();
+    }
+    return total;
+  }
+
+  function buildSnapshot(): Readonly<CandleCacheSnapshot> {
+    return Object.freeze({
+      version,
+      sessionDate,
+      stats: Object.freeze({
+        cachedSeriesCount: slots.size,
+        totalBarsStored: computeTotalBarsStored(),
+        inFlightLoads: inFlightLoads.size,
+        queuedWarmups: warmupQueue.length,
+        activeWarmupWorkers,
+        ticksFusedCount,
+        cacheHits,
+        cacheMisses,
+        evictionsCount,
+      }),
+      lastError,
+    });
+  }
+
+  function notify(touchedKeys?: Iterable<string>): void {
+    version += 1;
+    cachedSnapshot = buildSnapshot();
+
+    for (const listener of globalListeners) {
+      try {
+        listener();
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+
+    if (touchedKeys) {
+      const notified = new Set<string>();
+      for (const key of touchedKeys) {
+        if (notified.has(key)) {
+          continue;
+        }
+        notified.add(key);
+        const set = seriesListeners.get(key);
+        if (!set) {
+          continue;
+        }
+        for (const listener of set) {
+          try {
+            listener();
+          } catch {
+            // Isolate per-series subscriber errors.
+          }
         }
       }
-
-      for (const key of stale) {
-        localStorage.removeItem(key);
-      }
-    } catch {
-      // Storage may be unavailable.
     }
   }
 
-  private loadPersistedOrbs(): void {
-    if (typeof window === 'undefined') return;
-
-    try {
-      const raw = localStorage.getItem(
-        `${ORB_STORAGE_PREFIX}${this.todayDateKey}`
-      );
-
-      if (!raw) return;
-
-      const parsed = JSON.parse(raw) as Record<
-        string,
-        OrbRange
-      >;
-
-      if (!parsed || typeof parsed !== 'object') {
-        return;
-      }
-
-      for (const [symbol, range] of Object.entries(parsed)) {
-        if (
-          range &&
-          range.locked &&
-          range.dateKey === this.todayDateKey &&
-          typeof range.high === 'number' &&
-          typeof range.low === 'number' &&
-          range.high > 0 &&
-          range.low > 0
-        ) {
-          this.orbRanges.set(
-            canonicalizeSymbol(symbol),
-            range
-          );
-        }
-      }
-    } catch {
-      // Ignore corrupt storage.
-    }
-  }
-
-  private scheduleOrbPersist(): void {
-    if (
-      typeof window === 'undefined' ||
-      this.orbPersistTimer !== null
-    ) {
+  function rollSessionIfNeeded(referenceMs: number = now()): void {
+    const today = getTodayIstDateKey(referenceMs);
+    if (today <= sessionDate) {
       return;
     }
 
-    this.orbPersistTimer = globalThis.setTimeout(() => {
-      this.orbPersistTimer = null;
+    sessionDate = today;
+    lastDayVolumeBySymbol.clear();
 
-      try {
-        const payload: Record<string, OrbRange> = {};
-
-        this.orbRanges.forEach((range, symbol) => {
-          if (
-            range.locked &&
-            range.dateKey === this.todayDateKey
-          ) {
-            payload[symbol] = range;
-          }
-        });
-
-        localStorage.setItem(
-          `${ORB_STORAGE_PREFIX}${this.todayDateKey}`,
-          JSON.stringify(payload)
-        );
-      } catch {
-        // Ignore storage quota or access failures.
+    const touched: string[] = [];
+    for (const [key, slot] of slots.entries()) {
+      if (isIntradayInterval(slot.interval)) {
+        slot.expiresAt = 0;
+        slot.staleUntil = 0;
+        slot.cachedEntry = null;
+        if (!slot.stitched) {
+          slot.buffer.clear();
+          slots.delete(key);
+        }
+        touched.push(key);
+      } else {
+        slot.expiresAt = 0;
       }
-    }, 800);
+    }
+
+    if (touched.length > 0) {
+      notify(touched);
+    }
   }
 
-  public seedSymbol(
+  function promoteSlot(slot: InternalSeriesSlot): InternalSeriesSlot {
+    slots.delete(slot.key);
+    slots.set(slot.key, slot);
+    return slot;
+  }
+
+  function evictIfNeeded(): void {
+    while (slots.size >= maxSeriesEntries) {
+      // Prefer evicting the oldest non-index stock slot before touching core indices.
+      let victimKey: string | undefined;
+      for (const [k, s] of slots.entries()) {
+        if (!isUniverseIndex(s.symbol)) {
+          victimKey = k;
+          break;
+        }
+      }
+      if (victimKey === undefined) {
+        victimKey = slots.keys().next().value;
+      }
+      if (victimKey === undefined) {
+        break;
+      }
+      slots.delete(victimKey);
+      evictionsCount += 1;
+    }
+  }
+
+  function getOrCreateSlot(
     symbol: string,
-    explicitKey?: string,
-    priority = false
-  ): Promise<void> {
-    if (!isBrowserOnline()) return Promise.resolve();
+    interval: CanonicalCandleInterval
+  ): InternalSeriesSlot {
+    const key = makeSeriesKey(symbol, interval);
+    const existing = slots.get(key);
+    if (existing) {
+      return promoteSlot(existing);
+    }
 
-    const clean = canonicalizeSymbol(symbol);
+    evictIfNeeded();
+    const capacity = CANDLE_CACHE_LIMITS.CAPACITY_BY_INTERVAL[interval];
+    const slot: InternalSeriesSlot = {
+      key,
+      symbol,
+      interval,
+      buffer: createCandleRingBuffer(capacity),
+      dateIst: sessionDate,
+      stitched: false,
+      fetchedAt: 0,
+      updatedAt: 0,
+      expiresAt: 0,
+      staleUntil: 0,
+      cachedEntryVersion: -1,
+      cachedEntryStale: false,
+      cachedEntry: null,
+    };
+    slots.set(key, slot);
+    return slot;
+  }
 
-    if (!clean) return Promise.resolve();
+  function buildSlotEntry(
+    slot: InternalSeriesSlot,
+    referenceMs: number = now()
+  ): CandleSeriesEntry {
+    const stale = slot.expiresAt > 0 && referenceMs >= slot.expiresAt;
+    const bufVersion = slot.buffer.version();
 
-    if (explicitKey && explicitKey.trim()) {
-      this.instrumentKeyMap.set(
-        clean,
-        explicitKey.trim()
+    if (
+      slot.cachedEntry &&
+      slot.cachedEntryVersion === bufVersion &&
+      slot.cachedEntryStale === stale
+    ) {
+      return slot.cachedEntry;
+    }
+
+    const tuples = slot.buffer.toTuples();
+    const entry: CandleSeriesEntry = Object.freeze({
+      key: slot.key,
+      symbol: slot.symbol,
+      interval: slot.interval,
+      dateIst: slot.dateIst,
+      stitched: slot.stitched,
+      fetchedAt: slot.fetchedAt,
+      updatedAt: slot.updatedAt,
+      version: bufVersion,
+      count: tuples.length,
+      tuples,
+      candles: slot.buffer.toCandles(),
+      columns: slot.buffer.toColumns(),
+      stale,
+    });
+
+    slot.cachedEntry = entry;
+    slot.cachedEntryVersion = bufVersion;
+    slot.cachedEntryStale = stale;
+    return entry;
+  }
+
+  function deleteSymbolSlots(canonical: string): number {
+    let removed = 0;
+    const touched: string[] = [];
+    for (const [key, slot] of slots.entries()) {
+      if (slot.symbol === canonical) {
+        slot.buffer.clear();
+        slots.delete(key);
+        touched.push(key);
+        removed += 1;
+      }
+    }
+    lastDayVolumeBySymbol.delete(canonical);
+    if (touched.length > 0) {
+      notify(touched);
+    }
+    return removed;
+  }
+
+  const unsubscribeUniverse = autoSyncUniverse
+    ? subscribeUniverseRotation((evt) => {
+        if (destroyed || !evt.structural) {
+          return;
+        }
+        for (const sym of evt.diff.removed) {
+          deleteSymbolSlots(sym);
+        }
+        for (const sym of evt.diff.keyChanged) {
+          deleteSymbolSlots(sym);
+        }
+      })
+    : null;
+
+  async function executeNetworkLoad(
+    symbol: string,
+    interval: CanonicalCandleInterval,
+    loadOpts?: CandleLoadOptions
+  ): Promise<CandleSeriesEntry> {
+    const isIntraday = isIntradayInterval(interval);
+    const wantsStitched = isIntraday && Boolean(loadOpts?.stitched);
+    const hasExplicitRange = Boolean(loadOpts?.from || loadOpts?.to);
+
+    let tuples: readonly SpotCandleTuple[];
+    let fetchedAt: number;
+    let dateIst: string;
+    let stitched = false;
+
+    if (wantsStitched) {
+      const stitchedRes = await fetchStitchedIntradaySeries(symbol, {
+        interval,
+        lookbackDays: loadOpts?.lookbackDays,
+        from: loadOpts?.from,
+        limit: loadOpts?.limit,
+        forceRefresh: loadOpts?.forceRefresh,
+        signal: loadOpts?.signal,
+        timeoutMs: loadOpts?.timeoutMs,
+      });
+      tuples = stitchedRes.tuples;
+      fetchedAt = stitchedRes.fetchedAt;
+      dateIst = stitchedRes.date;
+      stitched = true;
+    } else if (isIntraday && !hasExplicitRange) {
+      const intradayRes = await fetchIntradayCandles(symbol, {
+        interval,
+        limit: loadOpts?.limit,
+        forceRefresh: loadOpts?.forceRefresh,
+        signal: loadOpts?.signal,
+        timeoutMs: loadOpts?.timeoutMs,
+      });
+      tuples = intradayRes.tuples;
+      fetchedAt = intradayRes.fetchedAt;
+      dateIst = intradayRes.date;
+    } else {
+      const histRes = await fetchHistoricalCandles(symbol, {
+        interval,
+        from: loadOpts?.from,
+        to: loadOpts?.to,
+        limit: loadOpts?.limit,
+        forceRefresh: loadOpts?.forceRefresh,
+        signal: loadOpts?.signal,
+        timeoutMs: loadOpts?.timeoutMs,
+      });
+      tuples = histRes.tuples;
+      fetchedAt = histRes.fetchedAt;
+      dateIst = histRes.date;
+    }
+
+    if (destroyed) {
+      const tempBuf = createCandleRingBuffer(
+        CANDLE_CACHE_LIMITS.CAPACITY_BY_INTERVAL[interval]
+      );
+      tempBuf.replaceAll(tuples);
+      return Object.freeze({
+        key: makeSeriesKey(symbol, interval),
+        symbol,
+        interval,
+        dateIst,
+        stitched,
+        fetchedAt,
+        updatedAt: fetchedAt,
+        version: tempBuf.version(),
+        count: tempBuf.size(),
+        tuples: tempBuf.toTuples(),
+        candles: tempBuf.toCandles(),
+        columns: tempBuf.toColumns(),
+        stale: false,
+      });
+    }
+
+    rollSessionIfNeeded(fetchedAt);
+
+    const slot = getOrCreateSlot(symbol, interval);
+    const existingTuples = slot.buffer.toTuples();
+
+    // Preserve prior stitched multi-day history when refreshing today's intraday slice.
+    if (
+      isIntraday &&
+      !stitched &&
+      slot.stitched &&
+      existingTuples.length > 0 &&
+      tuples.length > 0
+    ) {
+      const merged = mergeSpotCandleSeries(
+        existingTuples,
+        tuples,
+        slot.buffer.capacity
+      );
+      slot.buffer.replaceAll(merged.tuples);
+    } else if (tuples.length > 0 || existingTuples.length === 0) {
+      slot.buffer.replaceAll(tuples);
+      slot.stitched = stitched || (slot.stitched && isIntraday);
+    }
+
+    const ttlMs = isIntraday ? intradayTtlMs : dailyTtlMs;
+    const swrMs = isIntraday ? intradaySwrMs : dailySwrMs;
+
+    slot.dateIst = dateIst;
+    slot.fetchedAt = fetchedAt;
+    slot.updatedAt = fetchedAt;
+    slot.expiresAt = fetchedAt + ttlMs;
+    slot.staleUntil = fetchedAt + ttlMs + swrMs;
+    slot.cachedEntry = null;
+    lastError = null;
+
+    const entry = buildSlotEntry(slot, fetchedAt);
+    notify([slot.key]);
+    return entry;
+  }
+
+  /**
+   * Hydrates or returns a cached OHLCV ring-buffer entry for `(symbol, interval)`
+   * with singleflight deduplication and session-aware SWR revalidation.
+   */
+  async function loadCandles(
+    rawSymbol: string,
+    loadOpts?: CandleLoadOptions
+  ): Promise<CandleSeriesEntry> {
+    if (destroyed) {
+      throw new Error('CandleCache has been destroyed.');
+    }
+
+    const symbol = resolveCanonicalSymbolOrThrow(rawSymbol);
+    const interval = normalizeCandleInterval(loadOpts?.interval ?? '5m', false);
+    if (!interval) {
+      throw new RangeError(
+        `Unsupported candle interval "${String(loadOpts?.interval ?? '').slice(0, 24)}".`
       );
     }
 
-    if (!this.instrumentKeyMap.has(clean)) {
-      return Promise.resolve();
-    }
+    rollSessionIfNeeded();
 
-    const now = Date.now();
-    const existing5m = this.buffers5m.get(clean);
-    const existingCount = existing5m?.length() ?? 0;
-    const lastSeed = this.seededAt.get(clean) ?? 0;
+    const key = makeSeriesKey(symbol, interval);
+    const currentTs = now();
+    const forceRefresh = Boolean(loadOpts?.forceRefresh);
+    const wantsStitched =
+      isIntradayInterval(interval) && Boolean(loadOpts?.stitched);
 
-    if (
-      existingCount >= 60 &&
-      now - lastSeed < SEED_FRESH_MS
-    ) {
-      return Promise.resolve();
-    }
+    if (!forceRefresh && !loadOpts?.from && !loadOpts?.to) {
+      const existing = slots.get(key);
+      if (existing && existing.buffer.size() > 0) {
+        const stitchedSatisfied = !wantsStitched || existing.stitched;
+        if (stitchedSatisfied && currentTs < existing.expiresAt) {
+          cacheHits += 1;
+          promoteSlot(existing);
+          return buildSlotEntry(existing, currentTs);
+        }
 
-    if (
-      lastSeed > 0 &&
-      now - lastSeed < SEED_COOLDOWN_MS &&
-      existingCount >= 15
-    ) {
-      return Promise.resolve();
-    }
+        if (stitchedSatisfied && currentTs < existing.staleUntil) {
+          cacheHits += 1;
+          promoteSlot(existing);
 
-    if (this.seedAbortController.signal.aborted) {
-      this.seedAbortController = new AbortController();
-    }
-
-    const isExpress =
-      priority || EXPRESS_INDICES_SET.has(clean);
-
-    const existingPending = this.inFlightSeeds.get(clean);
-
-    if (existingPending) {
-      if (isExpress) {
-        const normalIndex = this.normalQueue.indexOf(clean);
-
-        if (normalIndex >= 0) {
-          this.normalQueue.splice(normalIndex, 1);
-          this.expressQueue.push(clean);
-        } else if (priority) {
-          const expressIndex =
-            this.expressQueue.indexOf(clean);
-
-          if (expressIndex > 0) {
-            this.expressQueue.splice(expressIndex, 1);
-            this.expressQueue.unshift(clean);
+          if (!inFlightLoads.has(key)) {
+            const bg = executeNetworkLoad(symbol, interval, {
+              ...loadOpts,
+              signal: undefined,
+            })
+              .catch((err) => {
+                if (!destroyed) {
+                  lastError = classifyCandlesError(err);
+                  notify();
+                }
+              })
+              .finally(() => {
+                if (inFlightLoads.get(key) === bg) {
+                  inFlightLoads.delete(key);
+                  notify();
+                }
+              }) as Promise<CandleSeriesEntry>;
+            inFlightLoads.set(key, bg);
           }
+
+          return buildSlotEntry(existing, currentTs);
         }
       }
-
-      return existingPending.promise;
     }
 
-    let resolveFn!: () => void;
+    cacheMisses += 1;
 
-    const promise = new Promise<void>((resolve) => {
-      resolveFn = resolve;
-    });
-
-    this.inFlightSeeds.set(clean, {
-      promise,
-      resolve: resolveFn,
-    });
-
-    if (priority) {
-      this.expressQueue.unshift(clean);
-    } else if (isExpress) {
-      this.expressQueue.push(clean);
-    } else {
-      this.normalQueue.push(clean);
+    if (!forceRefresh && !loadOpts?.signal && !loadOpts?.from && !loadOpts?.to) {
+      const existingFlight = inFlightLoads.get(key);
+      if (existingFlight) {
+        return existingFlight;
+      }
     }
 
-    this.pumpWorkers();
+    const promise = executeNetworkLoad(symbol, interval, loadOpts)
+      .catch((err) => {
+        if (!destroyed && !loadOpts?.signal?.aborted) {
+          lastError = classifyCandlesError(err);
+          notify();
+        }
+        throw err;
+      })
+      .finally(() => {
+        if (inFlightLoads.get(key) === promise) {
+          inFlightLoads.delete(key);
+          notify();
+        }
+      });
+
+    if (!loadOpts?.signal && !loadOpts?.from && !loadOpts?.to) {
+      inFlightLoads.set(key, promise);
+      notify();
+    }
 
     return promise;
   }
 
-  public async seedBatch(
-    symbols: readonly string[],
-    priority = false
-  ): Promise<void> {
-    const unique = Array.from(
-      new Set(
-        symbols
-          .map((symbol) => canonicalizeSymbol(symbol))
-          .filter(Boolean)
-      )
-    );
-
-    await Promise.all(
-      unique.map((symbol) =>
-        this.seedSymbol(symbol, undefined, priority)
-      )
-    );
-  }
-
-  public abortPendingSeeds(): void {
-    this.expressQueue = [];
-    this.normalQueue = [];
-
-    if (!this.seedAbortController.signal.aborted) {
-      this.seedAbortController.abort(
-        new DOMException(
-          'Candle seed queue aborted.',
-          'AbortError'
-        )
-      );
+  function getSeries(
+    rawSymbol: string,
+    rawInterval = '5m'
+  ): CandleSeriesEntry | null {
+    rollSessionIfNeeded();
+    const symbol = resolveUniverseQuoteSymbol(rawSymbol);
+    const interval = normalizeCandleInterval(rawInterval, false);
+    if (!symbol || !interval) {
+      return null;
     }
 
-    this.seedAbortController = new AbortController();
-
-    this.inFlightSeeds.forEach((entry) => {
-      entry.resolve();
-    });
-
-    this.inFlightSeeds.clear();
-  }
-
-  private pumpWorkers(): void {
-    while (
-      this.activeWorkers < MAX_WORKERS &&
-      (
-        this.expressQueue.length > 0 ||
-        this.normalQueue.length > 0
-      )
-    ) {
-      this.activeWorkers += 1;
-      void this.runWorkerLoop();
+    const slot = slots.get(makeSeriesKey(symbol, interval));
+    if (!slot || slot.buffer.size() === 0) {
+      return null;
     }
+
+    promoteSlot(slot);
+    return buildSlotEntry(slot);
   }
 
-  private async runWorkerLoop(): Promise<void> {
-    const currentSignal =
-      this.seedAbortController.signal;
+  function getTuples(
+    rawSymbol: string,
+    rawInterval = '5m'
+  ): readonly SpotCandleTuple[] {
+    return getSeries(rawSymbol, rawInterval)?.tuples ?? EMPTY_TUPLES;
+  }
 
-    try {
-      while (
-        !currentSignal.aborted &&
-        isBrowserOnline() &&
-        (
-          this.expressQueue.length > 0 ||
-          this.normalQueue.length > 0
-        )
-      ) {
-        const now = Date.now();
+  function getColumns(
+    rawSymbol: string,
+    rawInterval = '5m'
+  ): CandleColumnarArrays | null {
+    return getSeries(rawSymbol, rawInterval)?.columns ?? null;
+  }
 
-        if (this.rateLimitUntilMs > now) {
-          await sleep(this.rateLimitUntilMs - now);
+  /**
+   * Returns exact cached tuples for `targetInterval` if warm, or synthesizes
+   * them in-memory at 0ms network cost from a finer warm intraday ring buffer
+   * via IST `09:15`-anchored `resampleSpotCandles()`.
+   */
+  function getDerivedCandles(
+    rawSymbol: string,
+    targetInterval: IntradayCandleInterval | '1d'
+  ): readonly SpotCandleTuple[] | null {
+    const direct = getSeries(rawSymbol, targetInterval);
+    if (direct && direct.count > 0) {
+      return direct.tuples;
+    }
 
-          if (
-            currentSignal.aborted ||
-            !isBrowserOnline()
-          ) {
-            break;
-          }
-        }
+    const symbol = resolveUniverseQuoteSymbol(rawSymbol);
+    if (!symbol) {
+      return null;
+    }
 
-        const symbol =
-          this.expressQueue.shift() ??
-          this.normalQueue.shift();
-
-        if (!symbol) break;
-
-        const myPending = this.inFlightSeeds.get(symbol);
-
-        let requeuedForRetry = false;
-
-        try {
-          const outcome =
-            await this.fetchAndPopulateDualBuffers(
-              symbol,
-              currentSignal
-            );
-
-          if (
-            outcome === 'retry-429' &&
-            !currentSignal.aborted
-          ) {
-            requeuedForRetry = true;
-
-            if (EXPRESS_INDICES_SET.has(symbol)) {
-              this.expressQueue.push(symbol);
-            } else {
-              this.normalQueue.push(symbol);
-            }
-          }
-        } finally {
-          if (
-            !requeuedForRetry &&
-            myPending &&
-            this.inFlightSeeds.get(symbol) === myPending
-          ) {
-            this.inFlightSeeds.delete(symbol);
-            myPending.resolve();
-          }
-        }
-
-        if (
-          !currentSignal.aborted &&
-          isBrowserOnline() &&
-          (
-            this.expressQueue.length > 0 ||
-            this.normalQueue.length > 0
-          )
-        ) {
-          await sleep(WORKER_SPACING_MS);
-        }
-      }
-    } finally {
-      this.activeWorkers = Math.max(
-        0,
-        this.activeWorkers - 1
-      );
-
-      if (
-        isBrowserOnline() &&
-        (
-          this.expressQueue.length > 0 ||
-          this.normalQueue.length > 0
-        )
-      ) {
-        this.pumpWorkers();
+    const candidateSources = FINER_SOURCE_ORDER[targetInterval];
+    for (const srcInterval of candidateSources) {
+      const src = getSeries(symbol, srcInterval);
+      if (src && src.count > 0) {
+        return resampleSpotCandles(src.tuples, targetInterval);
       }
     }
+
+    return null;
   }
 
-  private async fetchAndPopulateDualBuffers(
-    symbol: string,
-    signal: AbortSignal
-  ): Promise<'ok' | 'retry-429'> {
-    if (signal.aborted || !isBrowserOnline()) {
-      return 'ok';
+  function getOrbLocks(
+    rawSymbol: string,
+    preferredInterval: IntradayCandleInterval = '5m'
+  ): Readonly<Record<OrbWindowMinutes, OrbWindowLock>> | null {
+    const symbol = resolveUniverseQuoteSymbol(rawSymbol);
+    if (!symbol) {
+      return null;
+    }
+    const tuples =
+      getSeries(symbol, preferredInterval)?.tuples ??
+      getSeries(symbol, '1m')?.tuples ??
+      getSeries(symbol, '5m')?.tuples ??
+      null;
+    if (!tuples || tuples.length === 0) {
+      return null;
+    }
+    const ts = now();
+    return computeIstOrbLocks(tuples, getTodayIstDateKey(ts), ts);
+  }
+
+  function getSessionAnchors(
+    rawSymbol: string,
+    preferredInterval: IntradayCandleInterval = '5m'
+  ): IntradaySessionAnchors | null {
+    const symbol = resolveUniverseQuoteSymbol(rawSymbol);
+    if (!symbol) {
+      return null;
+    }
+    const intraday =
+      getSeries(symbol, preferredInterval)?.tuples ??
+      getSeries(symbol, '1m')?.tuples ??
+      getSeries(symbol, '5m')?.tuples ??
+      null;
+    if (!intraday || intraday.length === 0) {
+      return null;
+    }
+    const daily = getSeries(symbol, '1d')?.tuples ?? null;
+    const ts = now();
+    return computeSessionAnchors(intraday, daily, getTodayIstDateKey(ts), ts);
+  }
+
+  /**
+   * Fuses one real-time spot tick into all warm intraday ring buffers for that
+   * symbol (aligned to NSE `09:15 IST`), computing monotonic incremental bar
+   * volume from Upstox cumulative day volume without fabricating volumes.
+   */
+  function ingestSpotTick(tick: SpotTickIngestInput): number {
+    if (destroyed || !Number.isFinite(tick.ltp) || tick.ltp <= 0) {
+      return 0;
     }
 
-    const key = this.instrumentKeyMap.get(symbol);
+    const symbol = resolveUniverseQuoteSymbol(tick.symbol);
+    if (!symbol) {
+      return 0;
+    }
 
-    if (!key) return 'ok';
+    const tsMs =
+      typeof tick.updatedAt === 'number' &&
+      Number.isFinite(tick.updatedAt) &&
+      tick.updatedAt > 0
+        ? Math.round(tick.updatedAt)
+        : now();
 
-    this.checkDayRollover();
+    const tickDate = getTodayIstDateKey(tsMs);
+    if (tickDate < sessionDate) {
+      return 0;
+    }
+    rollSessionIfNeeded(tsMs);
 
-    const now = Date.now();
-
-    const toDate = marketParts(now).dateKey;
-
-    const fromDate = marketParts(
-      now - 14 * DAY_MS
-    ).dateKey;
-
-    const [histRes, intraRes] = await Promise.all([
-      fetchHistoryCandles(
-        key,
-        '1minute',
-        toDate,
-        fromDate,
-        signal
-      ).catch((err) => {
-        if (isAbortError(err)) {
-          return {
-            ok: false,
-            status: 0,
-            candles: [] as RawCandleTuple[],
-          };
-        }
-
-        return {
-          ok: false,
-          status: 0,
-          candles: [] as RawCandleTuple[],
-        };
-      }),
-
-      fetchIntradayCandles(
-        key,
-        '1minute',
-        signal
-      ).catch((err) => {
-        if (isAbortError(err)) {
-          return {
-            ok: false,
-            status: 0,
-            candles: [] as RawCandleTuple[],
-          };
-        }
-
-        return {
-          ok: false,
-          status: 0,
-          candles: [] as RawCandleTuple[],
-        };
-      }),
-    ]);
-
+    // Compute exact incremental bar volume from cumulative day volume.
+    let volDelta: number | null = null;
     if (
-      signal.aborted ||
-      this.instrumentKeyMap.get(symbol) !== key ||
-      marketParts(Date.now()).dateKey !== toDate
+      typeof tick.volume === 'number' &&
+      Number.isFinite(tick.volume) &&
+      tick.volume >= 0
     ) {
-      this.seededAt.delete(symbol);
-      return 'ok';
-    }
-
-    if (
-      histRes.status === 429 ||
-      intraRes.status === 429
-    ) {
-      this.rateLimitUntilMs =
-        Date.now() + RATE_LIMIT_PAUSE_MS;
-
-      this.seededAt.delete(symbol);
-
-      if (!this.retried429.has(symbol)) {
-        this.retried429.add(symbol);
-        return 'retry-429';
-      }
-
-      return 'ok';
-    }
-
-    // Do not mark an incomplete fetch as a complete seed.
-    if (!histRes.ok || !intraRes.ok) {
-      this.seededAt.delete(symbol);
-      return 'ok';
-    }
-
-    this.retried429.delete(symbol);
-
-    const combined: RawCandleTuple[] = [];
-
-    if (histRes.candles.length > 0) {
-      combined.push(...histRes.candles);
-    }
-
-    if (intraRes.candles.length > 0) {
-      combined.push(...intraRes.candles);
-    }
-
-    if (combined.length === 0) return 'ok';
-
-    this.seededAt.set(symbol, now);
-
-    const map1m = new Map<number, CachedCandle>();
-
-    let orbHigh = -Infinity;
-    let orbLow = Infinity;
-    let hasOrbData = false;
-    let maxOrbMinute = -1;
-    let maxRestTime = 0;
-
-    const orbMinutes = new Set<number>();
-
-    for (const row of combined) {
-      if (!Array.isArray(row) || row.length < 5) {
-        continue;
-      }
-
-      const ms = normalizeTimestampMs(row[0]);
-
-      const open = Number(row[1]);
-      const high = Number(row[2]);
-      const low = Number(row[3]);
-      const close = Number(row[4]);
-      const volume = Number(row[5] ?? 0);
-
-      if (
-        !Number.isFinite(ms) ||
-        !(open > 0) ||
-        !(close > 0) ||
-        !(high >= low)
-      ) {
-        continue;
-      }
-
-      if (!this.sessionPredicate(ms)) {
-        continue;
-      }
-
-      const parts = marketParts(ms);
-
-      if (
-        parts.dateKey === this.todayDateKey &&
-        parts.minuteOfDay >= MARKET_OPEN_MIN &&
-        parts.minuteOfDay < ORB_LOCK_MIN
-      ) {
-        if (high > orbHigh) orbHigh = high;
-        if (low < orbLow) orbLow = low;
-
-        if (parts.minuteOfDay > maxOrbMinute) {
-          maxOrbMinute = parts.minuteOfDay;
-        }
-
-        hasOrbData = true;
-        orbMinutes.add(parts.minuteOfDay);
-      }
-
-      const safeVolume =
-        Number.isFinite(volume) && volume > 0
-          ? volume
-          : 0;
-
-      const bucket1m =
-        Math.floor(Math.floor(ms / 1000) / 60) * 60;
-
-      if (bucket1m > maxRestTime) {
-        maxRestTime = bucket1m;
-      }
-
-      const previous = map1m.get(bucket1m);
-
-      if (previous) {
-        previous.high = Math.max(previous.high, high);
-        previous.low = Math.min(previous.low, low);
-        previous.close = close;
-
-        previous.volume = Math.max(
-          previous.volume,
-          safeVolume
-        );
+      const cleanDayVol = Math.round(tick.volume);
+      const prevDayVol = lastDayVolumeBySymbol.get(symbol);
+      if (prevDayVol === undefined) {
+        // First observation today: record baseline without dumping prior session volume into one bar.
+        lastDayVolumeBySymbol.set(symbol, cleanDayVol);
+      } else if (cleanDayVol >= prevDayVol) {
+        volDelta = cleanDayVol - prevDayVol;
+        lastDayVolumeBySymbol.set(symbol, cleanDayVol);
       } else {
-        map1m.set(bucket1m, {
-          time: bucket1m,
-          open,
-          high,
-          low,
-          close,
-          volume: safeVolume,
-        });
+        // Feed counter reset: re-anchor baseline cleanly.
+        lastDayVolumeBySymbol.set(symbol, cleanDayVol);
       }
     }
 
-    const liveRing1m = this.buffers1m.get(symbol);
+    const price = round2(tick.ltp);
+    const touchedKeys: string[] = [];
 
-    if (liveRing1m && liveRing1m.length() > 0) {
-      const liveExisting = liveRing1m.toArray();
+    for (const interval of INTRADAY_INTERVAL_LIST) {
+      const key = makeSeriesKey(symbol, interval);
+      let slot = slots.get(key);
 
-      for (const live of liveExisting) {
-        const seeded = map1m.get(live.time);
+      if (!slot) {
+        if (tick.createIfMissing && (interval === '1m' || interval === '5m')) {
+          slot = getOrCreateSlot(symbol, interval);
+        } else {
+          continue;
+        }
+      }
+
+      if (slot.buffer.size() === 0 && !tick.createIfMissing) {
+        continue;
+      }
+
+      const bucketTs = alignTimestampToIstBar(tsMs, interval);
+      const last = slot.buffer.getLast();
+
+      if (last && bucketTs < last[0]) {
+        continue;
+      }
+
+      if (last && bucketTs === last[0]) {
+        const nextHigh = price > last[2] ? price : last[2];
+        const nextLow = price < last[3] ? price : last[3];
+        const nextVol =
+          volDelta !== null
+            ? (last[5] ?? 0) + volDelta
+            : last[5];
 
         if (
-          seeded &&
-          (this.lastTickAt.get(symbol) ?? 0) <= now
+          nextHigh === last[2] &&
+          nextLow === last[3] &&
+          price === last[4] &&
+          nextVol === last[5]
         ) {
-          // REST wins when the latest observed tick
-          // predates the REST request.
           continue;
         }
 
-        if (seeded) {
-          seeded.high = Math.max(seeded.high, live.high);
-          seeded.low = Math.min(seeded.low, live.low);
-
-          seeded.volume = Math.max(
-            seeded.volume,
-            live.volume
-          );
-
-          if (live.time >= maxRestTime) {
-            seeded.close = live.close;
-          }
-        } else {
-          map1m.set(live.time, { ...live });
-        }
+        slot.buffer.upsertBar(
+          Object.freeze([bucketTs, last[1], nextHigh, nextLow, price, nextVol])
+        );
+      } else {
+        slot.buffer.upsertBar(
+          Object.freeze([bucketTs, price, price, price, price, volDelta])
+        );
       }
+
+      slot.dateIst = tickDate;
+      slot.updatedAt = tsMs;
+      slot.cachedEntry = null;
+      touchedKeys.push(key);
     }
 
-    const sorted1m = Array.from(map1m.values())
-      .sort((a, b) => a.time - b.time)
-      .slice(-MAX_1M_BARS);
-
-    if (sorted1m.length > 0) {
-      const ring1m = new CandleRingBuffer(MAX_1M_BARS);
-
-      for (const candle of sorted1m) {
-        ring1m.push(candle);
-      }
-
-      this.buffers1m.set(symbol, ring1m);
-
-      const map5m = new Map<number, CachedCandle>();
-
-      for (const candle of sorted1m) {
-        const bucket5m =
-          Math.floor(candle.time / 300) * 300;
-
-        const previous = map5m.get(bucket5m);
-
-        if (previous) {
-          previous.high = Math.max(
-            previous.high,
-            candle.high
-          );
-
-          previous.low = Math.min(
-            previous.low,
-            candle.low
-          );
-
-          previous.close = candle.close;
-          previous.volume += candle.volume;
-        } else {
-          map5m.set(bucket5m, {
-            time: bucket5m,
-            open: candle.open,
-            high: candle.high,
-            low: candle.low,
-            close: candle.close,
-            volume: candle.volume,
-          });
-        }
-      }
-
-      const sorted5m = Array.from(map5m.values())
-        .sort((a, b) => a.time - b.time)
-        .slice(-MAX_5M_BARS);
-
-      const ring5m = new CandleRingBuffer(MAX_5M_BARS);
-
-      for (const candle of sorted5m) {
-        ring5m.push(candle);
-      }
-
-      this.buffers5m.set(symbol, ring5m);
-      this.bumpBufferVersion(symbol);
+    if (touchedKeys.length > 0) {
+      ticksFusedCount += 1;
+      notify(touchedKeys);
     }
 
-    if (hasOrbData && orbHigh > 0 && orbLow < Infinity) {
-      const existingOrb = this.orbRanges.get(symbol);
-
-      if (!existingOrb?.locked) {
-        const nowMinute = marketParts(Date.now()).minuteOfDay;
-
-        const locked =
-          nowMinute >= ORB_LOCK_MIN &&
-          maxOrbMinute >= ORB_LOCK_MIN - 1 &&
-          orbMinutes.size ===
-            ORB_LOCK_MIN - MARKET_OPEN_MIN;
-
-        this.orbRanges.set(symbol, {
-          high: orbHigh,
-          low: orbLow,
-          locked,
-          dateKey: this.todayDateKey,
-        });
-
-        if (locked) {
-          this.scheduleOrbPersist();
-        }
-      }
-    }
-
-    this.notify(symbol);
-
-    return 'ok';
+    return touchedKeys.length;
   }
 
-  public ingestQuote(quote: Quote): void {
-    if (
-      !quote ||
-      !Number.isFinite(quote.ltp) ||
-      !(quote.ltp > 0)
-    ) {
-      return;
+  /**
+   * Batch-ingests a spot quote map (from `SSE_STREAM` `ticks` / `snapshot` or
+   * `MARKET_STORE`) into warm intraday buffers with one coalesced notification.
+   */
+  function ingestSpotQuotes(quotes: Readonly<Record<string, Quote>>): number {
+    if (destroyed) {
+      return 0;
     }
-
-    this.checkDayRollover();
-
-    const symbol = canonicalizeSymbol(quote.symbol);
-
-    if (!symbol) return;
-
-    const nowMs = Date.now();
-
-    if (
-      typeof quote.lastTradeAt !== 'number' ||
-      !Number.isFinite(quote.lastTradeAt) ||
-      quote.lastTradeAt <= 0
-    ) {
-      return;
-    }
-
-    if (
-      quote.lastTradeAt > nowMs + FUTURE_CLOCK_SKEW_MS ||
-      quote.lastTradeAt < nowMs - STALE_TRADE_WINDOW_MS
-    ) {
-      return;
-    }
-
-    if (
-      marketParts(quote.lastTradeAt).dateKey !==
-      this.todayDateKey
-    ) {
-      return;
-    }
-
-    if (
-      quote.lastTradeAt <=
-      (this.lastTickAt.get(symbol) ?? 0)
-    ) {
-      return;
-    }
-
-    const tickMs = quote.lastTradeAt;
-
-    if (!this.sessionPredicate(tickMs)) {
-      return;
-    }
-
-    const parts = marketParts(tickMs);
-
-    this.lastTickAt.set(symbol, tickMs);
-
-    let volumeDelta = 0;
-
-    const cumulativeVolume = quote.volume || 0;
-
-    if (cumulativeVolume > 0) {
-      const previous =
-        this.cumVolumeBySymbol.get(symbol);
-
-      if (
-        previous &&
-        previous.dateKey === parts.dateKey &&
-        cumulativeVolume >= previous.vol
-      ) {
-        volumeDelta = cumulativeVolume - previous.vol;
+    let updatedSeriesTotal = 0;
+    for (const quote of Object.values(quotes)) {
+      if (!quote || !Number.isFinite(quote.ltp) || quote.ltp <= 0) {
+        continue;
       }
-
-      this.cumVolumeBySymbol.set(symbol, {
-        dateKey: parts.dateKey,
-        vol: cumulativeVolume,
+      updatedSeriesTotal += ingestSpotTick({
+        symbol: quote.symbol,
+        ltp: quote.ltp,
+        volume: quote.volume,
+        updatedAt: quote.updatedAt,
       });
     }
-
-    const tickSec = Math.floor(tickMs / 1000);
-
-    const updateBucket = (
-      store: Map<string, CandleRingBuffer>,
-      bucketSeconds: number,
-      maxBars: number
-    ): void => {
-      const bucketTime =
-        Math.floor(tickSec / bucketSeconds) *
-        bucketSeconds;
-
-      let ring = store.get(symbol);
-
-      if (!ring) {
-        ring = new CandleRingBuffer(maxBars);
-        store.set(symbol, ring);
-      }
-
-      const last = ring.getLast();
-
-      if (last && last.time === bucketTime) {
-        ring.updateLast({
-          time: bucketTime,
-          open: last.open,
-          high: Math.max(last.high, quote.ltp),
-          low: Math.min(last.low, quote.ltp),
-          close: quote.ltp,
-          volume: last.volume + volumeDelta,
-        });
-      } else if (!last || bucketTime > last.time) {
-        ring.push({
-          time: bucketTime,
-          open: quote.ltp,
-          high: quote.ltp,
-          low: quote.ltp,
-          close: quote.ltp,
-          volume: volumeDelta,
-        });
-      }
-    };
-
-    updateBucket(this.buffers1m, 60, MAX_1M_BARS);
-    updateBucket(this.buffers5m, 300, MAX_5M_BARS);
-
-    this.bumpBufferVersion(symbol);
-
-    const existingOrb = this.orbRanges.get(symbol);
-
-    if (
-      parts.minuteOfDay >= MARKET_OPEN_MIN &&
-      parts.minuteOfDay < ORB_LOCK_MIN
-    ) {
-      if (!existingOrb?.locked) {
-        const high = Math.max(
-          existingOrb?.high ?? -Infinity,
-          quote.ltp
-        );
-
-        const low = Math.min(
-          existingOrb?.low ?? Infinity,
-          quote.ltp
-        );
-
-        this.orbRanges.set(symbol, {
-          high,
-          low,
-          locked: false,
-          dateKey: parts.dateKey,
-        });
-      }
+    return updatedSeriesTotal;
+  }
+  function insertSortedWarmupJob(job: PendingWarmupJob): void {
+    let idx = warmupQueue.length;
+    while (idx > 0 && (warmupQueue[idx - 1]?.priorityRank ?? 99) > job.priorityRank) {
+      idx -= 1;
     }
-
-    // Live ticks alone do not prove complete ORB coverage.
-    this.notify(symbol);
+    warmupQueue.splice(idx, 0, job);
   }
 
-  public ingestQuoteBatch(
-    batch: Record<string, Quote>
-  ): void {
-    for (const quote of Object.values(batch)) {
-      this.ingestQuote(quote);
+  function promoteWarmupJob(job: PendingWarmupJob, nextRank: number): void {
+    if (nextRank >= job.priorityRank) {
+      return;
+    }
+    job.priorityRank = nextRank;
+    const idx = warmupQueue.indexOf(job);
+    if (idx !== -1) {
+      warmupQueue.splice(idx, 1);
+      insertSortedWarmupJob(job);
     }
   }
 
-  public getCandles1m(symbol: string): CachedCandle[] {
-    const ring = this.buffers1m.get(
-      canonicalizeSymbol(symbol)
-    );
+  function pumpWarmupQueue(): void {
+    if (destroyed) {
+      return;
+    }
 
-    return ring ? ring.toArray() : [];
+    while (activeWarmupWorkers < maxWarmupWorkers && warmupQueue.length > 0) {
+      const job = warmupQueue.shift();
+      if (!job) {
+        break;
+      }
+      warmupByKey.delete(job.key);
+
+      const activeWaiters = job.waiters.filter((w) => !w.settled);
+      if (activeWaiters.length === 0) {
+        continue;
+      }
+
+      activeWarmupWorkers += 1;
+      notify();
+
+      void (async () => {
+        let outcome: CandleWarmupJobResult;
+        try {
+          const entry = await loadCandles(job.symbol, {
+            interval: job.interval,
+            stitched: job.stitched,
+            lookbackDays: job.lookbackDays,
+          });
+          outcome = Object.freeze({
+            symbol: job.symbol,
+            interval: job.interval,
+            ok: true,
+            count: entry.count,
+            error: null,
+          });
+        } catch (err) {
+          outcome = Object.freeze({
+            symbol: job.symbol,
+            interval: job.interval,
+            ok: false,
+            count: 0,
+            error: classifyCandlesError(err),
+          });
+        }
+
+        for (const waiter of activeWaiters) {
+          if (waiter.settled) {
+            continue;
+          }
+          waiter.settled = true;
+          waiter.detachAbort();
+          waiter.resolve(outcome);
+        }
+
+        activeWarmupWorkers = Math.max(0, activeWarmupWorkers - 1);
+        notify();
+        pumpWarmupQueue();
+      })();
+    }
   }
 
-  public getCandles5m(symbol: string): CachedCandle[] {
-    const ring = this.buffers5m.get(
-      canonicalizeSymbol(symbol)
+  /**
+   * Enqueues one or more symbols into the bounded 4-worker priority warmup
+   * queue (`critical` > `high` > `normal`), coalescing duplicate jobs and
+   * automatically promoting already-queued symbols when requested at higher
+   * priority (e.g. user opens a stock in `CHART_PAGE`).
+   */
+  function enqueueWarmup(
+    rawSymbols: readonly string[],
+    warmupOpts?: CandleWarmupOptions
+  ): Promise<readonly CandleWarmupJobResult[]> {
+    if (destroyed || rawSymbols.length === 0) {
+      return Promise.resolve(Object.freeze([]));
+    }
+
+    const interval = normalizeCandleInterval(
+      warmupOpts?.interval ?? '5m',
+      false
     );
-
-    return ring ? ring.toArray() : [];
-  }
-
-  public getLatestBar(
-    symbol: string,
-    timeframe: ResampleTimeframeMin = 5
-  ): CachedCandle | null {
-    const clean = canonicalizeSymbol(symbol);
-
-    if (!clean) return null;
-
-    let bar: CachedCandle | undefined;
-
-    if (timeframe === 1) {
-      bar = this.buffers1m.get(clean)?.getLast();
-    } else if (timeframe === 5) {
-      bar = this.buffers5m.get(clean)?.getLast();
-    } else {
-      const resampled = this.getResampledCandles(
-        clean,
-        timeframe
+    if (!interval) {
+      return Promise.reject(
+        new RangeError(
+          `Unsupported warmup interval "${String(warmupOpts?.interval ?? '').slice(0, 24)}".`
+        )
       );
-
-      bar =
-        resampled.length > 0
-          ? resampled[resampled.length - 1]
-          : undefined;
     }
 
-    if (!bar) return null;
+    const stitched =
+      isIntradayInterval(interval) && Boolean(warmupOpts?.stitched);
+    const lookbackDays = warmupOpts?.lookbackDays ?? null;
+    const priorityRank = PRIORITY_RANK[warmupOpts?.priority ?? 'normal'];
+    const signal = warmupOpts?.signal ?? null;
 
-    return {
-      ...bar,
-      volume:
-        Number.isFinite(bar.volume) && bar.volume >= 0
-          ? bar.volume
-          : 0,
+    const uniqueSymbols = [
+      ...new Set(
+        rawSymbols
+          .map((s) => resolveUniverseQuoteSymbol(s))
+          .filter((s): s is string => s !== null)
+      ),
+    ];
+
+    if (uniqueSymbols.length === 0) {
+      return Promise.resolve(Object.freeze([]));
+    }
+
+    const promises = uniqueSymbols.map(
+      (symbol) =>
+        new Promise<CandleWarmupJobResult>((resolve) => {
+          if (signal?.aborted) {
+            resolve(
+              Object.freeze({
+                symbol,
+                interval,
+                ok: false,
+                count: 0,
+                error: {
+                  state: 'error',
+                  retryable: false,
+                  retryAfterMs: null,
+                  status: null,
+                  serverCode: 'ABORTED',
+                  message: 'Candle warmup job aborted.',
+                },
+              })
+            );
+            return;
+          }
+
+          const jobKey = `${symbol}::${interval}::${stitched ? 'st' : 'raw'}`;
+          let job = warmupByKey.get(jobKey);
+
+          const waiter = {
+            resolve,
+            signal,
+            detachAbort: () => {},
+            settled: false,
+          };
+
+          if (signal) {
+            const onAbort = (): void => {
+              if (waiter.settled) {
+                return;
+              }
+              waiter.settled = true;
+              waiter.detachAbort();
+              resolve(
+                Object.freeze({
+                  symbol,
+                  interval,
+                  ok: false,
+                  count: 0,
+                  error: {
+                    state: 'error',
+                    retryable: false,
+                    retryAfterMs: null,
+                    status: null,
+                    serverCode: 'ABORTED',
+                    message: 'Candle warmup job aborted.',
+                  },
+                })
+              );
+            };
+            waiter.detachAbort = () => {
+              signal.removeEventListener('abort', onAbort);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+
+          if (job) {
+            job.waiters.push(waiter);
+            promoteWarmupJob(job, priorityRank);
+          } else {
+            job = {
+              key: jobKey,
+              symbol,
+              interval,
+              stitched,
+              lookbackDays,
+              priorityRank,
+              waiters: [waiter],
+            };
+            warmupByKey.set(jobKey, job);
+            insertSortedWarmupJob(job);
+          }
+        })
+    );
+
+    notify();
+    pumpWarmupQueue();
+
+    return Promise.all(promises).then((results) => Object.freeze(results));
+  }
+
+  function invalidateSymbol(rawSymbol: string): number {
+    const canonical =
+      resolveUniverseQuoteSymbol(rawSymbol) ?? rawSymbol.trim().toUpperCase();
+    if (!canonical) {
+      return 0;
+    }
+    const removed = deleteSymbolSlots(canonical);
+    invalidateCandlesCache(canonical);
+    return removed;
+  }
+
+  function invalidateAll(): void {
+    const touched = [...slots.keys()];
+    for (const slot of slots.values()) {
+      slot.buffer.clear();
+    }
+    slots.clear();
+    lastDayVolumeBySymbol.clear();
+    lastError = null;
+    invalidateCandlesCache();
+    notify(touched);
+  }
+
+  function subscribe(listener: () => void): () => void {
+    globalListeners.add(listener);
+    return () => {
+      globalListeners.delete(listener);
     };
   }
 
-  public getResampledCandles(
-    symbol: string,
-    timeframe: ResampleTimeframeMin
-  ): CachedCandle[] {
-    if (timeframe === 1) {
-      return this.getCandles1m(symbol);
+  function subscribeSeries(
+    rawSymbol: string,
+    rawInterval: string,
+    listener: () => void
+  ): () => void {
+    const symbol =
+      resolveUniverseQuoteSymbol(rawSymbol) ?? rawSymbol.trim().toUpperCase();
+    const interval = normalizeCandleInterval(rawInterval, false);
+    if (!symbol || !interval) {
+      return () => {};
     }
-
-    if (timeframe === 5) {
-      return this.getCandles5m(symbol);
+    const key = makeSeriesKey(symbol, interval);
+    let set = seriesListeners.get(key);
+    if (!set) {
+      set = new Set();
+      seriesListeners.set(key, set);
     }
-
-    const clean = canonicalizeSymbol(symbol);
-
-    if (!clean) return [];
-
-    const version =
-      this.bufferVersionBySymbol.get(clean) ?? 0;
-
-    const memoKey = `${clean}|${timeframe}`;
-
-    const cached = this.resampledMemo.get(memoKey);
-
-    if (cached && cached.version === version) {
-      return cached.candles.map((bar) => ({ ...bar }));
-    }
-
-    const base1m = this.getCandles1m(clean);
-
-    if (base1m.length === 0) return [];
-
-    const output: CachedCandle[] = [];
-
-    for (const bar of base1m) {
-      const bucketTime = sessionBucketStartSec(
-        bar.time,
-        timeframe
-      );
-
-      const last = output[output.length - 1];
-
-      const safeVolume =
-        Number.isFinite(bar.volume) && bar.volume > 0
-          ? bar.volume
-          : 0;
-
-      if (last && last.time === bucketTime) {
-        last.high = Math.max(last.high, bar.high);
-        last.low = Math.min(last.low, bar.low);
-        last.close = bar.close;
-        last.volume += safeVolume;
-      } else {
-        output.push({
-          time: bucketTime,
-          open: bar.open,
-          high: bar.high,
-          low: bar.low,
-          close: bar.close,
-          volume: safeVolume,
-        });
+    set.add(listener);
+    return () => {
+      const curr = seriesListeners.get(key);
+      if (!curr) {
+        return;
       }
-    }
-
-    if (this.resampledMemo.size > 400) {
-      const oldestKey =
-        this.resampledMemo.keys().next().value;
-
-      if (oldestKey) {
-        this.resampledMemo.delete(oldestKey);
+      curr.delete(listener);
+      if (curr.size === 0) {
+        seriesListeners.delete(key);
       }
-    }
-
-    this.resampledMemo.set(memoKey, {
-      version,
-      candles: output,
-    });
-
-    return output.map((bar) => ({ ...bar }));
-  }
-
-  public getOrbRange(symbol: string): OrbRange | null {
-    return (
-      this.orbRanges.get(canonicalizeSymbol(symbol)) ??
-      null
-    );
-  }
-
-  public hasReadyCandles(
-    symbol: string,
-    minBars5m = 15
-  ): boolean {
-    const ring = this.buffers5m.get(
-      canonicalizeSymbol(symbol)
-    );
-
-    return (ring?.length() ?? 0) >= minBars5m;
-  }
-
-  public getStats(): CandleCacheStats {
-    let orbLockedCount = 0;
-
-    this.orbRanges.forEach((range) => {
-      if (range.locked) {
-        orbLockedCount += 1;
-      }
-    });
-
-    return {
-      symbols1m: this.buffers1m.size,
-      symbols5m: this.buffers5m.size,
-      queuedExpress: this.expressQueue.length,
-      queuedNormal: this.normalQueue.length,
-      activeWorkers: this.activeWorkers,
-      orbLockedCount,
     };
   }
 
-  public clear(): void {
-    if (this.orbPersistTimer !== null) {
-      clearTimeout(this.orbPersistTimer);
-      this.orbPersistTimer = null;
+  function destroy(): void {
+    destroyed = true;
+    unsubscribeUniverse?.();
+
+    const pendingJobs = warmupQueue.splice(0, warmupQueue.length);
+    warmupByKey.clear();
+    for (const job of pendingJobs) {
+      for (const waiter of job.waiters) {
+        if (waiter.settled) {
+          continue;
+        }
+        waiter.settled = true;
+        waiter.detachAbort();
+        waiter.resolve(
+          Object.freeze({
+            symbol: job.symbol,
+            interval: job.interval,
+            ok: false,
+            count: 0,
+            error: {
+              state: 'error',
+              retryable: false,
+              retryAfterMs: null,
+              status: null,
+              serverCode: 'DESTROYED',
+              message: 'CandleCache destroyed before warmup execution.',
+            },
+          })
+        );
+      }
     }
 
-    this.abortPendingSeeds();
-
-    this.buffers1m.clear();
-    this.buffers5m.clear();
-    this.bufferVersionBySymbol.clear();
-    this.resampledMemo.clear();
-    this.orbRanges.clear();
-    this.seededAt.clear();
-    this.cumVolumeBySymbol.clear();
-    this.lastTickAt.clear();
-    this.retried429.clear();
+    for (const slot of slots.values()) {
+      slot.buffer.clear();
+    }
+    slots.clear();
+    lastDayVolumeBySymbol.clear();
+    inFlightLoads.clear();
+    globalListeners.clear();
+    seriesListeners.clear();
   }
+
+  return {
+    getSnapshot: () => cachedSnapshot,
+    subscribe,
+    subscribeSeries,
+    loadCandles,
+    getSeries,
+    getTuples,
+    getColumns,
+    getDerivedCandles,
+    getOrbLocks,
+    getSessionAnchors,
+    ingestSpotTick,
+    ingestSpotQuotes,
+    enqueueWarmup,
+    invalidateSymbol,
+    invalidateAll,
+    destroy,
+  };
 }
 
-export const candleCache = new SharedCandleCacheEngine();
+/** Shared lazy singleton OHLCV ring-buffer cache across `DATA_HUB` & UI. */
+export const candleCache: CandleCacheInstance = createCandleCache();
+
+export function loadCachedCandles(
+  symbol: string,
+  options?: CandleLoadOptions
+): Promise<CandleSeriesEntry> {
+  return candleCache.loadCandles(symbol, options);
+}
+
+export function getCachedCandles(
+  symbol: string,
+  interval?: string
+): CandleSeriesEntry | null {
+  return candleCache.getSeries(symbol, interval);
+}
+
+export function getCachedCandleColumns(
+  symbol: string,
+  interval?: string
+): CandleColumnarArrays | null {
+  return candleCache.getColumns(symbol, interval);
+}
+
+export function getDerivedCachedCandles(
+  symbol: string,
+  targetInterval: IntradayCandleInterval | '1d'
+): readonly SpotCandleTuple[] | null {
+  return candleCache.getDerivedCandles(symbol, targetInterval);
+}
+
+export function getIntradayOrbLocks(
+  symbol: string,
+  preferredInterval?: IntradayCandleInterval
+): Readonly<Record<OrbWindowMinutes, OrbWindowLock>> | null {
+  return candleCache.getOrbLocks(symbol, preferredInterval);
+}
+
+export function getCachedSessionAnchors(
+  symbol: string,
+  preferredInterval?: IntradayCandleInterval
+): IntradaySessionAnchors | null {
+  return candleCache.getSessionAnchors(symbol, preferredInterval);
+}
+
+export function ingestSpotTickIntoCandleCache(
+  tick: SpotTickIngestInput
+): number {
+  return candleCache.ingestSpotTick(tick);
+}
+
+export function ingestSpotQuotesIntoCandleCache(
+  quotes: Readonly<Record<string, Quote>>
+): number {
+  return candleCache.ingestSpotQuotes(quotes);
+}
+
+export function enqueueCandleWarmup(
+  symbols: readonly string[],
+  options?: CandleWarmupOptions
+): Promise<readonly CandleWarmupJobResult[]> {
+  return candleCache.enqueueWarmup(symbols, options);
+}
+
+export function subscribeCandleCache(listener: () => void): () => void {
+  return candleCache.subscribe(listener);
+}
+
+export function subscribeCandleSeries(
+  symbol: string,
+  interval: string,
+  listener: () => void
+): () => void {
+  return candleCache.subscribeSeries(symbol, interval, listener);
+}
+
+export function getCandleCacheSnapshot(): Readonly<CandleCacheSnapshot> {
+  return candleCache.getSnapshot();
+}
+
+export function invalidateCandleCache(symbol?: string): void {
+  if (typeof symbol === 'string' && symbol.trim()) {
+    candleCache.invalidateSymbol(symbol);
+    return;
+  }
+  candleCache.invalidateAll();
+}

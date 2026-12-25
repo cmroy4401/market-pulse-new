@@ -2,1227 +2,1590 @@
 /**
  * ============================================================================
  * FILE: src/DATA_HUB/REQUEST_CACHE.ts — STEP 01 (FILE 02/19)
- * SHARED GET DEDUPLICATION, LRU + SWR CACHE, ETAG 304 & RETRY ENGINE
+ * GET DEDUPLICATION, BOUNDED O(1) LRU + SWR CACHE, ETAG 304 & REF-COUNTED ABORT
  * ============================================================================
  *
  * Single Responsibility:
- *   Provide a centralized, zero-dependency HTTP GET transport cache shared by
- *   every DATA_HUB fetcher:
- *     - In-flight request coalescing (deduplication across concurrent callers).
- *     - Bounded LRU + Stale-While-Revalidate (SWR) caching with tag/prefix
- *       invalidation and cache-update subscriptions.
- *     - RFC 9110 weak ETag storage & conditional `If-None-Match` revalidation
- *       (304 Not Modified reuses existing parsed payload & extends TTL).
- *     - Exposed backend telemetry headers (`ETag`, `Retry-After`,
- *       `X-Refresh-Throttled`) aligned with server/INDEX.mjs.
- *     - Ref-counted caller AbortSignal propagation (unmounting one component
- *       never aborts another active subscriber's request).
- *     - Capped exponential backoff with full jitter gated by retryBudget.
+ *   Provide the unified HTTP transport and response cache layer for every
+ *   `DATA_HUB` fetcher communicating with `server/INDEX.mjs`:
+ *     - In-flight GET request deduplication with ref-counted `AbortSignal`
+ *       management (canceling one subscriber never aborts other live callers;
+ *       the underlying `fetch()` aborts only when active caller count hits 0).
+ *     - Bounded O(1) LRU cache with both entry-count and estimated-byte caps.
+ *     - Stale-While-Revalidate (SWR) serving with deduplicated background refresh.
+ *     - RFC 9110 weak ETag storage, conditional `If-None-Match` headers, and
+ *       zero-parse `304 Not Modified` freshness renewal.
+ *     - O(K) reverse tag index for selective cache invalidation (`quotes`,
+ *       `options`, `symbol:NIFTY 50`, etc.) plus prefix/key invalidation.
+ *     - Smart retry orchestration wired to `apiRetryBudget`, `Retry-After`,
+ *       and backend error-code classification (never retries `NO_UPSTOX_TOKEN`
+ *       or `TOKEN_EXPIRED` 503s), plus Cloudflare SPA HTML-leak detection.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  src/DATA_HUB/API_CONFIG.ts (API_TIMEOUTS, SERVER_HEADERS,
- *              calculateBackoffWithJitter, createTimeoutSignal, isAbortError,
- *              isBrowserOnline, isRetryableFailure, retryBudget)
- *   - Exports: SharedFetchOptions, SharedJsonResult, RequestCacheStats,
- *              CacheUpdateEvent, subscribeCacheUpdate, sharedFetch,
- *              sharedFetchJson, setCachedData, getCachedData,
- *              invalidateSharedFetch, invalidateSharedFetchByPrefix,
- *              invalidateSharedFetchByTags, clearSharedFetch,
- *              sharedFetchSize, getRequestCacheStats
- *   - State:   In-memory bounded LRU Map (max 120 entries), update listener
- *              Set, and hit/swrHit/miss counters.
+ *   - Inputs:  `./API_CONFIG` (URL builders, CORS header guard, timeouts,
+ *              retry budget, backoff math, and abort signal helpers).
+ *   - Exports: `RequestCacheError`, `isRequestCacheError`, `CACHE_TAGS`,
+ *              `symbolTag`, `buildRequestCacheKey`, `createRequestCache`,
+ *              `requestCache`, `cachedGetJson`, `fetchJsonNoCache`,
+ *              `prefetchJson`, `invalidateCacheKey`, `invalidateCacheTag`,
+ *              `invalidateCachePrefix`, `clearRequestCache`,
+ *              `getRequestCacheStats`, and all TypeScript interfaces/types.
+ *   - State:   Shared singleton `requestCache` holding bounded LRU `Map`,
+ *              reverse `tagIndex` `Map<string, Set<string>>`, active `inFlight`
+ *              deduplication map, and factual hit/miss/304/eviction counters.
  *
  * Connected Modules:
- *   - Imports: ./API_CONFIG
- *   - Used by: QUOTES_API.ts, OPTIONS_ATM_API.ts, OPTION_CHAIN_SERVICE.ts,
- *              CANDLES_API.ts, UNIVERSE_STORE.ts, DATA_HUB_COORDINATOR.ts
+ *   - Imports: `./API_CONFIG`
+ *   - Used by: `UNIVERSE_STORE.ts`, `QUOTES_API.ts`, `OPTIONS_ATM_API.ts`,
+ *              `OPTION_CHAIN_SERVICE.ts`, `CANDLES_API.ts`, `DATA_HUB_COORDINATOR.ts`,
+ *              and downstream tabs via `@/DATA_HUB` barrel.
  * ============================================================================
  */
 
 import {
+  API_RETRY_CONFIG,
   API_TIMEOUTS,
-  SERVER_HEADERS,
-  calculateBackoffWithJitter,
-  createTimeoutSignal,
+  ApiUrlLengthError,
+  apiRetryBudget,
+  buildApiUrl,
+  buildSafeHeaders,
+  computeRetryDelayMs,
+  createRequestSignal,
+  extractServerResponseMeta,
   isAbortError,
-  isBrowserOnline,
-  isRetryableFailure,
-  retryBudget,
+  isIdempotentMethod,
+  isRetryableStatus,
+  isTimeoutAbortError,
+  normalizeEndpointPath,
+  serializeQueryParams,
+} from './API_CONFIG';
+import type {
+  ApiQueryParams,
+  HttpMethod,
+  RetryBudget,
+  ServerResponseMeta,
 } from './API_CONFIG';
 
-interface SettledEntry {
-  status: number;
-  statusText: string;
-  headers: [string, string][];
-  body?: string;
-  parsedJson?: unknown;
-  hasParsedJson?: boolean;
-  jsonParseError?: boolean;
-  noStoreHeader?: boolean;
-  retryAfterMs?: number;
-  etag?: string;
-  notModified?: boolean;
-  refreshThrottled?: boolean;
-}
+export type RequestCacheErrorCode =
+  | 'ABORTED'
+  | 'TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'HTTP_ERROR'
+  | 'INVALID_JSON_RESPONSE'
+  | 'SPA_HTML_FALLBACK'
+  | 'URI_TOO_LONG'
+  | 'NOT_MODIFIED_WITHOUT_CACHE';
 
-interface CacheRecord {
-  promise: Promise<SettledEntry>;
-  until: number;
-  freshUntil: number;
-  staleUntil: number;
-  settledValue?: SettledEntry;
-  isRevalidating?: boolean;
-  revalidateSeq: number;
-  swrAbortController?: AbortController;
-  abortController: AbortController;
-  totalWaiters: number;
-  expiryTimer: ReturnType<typeof globalThis.setTimeout> | null;
-  tags: Set<string>;
-}
+export type CacheDataSource =
+  | 'cache-fresh'
+  | 'cache-stale'
+  | 'network'
+  | 'revalidated-304';
 
-/**
- * Per-request caching, SWR, timeout, retry, and invalidation tag options.
- */
-export interface SharedFetchOptions {
-  ttlMs?: number;
-  swrMs?: number;
-  ignoreParams?: readonly string[];
-  timeoutMs?: number;
-  bypassCache?: boolean;
-  retries?: number;
-  tags?: readonly string[];
-  clonePayload?: boolean;
-  respectCacheControl?: boolean;
-}
-
-/**
- * Normalized JSON fetch result returned by sharedFetchJson().
- */
-export interface SharedJsonResult<T> {
-  ok: boolean;
-  status: number;
-  data: T | null;
-  error?: string;
-  retryAfterMs?: number;
-  etag?: string;
-  notModified?: boolean;
-  refreshThrottled?: boolean;
-}
-
-/**
- * Snapshot telemetry describing current request cache occupancy and hit rates.
- */
-export interface RequestCacheStats {
-  readonly size: number;
-  readonly inFlightCount: number;
-  readonly revalidatingCount: number;
-  readonly hits: number;
-  readonly swrHits: number;
-  readonly misses: number;
-  readonly retryBudgetTokens: number;
-  readonly uniqueTagsCount: number;
-}
-
-/**
- * Event emitted whenever a cache entry is populated or refreshed via SWR.
- */
-export interface CacheUpdateEvent {
+export interface CacheEntryMeta {
   readonly key: string;
-  readonly status: number;
-  readonly timestamp: number;
+  readonly url: string;
+  readonly fetchedAt: number;
+  readonly freshUntil: number;
+  readonly staleUntil: number;
+  readonly etag: string | null;
+  readonly sizeBytes: number;
   readonly tags: readonly string[];
-  readonly notModified?: boolean;
 }
 
-type CacheUpdateListener = (event: CacheUpdateEvent) => void;
+export interface CacheFetchResult<T> {
+  readonly data: T;
+  readonly key: string;
+  readonly url: string;
+  readonly status: number;
+  readonly fromCache: boolean;
+  readonly stale: boolean;
+  readonly notModified: boolean;
+  readonly deduped: boolean;
+  readonly source: CacheDataSource;
+  readonly fetchedAt: number;
+  readonly ageMs: number;
+  readonly attempts: number;
+  readonly serverMeta: ServerResponseMeta;
+}
 
-const DEFAULT_TTL_MS = 1_500;
-const DEFAULT_SWR_MS = 0;
-const DEFAULT_IGNORED_PARAMS: readonly string[] = [];
-const NULL_BODY_STATUS = new Set<number>([101, 204, 205, 304]);
-const MAX_CACHE_ENTRIES = 120;
-const MIN_RETRY_DELAY_MS = 100;
-const MAX_RETRY_DELAY_MS = 4_000;
+export interface CacheFetchOptions {
+  /** Query parameters serialized deterministically into the URL & cache key. */
+  readonly query?: ApiQueryParams;
+  /** Optional explicit cache key override (defaults to canonical normalized path+query). */
+  readonly cacheKey?: string;
+  /** Optional suffix appended to the canonical cache key for isolated views. */
+  readonly keySuffix?: string;
+  /** Optional base URL override (defaults to `API_BASE_URL`). */
+  readonly baseUrl?: string;
+  /** Freshness TTL in milliseconds before entry becomes stale (default: 5_000ms). */
+  readonly ttlMs?: number;
+  /** Additional SWR window in ms after `ttlMs` where stale data is returned immediately. */
+  readonly staleWhileRevalidateMs?: number;
+  /** Request abort timeout in ms (defaults to `API_TIMEOUTS.DEFAULT`). */
+  readonly timeoutMs?: number;
+  /** Optional caller `AbortSignal` (ref-counted across deduplicated subscribers). */
+  readonly signal?: AbortSignal | null;
+  /** CORS-safe headers (filtered via `buildSafeHeaders()`). */
+  readonly headers?: Readonly<Record<string, string | null | undefined>>;
+  /** Logical tags for O(K) selective invalidation (e.g. `CACHE_TAGS.QUOTES`). */
+  readonly tags?: readonly string[];
+  /** Bypass fresh/stale cache read and force a live network check. */
+  readonly forceRefresh?: boolean;
+  /** Maximum attempts including initial request (default: `API_RETRY_CONFIG.MAX_ATTEMPTS`). */
+  readonly maxAttempts?: number;
+  /** Disable automatic retries for this call even on transient 5xx/network errors. */
+  readonly disableRetry?: boolean;
+  /** Send stored ETag via `If-None-Match` when revalidating (default: true). */
+  readonly useConditionalEtag?: boolean;
+  /** Optional callback fired when a background SWR revalidation updates cached data. */
+  readonly onRevalidateSuccess?: (result: CacheFetchResult<unknown>) => void;
+  /** Optional callback fired if a background SWR revalidation fails. */
+  readonly onRevalidateError?: (error: RequestCacheError) => void;
+}
 
-const cacheStore = new Map<string, CacheRecord>();
-const updateListeners = new Set<CacheUpdateListener>();
+export interface UncachedFetchOptions {
+  readonly method?: HttpMethod;
+  readonly query?: ApiQueryParams;
+  readonly baseUrl?: string;
+  readonly body?: unknown;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal | null;
+  readonly headers?: Readonly<Record<string, string | null | undefined>>;
+  readonly maxAttempts?: number;
+  readonly disableRetry?: boolean;
+}
 
-let nextSweepAt = 0;
-let totalHits = 0;
-let totalSwrHits = 0;
-let totalMisses = 0;
+export interface RequestCacheConfig {
+  /** Maximum distinct entries retained in the LRU cache (default: 256). */
+  readonly maxEntries?: number;
+  /** Maximum approximate memory budget across cached payloads (default: 16 MB). */
+  readonly maxBytes?: number;
+  /** Default freshness TTL in ms when not specified per request (default: 5_000ms). */
+  readonly defaultTtlMs?: number;
+  /** Default SWR grace window in ms (default: 20_000ms). */
+  readonly defaultSwrMs?: number;
+  /** Injectable fetch implementation (defaults to `globalThis.fetch`). */
+  readonly fetchImpl?: typeof fetch;
+  /** Injectable sliding-window retry budget (defaults to `apiRetryBudget`). */
+  readonly retryBudget?: RetryBudget;
+  /** Injectable clock for deterministic tests (defaults to `Date.now`). */
+  readonly now?: () => number;
+}
 
-function notifyCacheUpdate(event: CacheUpdateEvent): void {
-  updateListeners.forEach((listener) => {
-    try {
-      listener(event);
-    } catch {
-      // Isolate listener failures.
+export interface RequestCacheStats {
+  readonly entries: number;
+  readonly maxEntries: number;
+  readonly totalBytes: number;
+  readonly maxBytes: number;
+  readonly inFlightCount: number;
+  readonly indexedTagCount: number;
+  readonly cacheHitsFresh: number;
+  readonly cacheHitsStale: number;
+  readonly cacheMisses: number;
+  readonly dedupedJoins: number;
+  readonly networkRequests: number;
+  readonly notModified304Count: number;
+  readonly retryAttemptsCount: number;
+  readonly evictionsCount: number;
+  readonly invalidationsCount: number;
+  readonly errorsCount: number;
+}
+
+export interface RequestCacheInstance {
+  getJson: <T>(
+    endpointPath: string,
+    options?: CacheFetchOptions
+  ) => Promise<CacheFetchResult<T>>;
+  fetchNoCache: <T>(
+    endpointPath: string,
+    options?: UncachedFetchOptions
+  ) => Promise<CacheFetchResult<T>>;
+  prefetch: <T>(
+    endpointPath: string,
+    options?: CacheFetchOptions
+  ) => Promise<CacheFetchResult<T> | null>;
+  peek: <T>(key: string) => { data: T; meta: CacheEntryMeta; stale: boolean } | null;
+  set: <T>(
+    key: string,
+    data: T,
+    options?: {
+      readonly url?: string;
+      readonly ttlMs?: number;
+      readonly staleWhileRevalidateMs?: number;
+      readonly etag?: string | null;
+      readonly tags?: readonly string[];
+      readonly sizeBytes?: number;
     }
-  });
+  ) => void;
+  invalidateKey: (key: string) => boolean;
+  invalidateTag: (tag: string) => number;
+  invalidatePrefix: (prefix: string) => number;
+  clear: (abortInFlight?: boolean) => void;
+  getStats: () => RequestCacheStats;
 }
 
 /**
- * Subscribes to background SWR refreshes and manual setCachedData() updates.
+ * Typed error raised by `REQUEST_CACHE.ts` carrying HTTP status, backend
+ * machine-readable error `code` (e.g. `NO_UPSTOX_TOKEN`, `TOKEN_EXPIRED`,
+ * `QUOTES_WARMING`), `Retry-After` metadata, and retryability flags.
  */
-export function subscribeCacheUpdate(
-  listener: CacheUpdateListener
-): () => void {
-  updateListeners.add(listener);
-  return () => {
-    updateListeners.delete(listener);
-  };
+export class RequestCacheError extends Error {
+  readonly code: RequestCacheErrorCode;
+  readonly status: number | null;
+  readonly serverCode: string | null;
+  readonly url: string;
+  readonly attempts: number;
+  readonly retryable: boolean;
+  readonly retryAfterMs: number | null;
+  readonly causeError: unknown;
+
+  constructor(params: {
+    readonly code: RequestCacheErrorCode;
+    readonly message: string;
+    readonly url: string;
+    readonly status?: number | null;
+    readonly serverCode?: string | null;
+    readonly attempts?: number;
+    readonly retryable?: boolean;
+    readonly retryAfterMs?: number | null;
+    readonly causeError?: unknown;
+  }) {
+    super(params.message);
+    this.name = 'RequestCacheError';
+    this.code = params.code;
+    this.status = params.status ?? null;
+    this.serverCode = params.serverCode ?? null;
+    this.url = params.url;
+    this.attempts = params.attempts ?? 1;
+    this.retryable = params.retryable ?? false;
+    this.retryAfterMs = params.retryAfterMs ?? null;
+    this.causeError = params.causeError;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
 }
 
-function normalizeCacheKey(
-  url: string,
-  ignoreParams: readonly string[] = DEFAULT_IGNORED_PARAMS
+/**
+ * Type guard verifying whether an unknown caught value is a `RequestCacheError`.
+ */
+export function isRequestCacheError(error: unknown): error is RequestCacheError {
+  return error instanceof RequestCacheError;
+}
+
+/** Canonical invalidation tags shared across all `DATA_HUB` services. */
+export const CACHE_TAGS = Object.freeze({
+  HEALTH: 'health',
+  STATUS: 'status',
+  QUOTES: 'quotes',
+  INSTRUMENTS: 'instruments',
+  OPTIONS_ATM: 'options:atm',
+  OPTIONS_EXPIRIES: 'options:expiries',
+  OPTIONS_CHAIN: 'options:chain',
+  MARKET: 'market',
+  CANDLES: 'candles',
+  NEWS: 'news',
+} as const);
+
+export type CacheTag = (typeof CACHE_TAGS)[keyof typeof CACHE_TAGS];
+
+/**
+ * Builds a normalized per-symbol invalidation tag (e.g. `"symbol:NIFTY 50"`).
+ */
+export function symbolTag(symbol: string): string {
+  return `symbol:${symbol.trim().toUpperCase()}`;
+}
+
+/**
+ * Builds a deterministic canonical cache key from an endpoint path, sorted
+ * query map, and optional view suffix so identical logical requests always
+ * share a single LRU slot and in-flight promise.
+ */
+export function buildRequestCacheKey(
+  endpointPath: string,
+  query?: ApiQueryParams,
+  keySuffix?: string
 ): string {
-  try {
-    const base =
-      typeof location !== 'undefined' && location.origin
-        ? location.origin
-        : 'http://localhost';
-    const parsed = new URL(url, base);
-    for (const param of ignoreParams) {
-      parsed.searchParams.delete(param);
+  const normalizedPath = normalizeEndpointPath(endpointPath);
+  const queryString = serializeQueryParams(query);
+  const baseKey = queryString ? `${normalizedPath}?${queryString}` : normalizedPath;
+  const suffix = typeof keySuffix === 'string' ? keySuffix.trim() : '';
+  return suffix ? `${baseKey}::${suffix}` : baseKey;
+}
+
+/**
+ * Backend machine-readable error codes that represent configuration/auth/input
+ * errors and MUST NOT trigger automatic retries even when HTTP status is 503.
+ */
+const NON_RETRYABLE_SERVER_CODES: ReadonlySet<string> = new Set([
+  'NO_UPSTOX_TOKEN',
+  'TOKEN_EXPIRED',
+  'CORS_FORBIDDEN',
+  'UNKNOWN_SYMBOL',
+  'INVALID_SYMBOL',
+  'INVALID_CATEGORY',
+  'NO_VALID_SYMBOLS',
+  'BAD_REQUEST',
+  'URI_TOO_LONG',
+  'METHOD_NOT_ALLOWED',
+  'NOT_FOUND',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+]);
+
+const DEFAULT_MAX_ENTRIES = 256;
+const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
+const DEFAULT_TTL_MS = 5_000;
+const DEFAULT_SWR_MS = 20_000;
+const ENTRY_BASE_OVERHEAD_BYTES = 256;
+interface ParsedServerErrorBody {
+  readonly serverCode: string | null;
+  readonly serverMessage: string | null;
+}
+
+interface NetworkFetchOutcome<T> {
+  readonly data: T;
+  readonly status: number;
+  readonly notModified: boolean;
+  readonly fetchedAt: number;
+  readonly attempts: number;
+  readonly sizeBytes: number;
+  readonly serverMeta: ServerResponseMeta;
+}
+
+interface ConditionalSnapshot<T> {
+  readonly data: T;
+  readonly etag: string;
+  readonly sizeBytes: number;
+}
+
+/**
+ * Estimates UTF-16 memory footprint of a value without running a full
+ * `JSON.stringify` when the raw wire text length is unavailable (e.g. manual `set`).
+ */
+function estimateObjectBytes(value: unknown): number {
+  const seen = new WeakSet<object>();
+  let budgetNodes = 1_500;
+  let bytes = ENTRY_BASE_OVERHEAD_BYTES;
+
+  function walk(node: unknown): void {
+    if (budgetNodes <= 0 || node === null || node === undefined) {
+      return;
     }
-    parsed.searchParams.sort();
-    parsed.hash = '';
-    return parsed.toString();
-  } catch {
-    return url;
-  }
-}
+    budgetNodes -= 1;
 
-function clearRecordTimer(record: CacheRecord): void {
-  if (record.expiryTimer !== null) {
-    globalThis.clearTimeout(record.expiryTimer);
-    record.expiryTimer = null;
-  }
-}
-
-function abortBackgroundSwr(record: CacheRecord): void {
-  if (
-    record.swrAbortController &&
-    !record.swrAbortController.signal.aborted
-  ) {
-    record.swrAbortController.abort(
-      new DOMException(
-        'Background cache revalidation cancelled.',
-        'AbortError'
-      )
-    );
-  }
-  record.swrAbortController = undefined;
-  record.isRevalidating = false;
-}
-
-function deleteCacheEntry(key: string, expected?: CacheRecord): void {
-  const current = cacheStore.get(key);
-  if (!current) return;
-  if (expected && current !== expected) return;
-
-  clearRecordTimer(current);
-  abortBackgroundSwr(current);
-  cacheStore.delete(key);
-}
-
-function sweepExpired(now: number): void {
-  if (now < nextSweepAt && cacheStore.size <= MAX_CACHE_ENTRIES) {
-    return;
-  }
-
-  nextSweepAt = now + 10_000;
-
-  for (const [key, record] of cacheStore.entries()) {
-    if (record.until > 0 && record.until <= now) {
-      deleteCacheEntry(key, record);
+    const kind = typeof node;
+    if (kind === 'string') {
+      bytes += (node as string).length * 2 + 16;
+      return;
     }
-  }
+    if (kind === 'number' || kind === 'boolean') {
+      bytes += 8;
+      return;
+    }
+    if (kind !== 'object') {
+      bytes += 16;
+      return;
+    }
 
-  if (cacheStore.size > MAX_CACHE_ENTRIES) {
-    const overflow = cacheStore.size - MAX_CACHE_ENTRIES;
-    let removed = 0;
-    for (const [key, record] of cacheStore.entries()) {
-      if (record.until > 0) {
-        deleteCacheEntry(key, record);
-        removed += 1;
-        if (removed >= overflow) break;
+    const obj = node as object;
+    if (seen.has(obj)) {
+      return;
+    }
+    seen.add(obj);
+
+    if (Array.isArray(obj)) {
+      bytes += 32;
+      for (let i = 0; i < obj.length && budgetNodes > 0; i += 1) {
+        walk(obj[i]);
       }
+      return;
     }
-  }
-}
 
-function buildResponse(settled: SettledEntry): Response {
-  const rawBody =
-    settled.body !== undefined
-      ? settled.body
-      : settled.hasParsedJson
-        ? JSON.stringify(settled.parsedJson ?? null) ?? 'null'
-        : '';
-
-  return new Response(
-    NULL_BODY_STATUS.has(settled.status) ? null : rawBody,
-    {
-      status: settled.status,
-      statusText: settled.statusText,
-      headers: settled.headers,
-    }
-  );
-}
-
-function createAbortError(signal?: AbortSignal | null): unknown {
-  if (signal?.reason !== undefined) {
-    return signal.reason;
-  }
-  return new DOMException('The operation was aborted.', 'AbortError');
-}
-
-function parseRetryAfterMs(
-  retryAfterHeader: string | null
-): number | undefined {
-  if (!retryAfterHeader) return undefined;
-  const trimmed = retryAfterHeader.trim();
-  if (!trimmed) return undefined;
-
-  const seconds = Number(trimmed);
-  if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.round(seconds * 1_000);
-  }
-
-  const dateMs = Date.parse(trimmed);
-  if (Number.isFinite(dateMs)) {
-    const deltaMs = dateMs - Date.now();
-    if (deltaMs > 0) {
-      return Math.round(deltaMs);
+    bytes += 48;
+    const record = obj as Record<string, unknown>;
+    for (const [k, v] of Object.entries(record)) {
+      if (budgetNodes <= 0) {
+        break;
+      }
+      bytes += k.length * 2 + 16;
+      walk(v);
     }
   }
 
-  return undefined;
+  walk(value);
+  return bytes;
 }
 
-function computeRetryDelayMs(attempt: number, retryAfterMs?: number): number {
-  if (retryAfterMs !== undefined && retryAfterMs > 0) {
-    return Math.max(
-      MIN_RETRY_DELAY_MS,
-      Math.min(MAX_RETRY_DELAY_MS, retryAfterMs)
-    );
+/**
+ * Extracts structured `{ code, error }` metadata from a JSON error response
+ * without ever throwing on malformed/plain-text error bodies.
+ */
+function parseServerErrorBody(rawText: string): ParsedServerErrorBody {
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed[0] !== '{') {
+    return { serverCode: null, serverMessage: null };
   }
-  return calculateBackoffWithJitter(attempt, 350, MAX_RETRY_DELAY_MS);
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const serverCode =
+      typeof parsed.code === 'string' && parsed.code.trim().length > 0
+        ? parsed.code.trim()
+        : null;
+    const serverMessage =
+      typeof parsed.error === 'string' && parsed.error.trim().length > 0
+        ? parsed.error.trim()
+        : typeof parsed.message === 'string' && parsed.message.trim().length > 0
+          ? parsed.message.trim()
+          : null;
+    return { serverCode, serverMessage };
+  } catch {
+    return { serverCode: null, serverMessage: null };
+  }
 }
 
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return Promise.reject(createAbortError(signal));
+/**
+ * Detects Cloudflare Pages SPA HTML fallback responses (`index.html`) accidentally
+ * returned with `200 OK` when `VITE_API_BASE` is misconfigured in production.
+ */
+function looksLikeHtmlDocument(contentType: string, rawText: string): boolean {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return true;
+  }
+  const head = rawText.slice(0, 128).trimStart().toLowerCase();
+  return head.startsWith('<!doctype html') || head.startsWith('<html');
+}
+
+/**
+ * Abort-aware timer delay used between exponential backoff retry attempts.
+ */
+function sleepWithSignal(delayMs: number, signal?: AbortSignal | null): Promise<void> {
+  if (delayMs <= 0) {
+    return Promise.resolve();
+  }
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('Request aborted during retry backoff.'));
   }
 
   return new Promise<void>((resolve, reject) => {
-    const timer = globalThis.setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
+    let timerId: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+    const onAbort = (): void => {
+      if (timerId !== null) {
+        globalThis.clearTimeout(timerId);
+        timerId = null;
+      }
+      reject(signal?.reason ?? new Error('Request aborted during retry backoff.'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    timerId = globalThis.setTimeout(() => {
+      timerId = null;
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
       resolve();
-    }, ms);
-
-    const onAbort = (): void => {
-      globalThis.clearTimeout(timer);
-      reject(createAbortError(signal));
-    };
-
-    signal.addEventListener('abort', onAbort, { once: true });
+    }, delayMs);
   });
 }
 
-function parseAndCacheJson(settled: SettledEntry): void {
-  if (settled.hasParsedJson) return;
-
-  if (NULL_BODY_STATUS.has(settled.status)) {
-    settled.parsedJson = null;
-    settled.hasParsedJson = true;
-    settled.jsonParseError = false;
-    return;
-  }
-
-  const rawBody = settled.body ?? '';
-  if (rawBody.trim().length === 0) {
-    settled.parsedJson = null;
-    settled.hasParsedJson = true;
-    settled.jsonParseError = true;
-    return;
-  }
-
-  try {
-    settled.parsedJson = JSON.parse(rawBody) as unknown;
-    settled.hasParsedJson = true;
-    settled.jsonParseError = false;
-    if (settled.status >= 200 && settled.status < 300) {
-      settled.body = undefined;
-    }
-  } catch {
-    settled.parsedJson = null;
-    settled.hasParsedJson = true;
-    settled.jsonParseError = true;
-  }
-}
-
-function deepCloneFallback(
-  value: unknown,
-  seen = new WeakMap<object, unknown>()
-): unknown {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (seen.has(value)) {
-    return seen.get(value);
-  }
-  if (value instanceof Date) {
-    return new Date(value.getTime());
-  }
-  if (Array.isArray(value)) {
-    const copy: unknown[] = new Array(value.length);
-    seen.set(value, copy);
-    for (let i = 0; i < value.length; i += 1) {
-      copy[i] = deepCloneFallback(value[i], seen);
-    }
-    return copy;
-  }
-
-  const source = value as Record<string, unknown>;
-  const copy: Record<string, unknown> = {};
-  seen.set(value, copy);
-  for (const key of Object.keys(source)) {
-    Object.defineProperty(copy, key, {
-      value: deepCloneFallback(source[key], seen),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-  }
-  return copy;
-}
-
-function cloneDataPayload<T>(source: unknown, shouldClone = true): T | null {
-  if (source === null || source === undefined) return null;
-  if (!shouldClone || typeof source !== 'object') {
-    return source as T;
-  }
-  if (typeof structuredClone === 'function') {
-    try {
-      return structuredClone(source) as T;
-    } catch {
-      // Fall back to deepCloneFallback.
-    }
-  }
-  return deepCloneFallback(source) as T;
-}
-
-function mergeHeadersWithEtag(
-  baseHeaders: HeadersInit | undefined,
-  etag?: string
-): HeadersInit | undefined {
-  if (!etag) return baseHeaders;
-  const headers = new Headers(baseHeaders);
-  if (!headers.has(SERVER_HEADERS.IF_NONE_MATCH)) {
-    headers.set(SERVER_HEADERS.IF_NONE_MATCH, etag);
-  }
-  return headers;
-}
-function formatJsonResult<T>(
-  settled: SettledEntry,
-  shouldClone = true
-): SharedJsonResult<T> {
-  const ok =
-    (settled.status >= 200 && settled.status < 300) ||
-    Boolean(settled.notModified && settled.hasParsedJson);
-
-  parseAndCacheJson(settled);
-
-  const meta = {
-    ...(settled.retryAfterMs !== undefined
-      ? { retryAfterMs: settled.retryAfterMs }
-      : {}),
-    ...(settled.etag !== undefined ? { etag: settled.etag } : {}),
-    ...(settled.notModified ? { notModified: true } : {}),
-    ...(settled.refreshThrottled ? { refreshThrottled: true } : {}),
-  };
-
-  if (settled.jsonParseError) {
-    return {
-      ok: false,
-      status: settled.status,
-      data: null,
-      error: ok
-        ? 'Invalid JSON response'
-        : settled.statusText || `HTTP ${settled.status}`,
-      ...meta,
-    };
-  }
-
-  if (!ok) {
-    const errorPayload = settled.parsedJson as Record<string, unknown> | null;
-    const message =
-      (errorPayload &&
-        typeof errorPayload.error === 'string' &&
-        errorPayload.error) ||
-      settled.statusText ||
-      `HTTP ${settled.status}`;
-
-    return {
-      ok: false,
-      status: settled.status,
-      data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
-      error: message,
-      ...meta,
-    };
-  }
-
-  return {
-    ok: true,
-    status: settled.status,
-    data: cloneDataPayload<T>(settled.parsedJson, shouldClone),
-    ...meta,
-  };
-}
-
-function awaitWithCallerSignal(
-  key: string,
-  record: CacheRecord,
-  callerSignal?: AbortSignal | null
-): Promise<SettledEntry> {
-  if (callerSignal?.aborted) {
-    return Promise.reject(createAbortError(callerSignal));
-  }
-  if (record.settledValue && record.until > 0) {
-    return Promise.resolve(record.settledValue);
-  }
-
-  record.totalWaiters += 1;
-
-  if (!callerSignal) {
-    return record.promise.finally(() => {
-      record.totalWaiters = Math.max(0, record.totalWaiters - 1);
-    });
-  }
-
-  return new Promise<SettledEntry>((resolve, reject) => {
-    let settled = false;
-
-    const releaseWaiter = (): void => {
-      record.totalWaiters = Math.max(0, record.totalWaiters - 1);
-    };
-
-    const onAbort = (): void => {
-      if (settled) return;
-      settled = true;
-      releaseWaiter();
-
-      if (
-        record.totalWaiters === 0 &&
-        record.until === 0 &&
-        !record.isRevalidating
-      ) {
-        deleteCacheEntry(key, record);
-        record.abortController.abort(createAbortError(callerSignal));
-      }
-
-      reject(createAbortError(callerSignal));
-    };
-
-    callerSignal.addEventListener('abort', onAbort, { once: true });
-
-    record.promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        callerSignal.removeEventListener('abort', onAbort);
-        releaseWaiter();
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        callerSignal.removeEventListener('abort', onAbort);
-        releaseWaiter();
-        reject(error);
-      }
-    );
-  });
-}
-
-async function executeFetchWithRetry(
-  url: string,
-  restInit: RequestInit,
-  timeoutMs: number,
-  maxRetries: number,
-  sharedSignal: AbortSignal
-): Promise<SettledEntry> {
-  if (!isBrowserOnline()) {
-    throw new TypeError('NetworkError: Browser is offline');
-  }
-
-  let attempt = 0;
-
-  for (;;) {
-    const { signal: attemptSignal, cleanup } = createTimeoutSignal(
-      timeoutMs,
-      sharedSignal
-    );
-
-    try {
-      const response = await fetch(url, {
-        ...restInit,
-        signal: attemptSignal,
-      });
-
-      const body =
-        response.status === 304 ? '' : await response.text();
-
-      const retryAfterMs = parseRetryAfterMs(
-        response.headers?.get?.(SERVER_HEADERS.RETRY_AFTER) ?? null
-      );
-
-      const etagHeader =
-        response.headers?.get?.(SERVER_HEADERS.ETAG)?.trim() || undefined;
-
-      const throttledHeader =
-        response.headers?.get?.(SERVER_HEADERS.X_REFRESH_THROTTLED)?.trim() ===
-        '1';
-
-      const cacheControl = (
-        response.headers?.get?.('cache-control') || ''
-      ).toLowerCase();
-
-      const noStoreHeader =
-        cacheControl.includes('no-store') ||
-        cacheControl.includes('no-cache');
-
-      const settled: SettledEntry = {
-        status: response.status,
-        statusText: response.statusText ?? '',
-        headers:
-          response.headers && typeof response.headers.entries === 'function'
-            ? [...response.headers.entries()]
-            : [],
-        body,
-        noStoreHeader,
-        notModified: response.status === 304,
-        refreshThrottled: throttledHeader || undefined,
-        ...(etagHeader ? { etag: etagHeader } : {}),
-        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      };
-
-      if (
-        !response.ok &&
-        response.status !== 304 &&
-        attempt < maxRetries &&
-        !sharedSignal.aborted &&
-        isBrowserOnline() &&
-        isRetryableFailure(response.status) &&
-        (retryAfterMs === undefined || retryAfterMs <= MAX_RETRY_DELAY_MS) &&
-        retryBudget.canRetry()
-      ) {
-        retryBudget.recordRetryAttempt();
-        const waitMs = computeRetryDelayMs(attempt, retryAfterMs);
-        attempt += 1;
-        await sleepAbortable(waitMs, sharedSignal);
-        continue;
-      }
-
-      if (response.ok || response.status === 304) {
-        retryBudget.recordSuccess();
-      }
-
-      return settled;
-    } catch (error: unknown) {
-      if (
-        attempt < maxRetries &&
-        !sharedSignal.aborted &&
-        isBrowserOnline() &&
-        !isAbortError(error) &&
-        isRetryableFailure(undefined, error) &&
-        retryBudget.canRetry()
-      ) {
-        retryBudget.recordRetryAttempt();
-        const waitMs = computeRetryDelayMs(attempt);
-        attempt += 1;
-        await sleepAbortable(waitMs, sharedSignal);
-        continue;
-      }
-
-      throw error;
-    } finally {
-      cleanup();
-    }
-  }
-}
-
-function getOrStartRequest(
-  url: string,
-  init: RequestInit,
-  options: SharedFetchOptions
-): { key: string; record: CacheRecord } {
+/**
+ * Executes a single logical HTTP request with timeout enforcement, CORS-safe
+ * header filtering, weak ETag `304 Not Modified` handling, HTML-fallback guard,
+ * and budget-capped retries on transient failures.
+ */
+async function executeHttpJson<T>(params: {
+  readonly url: string;
+  readonly method: HttpMethod;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal | null;
+  readonly headers?: Readonly<Record<string, string | null | undefined>>;
+  readonly body?: unknown;
+  readonly maxAttempts: number;
+  readonly disableRetry: boolean;
+  readonly conditionalSnapshot: ConditionalSnapshot<T> | null;
+  readonly fetchImpl: typeof fetch;
+  readonly retryBudget: RetryBudget;
+  readonly now: () => number;
+  readonly onNetworkAttempt: () => void;
+  readonly onRetryAttempt: () => void;
+}): Promise<NetworkFetchOutcome<T>> {
   const {
-    ttlMs = DEFAULT_TTL_MS,
-    swrMs = DEFAULT_SWR_MS,
-    ignoreParams = DEFAULT_IGNORED_PARAMS,
-    timeoutMs = API_TIMEOUTS.DEFAULT,
-    bypassCache = false,
-    retries = 1,
-    tags = [],
-    respectCacheControl = false,
-  } = options;
+    url,
+    method,
+    timeoutMs,
+    signal,
+    body,
+    disableRetry,
+    conditionalSnapshot,
+    fetchImpl,
+    retryBudget,
+    now,
+    onNetworkAttempt,
+    onRetryAttempt,
+  } = params;
 
-  const safeTtl = Math.max(
-    0,
-    Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS
-  );
-  const safeSwr = Math.max(
-    0,
-    Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS
-  );
-  const now = Date.now();
-
-  sweepExpired(now);
-
-  const key = normalizeCacheKey(url, ignoreParams);
-  const existing = cacheStore.get(key);
-  const safeRetries = Number.isFinite(retries)
-    ? Math.max(0, Math.min(2, Math.floor(retries)))
+  const canRetryMethod = !disableRetry && isIdempotentMethod(method);
+  const totalAttempts = canRetryMethod
+    ? Math.max(1, Math.min(5, Math.floor(params.maxAttempts)))
     : 1;
 
-  const { signal: _callerSignal, ...restInit } = init;
-
-  if (existing) {
-    for (const tag of tags) {
-      existing.tags.add(tag);
-    }
-
-    const isInFlight = existing.until === 0;
-    const isFresh = existing.freshUntil > now;
-    const isStale = !isFresh && existing.staleUntil > now;
-
-    if (!bypassCache) {
-      if (isInFlight || isFresh) {
-        totalHits += 1;
-        cacheStore.delete(key);
-        cacheStore.set(key, existing);
-        return { key, record: existing };
-      }
-
-      if (isStale && existing.settledValue) {
-        totalSwrHits += 1;
-
-        if (!existing.isRevalidating) {
-          existing.isRevalidating = true;
-          const currentSeq = ++existing.revalidateSeq;
-          const swrAbort = new AbortController();
-          existing.swrAbortController = swrAbort;
-
-          const revalInit: RequestInit = {
-            ...restInit,
-            headers: mergeHeadersWithEtag(
-              restInit.headers,
-              existing.settledValue.etag
-            ),
-          };
-
-          executeFetchWithRetry(
-            url,
-            revalInit,
-            timeoutMs,
-            safeRetries,
-            swrAbort.signal
-          )
-            .then((settled) => {
-              if (
-                swrAbort.signal.aborted ||
-                cacheStore.get(key) !== existing ||
-                existing.revalidateSeq !== currentSeq
-              ) {
-                return;
-              }
-
-              const settledAt = Date.now();
-
-              if (settled.status === 304 && existing.settledValue) {
-                existing.settledValue = {
-                  ...existing.settledValue,
-                  etag: settled.etag ?? existing.settledValue.etag,
-                  notModified: true,
-                  refreshThrottled: settled.refreshThrottled,
-                };
-                existing.promise = Promise.resolve(existing.settledValue);
-                existing.freshUntil = settledAt + safeTtl;
-                existing.staleUntil = settledAt + safeTtl + safeSwr;
-                existing.until = existing.staleUntil;
-
-                clearRecordTimer(existing);
-                existing.expiryTimer = globalThis.setTimeout(
-                  () => deleteCacheEntry(key, existing),
-                  safeTtl + safeSwr + 50
-                );
-
-                notifyCacheUpdate({
-                  key,
-                  status: 304,
-                  timestamp: settledAt,
-                  tags: Array.from(existing.tags),
-                  notModified: true,
-                });
-                return;
-              }
-
-              if (settled.status >= 200 && settled.status < 300) {
-                if (respectCacheControl && settled.noStoreHeader) {
-                  deleteCacheEntry(key, existing);
-                  return;
-                }
-
-                existing.settledValue = settled;
-                existing.promise = Promise.resolve(settled);
-                existing.freshUntil = settledAt + safeTtl;
-                existing.staleUntil = settledAt + safeTtl + safeSwr;
-                existing.until = existing.staleUntil;
-
-                clearRecordTimer(existing);
-                existing.expiryTimer = globalThis.setTimeout(
-                  () => deleteCacheEntry(key, existing),
-                  safeTtl + safeSwr + 50
-                );
-
-                notifyCacheUpdate({
-                  key,
-                  status: settled.status,
-                  timestamp: settledAt,
-                  tags: Array.from(existing.tags),
-                });
-              }
-            })
-            .catch(() => {
-              // Retain previous cached entry until its stale window expires.
-            })
-            .finally(() => {
-              if (existing.swrAbortController === swrAbort) {
-                existing.swrAbortController = undefined;
-                existing.isRevalidating = false;
-              }
-            });
-        }
-
-        cacheStore.delete(key);
-        cacheStore.set(key, existing);
-        return { key, record: existing };
-      }
-    }
-
-    deleteCacheEntry(key, existing);
+  const baseHeaders: Record<string, string | null | undefined> = {
+    ...(params.headers ?? {}),
+  };
+  if (conditionalSnapshot && method === 'GET' && !baseHeaders['If-None-Match'] && !baseHeaders['if-none-match']) {
+    baseHeaders['If-None-Match'] = conditionalSnapshot.etag;
   }
 
-  totalMisses += 1;
+  let serializedBody: string | undefined;
+  if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
+    if (typeof body === 'string') {
+      serializedBody = body;
+    } else {
+      serializedBody = JSON.stringify(body);
+      if (!baseHeaders['Content-Type'] && !baseHeaders['content-type']) {
+        baseHeaders['Content-Type'] = 'application/json';
+      }
+    }
+  }
 
-  const sharedAbort = new AbortController();
-  const initialTags = new Set<string>(tags);
+  const safeHeaders = buildSafeHeaders(baseHeaders);
+  retryBudget.recordRequest(now());
 
-  const record: CacheRecord = {
-    until: 0,
-    freshUntil: 0,
-    staleUntil: 0,
-    revalidateSeq: 0,
-    abortController: sharedAbort,
-    totalWaiters: 0,
-    expiryTimer: null,
-    tags: initialTags,
+  let lastError: RequestCacheError | null = null;
 
-    promise: executeFetchWithRetry(
-      url,
-      restInit,
-      timeoutMs,
-      safeRetries,
-      sharedAbort.signal
-    )
-      .then((settled) => {
+  for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      throw new RequestCacheError({
+        code: 'ABORTED',
+        message: 'Request was aborted before dispatch.',
+        url,
+        attempts: attempt,
+        retryable: false,
+        causeError: signal.reason,
+      });
+    }
+
+    onNetworkAttempt();
+    const requestSignal = createRequestSignal(timeoutMs, signal);
+
+    try {
+      const response = await fetchImpl(url, {
+        method,
+        headers: safeHeaders,
+        body: serializedBody,
+        signal: requestSignal.signal,
+        cache: 'no-store',
+      });
+
+      const responseTime = now();
+      const serverMeta = extractServerResponseMeta(response.headers, responseTime);
+
+      // 304 Not Modified: reuse snapshotted cached payload with zero JSON parse
+      if (response.status === 304) {
+        if (!conditionalSnapshot) {
+          throw new RequestCacheError({
+            code: 'NOT_MODIFIED_WITHOUT_CACHE',
+            message: `Received 304 Not Modified for "${url}" without a cached snapshot.`,
+            url,
+            status: 304,
+            attempts: attempt,
+            retryable: false,
+          });
+        }
+
+        const effectiveMeta: ServerResponseMeta = {
+          ...serverMeta,
+          etag: serverMeta.etag ?? conditionalSnapshot.etag,
+        };
+
+        return {
+          data: conditionalSnapshot.data,
+          status: 304,
+          notModified: true,
+          fetchedAt: responseTime,
+          attempts: attempt,
+          sizeBytes: conditionalSnapshot.sizeBytes,
+          serverMeta: effectiveMeta,
+        };
+      }
+
+      if (method === 'HEAD' && response.ok) {
+        return {
+          data: undefined as unknown as T,
+          status: response.status,
+          notModified: false,
+          fetchedAt: responseTime,
+          attempts: attempt,
+          sizeBytes: ENTRY_BASE_OVERHEAD_BYTES,
+          serverMeta,
+        };
+      }
+
+      const rawText = await response.text();
+      const contentType = response.headers.get('content-type') ?? '';
+
+      if (!response.ok) {
+        const parsedErr = parseServerErrorBody(rawText);
+        const nonRetryableCode =
+          parsedErr.serverCode !== null &&
+          NON_RETRYABLE_SERVER_CODES.has(parsedErr.serverCode);
+
+        const retryable =
+          canRetryMethod &&
+          !nonRetryableCode &&
+          isRetryableStatus(response.status);
+
+        const errorObj = new RequestCacheError({
+          code: 'HTTP_ERROR',
+          message:
+            parsedErr.serverMessage ??
+            `HTTP ${response.status} while requesting ${url}`,
+          url,
+          status: response.status,
+          serverCode: parsedErr.serverCode,
+          attempts: attempt,
+          retryable,
+          retryAfterMs: serverMeta.retryAfterMs,
+        });
+
         if (
-          cacheStore.get(key) !== record ||
-          record.revalidateSeq !== 0
+          retryable &&
+          attempt < totalAttempts &&
+          retryBudget.consumeRetry(now())
         ) {
-          return settled;
+          onRetryAttempt();
+          const delayMs = computeRetryDelayMs(attempt, {
+            retryAfterMs: serverMeta.retryAfterMs,
+          });
+          await sleepWithSignal(delayMs, signal);
+          continue;
         }
 
-        const isOk = settled.status >= 200 && settled.status < 300;
-        const blockedByHeader =
-          respectCacheControl && Boolean(settled.noStoreHeader);
-        const totalWindow = safeTtl + safeSwr;
+        throw errorObj;
+      }
 
-        if (isOk && totalWindow > 0 && !blockedByHeader) {
-          const settledAt = Date.now();
-          record.freshUntil = settledAt + safeTtl;
-          record.staleUntil = settledAt + totalWindow;
-          record.until = record.staleUntil;
-          record.settledValue = settled;
+      if (looksLikeHtmlDocument(contentType, rawText)) {
+        throw new RequestCacheError({
+          code: 'SPA_HTML_FALLBACK',
+          message:
+            'Received HTML document instead of API JSON (check VITE_API_BASE backend URL configuration).',
+          url,
+          status: response.status,
+          attempts: attempt,
+          retryable: false,
+        });
+      }
 
-          record.expiryTimer = globalThis.setTimeout(() => {
-            deleteCacheEntry(key, record);
-          }, totalWindow + 50);
-        } else {
-          deleteCacheEntry(key, record);
-        }
+      let parsedData: T;
+      try {
+        parsedData = JSON.parse(rawText) as T;
+      } catch (parseErr) {
+        throw new RequestCacheError({
+          code: 'INVALID_JSON_RESPONSE',
+          message: `Malformed JSON payload returned from ${url}.`,
+          url,
+          status: response.status,
+          attempts: attempt,
+          retryable: false,
+          causeError: parseErr,
+        });
+      }
 
-        return settled;
-      })
-      .catch((error) => {
-        if (record.revalidateSeq === 0) {
-          deleteCacheEntry(key, record);
-        }
-        throw error;
-      }),
+      return {
+        data: parsedData,
+        status: response.status,
+        notModified: false,
+        fetchedAt: responseTime,
+        attempts: attempt,
+        sizeBytes: rawText.length * 2 + ENTRY_BASE_OVERHEAD_BYTES,
+        serverMeta,
+      };
+    } catch (caught) {
+      if (isRequestCacheError(caught)) {
+        throw caught;
+      }
+
+      // Caller-initiated abort is never retried.
+      if (signal?.aborted) {
+        throw new RequestCacheError({
+          code: 'ABORTED',
+          message: 'Request aborted by caller.',
+          url,
+          attempts: attempt,
+          retryable: false,
+          causeError: caught,
+        });
+      }
+
+      const timedOut = requestSignal.didTimeout() || isTimeoutAbortError(caught);
+      if (isAbortError(caught) && !timedOut) {
+        throw new RequestCacheError({
+          code: 'ABORTED',
+          message: 'Request aborted.',
+          url,
+          attempts: attempt,
+          retryable: false,
+          causeError: caught,
+        });
+      }
+
+      const retryable = canRetryMethod;
+      lastError = new RequestCacheError({
+        code: timedOut ? 'TIMEOUT' : 'NETWORK_ERROR',
+        message: timedOut
+          ? `Request timed out after ${timeoutMs}ms (${url}).`
+          : caught instanceof Error && caught.message
+            ? caught.message
+            : `Network failure while requesting ${url}.`,
+        url,
+        attempts: attempt,
+        retryable,
+        causeError: caught,
+      });
+
+      if (
+        retryable &&
+        attempt < totalAttempts &&
+        retryBudget.consumeRetry(now())
+      ) {
+        onRetryAttempt();
+        const delayMs = computeRetryDelayMs(attempt);
+        await sleepWithSignal(delayMs, signal);
+        continue;
+      }
+
+      throw lastError;
+    } finally {
+      requestSignal.cleanup();
+    }
+  }
+
+  throw (
+    lastError ??
+    new RequestCacheError({
+      code: 'NETWORK_ERROR',
+      message: `Exhausted retry attempts for ${url}.`,
+      url,
+      attempts: totalAttempts,
+      retryable: false,
+    })
+  );
+}
+interface CacheRecord<T> {
+  readonly key: string;
+  readonly url: string;
+  readonly data: T;
+  readonly fetchedAt: number;
+  readonly freshUntil: number;
+  readonly staleUntil: number;
+  readonly etag: string | null;
+  readonly sizeBytes: number;
+  readonly tags: ReadonlySet<string>;
+  readonly serverMeta: ServerResponseMeta;
+}
+
+interface InFlightRecord<T> {
+  readonly key: string;
+  readonly url: string;
+  readonly controller: AbortController;
+  readonly promise: Promise<CacheFetchResult<T>>;
+  refCount: number;
+  backgroundRetained: boolean;
+}
+
+/**
+ * Creates an isolated, bounded O(1) LRU + SWR HTTP JSON cache instance with
+ * in-flight GET deduplication, ref-counted `AbortSignal` cancellation, weak
+ * ETag `304 Not Modified` revalidation, and O(K) tag-based invalidation.
+ */
+export function createRequestCache(
+  config?: RequestCacheConfig
+): RequestCacheInstance {
+  const maxEntries = Math.max(
+    16,
+    Math.floor(config?.maxEntries ?? DEFAULT_MAX_ENTRIES)
+  );
+  const maxBytes = Math.max(
+    256 * 1024,
+    Math.floor(config?.maxBytes ?? DEFAULT_MAX_BYTES)
+  );
+  const defaultTtlMs = Math.max(
+    0,
+    Math.floor(config?.defaultTtlMs ?? DEFAULT_TTL_MS)
+  );
+  const defaultSwrMs = Math.max(
+    0,
+    Math.floor(config?.defaultSwrMs ?? DEFAULT_SWR_MS)
+  );
+  const retryBudget = config?.retryBudget ?? apiRetryBudget;
+  const now = config?.now ?? Date.now;
+
+  const resolveFetch = (): typeof fetch => {
+    if (config?.fetchImpl) {
+      return config.fetchImpl;
+    }
+    if (typeof globalThis.fetch !== 'function') {
+      throw new Error('Global fetch API is unavailable in this runtime.');
+    }
+    return globalThis.fetch.bind(globalThis);
   };
 
-  cacheStore.set(key, record);
-  return { key, record };
-}
+  /** Insertion-ordered LRU store (oldest at head, most-recently-used at tail). */
+  const entries = new Map<string, CacheRecord<unknown>>();
+  /** Reverse index mapping logical tags -> Set of cache keys for O(K) invalidation. */
+  const tagIndex = new Map<string, Set<string>>();
+  /** Active deduplicated in-flight GET requests keyed by canonical cache key. */
+  const inFlight = new Map<string, InFlightRecord<unknown>>();
 
-function isShareableInit(init: RequestInit): boolean {
-  if ((init.method || 'GET').toUpperCase() !== 'GET') {
-    return false;
-  }
+  let totalBytes = 0;
 
-  return Object.keys(init).every((key) => {
-    if (key === 'method' || key === 'signal' || key === 'cache') {
-      return true;
+  const stats = {
+    cacheHitsFresh: 0,
+    cacheHitsStale: 0,
+    cacheMisses: 0,
+    dedupedJoins: 0,
+    networkRequests: 0,
+    notModified304Count: 0,
+    retryAttemptsCount: 0,
+    evictionsCount: 0,
+    invalidationsCount: 0,
+    errorsCount: 0,
+  };
+
+  function normalizeTags(rawTags?: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    if (!rawTags) {
+      return out;
     }
-    if (key === 'headers' && init.headers) {
-      const h = new Headers(init.headers);
-      for (const name of h.keys()) {
-        const lower = name.toLowerCase();
-        if (lower !== 'accept' && lower !== 'if-none-match') {
-          return false;
-        }
+    for (const raw of rawTags) {
+      const cleaned = typeof raw === 'string' ? raw.trim() : '';
+      if (cleaned) {
+        out.add(cleaned);
       }
-      return true;
     }
-    return false;
-  });
-}
-
-/**
- * Executes a deduplicated, SWR-capable GET fetch returning a standard Response.
- */
-export async function sharedFetch(
-  url: string,
-  init: RequestInit = {},
-  options: SharedFetchOptions = {}
-): Promise<Response> {
-  if (!isShareableInit(init) || typeof Response === 'undefined') {
-    return fetch(url, init);
-  }
-  if (init.signal?.aborted) {
-    throw createAbortError(init.signal);
+    return out;
   }
 
-  const { key, record } = getOrStartRequest(url, init, options);
-  const settled = await awaitWithCallerSignal(key, record, init.signal);
-  return buildResponse(settled);
-}
-
-/**
- * Executes a deduplicated, SWR & ETag-aware fetch returning a normalized JSON
- * envelope with server metadata (etag, notModified, refreshThrottled).
- */
-export async function sharedFetchJson<T = unknown>(
-  url: string,
-  init: RequestInit = {},
-  options: SharedFetchOptions = {}
-): Promise<SharedJsonResult<T>> {
-  if (init.signal?.aborted) {
-    throw createAbortError(init.signal);
+  function unindexRecordTags(record: CacheRecord<unknown>): void {
+    for (const tag of record.tags) {
+      const bucket = tagIndex.get(tag);
+      if (!bucket) {
+        continue;
+      }
+      bucket.delete(record.key);
+      if (bucket.size === 0) {
+        tagIndex.delete(tag);
+      }
+    }
   }
 
-  const shouldClone = options.clonePayload ?? true;
-  const method = (init.method || 'GET').toUpperCase();
+  function indexRecordTags(record: CacheRecord<unknown>): void {
+    for (const tag of record.tags) {
+      let bucket = tagIndex.get(tag);
+      if (!bucket) {
+        bucket = new Set<string>();
+        tagIndex.set(tag, bucket);
+      }
+      bucket.add(record.key);
+    }
+  }
 
-  if (!isShareableInit(init)) {
-    const { signal: callerSignal, ...restInit } = init;
-    const timeoutMs = options.timeoutMs ?? API_TIMEOUTS.DEFAULT;
-    const maxRetries = Math.max(
-      0,
-      Math.min(2, Math.floor(method === 'GET' ? options.retries ?? 1 : 0))
-    );
+  function deleteEntryInternal(key: string): boolean {
+    const existing = entries.get(key);
+    if (!existing) {
+      return false;
+    }
+    entries.delete(key);
+    totalBytes = Math.max(0, totalBytes - existing.sizeBytes);
+    unindexRecordTags(existing);
+    return true;
+  }
 
-    const abortController = new AbortController();
-    const onCallerAbort = (): void => {
-      abortController.abort(createAbortError(callerSignal));
+  function touchEntry(record: CacheRecord<unknown>): void {
+    entries.delete(record.key);
+    entries.set(record.key, record);
+  }
+
+  function evictIfNeeded(protectedKey?: string): void {
+    if (entries.size <= maxEntries && totalBytes <= maxBytes) {
+      return;
+    }
+    for (const candidateKey of entries.keys()) {
+      if (entries.size <= maxEntries && totalBytes <= maxBytes) {
+        break;
+      }
+      if (candidateKey === protectedKey && entries.size > 1) {
+        continue;
+      }
+      if (deleteEntryInternal(candidateKey)) {
+        stats.evictionsCount += 1;
+      }
+    }
+  }
+
+  function storeRecord<T>(record: CacheRecord<T>): void {
+    // Never cache a single pathological entry larger than the entire byte cap.
+    if (record.sizeBytes > maxBytes) {
+      deleteEntryInternal(record.key);
+      return;
+    }
+
+    if (entries.has(record.key)) {
+      deleteEntryInternal(record.key);
+    }
+    entries.set(record.key, record as CacheRecord<unknown>);
+    totalBytes += record.sizeBytes;
+    indexRecordTags(record as CacheRecord<unknown>);
+    evictIfNeeded(record.key);
+  }
+
+  function toEntryMeta(record: CacheRecord<unknown>): CacheEntryMeta {
+    return {
+      key: record.key,
+      url: record.url,
+      fetchedAt: record.fetchedAt,
+      freshUntil: record.freshUntil,
+      staleUntil: record.staleUntil,
+      etag: record.etag,
+      sizeBytes: record.sizeBytes,
+      tags: [...record.tags],
     };
-    if (callerSignal) {
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  /**
+   * Attaches a caller with an optional `AbortSignal` to a shared in-flight
+   * request using reference counting. The underlying fetch aborts only when
+   * every attached foreground caller cancels and no background SWR owns it.
+   */
+  function attachCaller<T>(
+    flight: InFlightRecord<T>,
+    callerSignal: AbortSignal | null | undefined,
+    deduped: boolean
+  ): Promise<CacheFetchResult<T>> {
+    if (callerSignal?.aborted) {
+      return Promise.reject(
+        new RequestCacheError({
+          code: 'ABORTED',
+          message: 'Request aborted by caller.',
+          url: flight.url,
+          attempts: 0,
+          retryable: false,
+          causeError: callerSignal.reason,
+        })
+      );
+    }
+
+    flight.refCount += 1;
+
+    return new Promise<CacheFetchResult<T>>((resolve, reject) => {
+      let settled = false;
+
+      const releaseRef = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (callerSignal) {
+          callerSignal.removeEventListener('abort', onCallerAbort);
+        }
+        flight.refCount = Math.max(0, flight.refCount - 1);
+      };
+
+      const onCallerAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        releaseRef();
+        if (flight.refCount === 0 && !flight.backgroundRetained) {
+          if (inFlight.get(flight.key) === (flight as InFlightRecord<unknown>)) {
+            inFlight.delete(flight.key);
+          }
+          if (!flight.controller.signal.aborted) {
+            flight.controller.abort(callerSignal?.reason);
+          }
+        }
+        reject(
+          new RequestCacheError({
+            code: 'ABORTED',
+            message: 'Request aborted by caller.',
+            url: flight.url,
+            attempts: 0,
+            retryable: false,
+            causeError: callerSignal?.reason,
+          })
+        );
+      };
+
+      if (callerSignal) {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+
+      flight.promise.then(
+        (result) => {
+          if (settled) {
+            return;
+          }
+          releaseRef();
+          resolve(deduped ? { ...result, deduped: true } : result);
+        },
+        (err: unknown) => {
+          if (settled) {
+            return;
+          }
+          releaseRef();
+          reject(err);
+        }
+      );
+    });
+  }
+
+  /**
+   * Launches a shared deduplicated GET network flight and updates the LRU cache
+   * atomically on success (including `304 Not Modified` freshness renewal).
+   */
+  function startInFlightGet<T>(params: {
+    readonly key: string;
+    readonly url: string;
+    readonly ttlMs: number;
+    readonly swrMs: number;
+    readonly timeoutMs: number;
+    readonly headers?: Readonly<Record<string, string | null | undefined>>;
+    readonly tags: Set<string>;
+    readonly maxAttempts: number;
+    readonly disableRetry: boolean;
+    readonly conditionalSnapshot: ConditionalSnapshot<T> | null;
+    readonly backgroundRetained: boolean;
+  }): InFlightRecord<T> {
+    const controller = new AbortController();
+
+    const promise = executeHttpJson<T>({
+      url: params.url,
+      method: 'GET',
+      timeoutMs: params.timeoutMs,
+      signal: controller.signal,
+      headers: params.headers,
+      maxAttempts: params.maxAttempts,
+      disableRetry: params.disableRetry,
+      conditionalSnapshot: params.conditionalSnapshot,
+      fetchImpl: resolveFetch(),
+      retryBudget,
+      now,
+      onNetworkAttempt: () => {
+        stats.networkRequests += 1;
+      },
+      onRetryAttempt: () => {
+        stats.retryAttemptsCount += 1;
+      },
+    })
+      .then((outcome): CacheFetchResult<T> => {
+        if (outcome.notModified) {
+          stats.notModified304Count += 1;
+        }
+
+        const freshUntil = outcome.fetchedAt + params.ttlMs;
+        const staleUntil = freshUntil + params.swrMs;
+
+        if (params.ttlMs > 0 || params.swrMs > 0 || outcome.serverMeta.etag !== null) {
+          const existing = entries.get(params.key);
+          const mergedTags = new Set<string>(params.tags);
+          if (existing) {
+            for (const t of existing.tags) {
+              mergedTags.add(t);
+            }
+          }
+
+          storeRecord<T>({
+            key: params.key,
+            url: params.url,
+            data: outcome.data,
+            fetchedAt: outcome.fetchedAt,
+            freshUntil,
+            staleUntil,
+            etag: outcome.serverMeta.etag,
+            sizeBytes: outcome.sizeBytes,
+            tags: mergedTags,
+            serverMeta: outcome.serverMeta,
+          });
+        }
+
+        return {
+          data: outcome.data,
+          key: params.key,
+          url: params.url,
+          status: outcome.status,
+          fromCache: false,
+          stale: false,
+          notModified: outcome.notModified,
+          deduped: false,
+          source: outcome.notModified ? 'revalidated-304' : 'network',
+          fetchedAt: outcome.fetchedAt,
+          ageMs: 0,
+          attempts: outcome.attempts,
+          serverMeta: outcome.serverMeta,
+        };
+      })
+      .catch((err: unknown) => {
+        stats.errorsCount += 1;
+        throw err;
+      })
+      .finally(() => {
+        const active = inFlight.get(params.key);
+        if (active && active.controller === controller) {
+          inFlight.delete(params.key);
+        }
+      });
+
+    const record: InFlightRecord<T> = {
+      key: params.key,
+      url: params.url,
+      controller,
+      promise,
+      refCount: 0,
+      backgroundRetained: params.backgroundRetained,
+    };
+
+    inFlight.set(params.key, record as InFlightRecord<unknown>);
+    return record;
+  }
+
+  async function getJson<T>(
+    endpointPath: string,
+    options?: CacheFetchOptions
+  ): Promise<CacheFetchResult<T>> {
+    const key =
+      options?.cacheKey?.trim() ||
+      buildRequestCacheKey(endpointPath, options?.query, options?.keySuffix);
+
+    let url: string;
+    try {
+      url = buildApiUrl(endpointPath, options?.query, {
+        baseUrl: options?.baseUrl,
+      });
+    } catch (err) {
+      stats.errorsCount += 1;
+      if (err instanceof ApiUrlLengthError) {
+        throw new RequestCacheError({
+          code: 'URI_TOO_LONG',
+          message: err.message,
+          url: endpointPath,
+          status: 414,
+          serverCode: err.code,
+          attempts: 0,
+          retryable: false,
+          causeError: err,
+        });
+      }
+      throw err;
+    }
+
+    const ttlMs = Math.max(0, options?.ttlMs ?? defaultTtlMs);
+    const swrMs = Math.max(0, options?.staleWhileRevalidateMs ?? defaultSwrMs);
+    const timeoutMs = options?.timeoutMs ?? API_TIMEOUTS.DEFAULT;
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const useConditionalEtag = options?.useConditionalEtag !== false;
+    const maxAttempts = options?.maxAttempts ?? API_RETRY_CONFIG.MAX_ATTEMPTS;
+    const disableRetry = Boolean(options?.disableRetry);
+    const tags = normalizeTags(options?.tags);
+
+    const existing = entries.get(key) as CacheRecord<T> | undefined;
+    const currentNow = now();
+
+    // 1. Fresh cache hit -> zero network traffic
+    if (!forceRefresh && existing && currentNow < existing.freshUntil) {
+      touchEntry(existing as CacheRecord<unknown>);
+      stats.cacheHitsFresh += 1;
+      return {
+        data: existing.data,
+        key,
+        url: existing.url,
+        status: 200,
+        fromCache: true,
+        stale: false,
+        notModified: false,
+        deduped: false,
+        source: 'cache-fresh',
+        fetchedAt: existing.fetchedAt,
+        ageMs: Math.max(0, currentNow - existing.fetchedAt),
+        attempts: 0,
+        serverMeta: existing.serverMeta,
+      };
+    }
+
+    // 2. Stale-While-Revalidate hit -> instant stale response + single background refresh
+    if (!forceRefresh && existing && currentNow < existing.staleUntil) {
+      touchEntry(existing as CacheRecord<unknown>);
+      stats.cacheHitsStale += 1;
+
+      const existingFlight = inFlight.get(key) as InFlightRecord<T> | undefined;
+      if (existingFlight) {
+        existingFlight.backgroundRetained = true;
+      } else {
+        const snapshot: ConditionalSnapshot<T> | null =
+          useConditionalEtag && existing.etag
+            ? {
+                data: existing.data,
+                etag: existing.etag,
+                sizeBytes: existing.sizeBytes,
+              }
+            : null;
+
+        const bgFlight = startInFlightGet<T>({
+          key,
+          url,
+          ttlMs,
+          swrMs,
+          timeoutMs,
+          headers: options?.headers,
+          tags,
+          maxAttempts,
+          disableRetry,
+          conditionalSnapshot: snapshot,
+          backgroundRetained: true,
+        });
+
+        bgFlight.promise.then(
+          (res) => {
+            options?.onRevalidateSuccess?.(res as CacheFetchResult<unknown>);
+          },
+          (err: unknown) => {
+            if (isRequestCacheError(err)) {
+              options?.onRevalidateError?.(err);
+            }
+          }
+        );
+      }
+
+      return {
+        data: existing.data,
+        key,
+        url: existing.url,
+        status: 200,
+        fromCache: true,
+        stale: true,
+        notModified: false,
+        deduped: false,
+        source: 'cache-stale',
+        fetchedAt: existing.fetchedAt,
+        ageMs: Math.max(0, currentNow - existing.fetchedAt),
+        attempts: 0,
+        serverMeta: existing.serverMeta,
+      };
+    }
+
+    // 3. Cache miss / expired / forceRefresh -> join active in-flight GET if present
+    stats.cacheMisses += 1;
+
+    const activeFlight = inFlight.get(key) as InFlightRecord<T> | undefined;
+    if (activeFlight) {
+      stats.dedupedJoins += 1;
+      return attachCaller(activeFlight, options?.signal, true);
+    }
+
+    // 4. Launch fresh deduplicated network fetch (with ETag conditional validation if retained)
+    const conditionalSnapshot: ConditionalSnapshot<T> | null =
+      !forceRefresh && useConditionalEtag && existing?.etag
+        ? {
+            data: existing.data,
+            etag: existing.etag,
+            sizeBytes: existing.sizeBytes,
+          }
+        : null;
+
+    const flight = startInFlightGet<T>({
+      key,
+      url,
+      ttlMs,
+      swrMs,
+      timeoutMs,
+      headers: options?.headers,
+      tags,
+      maxAttempts,
+      disableRetry,
+      conditionalSnapshot,
+      backgroundRetained: false,
+    });
+
+    return attachCaller(flight, options?.signal, false);
+  }
+
+  async function fetchNoCache<T>(
+    endpointPath: string,
+    options?: UncachedFetchOptions
+  ): Promise<CacheFetchResult<T>> {
+    const method: HttpMethod = options?.method ?? 'GET';
+    const key = buildRequestCacheKey(endpointPath, options?.query);
+
+    let url: string;
+    try {
+      url = buildApiUrl(endpointPath, options?.query, {
+        baseUrl: options?.baseUrl,
+      });
+    } catch (err) {
+      stats.errorsCount += 1;
+      if (err instanceof ApiUrlLengthError) {
+        throw new RequestCacheError({
+          code: 'URI_TOO_LONG',
+          message: err.message,
+          url: endpointPath,
+          status: 414,
+          serverCode: err.code,
+          attempts: 0,
+          retryable: false,
+          causeError: err,
+        });
+      }
+      throw err;
     }
 
     try {
-      const settled = await executeFetchWithRetry(
+      const outcome = await executeHttpJson<T>({
         url,
-        restInit,
-        timeoutMs,
-        maxRetries,
-        abortController.signal
-      );
-      return formatJsonResult<T>(settled, shouldClone);
-    } finally {
-      if (callerSignal) {
-        callerSignal.removeEventListener('abort', onCallerAbort);
+        method,
+        timeoutMs: options?.timeoutMs ?? API_TIMEOUTS.DEFAULT,
+        signal: options?.signal,
+        headers: options?.headers,
+        body: options?.body,
+        maxAttempts: options?.maxAttempts ?? API_RETRY_CONFIG.MAX_ATTEMPTS,
+        disableRetry: Boolean(options?.disableRetry),
+        conditionalSnapshot: null,
+        fetchImpl: resolveFetch(),
+        retryBudget,
+        now,
+        onNetworkAttempt: () => {
+          stats.networkRequests += 1;
+        },
+        onRetryAttempt: () => {
+          stats.retryAttemptsCount += 1;
+        },
+      });
+
+      return {
+        data: outcome.data,
+        key,
+        url,
+        status: outcome.status,
+        fromCache: false,
+        stale: false,
+        notModified: false,
+        deduped: false,
+        source: 'network',
+        fetchedAt: outcome.fetchedAt,
+        ageMs: 0,
+        attempts: outcome.attempts,
+        serverMeta: outcome.serverMeta,
+      };
+    } catch (err) {
+      stats.errorsCount += 1;
+      throw err;
+    }
+  }
+
+  async function prefetch<T>(
+    endpointPath: string,
+    options?: CacheFetchOptions
+  ): Promise<CacheFetchResult<T> | null> {
+    try {
+      return await getJson<T>(endpointPath, options);
+    } catch {
+      return null;
+    }
+  }
+
+  function peek<T>(
+    key: string
+  ): { data: T; meta: CacheEntryMeta; stale: boolean } | null {
+    const record = entries.get(key) as CacheRecord<T> | undefined;
+    if (!record) {
+      return null;
+    }
+    const currentNow = now();
+    if (currentNow >= record.staleUntil) {
+      return null;
+    }
+    return {
+      data: record.data,
+      meta: toEntryMeta(record as CacheRecord<unknown>),
+      stale: currentNow >= record.freshUntil,
+    };
+  }
+
+  function set<T>(
+    key: string,
+    data: T,
+    options?: {
+      readonly url?: string;
+      readonly ttlMs?: number;
+      readonly staleWhileRevalidateMs?: number;
+      readonly etag?: string | null;
+      readonly tags?: readonly string[];
+      readonly sizeBytes?: number;
+    }
+  ): void {
+    const cleanKey = key.trim();
+    if (!cleanKey) {
+      return;
+    }
+    const currentNow = now();
+    const ttlMs = Math.max(0, options?.ttlMs ?? defaultTtlMs);
+    const swrMs = Math.max(0, options?.staleWhileRevalidateMs ?? defaultSwrMs);
+    const sizeBytes =
+      typeof options?.sizeBytes === 'number' && options.sizeBytes > 0
+        ? Math.floor(options.sizeBytes)
+        : estimateObjectBytes(data);
+
+    storeRecord<T>({
+      key: cleanKey,
+      url: options?.url ?? cleanKey,
+      data,
+      fetchedAt: currentNow,
+      freshUntil: currentNow + ttlMs,
+      staleUntil: currentNow + ttlMs + swrMs,
+      etag: options?.etag ?? null,
+      sizeBytes,
+      tags: normalizeTags(options?.tags),
+      serverMeta: {
+        etag: options?.etag ?? null,
+        retryAfterMs: null,
+        refreshThrottled: false,
+        contentEncoding: null,
+      },
+    });
+  }
+
+  function invalidateKey(key: string): boolean {
+    const removed = deleteEntryInternal(key);
+    if (removed) {
+      stats.invalidationsCount += 1;
+    }
+    return removed;
+  }
+
+  function invalidateTag(tag: string): number {
+    const cleanTag = tag.trim();
+    if (!cleanTag) {
+      return 0;
+    }
+    const keys = tagIndex.get(cleanTag);
+    if (!keys || keys.size === 0) {
+      return 0;
+    }
+    let count = 0;
+    for (const key of [...keys]) {
+      if (deleteEntryInternal(key)) {
+        count += 1;
       }
     }
+    stats.invalidationsCount += count;
+    return count;
   }
 
-  const { key, record } = getOrStartRequest(url, init, options);
-  const settled = await awaitWithCallerSignal(key, record, init.signal);
-  const result = formatJsonResult<T>(settled, shouldClone);
-
-  if (settled.jsonParseError && record.until > 0) {
-    deleteCacheEntry(key, record);
-  }
-
-  return result;
-}
-
-/**
- * Manually seeds or updates a cached JSON entry and notifies subscribers.
- */
-export function setCachedData<T = unknown>(
-  url: string,
-  updater: T | ((prev: T | null) => T),
-  options: {
-    readonly ttlMs?: number;
-    readonly swrMs?: number;
-    readonly tags?: readonly string[];
-    readonly ignoreParams?: readonly string[];
-  } = {}
-): void {
-  const {
-    ttlMs = DEFAULT_TTL_MS,
-    swrMs = DEFAULT_SWR_MS,
-    tags = [],
-    ignoreParams = DEFAULT_IGNORED_PARAMS,
-  } = options;
-
-  const safeTtl = Math.max(
-    0,
-    Number.isFinite(ttlMs) ? ttlMs : DEFAULT_TTL_MS
-  );
-  const safeSwr = Math.max(
-    0,
-    Number.isFinite(swrMs) ? swrMs : DEFAULT_SWR_MS
-  );
-
-  const key = normalizeCacheKey(url, ignoreParams);
-  const existing = cacheStore.get(key);
-  let previousData: T | null = null;
-
-  if (existing?.settledValue) {
-    parseAndCacheJson(existing.settledValue);
-    if (!existing.settledValue.jsonParseError) {
-      previousData = cloneDataPayload<T>(
-        existing.settledValue.parsedJson,
-        true
-      );
+  function invalidatePrefix(prefix: string): number {
+    const cleanPrefix = prefix.trim();
+    if (!cleanPrefix) {
+      return 0;
     }
-  }
-
-  const rawNext =
-    typeof updater === 'function'
-      ? (updater as (prev: T | null) => T)(previousData)
-      : updater;
-  const safeNext = rawNext === undefined ? null : rawNext;
-  const clonedNext = cloneDataPayload<T>(safeNext, true);
-  const settledAt = Date.now();
-
-  const newSettled: SettledEntry = {
-    status: 200,
-    statusText: 'OK',
-    headers: [['content-type', 'application/json']],
-    parsedJson: clonedNext,
-    hasParsedJson: true,
-    jsonParseError: false,
-  };
-
-  const totalWindow = safeTtl + safeSwr;
-
-  if (existing) {
-    clearRecordTimer(existing);
-    abortBackgroundSwr(existing);
-
-    existing.settledValue = newSettled;
-    existing.promise = Promise.resolve(newSettled);
-    existing.freshUntil = settledAt + safeTtl;
-    existing.staleUntil = settledAt + totalWindow;
-    existing.until = existing.staleUntil;
-    existing.revalidateSeq += 1;
-
-    for (const tag of tags) {
-      existing.tags.add(tag);
-    }
-
-    existing.expiryTimer = globalThis.setTimeout(() => {
-      deleteCacheEntry(key, existing);
-    }, totalWindow + 50);
-
-    notifyCacheUpdate({
-      key,
-      status: 200,
-      timestamp: settledAt,
-      tags: Array.from(existing.tags),
-    });
-    return;
-  }
-
-  const sharedAbort = new AbortController();
-  const recordTags = new Set<string>(tags);
-
-  const record: CacheRecord = {
-    until: settledAt + totalWindow,
-    freshUntil: settledAt + safeTtl,
-    staleUntil: settledAt + totalWindow,
-    revalidateSeq: 0,
-    abortController: sharedAbort,
-    totalWaiters: 0,
-    expiryTimer: null,
-    tags: recordTags,
-    settledValue: newSettled,
-    promise: Promise.resolve(newSettled),
-  };
-
-  record.expiryTimer = globalThis.setTimeout(() => {
-    deleteCacheEntry(key, record);
-  }, totalWindow + 50);
-
-  cacheStore.set(key, record);
-
-  notifyCacheUpdate({
-    key,
-    status: 200,
-    timestamp: settledAt,
-    tags: Array.from(recordTags),
-  });
-}
-
-/**
- * Synchronously reads a cloned JSON payload if present and unexpired.
- */
-export function getCachedData<T = unknown>(
-  url: string,
-  ignoreParams: readonly string[] = DEFAULT_IGNORED_PARAMS
-): T | null {
-  const key = normalizeCacheKey(url, ignoreParams);
-  const existing = cacheStore.get(key);
-  if (!existing?.settledValue) return null;
-
-  const now = Date.now();
-  if (existing.until > 0 && existing.until <= now) {
-    deleteCacheEntry(key, existing);
-    return null;
-  }
-
-  parseAndCacheJson(existing.settledValue);
-  if (existing.settledValue.jsonParseError) {
-    deleteCacheEntry(key, existing);
-    return null;
-  }
-
-  return cloneDataPayload<T>(existing.settledValue.parsedJson, true);
-}
-
-/**
- * Invalidates a single cached URL entry.
- */
-export function invalidateSharedFetch(
-  url: string,
-  ignoreParams: readonly string[] = DEFAULT_IGNORED_PARAMS
-): void {
-  deleteCacheEntry(normalizeCacheKey(url, ignoreParams));
-}
-
-/**
- * Invalidates all cached entries whose normalized URL contains pathPrefix.
- */
-export function invalidateSharedFetchByPrefix(pathPrefix: string): number {
-  if (!pathPrefix) return 0;
-  const clean = pathPrefix.trim();
-  if (!clean) return 0;
-
-  let count = 0;
-  for (const [key, record] of cacheStore.entries()) {
-    if (key.includes(clean)) {
-      deleteCacheEntry(key, record);
-      count += 1;
-    }
-  }
-  return count;
-}
-
-/**
- * Invalidates all cached entries matching any supplied tag.
- */
-export function invalidateSharedFetchByTags(tags: readonly string[]): number {
-  if (!tags || tags.length === 0) return 0;
-  const targetTags = new Set(
-    tags.map((tag) => tag.trim().toLowerCase()).filter(Boolean)
-  );
-  if (targetTags.size === 0) return 0;
-
-  let count = 0;
-  for (const [key, record] of cacheStore.entries()) {
-    let matches = false;
-    for (const tag of record.tags) {
-      if (targetTags.has(tag.toLowerCase())) {
-        matches = true;
-        break;
+    let count = 0;
+    for (const key of [...entries.keys()]) {
+      if (key.startsWith(cleanPrefix) && deleteEntryInternal(key)) {
+        count += 1;
       }
     }
-    if (matches) {
-      deleteCacheEntry(key, record);
-      count += 1;
+    stats.invalidationsCount += count;
+    return count;
+  }
+
+  function clear(abortInFlight = false): void {
+    entries.clear();
+    tagIndex.clear();
+    totalBytes = 0;
+    if (abortInFlight) {
+      for (const flight of inFlight.values()) {
+        if (!flight.controller.signal.aborted) {
+          flight.controller.abort(new Error('Request cache cleared.'));
+        }
+      }
+      inFlight.clear();
     }
   }
-  return count;
-}
 
-/**
- * Clears all cached entries and cancels any active background SWR refreshes.
- */
-export function clearSharedFetch(): void {
-  for (const [key, record] of cacheStore.entries()) {
-    deleteCacheEntry(key, record);
+  function getStats(): RequestCacheStats {
+    return {
+      entries: entries.size,
+      maxEntries,
+      totalBytes,
+      maxBytes,
+      inFlightCount: inFlight.size,
+      indexedTagCount: tagIndex.size,
+      ...stats,
+    };
   }
-}
-
-/**
- * Returns the current number of entries held in the request cache.
- */
-export function sharedFetchSize(): number {
-  return cacheStore.size;
-}
-
-/**
- * Returns factual cache occupancy, hit/miss, and retry-budget telemetry.
- */
-export function getRequestCacheStats(): RequestCacheStats {
-  let inFlightCount = 0;
-  let revalidatingCount = 0;
-  const allTags = new Set<string>();
-
-  cacheStore.forEach((record) => {
-    if (record.until === 0) inFlightCount += 1;
-    if (record.isRevalidating) revalidatingCount += 1;
-    record.tags.forEach((tag) => {
-      allTags.add(tag);
-    });
-  });
 
   return {
-    size: cacheStore.size,
-    inFlightCount,
-    revalidatingCount,
-    hits: totalHits,
-    swrHits: totalSwrHits,
-    misses: totalMisses,
-    retryBudgetTokens: retryBudget.getAvailableTokens(),
-    uniqueTagsCount: allTags.size,
+    getJson,
+    fetchNoCache,
+    prefetch,
+    peek,
+    set,
+    invalidateKey,
+    invalidateTag,
+    invalidatePrefix,
+    clear,
+    getStats,
   };
+}
+
+/** Shared singleton HTTP request deduplication & SWR cache for all `DATA_HUB` modules. */
+export const requestCache: RequestCacheInstance = createRequestCache();
+
+/** Executes a cached, deduplicated, ETag/SWR-enabled GET JSON call on `requestCache`. */
+export function cachedGetJson<T>(
+  endpointPath: string,
+  options?: CacheFetchOptions
+): Promise<CacheFetchResult<T>> {
+  return requestCache.getJson<T>(endpointPath, options);
+}
+
+/** Executes a direct uncached JSON request (e.g. `POST /api/instruments/sync`). */
+export function fetchJsonNoCache<T>(
+  endpointPath: string,
+  options?: UncachedFetchOptions
+): Promise<CacheFetchResult<T>> {
+  return requestCache.fetchNoCache<T>(endpointPath, options);
+}
+
+/** Warms a GET endpoint in the shared cache without propagating errors to UI callers. */
+export function prefetchJson<T>(
+  endpointPath: string,
+  options?: CacheFetchOptions
+): Promise<CacheFetchResult<T> | null> {
+  return requestCache.prefetch<T>(endpointPath, options);
+}
+
+/** Evicts a single canonical key from the shared `requestCache`. */
+export function invalidateCacheKey(key: string): boolean {
+  return requestCache.invalidateKey(key);
+}
+
+/** Evicts all cached entries matching a logical tag in O(K) time. */
+export function invalidateCacheTag(tag: string): number {
+  return requestCache.invalidateTag(tag);
+}
+
+/** Evicts all cached entries whose canonical key starts with `prefix`. */
+export function invalidateCachePrefix(prefix: string): number {
+  return requestCache.invalidatePrefix(prefix);
+}
+
+/** Clears all entries in the shared `requestCache` (optionally aborting active flights). */
+export function clearRequestCache(abortInFlight = false): void {
+  requestCache.clear(abortInFlight);
+}
+
+/** Returns factual hit/miss/304/eviction/memory stats for the shared `requestCache`. */
+export function getRequestCacheStats(): RequestCacheStats {
+  return requestCache.getStats();
 }

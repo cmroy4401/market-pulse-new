@@ -47,8 +47,10 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 import { CONFIG, getIstDateKey, getIstMinutesOfDay } from './CONFIG.mjs';
+import { fetchBoundedBuffer } from './UTILS/HTTP_CLIENT.mjs';
 
 const gunzipAsync = promisify(gunzip);
+const MASTER_MAX_GZIP_BYTES = 24 * 1024 * 1024;
 
 const SPOT_KEY_RE = /^(NSE_EQ|BSE_EQ|NSE_INDEX|BSE_INDEX)\|[^|/]+$/i;
 const NSE_EQUITY_KEY_RE = /^NSE_EQ\|([A-Z0-9]+)$/;
@@ -1297,6 +1299,10 @@ export function isCoreIndexSymbol(symbol) {
  * @returns {boolean}
  */
 export function isSectorIndexSymbol(symbol) {
+  const rawUpper = typeof symbol === 'string' ? symbol.trim().toUpperCase() : '';
+  if (rawUpper && SECTOR_INDEX_SET.has(rawUpper)) {
+    return true;
+  }
   const resolved = resolveInstrumentSymbol(symbol);
   return resolved !== null && SECTOR_INDEX_SET.has(resolved);
 }
@@ -1666,24 +1672,21 @@ export async function syncFnoUniverseFromUpstox({
     const url = resolveNseMasterUrl();
 
     try {
-      const response = await fetch(url, {
+      const { buffer: compressed } = await fetchBoundedBuffer(url, {
         headers: {
           Accept: 'application/gzip, application/octet-stream, */*',
         },
-        signal: AbortSignal.timeout(CONFIG.UPSTOX.INSTRUMENTS_DOWNLOAD_TIMEOUT_MS),
+        timeoutMs: CONFIG.UPSTOX.INSTRUMENTS_DOWNLOAD_TIMEOUT_MS,
+        maxBytes: MASTER_MAX_GZIP_BYTES,
       });
 
-      if (!response.ok) {
-        throw new Error(`NSE instrument master HTTP ${response.status}`);
-      }
-
-      const compressed = Buffer.from(await response.arrayBuffer());
       const decompressed = await gunzipAsync(compressed);
       const rows = JSON.parse(decompressed.toString('utf8'));
       const activeEquities = extractActiveFnoEquities(rows, todayIst);
 
       const prevRevision = catalogueMeta.revision;
-      const diff = computeStockDiff(TRACKED_STOCKS, normalizeStockRows(activeEquities));
+      const normalizedEquities = normalizeStockRows(activeEquities);
+      const diff = computeStockDiff(TRACKED_STOCKS, normalizedEquities);
       const updatedMeta = replaceStockUniverse(activeEquities, {
         sourceDate: todayIst,
         updatedAt: Date.now(),
@@ -1692,7 +1695,7 @@ export async function syncFnoUniverseFromUpstox({
       });
 
       const changed = updatedMeta.revision !== prevRevision;
-      if (persistToDisk && (changed || updatedMeta.source === 'upstox-master-sync')) {
+      if (persistToDisk) {
         saveUniverseSnapshotToDisk();
       }
 

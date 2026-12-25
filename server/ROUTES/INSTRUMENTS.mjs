@@ -1211,14 +1211,15 @@ export function createInstrumentsRoute(deps = {}) {
         return;
       }
 
+      const today = getIstDateKey();
       const etag =
-        `W/"inst-sec-r${snapshot.revision}-${group.slug}-` +
+        `W/"inst-sec-${today}-r${snapshot.revision}-${group.slug}-` +
         `c${compact ? 1 : 0}-k${includeKeys ? 1 : 0}"`;
 
       const payload = {
         schema: 1,
         revision: snapshot.revision,
-        date: getIstDateKey(),
+        date: today,
         sector: group.sector,
         slug: group.slug,
         indexSymbol: group.indexSymbol,
@@ -1236,8 +1237,9 @@ export function createInstrumentsRoute(deps = {}) {
       return;
     }
 
+    const today = getIstDateKey();
     const etag =
-      `W/"inst-secs-r${snapshot.revision}-i${includeItems ? 1 : 0}-` +
+      `W/"inst-secs-${today}-r${snapshot.revision}-i${includeItems ? 1 : 0}-` +
       `c${compact ? 1 : 0}-k${includeKeys ? 1 : 0}"`;
 
     if (isEtagFresh(req.headers['if-none-match'], etag)) {
@@ -1593,14 +1595,15 @@ export function createInstrumentsRoute(deps = {}) {
             )
           : group.items.filter((item) => matchesCategory(item, catParsed.value));
 
+      const today = getIstDateKey();
       const etag =
-        `W/"inst-secf-r${snapshot.revision}-${group.slug}-${catParsed.value}-` +
+        `W/"inst-secf-${today}-r${snapshot.revision}-${group.slug}-${catParsed.value}-` +
         `c${compact ? 1 : 0}-k${includeKeys ? 1 : 0}"`;
 
       const payload = {
         schema: 1,
         revision: snapshot.revision,
-        date: getIstDateKey(),
+        date: today,
         category: catParsed.value,
         sector: group.sector,
         sectorSlug: group.slug,
@@ -1619,9 +1622,16 @@ export function createInstrumentsRoute(deps = {}) {
       return;
     }
 
+    const today = getIstDateKey();
+    const metaTag = createHash('sha1')
+      .update(
+        `${meta.lastVerifiedAt || ''}|${meta.lastSyncPass || ''}|${meta.lastSyncError || ''}`
+      )
+      .digest('hex')
+      .slice(0, 8);
     const variant = `${catParsed.value}-c${compact ? 1 : 0}-k${includeKeys ? 1 : 0}`;
-    const cacheKey = `r${snapshot.revision}:${variant}`;
-    const etag = `W/"inst-r${snapshot.revision}-${variant}"`;
+    const cacheKey = `r${snapshot.revision}:${today}:${metaTag}:${variant}`;
+    const etag = `W/"inst-${today}-r${snapshot.revision}-${metaTag}-${variant}"`;
 
     if (isEtagFresh(req.headers['if-none-match'], etag)) {
       stats.notModified304Count += 1;
@@ -1645,7 +1655,7 @@ export function createInstrumentsRoute(deps = {}) {
       const payload = {
         schema: 1,
         revision: snapshot.revision,
-        date: getIstDateKey(),
+        date: today,
         category: catParsed.value,
         spotOnly: true,
         count: items.length,

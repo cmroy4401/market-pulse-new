@@ -614,7 +614,7 @@ export function createCacheStore({
    * @param {AbortSignal} [signal]
    * @returns {Promise<unknown>}
    */
-  function attachWaiter(record, signal) {
+  function attachWaiter(key, record, signal) {
     if (signal?.aborted) {
       return Promise.reject(createAbortError());
     }
@@ -632,6 +632,9 @@ export function createCacheStore({
         record.waiters = Math.max(0, record.waiters - 1);
         if (!record.isBackground && record.waiters === 0 && !record.controller.signal.aborted) {
           record.controller.abort();
+          if (inflight.get(key) === record) {
+            inflight.delete(key);
+          }
         }
         reject(createAbortError());
       };
@@ -763,18 +766,24 @@ export function createCacheStore({
 
     const now = Date.now();
     const effectiveTtlMs =
-      typeof options.openTtlMs === 'number'
+      typeof options.openTtlMs === 'number' &&
+      Number.isFinite(options.openTtlMs) &&
+      options.openTtlMs > 0
         ? resolveSessionTtlMs({
             openTtlMs: options.openTtlMs,
             closedTtlMs: options.closedTtlMs,
             now,
           })
-        : typeof options.ttlMs === 'number' && options.ttlMs > 0
+        : typeof options.ttlMs === 'number' &&
+            Number.isFinite(options.ttlMs) &&
+            options.ttlMs > 0
           ? options.ttlMs
           : baseDefaultTtlMs;
 
     const effectiveSwrMs =
-      typeof options.swrMs === 'number' && options.swrMs >= 0
+      typeof options.swrMs === 'number' &&
+      Number.isFinite(options.swrMs) &&
+      options.swrMs >= 0
         ? options.swrMs
         : baseDefaultSwrMs;
 
@@ -818,9 +827,9 @@ export function createCacheStore({
     misses += 1;
 
     const active = inflight.get(key);
-    if (active) {
+    if (active && !active.controller.signal.aborted) {
       coalesced += 1;
-      return /** @type {Promise<T>} */ (attachWaiter(active, options.signal));
+      return /** @type {Promise<T>} */ (attachWaiter(key, active, options.signal));
     }
 
     const created = startInflight(key, loader, {
@@ -833,7 +842,7 @@ export function createCacheStore({
       shouldCache: options.shouldCache,
     });
 
-    return /** @type {Promise<T>} */ (attachWaiter(created, options.signal));
+    return /** @type {Promise<T>} */ (attachWaiter(key, created, options.signal));
   }
 
   /**

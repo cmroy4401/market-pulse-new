@@ -239,8 +239,7 @@ function cleanText(raw) {
   }
 
   const withoutCdata = raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, '$1');
-  const decodedOnce = decodeEntities(withoutCdata);
-  const stripped = decodedOnce.replace(HTML_TAG_RE, ' ');
+  const stripped = withoutCdata.replace(HTML_TAG_RE, ' ');
   return decodeEntities(stripped)
     .replace(CONTROL_CHAR_RE, ' ')
     .replace(WHITESPACE_RE, ' ')
@@ -361,11 +360,16 @@ function extractEntryLink(block) {
     return direct;
   }
 
-  const altAttr = /<link\b[^>]*\brel=["']alternate["'][^>]*\bhref=["']([^"']+)["'][^>]*\/?>/i.exec(block);
-  if (altAttr) {
-    const url = sanitizeHttpUrl(altAttr[1]);
-    if (url) {
-      return url;
+  const linkTags = block.match(/<link\b[^>]*\/?>/gi) || [];
+  for (const tag of linkTags) {
+    if (/\brel=["']alternate["']/i.test(tag)) {
+      const hrefMatch = /\bhref=["']([^"']+)["']/i.exec(tag);
+      if (hrefMatch) {
+        const url = sanitizeHttpUrl(hrefMatch[1]);
+        if (url) {
+          return url;
+        }
+      }
     }
   }
 
@@ -400,7 +404,8 @@ function extractTimestampMs(block, now) {
     if (!text) {
       continue;
     }
-    const parsed = Date.parse(text);
+    const normalized = text.replace(/\bIST\b/i, '+0530');
+    const parsed = Date.parse(normalized);
     if (Number.isFinite(parsed) && parsed > 0) {
       return Math.min(parsed, now);
     }
@@ -593,7 +598,7 @@ const ENTITY_STOP_WORDS = new Set([
 ]);
 
 const LEGAL_SUFFIX_RE =
-  /\b(?:LIMITED|LTD\.?|PRIVATE|PVT\.?|CORP\.?|CORPORATION|INC\.?|COMPANY|CO\.?|THE|L|LT)\b/gi;
+  /\b(?:LIMITED|LTD\.?|PRIVATE|PVT\.?|CORP\.?|CORPORATION|INC\.?|COMPANY|CO\.?|THE|LT)\b|(?<!&)\bL\b(?!&)/gi;
 
 /**
  * Short or word-colliding NSE tickers where raw ticker text alone can match
@@ -1611,7 +1616,11 @@ export async function fetchSymbolNews(
   );
 
   // Apply the shorter recovery TTL exactly once (avoids infinite sliding cache).
-  if (cachedBundle.partialFailure && !cachedBundle.ttlShortened) {
+  if (
+    cachedBundle.partialFailure &&
+    !cachedBundle.ttlShortened &&
+    cachedBundle.items.length > 0
+  ) {
     cachedBundle.ttlShortened = true;
     newsCache.set(cacheKey, cachedBundle, {
       ttlMs: PARTIAL_RESULT_TTL_MS,

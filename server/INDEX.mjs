@@ -86,7 +86,7 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 const ATM_SWEEP_OPEN_MS = 12_000;
 const ATM_SWEEP_CLOSED_MS = 5 * 60_000;
-const FLOW_REFRESH_OPEN_MS = 45_000;
+const FLOW_REFRESH_OPEN_MS = 60_000;
 const FLOW_REFRESH_CLOSED_MS = 10 * 60_000;
 const SCHEDULER_TICK_MS = 5_000;
 const DISK_SAVE_INTERVAL_MS = 30_000;
@@ -349,7 +349,7 @@ export function createAppServer(overrides = {}) {
     marketCache,
     flowEngine,
     getSseClientCount: () => streamRoute.getClientCount(),
-    getSchedulerState: () => ({ ...schedulerState }),
+    getSchedulerState: () => fnoScheduler?.getSyncState?.() ?? { ...schedulerState },
     isShuttingDown: () => shuttingDown,
   });
 
@@ -383,7 +383,7 @@ export function createAppServer(overrides = {}) {
   };
 
   const instrumentsRoute = createInstrumentsRoute({
-    getSchedulerState: () => ({ ...schedulerState }),
+    getSchedulerState: () => fnoScheduler?.getSyncState?.() ?? null,
     triggerSync: runFnoSync,
     isShuttingDown: () => shuttingDown,
   });

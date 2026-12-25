@@ -217,7 +217,10 @@ function resolveTimeToExpiryYears(expiryDateStr, nowMs) {
     return null;
   }
   const closeUtcMs = Date.parse(`${expiryDateStr}T10:00:00.000Z`);
-  if (!Number.isFinite(closeUtcMs)) {
+  if (
+    !Number.isFinite(closeUtcMs) ||
+    new Date(closeUtcMs).toISOString().slice(0, 10) !== expiryDateStr
+  ) {
     return null;
   }
   const remainingMs = closeUtcMs - nowMs;
@@ -319,6 +322,8 @@ function solveZeroGammaFlip(bsLegs, spot, lot, ttxYears) {
     let root = /** @type {number | null} */ (null);
     if (prevVal === 0) {
       root = prevS;
+    } else if (currVal === 0) {
+      root = currS;
     } else if ((prevVal < 0 && currVal > 0) || (prevVal > 0 && currVal < 0)) {
       let a = prevS;
       let b = currS;
@@ -639,7 +644,7 @@ export function computeSeriesAnalytics(rows, series, sessionBaseline = {}) {
   const openAtm = toPositive(sessionBaseline.openAtm) ?? atm;
   const driftPts = round2(atm - openAtm);
   const straddlePremium =
-    atmCeLtp !== null && atmPeLtp !== null && atmCeLtp + atmPeLtp > 0
+    atmCeLtp !== null && atmPeLtp !== null && atmCeLtp > 0 && atmPeLtp > 0
       ? round2(atmCeLtp + atmPeLtp)
       : null;
   const straddlePct =
@@ -1216,6 +1221,10 @@ export function createFlowEngine({
 
     if (!validateSchema1Snapshot(snapshot)) {
       throw new Error('Generated Schema-1 market snapshot failed structural validation.');
+    }
+
+    if (destroyed) {
+      throw new Error('Flow engine destroyed during market snapshot build.');
     }
 
     cachedMarket = snapshot;

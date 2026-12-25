@@ -47,6 +47,7 @@
  * ============================================================================
  */
 
+import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import {
   getIstDateKey,
@@ -684,7 +685,16 @@ export function createOptionsAtmRoute(deps) {
 
     warmInFlight = Promise.resolve()
       .then(() => provider.refreshAtmOptionPremiums())
-      .then(() => {})
+      .then((premiums) => {
+        if (
+          premiums &&
+          typeof premiums === 'object' &&
+          Object.keys(premiums).length > 0 &&
+          typeof marketCache.replaceAtmPremiums === 'function'
+        ) {
+          marketCache.replaceAtmPremiums(premiums);
+        }
+      })
       .catch((err) => {
         console.warn(
           '[Route:OPTIONS_ATM] On-demand ATM sweep warm-up failed:',
@@ -966,9 +976,14 @@ export function createOptionsAtmRoute(deps) {
    * }} filter
    */
   function handleFilteredAtm(req, res, summary, filter) {
+    if (summary.atmPremiumsCount === 0) {
+      sendColdUnavailable(req, res);
+      return;
+    }
+
     const scope = filter.category
       ? `c${filter.category}`
-      : `s${filter.targetSymbols.length}-${filter.targetSymbols[0] || ''}`;
+      : `s${createHash('sha1').update(filter.targetSymbols.join(',')).digest('hex').slice(0, 12)}`;
     const etag = `W/"atmf-${summary.date}-r${summary.revision}-${scope}-e${filter.enrich ? 1 : 0}"`;
 
     if (isEtagFresh(req.headers['if-none-match'], etag)) {
@@ -1206,7 +1221,9 @@ export function createOptionsAtmRoute(deps) {
     const forceRefresh = isTruthyParam(url.searchParams.get('refresh'));
     const rawIncludeRows = url.searchParams.get('includeRows');
 
-    const cacheKey = `chain:${canonical}:${rawExpiry || 'nearest'}`;
+    const cacheKey = rawExpiry
+      ? `chain:${canonical}:${rawExpiry}`
+      : `chain:${canonical}:nearest:${today}`;
     const ttlMs = resolveSessionTtlMs({
       openTtlMs: CHAIN_OPEN_TTL_MS,
       closedTtlMs: CHAIN_CLOSED_TTL_MS,
@@ -1308,8 +1325,9 @@ export function createOptionsAtmRoute(deps) {
           ? !isFalsyParam(rawIncludeRows)
           : !(wantsSchema && encodedSeries !== null);
 
+      const quoteTs = quote?.ts ?? quote?.at ?? 0;
       const etag =
-        `W/"ch-${canonical}-${cached.expiry}-${cached.fetchedAt}-` +
+        `W/"ch-${canonical}-${cached.expiry}-${cached.fetchedAt}-q${quoteTs}-` +
         `s${wantsSchema ? 1 : 0}-a${wantsAnalytics ? 1 : 0}-r${includeRows ? 1 : 0}"`;
 
       /** @type {Record<string, unknown>} */

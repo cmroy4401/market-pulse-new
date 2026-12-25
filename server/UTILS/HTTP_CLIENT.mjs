@@ -102,7 +102,11 @@ function isAbortError(err) {
   }
   /** @type {{ name?: unknown, code?: unknown }} */
   const meta = err;
-  return meta.name === 'AbortError' || meta.code === 'ABORT_ERR';
+  return (
+    meta.name === 'AbortError' ||
+    meta.name === 'TimeoutError' ||
+    meta.code === 'ABORT_ERR'
+  );
 }
 
 /**
@@ -414,6 +418,10 @@ export function createCircuitBreaker({
       return;
     }
 
+    if (state === 'OPEN') {
+      return;
+    }
+
     state = 'CLOSED';
     openUntil = 0;
   }
@@ -431,12 +439,26 @@ export function createCircuitBreaker({
       return;
     }
 
+    if (state === 'OPEN') {
+      return;
+    }
+
     consecutiveFailures += 1;
     if (consecutiveFailures >= threshold) {
       state = 'OPEN';
       openUntil = Date.now() + cooldown;
       tripsTotal += 1;
       consecutiveFailures = 0;
+    }
+  }
+
+  /**
+   * Releases an acquired HALF_OPEN probe slot when a call aborts or fails with
+   * a non-circuit error (e.g. 401/403, 4xx, caller abort) before settlement.
+   */
+  function releaseHalfOpenProbe() {
+    if (state === 'HALF_OPEN') {
+      halfOpenProbesInFlight = Math.max(0, halfOpenProbesInFlight - 1);
     }
   }
 
@@ -470,6 +492,7 @@ export function createCircuitBreaker({
     canRequest,
     recordSuccess,
     recordFailure,
+    releaseHalfOpenProbe,
     reset,
     getState,
   };
@@ -614,10 +637,17 @@ export async function readBoundedBuffer(
     for (;;) {
       if (signal?.aborted) {
         await reader.cancel().catch(() => {});
-        throw new HttpClientError('Response read aborted.', {
-          code: 'ABORTED',
-          isRetryable: false,
-        });
+        const reason = /** @type {{ name?: unknown } | undefined} */ (signal.reason);
+        const isTimeout = reason?.name === 'TimeoutError';
+        throw new HttpClientError(
+          isTimeout ? 'Upstream response timed out.' : 'Response read aborted.',
+          {
+            status: isTimeout ? 504 : undefined,
+            code: isTimeout ? 'TIMEOUT' : 'ABORTED',
+            isRetryable: isTimeout,
+            cause: signal.reason,
+          }
+        );
       }
 
       const { done, value } = await reader.read();
@@ -839,6 +869,7 @@ export function createUpstoxHttpClient({
       });
     }
 
+    const isHalfOpenProbe = breaker.getState().state === 'HALF_OPEN';
     if (!breaker.canRequest()) {
       errorCount += 1;
       lastErrorAt = Date.now();
@@ -858,195 +889,219 @@ export function createUpstoxHttpClient({
     const cleanPath = reqPath.startsWith('/') ? reqPath : `/${reqPath}`;
     const url = `${normalizedBase}${cleanPath}`;
 
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      if (signal?.aborted) {
-        throw new HttpClientError('Upstox request aborted.', {
-          code: 'ABORTED',
-          isRetryable: false,
-        });
-      }
-
-      const token = getUpstoxToken();
-      if (!token) {
-        authErrorCount += 1;
-        lastErrorAt = Date.now();
-        lastErrorCode = 'NO_TOKEN';
-        throw new HttpClientError('UPSTOX_ACCESS_TOKEN is not configured.', {
-          status: 401,
-          code: 'NO_TOKEN',
-          isAuthError: true,
-          isRetryable: false,
-        });
-      }
-
-      await throttleFn(signal);
-
-      const startedAt = Date.now();
-      totalRequests += 1;
-
-      try {
-        const reqSignal = buildRequestSignal(timeoutMs, signal);
-        const response = await fetch(url, {
-          headers: {
-            Accept: 'application/json',
-            'Api-Version': apiVersion,
-            Authorization: `Bearer ${token}`,
-            ...headers,
-          },
-          signal: reqSignal,
-        });
-
-        if (response.status === 401 || response.status === 403) {
-          try {
-            await response.body?.cancel();
-          } catch {
-            // Ignore cancel failure.
-          }
-          authErrorCount += 1;
-          errorCount += 1;
-          lastErrorAt = Date.now();
-          lastErrorCode = `HTTP_${response.status}`;
-          throw new HttpClientError(
-            `Upstox authentication failed (HTTP ${response.status}).`,
-            {
-              status: response.status,
-              code: `HTTP_${response.status}`,
-              isAuthError: true,
-              isRetryable: false,
-            }
-          );
+    let breakerSettled = false;
+    try {
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        if (signal?.aborted) {
+          throw new HttpClientError('Upstox request aborted.', {
+            code: 'ABORTED',
+            isRetryable: false,
+          });
         }
 
-        if (!response.ok) {
-          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
-          try {
-            await response.body?.cancel();
-          } catch {
-            // Ignore cancel failure.
-          }
+        const token = getUpstoxToken();
+        if (!token) {
+          authErrorCount += 1;
+          lastErrorAt = Date.now();
+          lastErrorCode = 'NO_TOKEN';
+          throw new HttpClientError('UPSTOX_ACCESS_TOKEN is not configured.', {
+            status: 401,
+            code: 'NO_TOKEN',
+            isAuthError: true,
+            isRetryable: false,
+          });
+        }
 
-          if (response.status === 429) {
-            rateLimitedCount += 1;
-          }
+        await throttleFn(signal);
 
-          const retryable = DEFAULT_RETRYABLE_STATUSES.has(response.status);
-          if (retryable && attempt + 1 < attempts) {
-            retryCount += 1;
-            const waitMs = computeBackoffDelayMs(
-              attempt,
-              CONFIG.UPSTOX.RETRY.BASE_DELAY_MS,
-              CONFIG.UPSTOX.RETRY.MAX_DELAY_MS,
-              retryAfterMs
+        const startedAt = Date.now();
+        totalRequests += 1;
+
+        try {
+          const reqSignal = buildRequestSignal(timeoutMs, signal);
+          const response = await fetch(url, {
+            headers: {
+              Accept: 'application/json',
+              'Api-Version': apiVersion,
+              Authorization: `Bearer ${token}`,
+              ...headers,
+            },
+            signal: reqSignal,
+          });
+
+          if (response.status === 401 || response.status === 403) {
+            try {
+              await response.body?.cancel();
+            } catch {
+              // Ignore cancel failure.
+            }
+            authErrorCount += 1;
+            errorCount += 1;
+            lastErrorAt = Date.now();
+            lastErrorCode = `HTTP_${response.status}`;
+            throw new HttpClientError(
+              `Upstox authentication failed (HTTP ${response.status}).`,
+              {
+                status: response.status,
+                code: `HTTP_${response.status}`,
+                isAuthError: true,
+                isRetryable: false,
+              }
             );
+          }
+
+          if (!response.ok) {
+            const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+            try {
+              await response.body?.cancel();
+            } catch {
+              // Ignore cancel failure.
+            }
+
+            if (response.status === 429) {
+              rateLimitedCount += 1;
+            }
+
+            const retryable = DEFAULT_RETRYABLE_STATUSES.has(response.status);
+            if (retryable && attempt + 1 < attempts) {
+              retryCount += 1;
+              const waitMs = computeBackoffDelayMs(
+                attempt,
+                CONFIG.UPSTOX.RETRY.BASE_DELAY_MS,
+                CONFIG.UPSTOX.RETRY.MAX_DELAY_MS,
+                retryAfterMs
+              );
+              await sleepAbortable(waitMs, signal);
+              continue;
+            }
+
+            if (retryable) {
+              breaker.recordFailure();
+              breakerSettled = true;
+            }
+            errorCount += 1;
+            lastErrorAt = Date.now();
+            lastErrorCode = `HTTP_${response.status}`;
+
+            throw new HttpClientError(`Upstox upstream HTTP ${response.status}.`, {
+              status: response.status,
+              code: `HTTP_${response.status}`,
+              isRetryable: retryable,
+              retryAfterMs,
+            });
+          }
+
+          const buffer = await readBoundedBuffer(response, maxBytes, reqSignal);
+          let parsed;
+          try {
+            parsed = JSON.parse(buffer.toString('utf8'));
+          } catch (parseErr) {
+            errorCount += 1;
+            lastErrorAt = Date.now();
+            lastErrorCode = 'INVALID_JSON';
+            throw new HttpClientError('Upstox returned malformed JSON payload.', {
+              status: 502,
+              code: 'INVALID_JSON',
+              isRetryable: false,
+              cause: parseErr,
+            });
+          }
+
+          if (!isPlainObject(parsed)) {
+            errorCount += 1;
+            lastErrorAt = Date.now();
+            lastErrorCode = 'INVALID_ENVELOPE';
+            throw new HttpClientError('Upstox returned unexpected response envelope.', {
+              status: 502,
+              code: 'INVALID_ENVELOPE',
+              isRetryable: false,
+            });
+          }
+
+          if (parsed.status && parsed.status !== 'success') {
+            errorCount += 1;
+            lastErrorAt = Date.now();
+            lastErrorCode = 'UPSTOX_API_ERROR';
+            throw new HttpClientError('Upstox API reported an unsuccessful status.', {
+              status: 502,
+              code: 'UPSTOX_API_ERROR',
+              isRetryable: false,
+            });
+          }
+
+          breaker.recordSuccess();
+          breakerSettled = true;
+          successCount += 1;
+          lastSuccessAt = Date.now();
+          recordLatency(lastSuccessAt - startedAt);
+          return parsed;
+        } catch (err) {
+          if (err instanceof HttpClientError) {
+            if (err.code === 'TIMEOUT' && !signal?.aborted) {
+              if (attempt + 1 < attempts) {
+                retryCount += 1;
+                const waitMs = computeBackoffDelayMs(attempt);
+                await sleepAbortable(waitMs, signal);
+                continue;
+              }
+              breaker.recordFailure();
+              breakerSettled = true;
+              errorCount += 1;
+              lastErrorAt = Date.now();
+              lastErrorCode = 'TIMEOUT';
+            }
+            throw err;
+          }
+
+          if (signal?.aborted) {
+            throw new HttpClientError('Upstox request aborted by caller.', {
+              code: 'ABORTED',
+              isRetryable: false,
+              cause: err,
+            });
+          }
+
+          const isTimeout = isAbortError(err);
+          if (attempt + 1 < attempts) {
+            retryCount += 1;
+            const waitMs = computeBackoffDelayMs(attempt);
             await sleepAbortable(waitMs, signal);
             continue;
           }
 
-          if (retryable) {
-            breaker.recordFailure();
-          }
+          breaker.recordFailure();
+          breakerSettled = true;
           errorCount += 1;
           lastErrorAt = Date.now();
-          lastErrorCode = `HTTP_${response.status}`;
+          lastErrorCode = isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR';
 
-          throw new HttpClientError(`Upstox upstream HTTP ${response.status}.`, {
-            status: response.status,
-            code: `HTTP_${response.status}`,
-            isRetryable: retryable,
-            retryAfterMs,
-          });
+          throw new HttpClientError(
+            isTimeout ? 'Upstox request timed out.' : 'Upstox network request failed.',
+            {
+              status: 502,
+              code: lastErrorCode,
+              isRetryable: true,
+              cause: err,
+            }
+          );
         }
+      }
 
-        const buffer = await readBoundedBuffer(response, maxBytes, reqSignal);
-        let parsed;
-        try {
-          parsed = JSON.parse(buffer.toString('utf8'));
-        } catch (parseErr) {
-          errorCount += 1;
-          lastErrorAt = Date.now();
-          lastErrorCode = 'INVALID_JSON';
-          throw new HttpClientError('Upstox returned malformed JSON payload.', {
-            status: 502,
-            code: 'INVALID_JSON',
-            isRetryable: false,
-            cause: parseErr,
-          });
-        }
-
-        if (!isPlainObject(parsed)) {
-          errorCount += 1;
-          lastErrorAt = Date.now();
-          lastErrorCode = 'INVALID_ENVELOPE';
-          throw new HttpClientError('Upstox returned unexpected response envelope.', {
-            status: 502,
-            code: 'INVALID_ENVELOPE',
-            isRetryable: false,
-          });
-        }
-
-        if (parsed.status && parsed.status !== 'success') {
-          errorCount += 1;
-          lastErrorAt = Date.now();
-          lastErrorCode = 'UPSTOX_API_ERROR';
-          throw new HttpClientError('Upstox API reported an unsuccessful status.', {
-            status: 502,
-            code: 'UPSTOX_API_ERROR',
-            isRetryable: false,
-          });
-        }
-
-        breaker.recordSuccess();
-        successCount += 1;
-        lastSuccessAt = Date.now();
-        recordLatency(lastSuccessAt - startedAt);
-        return parsed;
-      } catch (err) {
-        if (err instanceof HttpClientError) {
-          throw err;
-        }
-
-        if (signal?.aborted) {
-          throw new HttpClientError('Upstox request aborted by caller.', {
-            code: 'ABORTED',
-            isRetryable: false,
-            cause: err,
-          });
-        }
-
-        const isTimeout = isAbortError(err);
-        if (attempt + 1 < attempts) {
-          retryCount += 1;
-          const waitMs = computeBackoffDelayMs(attempt);
-          await sleepAbortable(waitMs, signal);
-          continue;
-        }
-
-        breaker.recordFailure();
-        errorCount += 1;
-        lastErrorAt = Date.now();
-        lastErrorCode = isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR';
-
-        throw new HttpClientError(
-          isTimeout ? 'Upstox request timed out.' : 'Upstox network request failed.',
-          {
-            status: 502,
-            code: lastErrorCode,
-            isRetryable: true,
-            cause: err,
-          }
-        );
+      breaker.recordFailure();
+      breakerSettled = true;
+      errorCount += 1;
+      lastErrorAt = Date.now();
+      lastErrorCode = 'RETRIES_EXHAUSTED';
+      throw new HttpClientError('Upstox request exhausted all retry attempts.', {
+        status: 503,
+        code: 'RETRIES_EXHAUSTED',
+        isRetryable: false,
+      });
+    } finally {
+      if (isHalfOpenProbe && !breakerSettled) {
+        breaker.releaseHalfOpenProbe();
       }
     }
-
-    breaker.recordFailure();
-    errorCount += 1;
-    lastErrorAt = Date.now();
-    lastErrorCode = 'RETRIES_EXHAUSTED';
-    throw new HttpClientError('Upstox request exhausted all retry attempts.', {
-      status: 503,
-      code: 'RETRIES_EXHAUSTED',
-      isRetryable: false,
-    });
   }
 
   /**

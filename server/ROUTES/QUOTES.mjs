@@ -38,6 +38,7 @@
  * ============================================================================
  */
 
+import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import {
   CONFIG,
@@ -391,7 +392,7 @@ function extractSymbolPathSegment(pathname) {
  * @param {Record<string, string>} [extraHeaders]
  */
 function writeErrorJson(req, res, statusCode, payload, extraHeaders = {}) {
-  if (res.writableEnded) {
+  if (res.writableEnded || res.destroyed) {
     return;
   }
 
@@ -517,7 +518,16 @@ export function createQuotesRoute(deps) {
 
     warmInFlight = Promise.resolve()
       .then(() => provider.fetchSnapshotQuotes())
-      .then(() => {})
+      .then((quotes) => {
+        if (
+          quotes &&
+          typeof quotes === 'object' &&
+          Object.keys(quotes).length > 0 &&
+          typeof marketCache.mergeQuotes === 'function'
+        ) {
+          marketCache.mergeQuotes(quotes);
+        }
+      })
       .catch((err) => {
         console.warn(
           '[Route:QUOTES] On-demand cold warm-up failed:',
@@ -587,7 +597,7 @@ export function createQuotesRoute(deps) {
    * }} payload
    */
   function sendCachedBuffer(req, res, payload) {
-    if (res.writableEnded) {
+    if (res.writableEnded || res.destroyed) {
       return;
     }
 
@@ -769,9 +779,14 @@ export function createQuotesRoute(deps) {
    * }} filter
    */
   function handleFilteredQuotes(req, res, summary, filter) {
+    if (summary.quotesCount === 0) {
+      sendColdUnavailable(req, res);
+      return;
+    }
+
     const etagScope = filter.category
       ? `c${filter.category}`
-      : `s${filter.targetSymbols.length}-${filter.targetSymbols[0] || ''}`;
+      : `s${createHash('sha1').update(filter.targetSymbols.join(',')).digest('hex').slice(0, 12)}`;
     const etag = `W/"qf-${summary.date}-r${summary.revision}-${etagScope}-a${filter.includeAtm ? 1 : 0}"`;
 
     if (isEtagFresh(req.headers['if-none-match'], etag)) {

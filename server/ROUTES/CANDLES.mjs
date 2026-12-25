@@ -870,8 +870,12 @@ export function createCandlesRoute(deps = {}) {
     stats.upstreamErrorsCount += 1;
 
     if (err instanceof HttpClientError) {
+      const validErrStatus =
+        Number.isInteger(err.status) && err.status >= 400 && err.status <= 599
+          ? err.status
+          : 503;
       const status =
-        err.isAuthError || err.status === 401 || err.status === 403 ? 503 : err.status;
+        err.isAuthError || err.status === 401 || err.status === 403 ? 503 : validErrStatus;
       const code =
         err.code === 'NO_TOKEN'
           ? 'NO_UPSTOX_TOKEN'
@@ -1096,11 +1100,6 @@ export function createCandlesRoute(deps = {}) {
 
     // Share one cache key across ?format= and ?limit= variants to prevent duplicate Upstox calls.
     const cacheKey = `cdl:${kind}:${canonical}:${spec.unit}:${spec.interval}:${rangeTag}`;
-    const forceState = resolveForceRefresh(
-      cacheKey,
-      isTruthyParam(url.searchParams.get('refresh'))
-    );
-
     const existingMeta = candlesCache.peekWithMeta(cacheKey);
     if (!existingMeta.hit && !hasUpstoxToken()) {
       writeErrorJson(
@@ -1117,6 +1116,11 @@ export function createCandlesRoute(deps = {}) {
       );
       return;
     }
+
+    const forceState = resolveForceRefresh(
+      cacheKey,
+      isTruthyParam(url.searchParams.get('refresh'))
+    );
 
     const isPastImmutable =
       kind === 'history' && historyRange !== null && historyRange.ok && historyRange.isPastImmutable;
@@ -1178,8 +1182,8 @@ export function createCandlesRoute(deps = {}) {
             candles: normalized,
           };
 
-          // Cache empty responses (e.g., holiday/weekend) briefly to avoid upstream churn.
-          if (normalized.length === 0) {
+          // Cache empty responses (e.g., holiday/weekend) briefly only on cold misses to preserve stale SWR.
+          if (normalized.length === 0 && !existingMeta.hit) {
             candlesCache.set(cacheKey, bundle, {
               ttlMs: EMPTY_RESULT_TTL_MS,
               swrMs: 0,

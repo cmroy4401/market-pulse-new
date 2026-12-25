@@ -182,7 +182,6 @@ message FeedResponse {
   int32 type = 1;
   map<string, Feed> feeds = 2;
   int64 currentTs = 3;
-  map<string, Feed> liveFeeds = 4;
 }
 `;
 
@@ -398,6 +397,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
   let subscriptionTimers = [];
 
   let stopped = true;
+  let wsConnecting = false;
   let generation = 0;
   let universeRevision = 0;
   let reconnectAttempts = 0;
@@ -844,9 +844,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
     const decoded = /** @type {Record<string, unknown>} */ (
       /** @type {unknown} */ (FeedResponseType.decode(bytes))
     );
-    const initialFeeds = isPlainObject(decoded.feeds) ? decoded.feeds : {};
-    const liveFeeds = isPlainObject(decoded.liveFeeds) ? decoded.liveFeeds : {};
-    const combined = { ...initialFeeds, ...liveFeeds };
+    const combined = isPlainObject(decoded.feeds) ? decoded.feeds : {};
 
     const entries = Object.entries(combined);
     if (entries.length === 0) {
@@ -895,7 +893,11 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
         open: dailyObj?.open,
         high: dailyObj?.high,
         low: dailyObj?.low,
-        volume: marketFF?.vtt ?? ext?.vtt ?? dailyObj?.vol ?? dailyObj?.volume,
+        volume:
+          toPos(marketFF?.vtt) ??
+          toPos(ext?.vtt) ??
+          toPos(dailyObj?.vol) ??
+          toPos(dailyObj?.volume),
         vwap: marketFF?.atp ?? ext?.atp,
       });
 
@@ -937,7 +939,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
    * 50-instrument subscription chunks and generation isolation.
    */
   async function connectWebSocket() {
-    if (stopped || ws) {
+    if (stopped || ws || wsConnecting) {
       return;
     }
 
@@ -949,6 +951,7 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       return;
     }
 
+    wsConnecting = true;
     connectionStatus = 'connecting';
     connectionError = null;
 
@@ -1073,7 +1076,13 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
         if (activeGen !== generation || stopped) {
           return;
         }
+        const pendingBatch = tickBuffer;
+        tickBuffer = {};
         clearTimers();
+        if (Object.keys(pendingBatch).length > 0) {
+          lastTickAt = Date.now();
+          onQuotesCallback?.(pendingBatch);
+        }
         connectionStatus = 'disconnected';
         connectionError = event.reason || `WebSocket closed (${event.code})`;
         scheduleReconnect();
@@ -1099,6 +1108,8 @@ export function createUpstoxProvider(initialUniverse = [], { httpClient = upstox
       connectionStatus = 'error';
       connectionError = err instanceof Error ? err.message : String(err);
       scheduleReconnect();
+    } finally {
+      wsConnecting = false;
     }
   }
   /**

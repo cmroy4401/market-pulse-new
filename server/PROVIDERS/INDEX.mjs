@@ -230,7 +230,7 @@ export function createTickRingBuffer({ capacity = DEFAULT_RING_CAPACITY } = {}) 
       return {
         entries: [],
         latestSeq: seq,
-        gapDetected: safeSince > seq,
+        gapDetected: safeSince > 0 && safeSince !== seq,
       };
     }
 

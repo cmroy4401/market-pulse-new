@@ -533,8 +533,9 @@ export function createStreamRoute(deps) {
    *
    * @param {SseClient} client
    * @param {boolean} [forceClose]
+   * @param {boolean} [immediateDestroy]
    */
-  function removeClient(client, forceClose = false) {
+  function removeClient(client, forceClose = false, immediateDestroy = false) {
     if (client.closed) {
       return;
     }
@@ -557,6 +558,14 @@ export function createStreamRoute(deps) {
     }
 
     if (forceClose && !res.writableEnded && !res.destroyed) {
+      if (immediateDestroy && typeof res.destroy === 'function') {
+        try {
+          res.destroy();
+        } catch {
+          // Ignore teardown errors on already-closing sockets.
+        }
+        return;
+      }
       try {
         res.end();
       } catch {
@@ -598,7 +607,7 @@ export function createStreamRoute(deps) {
       client.consecutiveDrops += 1;
       if (client.consecutiveDrops >= consecutiveDropLimit) {
         stats.slowClientDisconnects += 1;
-        removeClient(client, true);
+        removeClient(client, true, true);
       }
       return false;
     }
@@ -824,9 +833,13 @@ export function createStreamRoute(deps) {
     const latestSeq = replay.latestSeq;
     lastKnownSeq = Math.max(lastKnownSeq, latestSeq);
 
-    // Detect overwritten ring slots, sequence regressions, or cleared buffers.
+    // Detect overwritten ring slots, truncated replay batches, sequence regressions, or cleared buffers.
     const clearedGap = replay.entries.length === 0 && sinceSeq < latestSeq;
-    if (replay.gapDetected || sinceSeq > latestSeq || clearedGap) {
+    const lastReplayedSeq =
+      replay.entries.length > 0 ? replay.entries[replay.entries.length - 1].seq : sinceSeq;
+    const truncatedGap =
+      replay.entries.length >= safeReplayLimit && lastReplayedSeq < latestSeq;
+    if (replay.gapDetected || sinceSeq > latestSeq || clearedGap || truncatedGap) {
       return { replayed: false, latestSeq, gapDetected: true };
     }
 

@@ -279,10 +279,11 @@ function parseCorsConfig() {
       );
     }
 
-    if (!seen.has(url.origin)) {
-      seen.add(url.origin);
-      origins.push(url.origin);
-      exact.push(url.origin);
+    const lowerOrigin = url.origin.toLowerCase();
+    if (!seen.has(lowerOrigin)) {
+      seen.add(lowerOrigin);
+      origins.push(lowerOrigin);
+      exact.push(lowerOrigin);
     }
   }
 
@@ -292,7 +293,7 @@ function parseCorsConfig() {
 
   return Object.freeze({
     allowAll: false,
-    primary: exact[0] || '',
+    primary: exact[0] || origins[0] || '',
     origins: Object.freeze(origins),
     exact: Object.freeze(exact),
     patterns: Object.freeze(patterns),
@@ -520,7 +521,8 @@ export function resolveCorsOrigin(requestOrigin) {
     return CORS_SETTINGS.primary || null;
   }
 
-  if (CORS_SETTINGS.exact.includes(candidate)) {
+  const normalized = candidate.toLowerCase();
+  if (CORS_SETTINGS.exact.includes(normalized)) {
     return candidate;
   }
 

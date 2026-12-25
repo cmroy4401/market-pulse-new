@@ -788,7 +788,7 @@ export function createMarketCache({
    */
   function rollSession(at) {
     const day = istDateKey(at);
-    if (day !== sessionDate) {
+    if (day > sessionDate) {
       quotes.clear();
       atmPremiums.clear();
       sessionDate = day;
@@ -823,6 +823,9 @@ export function createMarketCache({
       return 0;
     }
 
+    if (istDateKey(at) < sessionDate) {
+      return 0;
+    }
     rollSession(at);
 
     let changed = 0;
@@ -858,6 +861,9 @@ export function createMarketCache({
       return 0;
     }
 
+    if (istDateKey(at) < sessionDate) {
+      return 0;
+    }
     rollSession(at);
 
     let changed = 0;
@@ -894,6 +900,9 @@ export function createMarketCache({
       return 0;
     }
 
+    if (istDateKey(at) < sessionDate) {
+      return 0;
+    }
     rollSession(at);
 
     /** @type {Map<string, AtmOptionPremium>} */
@@ -1204,7 +1213,7 @@ export function createMarketCache({
     }
 
     const prepared = buildDiskPayload();
-    if (!prepared) {
+    if (!prepared || (quotes.size === 0 && atmPremiums.size === 0)) {
       return false;
     }
 
@@ -1296,7 +1305,7 @@ export function createMarketCache({
     }
 
     const prepared = buildDiskPayload();
-    if (!prepared) {
+    if (!prepared || (quotes.size === 0 && atmPremiums.size === 0)) {
       return false;
     }
 

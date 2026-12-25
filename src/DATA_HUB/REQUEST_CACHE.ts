@@ -2,21 +2,22 @@
 /**
  * ============================================================================
  * FILE: src/DATA_HUB/REQUEST_CACHE.ts — STEP 01 (FILE 02/19)
- * GET DEDUPLICATION, BOUNDED O(1) LRU + SWR CACHE, ETAG 304 & REF-COUNTED ABORT
+ * GET DEDUPLICATION, BOUNDED O(1) LRU + SWR CACHE, ETAG 304 & GENERATION EPOCH
  * ============================================================================
  *
  * Single Responsibility:
  *   Provide the unified HTTP transport and response cache layer for every
  *   `DATA_HUB` fetcher communicating with `server/INDEX.mjs`:
  *     - In-flight GET request deduplication with ref-counted `AbortSignal`
- *       management (canceling one subscriber never aborts other live callers;
- *       the underlying `fetch()` aborts only when active caller count hits 0).
+ *       management and pre-aborted caller guard (zero orphan background fetches).
  *     - Bounded O(1) LRU cache with both entry-count and estimated-byte caps.
  *     - Stale-While-Revalidate (SWR) serving with deduplicated background refresh.
  *     - RFC 9110 weak ETag storage, conditional `If-None-Match` headers, and
  *       zero-parse `304 Not Modified` freshness renewal.
- *     - O(K) reverse tag index for selective cache invalidation (`quotes`,
- *       `options`, `symbol:NIFTY 50`, etc.) plus prefix/key invalidation.
+ *     - Generation-epoch stale-writeback guard + O(K) reverse tag index:
+ *       `invalidateKey`, `invalidateTag`, `invalidatePrefix`, and `clear`
+ *       detach active flights immediately and prevent older responses from
+ *       writing stale payloads back into the LRU store.
  *     - Smart retry orchestration wired to `apiRetryBudget`, `Retry-After`,
  *       and backend error-code classification (never retries `NO_UPSTOX_TOKEN`
  *       or `TOKEN_EXPIRED` 503s), plus Cloudflare SPA HTML-leak detection.
@@ -32,7 +33,7 @@
  *              `getRequestCacheStats`, and all TypeScript interfaces/types.
  *   - State:   Shared singleton `requestCache` holding bounded LRU `Map`,
  *              reverse `tagIndex` `Map<string, Set<string>>`, active `inFlight`
- *              deduplication map, and factual hit/miss/304/eviction counters.
+ *              deduplication map, generation epoch counter, and factual stats.
  *
  * Connected Modules:
  *   - Imports: `./API_CONFIG`
@@ -189,6 +190,7 @@ export interface RequestCacheStats {
   readonly retryAttemptsCount: number;
   readonly evictionsCount: number;
   readonly invalidationsCount: number;
+  readonly staleWritebacksDropped: number;
   readonly errorsCount: number;
 }
 
@@ -358,10 +360,6 @@ interface ConditionalSnapshot<T> {
   readonly sizeBytes: number;
 }
 
-/**
- * Estimates UTF-16 memory footprint of a value without running a full
- * `JSON.stringify` when the raw wire text length is unavailable (e.g. manual `set`).
- */
 function estimateObjectBytes(value: unknown): number {
   const seen = new WeakSet<object>();
   let budgetNodes = 1_500;
@@ -416,10 +414,6 @@ function estimateObjectBytes(value: unknown): number {
   return bytes;
 }
 
-/**
- * Extracts structured `{ code, error }` metadata from a JSON error response
- * without ever throwing on malformed/plain-text error bodies.
- */
 function parseServerErrorBody(rawText: string): ParsedServerErrorBody {
   const trimmed = rawText.trim();
   if (!trimmed || trimmed[0] !== '{') {
@@ -443,10 +437,6 @@ function parseServerErrorBody(rawText: string): ParsedServerErrorBody {
   }
 }
 
-/**
- * Detects Cloudflare Pages SPA HTML fallback responses (`index.html`) accidentally
- * returned with `200 OK` when `VITE_API_BASE` is misconfigured in production.
- */
 function looksLikeHtmlDocument(contentType: string, rawText: string): boolean {
   const ct = contentType.toLowerCase();
   if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
@@ -456,15 +446,14 @@ function looksLikeHtmlDocument(contentType: string, rawText: string): boolean {
   return head.startsWith('<!doctype html') || head.startsWith('<html');
 }
 
-/**
- * Abort-aware timer delay used between exponential backoff retry attempts.
- */
 function sleepWithSignal(delayMs: number, signal?: AbortSignal | null): Promise<void> {
   if (delayMs <= 0) {
     return Promise.resolve();
   }
   if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? new Error('Request aborted during retry backoff.'));
+    return Promise.reject(
+      signal.reason ?? new Error('Request aborted during retry backoff.')
+    );
   }
 
   return new Promise<void>((resolve, reject) => {
@@ -492,11 +481,6 @@ function sleepWithSignal(delayMs: number, signal?: AbortSignal | null): Promise<
   });
 }
 
-/**
- * Executes a single logical HTTP request with timeout enforcement, CORS-safe
- * header filtering, weak ETag `304 Not Modified` handling, HTML-fallback guard,
- * and budget-capped retries on transient failures.
- */
 async function executeHttpJson<T>(params: {
   readonly url: string;
   readonly method: HttpMethod;
@@ -536,7 +520,12 @@ async function executeHttpJson<T>(params: {
   const baseHeaders: Record<string, string | null | undefined> = {
     ...(params.headers ?? {}),
   };
-  if (conditionalSnapshot && method === 'GET' && !baseHeaders['If-None-Match'] && !baseHeaders['if-none-match']) {
+  if (
+    conditionalSnapshot &&
+    method === 'GET' &&
+    !baseHeaders['If-None-Match'] &&
+    !baseHeaders['if-none-match']
+  ) {
     baseHeaders['If-None-Match'] = conditionalSnapshot.etag;
   }
 
@@ -584,7 +573,6 @@ async function executeHttpJson<T>(params: {
       const responseTime = now();
       const serverMeta = extractServerResponseMeta(response.headers, responseTime);
 
-      // 304 Not Modified: reuse snapshotted cached payload with zero JSON parse
       if (response.status === 304) {
         if (!conditionalSnapshot) {
           throw new RequestCacheError({
@@ -709,7 +697,6 @@ async function executeHttpJson<T>(params: {
         throw caught;
       }
 
-      // Caller-initiated abort is never retried.
       if (signal?.aborted) {
         throw new RequestCacheError({
           code: 'ABORTED',
@@ -788,19 +775,27 @@ interface CacheRecord<T> {
   readonly serverMeta: ServerResponseMeta;
 }
 
+interface FlightEpochState {
+  readonly startedGlobalGeneration: number;
+  invalidated: boolean;
+}
+
 interface InFlightRecord<T> {
   readonly key: string;
   readonly url: string;
   readonly controller: AbortController;
   readonly promise: Promise<CacheFetchResult<T>>;
+  readonly tags: ReadonlySet<string>;
+  readonly epoch: FlightEpochState;
   refCount: number;
   backgroundRetained: boolean;
 }
 
 /**
  * Creates an isolated, bounded O(1) LRU + SWR HTTP JSON cache instance with
- * in-flight GET deduplication, ref-counted `AbortSignal` cancellation, weak
- * ETag `304 Not Modified` revalidation, and O(K) tag-based invalidation.
+ * in-flight GET deduplication, pre-aborted caller guard, ref-counted abort,
+ * weak ETag `304 Not Modified` revalidation, O(K) tag invalidation, and
+ * generation-epoch protection against stale in-flight write-backs.
  */
 export function createRequestCache(
   config?: RequestCacheConfig
@@ -842,6 +837,7 @@ export function createRequestCache(
   const inFlight = new Map<string, InFlightRecord<unknown>>();
 
   let totalBytes = 0;
+  let globalGeneration = 0;
 
   const stats = {
     cacheHitsFresh: 0,
@@ -853,6 +849,7 @@ export function createRequestCache(
     retryAttemptsCount: 0,
     evictionsCount: 0,
     invalidationsCount: 0,
+    staleWritebacksDropped: 0,
     errorsCount: 0,
   };
 
@@ -905,6 +902,21 @@ export function createRequestCache(
     return true;
   }
 
+  /**
+   * Marks an active in-flight GET as invalidated and detaches it from the
+   * deduplication table so subsequent callers fetch fresh data immediately,
+   * while preventing the superseded response from overwriting the LRU cache.
+   */
+  function invalidateInFlightKey(key: string): boolean {
+    const active = inFlight.get(key);
+    if (!active) {
+      return false;
+    }
+    active.epoch.invalidated = true;
+    inFlight.delete(key);
+    return true;
+  }
+
   function touchEntry(record: CacheRecord<unknown>): void {
     entries.delete(record.key);
     entries.set(record.key, record);
@@ -928,7 +940,6 @@ export function createRequestCache(
   }
 
   function storeRecord<T>(record: CacheRecord<T>): void {
-    // Never cache a single pathological entry larger than the entire byte cap.
     if (record.sizeBytes > maxBytes) {
       deleteEntryInternal(record.key);
       return;
@@ -956,11 +967,6 @@ export function createRequestCache(
     };
   }
 
-  /**
-   * Attaches a caller with an optional `AbortSignal` to a shared in-flight
-   * request using reference counting. The underlying fetch aborts only when
-   * every attached foreground caller cancels and no background SWR owns it.
-   */
   function attachCaller<T>(
     flight: InFlightRecord<T>,
     callerSignal: AbortSignal | null | undefined,
@@ -1043,10 +1049,6 @@ export function createRequestCache(
     });
   }
 
-  /**
-   * Launches a shared deduplicated GET network flight and updates the LRU cache
-   * atomically on success (including `304 Not Modified` freshness renewal).
-   */
   function startInFlightGet<T>(params: {
     readonly key: string;
     readonly url: string;
@@ -1061,6 +1063,10 @@ export function createRequestCache(
     readonly backgroundRetained: boolean;
   }): InFlightRecord<T> {
     const controller = new AbortController();
+    const epoch: FlightEpochState = {
+      startedGlobalGeneration: globalGeneration,
+      invalidated: false,
+    };
 
     const promise = executeHttpJson<T>({
       url: params.url,
@@ -1086,10 +1092,18 @@ export function createRequestCache(
           stats.notModified304Count += 1;
         }
 
-        const freshUntil = outcome.fetchedAt + params.ttlMs;
-        const staleUntil = freshUntil + params.swrMs;
+        const isStaleWriteback =
+          epoch.invalidated || epoch.startedGlobalGeneration !== globalGeneration;
 
-        if (params.ttlMs > 0 || params.swrMs > 0 || outcome.serverMeta.etag !== null) {
+        if (isStaleWriteback) {
+          stats.staleWritebacksDropped += 1;
+        } else if (
+          params.ttlMs > 0 ||
+          params.swrMs > 0 ||
+          outcome.serverMeta.etag !== null
+        ) {
+          const freshUntil = outcome.fetchedAt + params.ttlMs;
+          const staleUntil = freshUntil + params.swrMs;
           const existing = entries.get(params.key);
           const mergedTags = new Set<string>(params.tags);
           if (existing) {
@@ -1144,6 +1158,8 @@ export function createRequestCache(
       url: params.url,
       controller,
       promise,
+      tags: params.tags,
+      epoch,
       refCount: 0,
       backgroundRetained: params.backgroundRetained,
     };
@@ -1156,6 +1172,18 @@ export function createRequestCache(
     endpointPath: string,
     options?: CacheFetchOptions
   ): Promise<CacheFetchResult<T>> {
+    // Pre-aborted caller guard: reject immediately before launching any fetch.
+    if (options?.signal?.aborted) {
+      throw new RequestCacheError({
+        code: 'ABORTED',
+        message: 'Request aborted by caller before dispatch.',
+        url: endpointPath,
+        attempts: 0,
+        retryable: false,
+        causeError: options.signal.reason,
+      });
+    }
+
     const key =
       options?.cacheKey?.trim() ||
       buildRequestCacheKey(endpointPath, options?.query, options?.keySuffix);
@@ -1316,6 +1344,17 @@ export function createRequestCache(
     endpointPath: string,
     options?: UncachedFetchOptions
   ): Promise<CacheFetchResult<T>> {
+    if (options?.signal?.aborted) {
+      throw new RequestCacheError({
+        code: 'ABORTED',
+        message: 'Request aborted by caller before dispatch.',
+        url: endpointPath,
+        attempts: 0,
+        retryable: false,
+        causeError: options.signal.reason,
+      });
+    }
+
     const method: HttpMethod = options?.method ?? 'GET';
     const key = buildRequestCacheKey(endpointPath, options?.query);
 
@@ -1437,6 +1476,9 @@ export function createRequestCache(
         ? Math.floor(options.sizeBytes)
         : estimateObjectBytes(data);
 
+    // Prevent any older in-flight GET for this key from overwriting manual set().
+    invalidateInFlightKey(cleanKey);
+
     storeRecord<T>({
       key: cleanKey,
       url: options?.url ?? cleanKey,
@@ -1457,11 +1499,12 @@ export function createRequestCache(
   }
 
   function invalidateKey(key: string): boolean {
-    const removed = deleteEntryInternal(key);
-    if (removed) {
+    const removedEntry = deleteEntryInternal(key);
+    const detachedFlight = invalidateInFlightKey(key);
+    if (removedEntry || detachedFlight) {
       stats.invalidationsCount += 1;
     }
-    return removed;
+    return removedEntry || detachedFlight;
   }
 
   function invalidateTag(tag: string): number {
@@ -1469,16 +1512,27 @@ export function createRequestCache(
     if (!cleanTag) {
       return 0;
     }
-    const keys = tagIndex.get(cleanTag);
-    if (!keys || keys.size === 0) {
-      return 0;
-    }
+
     let count = 0;
-    for (const key of [...keys]) {
-      if (deleteEntryInternal(key)) {
+    const keys = tagIndex.get(cleanTag);
+    if (keys && keys.size > 0) {
+      for (const key of [...keys]) {
+        const removed = deleteEntryInternal(key);
+        const detached = invalidateInFlightKey(key);
+        if (removed || detached) {
+          count += 1;
+        }
+      }
+    }
+
+    // Also invalidate active cache-miss flights tagged with `cleanTag`.
+    for (const [key, flight] of [...inFlight.entries()]) {
+      if (flight.tags.has(cleanTag)) {
+        invalidateInFlightKey(key);
         count += 1;
       }
     }
+
     stats.invalidationsCount += count;
     return count;
   }
@@ -1488,28 +1542,42 @@ export function createRequestCache(
     if (!cleanPrefix) {
       return 0;
     }
+
     let count = 0;
     for (const key of [...entries.keys()]) {
-      if (key.startsWith(cleanPrefix) && deleteEntryInternal(key)) {
+      if (key.startsWith(cleanPrefix)) {
+        const removed = deleteEntryInternal(key);
+        const detached = invalidateInFlightKey(key);
+        if (removed || detached) {
+          count += 1;
+        }
+      }
+    }
+
+    for (const key of [...inFlight.keys()]) {
+      if (key.startsWith(cleanPrefix)) {
+        invalidateInFlightKey(key);
         count += 1;
       }
     }
+
     stats.invalidationsCount += count;
     return count;
   }
 
   function clear(abortInFlight = false): void {
+    globalGeneration += 1;
     entries.clear();
     tagIndex.clear();
     totalBytes = 0;
-    if (abortInFlight) {
-      for (const flight of inFlight.values()) {
-        if (!flight.controller.signal.aborted) {
-          flight.controller.abort(new Error('Request cache cleared.'));
-        }
+
+    for (const flight of inFlight.values()) {
+      flight.epoch.invalidated = true;
+      if (abortInFlight && !flight.controller.signal.aborted) {
+        flight.controller.abort(new Error('Request cache cleared.'));
       }
-      inFlight.clear();
     }
+    inFlight.clear();
   }
 
   function getStats(): RequestCacheStats {

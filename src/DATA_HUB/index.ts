@@ -1,70 +1,456 @@
 // src/DATA_HUB/index.ts
+/**
+ * ============================================================================
+ * FILE: src/DATA_HUB/index.ts — STEP 01 (FILE 19/19)
+ * CENTRAL DATA HUB BARREL EXPORT (SINGLE ENTRY POINT)
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Provide the single, conflict-free barrel entry point for all 18 modules
+ *   of `STEP 01: src/DATA_HUB/` (transport config, request cache, market
+ *   types, master universes, quotes/SSE/ATM APIs, Schema-1 option-chain
+ *   types/parser/indexer/service, spot-only candles API & ring-buffer cache,
+ *   central Zustand v5 store & atomic hooks, and coordinator lifecycle).
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Files `01/19` through `18/19` inside `./*`.
+ *   - Exports: Re-exports all public values, functions, constants, hooks,
+ *              and TypeScript types from `src/DATA_HUB/` with explicit
+ *              disambiguation where sibling modules share helper names
+ *              (e.g., `RequestCacheError`, `invalidate*Cache`,
+ *              `isValidExpiryDate`, `getTodayIstDateKey`).
+ *   - State:   Zero mutable state (pure re-export barrel).
+ *
+ * Connected Modules:
+ *   - Imports: `./API_CONFIG` .. `./DATA_HUB_COORDINATOR`
+ *   - Used by: `src/App.tsx`, `src/main.tsx`, `src/SHARED_LIB/`,
+ *              `src/STRATEGIES_LIB/`, `HEADER_SHELL/`, `PROFILE_PAGE/`,
+ *              `AI_AGENTS/`, `INTRADAY_BOOSTER/`, `STOCKS_TAB/`,
+ *              `CHART_PAGE/`, and `STEP 10 Market Tab Bridge` via `@/DATA_HUB`.
+ * ============================================================================
+ */
 
-// Configuration and shared request cache
-export * from './API_CONFIG';
-export * from './REQUEST_CACHE';
+// 01. API Config
+export {
+  API_ENDPOINTS,
+  API_LIMITS,
+  API_TIMEOUTS,
+  buildApiUrl,
+} from './API_CONFIG';
+export type { ApiQueryParams, ServerResponseMeta } from './API_CONFIG';
 
-// Market types, master registries and universe
-export * from './MARKET_TYPES';
+// 02. Request Cache
+export {
+  CACHE_TAGS,
+  cachedGetJson,
+  invalidateCacheTag,
+  isRequestCacheError,
+  prefetchJson,
+  symbolTag,
+} from './REQUEST_CACHE';
+export type { CacheDataSource, RequestCacheError } from './REQUEST_CACHE';
+
+// 03. Market Types
+export { isOptionLegSnapshot, isPlainRecord, isSpotInstrumentKey } from './MARKET_TYPES';
+export type {
+  ConnectionStatus,
+  InstrumentCategoryFilter,
+  MasterInstrument,
+  MasterSector,
+  OptionLegSnapshot,
+  Quote,
+  QuoteInstrumentSummary,
+  ServerSpotQuote,
+  SseConnectionState,
+} from './MARKET_TYPES';
+
+// 04–07. Master Universes & Runtime Universe Store
 export * from './MASTER_INDICES';
 export * from './MASTER_SECTORS';
 export * from './MASTER_STOCKS';
 export * from './UNIVERSE_STORE';
 
-// Quotes, SSE and ATM options
-export * from './QUOTES_API';
+// 08. Quotes API
+export {
+  fetchAllQuotes,
+  fetchQuotesByCategory,
+  fetchQuotesBySymbols,
+  fetchSingleQuote,
+  sanitizeAtmPremiumsMap,
+  sanitizeQuotesMap,
+} from './QUOTES_API';
+
+// 09. SSE Stream
 export * from './SSE_STREAM';
 
+// 10. Options ATM API (explicit disambiguation of shared helpers)
 export {
-  type AtmDriftReport,
-  type AtmApiStatus,
-  optionsAtmApi,
-  getAtmPremium,
-  getAtmQuote,
-  getAllAtmQuotes,
-  fetchAtmQuotes,
-  detectAtmDrift,
-  refreshIfAtmDrifted,
-  startAtmPolling,
-  stopAtmPolling,
-  subscribeAtmUpdates,
-  subscribeSymbolAtm,
+  OPTIONS_ATM_LIMITS,
+  assessOptionLegLiquidity,
+  classifyOptionsError,
+  computeDaysToExpiryIst,
+  computeOptionLegMetrics,
+  createAtmBatchLoader,
+  enrichAtmOptionPremium,
+  fetchAllAtmPremiums,
+  fetchAtmPremiumsByCategory,
+  fetchAtmPremiumsBySymbols,
+  fetchOptionChainPayload,
+  fetchOptionExpiries,
+  fetchSingleAtmPremium,
+  getAtmRevisionWatermark,
+  getTodayIstDateKey,
+  invalidateOptionChainCache,
+  invalidateOptionExpiriesCache,
+  invalidateOptionsAtmCache,
+  isOptionEligibleSymbol,
+  isValidExpiryDate,
+  partitionAtmSymbolBatches,
+  prefetchAllAtmPremiums,
+  resetAtmRevisionWatermark,
+  sanitizeEnrichedAtmMap,
+} from './OPTIONS_ATM_API';
+export type {
+  AtmBatchItemResult,
+  AtmBatchLoader,
+  AtmBatchLoaderOptions,
+  AtmFetchOptions,
+  AtmPremiumMetrics,
+  AtmRevisionWatermark,
+  ChunkedAtmFetchOptions,
+  EnrichedOptionLegSnapshot,
+  NormalizedAtmResult,
+  NormalizedExpiriesResult,
+  NormalizedOptionChainResult,
+  NormalizedSingleAtmResult,
+  OptionChainFetchOptions,
+  OptionChainLotSource,
+  OptionChainRawResponse,
+  OptionExpiryEntry,
+  OptionLegLiquidityAssessment,
+  OptionLegLiquidityGrade,
+  OptionLegMetrics,
+  OptionsAvailabilityInfo,
+  OptionsAvailabilityState,
+  SingleAtmFetchOptions,
 } from './OPTIONS_ATM_API';
 
-// Option-chain contracts, parser, indexer and service
-export * from './OPTION_CHAIN_TYPES';
-export * from './OPTION_CHAIN_PARSER';
-export * from './STRIKE_MATRIX_INDEXER';
-
-export { optionChainService } from './OPTION_CHAIN_SERVICE';
-
+// 11. Option Chain Types
+export {
+  SCHEMA1_TUPLE_FIELDS,
+  SCHEMA1_TUPLE_LENGTH,
+  isMarketMinuteBucket,
+  isRawUpstoxOptionChainRow,
+  isSchema1MarketSnapshot,
+  isSchema1Series,
+  isSchema1Tuple,
+  isSeriesAnalytics,
+} from './OPTION_CHAIN_TYPES';
 export type {
-  OptionChainServiceDiagnostics,
+  DecodedOptionLeg,
+  DecodedOptionSeries,
+  DecodedSeriesSource,
+  DecodedStrikeRow,
+  DeltaStrikeMatch,
+  GexRegime,
+  IvSkewSnapshot,
+  MarketAnalyticsApiResponse,
+  MarketAvailabilityInfo,
+  MarketAvailabilityState,
+  MarketLaddersApiResponse,
+  MarketMinuteBucket,
+  MarketMinutesApiResponse,
+  MarketSingleAnalyticsApiResponse,
+  MarketSingleLadderApiResponse,
+  MarketSingleSymbolApiResponse,
+  MarketSnapshotApiResponse,
+  MarketSnapshotStatus,
+  OiBuildupLabel,
+  OiWallLevel,
+  OptionMoneyness,
+  OptionSeriesKind,
+  OptionSide,
+  OptionSideCode,
+  RawUpstoxOptionChainRow,
+  RawUpstoxOptionGreeks,
+  RawUpstoxOptionLeg,
+  RawUpstoxOptionMarketData,
+  Schema1MarketSnapshot,
+  Schema1Series,
+  Schema1Tuple,
+  SeriesAnalytics,
+  SeriesAtmDriftAnalytics,
+  SeriesGexAnalytics,
+  SeriesOiWallsAnalytics,
+  SeriesPcrAnalytics,
+  StrikeMatrixColumnarArrays,
+  StrikeMatrixIndex,
+  StrikeMatrixSummary,
+  StrikeWindowSlice,
+} from './OPTION_CHAIN_TYPES';
+
+// 12. Option Chain Parser
+export {
+  classifyOptionBuildup,
+  classifyOptionMoneyness,
+  decodeMarketSnapshot,
+  decodeSchema1Series,
+  decodeSchema1Tuple,
+  decodeUpstoxChainRows,
+  decodeUpstoxOptionLeg,
+  findNearestStrikeIndex,
+  inferStrikeStep,
+  normalizeIvPercent,
+} from './OPTION_CHAIN_PARSER';
+export type {
+  DecodeLegContext,
+  DecodeMarketSnapshotOptions,
+  DecodeSchema1SeriesOptions,
+  DecodeUpstoxChainInput,
+  DecodedMarketSnapshotResult,
+} from './OPTION_CHAIN_PARSER';
+
+// 13. Strike Matrix Indexer
+export {
+  bisectStrikeLeft,
+  bisectStrikeRight,
+  buildStrikeMatrixIndex,
+  computeIvSkewSnapshot,
+  computeMaxPainStrikeLinear,
+  computeOiClusterNearSpot,
+  computePinRiskProfile,
+  findNearestRow,
+  findStrikeByDelta,
+  findStrikeByDeltaInRows,
+  getAtmRow,
+  getLegByInstrumentKey,
+  getOptionLeg,
+  getOrBuildStrikeMatrix,
+  getStepRow,
+  getStrikeIndex,
+  getStrikeRow,
+  getTopOiChangeWalls,
+  getTopOiWalls,
+  resolveDefaultExecutionMode,
+  selectExecutionLeg,
+  sliceStrikesAround,
+  sliceStrikesAroundAtm,
+  sliceStrikesInRange,
+} from './STRIKE_MATRIX_INDEXER';
+export type {
+  DeltaStrikeQueryOptions,
+  OiChangeDirection,
+  OiClusterBandSummary,
+  PinRiskProfile,
+  RankedStrikeWall,
+  StrikeExecutionMode,
+} from './STRIKE_MATRIX_INDEXER';
+
+// 14. Option Chain Service
+export {
+  OPTION_CHAIN_SERVICE_LIMITS,
+  buildOptionChainDeskBundle,
+  buildOptionExecutionDeskView,
+  classifyMarketError,
+  createOptionChainService,
+  fetchMarketAnalytics,
+  fetchMarketLadders,
+  fetchMarketMinutes,
+  fetchMarketSnapshot,
+  fetchSingleMarketAnalytics,
+  fetchSingleMarketLadders,
+  fetchSingleMarketSeries,
+  getCachedExpiryLadder,
+  getCachedMarketAnalytics,
+  getCachedMarketMinutes,
+  getCachedOptionChainBundle,
+  getOptionChainServiceSnapshot,
+  getOptionExecutionDeskView,
+  invalidateOptionChainService,
+  loadMarketSnapshot,
+  loadSymbolOptionChain,
+  optionChainService,
+  prefetchSymbolOptionChain,
+  subscribeOptionChainService,
+  subscribeOptionChainSymbol,
+} from './OPTION_CHAIN_SERVICE';
+export type {
+  MarketSnapshotFetchOptions,
+  MarketSubRouteFetchOptions,
+  NormalizedMarketAnalyticsResult,
+  NormalizedMarketLaddersResult,
+  NormalizedMarketMinutesResult,
+  NormalizedMarketSnapshot,
+  NormalizedSingleMarketResult,
+  OptionChainBundleSource,
+  OptionChainDeskBundle,
+  OptionChainServiceInstance,
+  OptionChainServiceOptions,
+  OptionChainServiceSnapshot,
+  OptionExecutionDeskView,
+  OptionExecutionLegView,
+  SingleMarketFetchOptions,
+  SymbolChainQueryOptions,
 } from './OPTION_CHAIN_SERVICE';
 
-// Candle API and cache
-export * from './CANDLES_API';
-export * from './CANDLE_CACHE';
-
-// Market store
+// 15. Candles API (explicit disambiguation of `invalidateCandlesCache`)
 export {
-  type MarketSourceMode,
-  useMarketStore,
-  canonicalSymbol,
-  getQuote,
-  useQuote,
-  useQuoteLtp,
-  useQuoteChangePct,
-  useQuoteChangePts,
-  useQuotesBySymbols,
-  useFocusSymbol,
+  CANDLES_API_LIMITS,
+  CANDLE_INTERVAL_SPECS,
+  buildCandleColumnarArrays,
+  classifyCandlesError,
+  fetchCandlesBatch,
+  fetchHistoricalCandles,
+  fetchIntradayCandles,
+  fetchStitchedIntradaySeries,
+  getCandleRefreshCooldownRemainingMs,
+  getIntervalStepMs,
+  invalidateCandlesCache as invalidateCandlesApiCache,
+  isIntradayInterval,
+  mergeSpotCandleSeries,
+  normalizeCandleInterval,
+  planHistoryDateRange,
+  prefetchCandles,
+  resampleSpotCandles,
+  resetCandleRefreshCooldowns,
+  sanitizeSpotCandles,
+  tuplesToChartBars,
+  tuplesToSpotCandles,
+} from './CANDLES_API';
+export type {
+  BatchCandlesFetchOptions,
+  BatchCandlesResult,
+  CandleColumnarArrays,
+  CandleHistoryRangePlan,
+  CandleIntervalSpec,
+  CandleRouteKind,
+  CandleWireFormat,
+  CandlesAvailabilityInfo,
+  CandlesAvailabilityState,
+  CandlesFetchBaseOptions,
+  CanonicalCandleInterval,
+  ChartBar,
+  HistoryCandlesFetchOptions,
+  IntradayCandleInterval,
+  IntradayCandlesFetchOptions,
+  NormalizedCandlesResult,
+  SanitizedCandlesResult,
+  SpotCandle,
+  SpotCandleTuple,
+  StitchedCandlesFetchOptions,
+  StitchedCandlesResult,
+} from './CANDLES_API';
+
+// 16. Candle Cache
+export {
+  CANDLE_CACHE_LIMITS,
+  ORB_WINDOWS_MINUTES,
+  candleCache,
+  computeIstOrbLocks,
+  computeSessionAnchors,
+  createCandleCache,
+  enqueueCandleWarmup,
+  getCachedCandleColumns,
+  getCachedCandles,
+  getCachedSessionAnchors,
+  getCandleCacheSnapshot,
+  getDerivedCachedCandles,
+  getIntradayOrbLocks,
+  ingestSpotQuotesIntoCandleCache,
+  ingestSpotTickIntoCandleCache,
+  invalidateCandleCache,
+  loadCachedCandles,
+  subscribeCandleCache,
+  subscribeCandleSeries,
+} from './CANDLE_CACHE';
+export type {
+  CandleCacheInstance,
+  CandleCacheInterval,
+  CandleCacheOptions,
+  CandleCacheSnapshot,
+  CandleCacheStats,
+  CandleLoadOptions,
+  CandleRingBuffer,
+  CandleSeriesEntry,
+  CandleWarmupJobResult,
+  CandleWarmupOptions,
+  CandleWarmupPriority,
+  IntradaySessionAnchors,
+  OrbWindowLock,
+  OrbWindowMinutes,
+  SpotTickIngestInput,
+} from './CANDLE_CACHE';
+
+// 17. Market Store
+export {
+  CORE_INDEX_SYMBOLS,
+  SECTOR_BOARD_DEFINITIONS,
+  computeMarketBreadth,
+  computeSectorBoardSummaries,
+  createMarketStore,
+  marketStore,
+  selectAtmPremium,
+  selectConnectionSummary,
+  selectCoreIndexQuotes,
+  selectEnrichedAtmPremium,
+  selectMarketBreadth,
+  selectQuote,
+  selectSectorBoardSummaries,
+  selectTickFlash,
+  selectTopMovers,
+  useAtmPremium,
   useConnectionStatus,
-  useConnectionError,
-  useLastTickAt,
-  useLiveQuoteCount,
-  useMarketSource,
-  useActiveChart,
+  useCoreIndexQuotes,
+  useEnrichedAtmPremium,
+  useMarketAvailability,
+  useMarketBreadth,
+  useMarketShallow,
+  useMarketStore,
+  useMarketStoreMeta,
+  useSectorBoardSummaries,
+  useSectorBoardSummary,
+  useSpotLtp,
+  useSpotQuote,
+  useTickFlash,
+} from './MARKET_STORE';
+export type {
+  AtmSnapshotIngestInput,
+  ConnectionSummary,
+  CoreIndexQuoteItem,
+  CreateMarketStoreOptions,
+  DataHubLifecycleState,
+  MarketAvailabilityBanner,
+  MarketMoverEntry,
+  MarketMoverKind,
+  MarketMoverQueryOptions,
+  MarketServerStatusSummary,
+  MarketStore,
+  MarketStoreActions,
+  MarketStoreApi,
+  MarketStoreState,
+  QuotesSnapshotIngestInput,
+  SectorBoardDefinition,
+  SectorBoardSummary,
+  TickFlashDirection,
+  TickFlashEntry,
 } from './MARKET_STORE';
 
-// Lifecycle coordinator
-export * from './DATA_HUB_COORDINATOR';
+// 18. Data Hub Coordinator
+export {
+  DATA_HUB_DEFAULTS,
+  createDataHubCoordinator,
+  dataHubCoordinator,
+  getDataHubDiagnostics,
+  reconnectDataHub,
+  refreshDataHubNow,
+  startDataHub,
+  stopDataHub,
+  subscribeDataHub,
+} from './DATA_HUB_COORDINATOR';
+export type {
+  DataHubBootOptions,
+  DataHubCoordinatorInstance,
+  DataHubDiagnosticsSnapshot,
+  DataHubRefreshOptions,
+  DataHubRefreshResult,
+} from './DATA_HUB_COORDINATOR';

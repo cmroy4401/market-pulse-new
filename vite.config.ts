@@ -49,10 +49,11 @@ function resolvePort(raw: string | undefined, fallback: number): number {
 
 /**
  * Resolves and validates the local/remote backend proxy target from `.env`
- * or process environment, falling back to `http://localhost:8787`.
+ * or process environment, stripping trailing slashes and any trailing `/api`
+ * segment so `/api/*` proxy rules never double-prefix to `/api/api/*`.
  */
 function resolveProxyTarget(env: Record<string, string>): string {
-  const candidates = [
+  const candidates: Array<string | undefined> = [
     env.VITE_API_BASE,
     env.VITE_API_BASE_URL,
     env.VITE_BACKEND_URL,
@@ -72,7 +73,10 @@ function resolveProxyTarget(env: Record<string, string>): string {
     try {
       const parsed = new URL(trimmed);
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+        const cleanedPath = parsed.pathname
+          .replace(/\/+$/, '')
+          .replace(/\/api$/i, '');
+        return `${parsed.origin}${cleanedPath}`;
       }
     } catch {
       // Ignore malformed candidate and check next fallback.
@@ -105,7 +109,7 @@ export default defineConfig(({ mode }) => {
       port: devPort,
       strictPort: true,
       proxy: {
-        // Long-lived SSE stream rule MUST precede `/api` with zero proxy timeout.
+        // Long-lived SSE stream rule MUST precede `/api` with zero proxy timeout & no buffering.
         '/api/stream': {
           target: apiTarget,
           changeOrigin: true,
@@ -113,6 +117,8 @@ export default defineConfig(({ mode }) => {
           proxyTimeout: 0,
           headers: {
             'Cache-Control': 'no-cache',
+            'Accept-Encoding': 'identity',
+            'X-Accel-Buffering': 'no',
           },
         },
         '/api': {

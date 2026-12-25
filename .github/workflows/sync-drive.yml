@@ -12,8 +12,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install rclone
-        uses: extraterm/rclone-setup-action@v1
+      - name: Install rclone officially
+        shell: bash
+        run: |
+          sudo -v && curl -s https://rclone.org/install.sh | sudo bash
+          rclone version
 
       - name: Configure Drive remote
         shell: bash

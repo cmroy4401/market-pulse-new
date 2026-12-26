@@ -1,256 +1,1529 @@
 // src/SHARED_LIB/SESSION/MARKET_CALENDAR.ts
-
 /**
  * ============================================================================
- * NSE MARKET CALENDAR & HOLIDAY ENGINE
+ * FILE: src/SHARED_LIB/SESSION/MARKET_CALENDAR.ts — STEP 02 (FILE 01/37)
+ * NSE/BSE TRADING CALENDAR, MUHURAT SESSIONS, ROLL RULES & YEARLY AUTO-SYNC
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
  *
- * Single Responsibility: NSE Trading Holidays, Per-Date Muhurat Special Session
- * Schedule, Weekend Checks, and Fast O(1) Trading Day Resolution.
- * Zero DOM, Zero String-Allocation in hot paths, Pure Epoch Arithmetic.
+ * Single Responsibility:
+ *   Provide the zero-dependency, timezone-safe Indian exchange (NSE/BSE)
+ *   calendar engine for session status, expiry rolling, trading-day counts,
+ *   and automatic yearly holiday synchronization:
+ *     - Built-in verified registries: 2026 (365-day daily/swing lookback) +
+ *       official 2027 circular (`NSE/FAOP/78112`) + special Muhurat / Budget
+ *       sessions.
+ *     - Automatic future-year (`2028+`) fixed Indian national holiday fallback
+ *       (`26 Jan`, `15 Aug`, `2 Oct`, `25 Dec`) so offline mode never breaks.
+ *     - Self-updating yearly sync engine (`syncMarketCalendar`,
+ *       `ensureMarketCalendarFresh`) with `localStorage` persistence and a
+ *       dual parser supporting Upstox v2 `/v2/market/holidays`, NSE official
+ *       holiday-master (`CM`/`FO`), and normalized backend JSON payloads.
+ *     - Pure UTC-safe `YYYY-MM-DD` civil-date arithmetic (zero browser TZ or
+ *       DST drift), O(1) hash + O(log H) sorted bisect lookups, exact O(log H)
+ *       trading-day counting, and QuantLib-style `Preceding`/`Following`
+ *       holiday expiry roll conventions.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  None (100% pure leaf module; safe in browser, Web Workers, and
+ *              Termux/Node tests).
+ *   - Exports: `CALENDAR_STORAGE_KEY`, `DEFAULT_CALENDAR_SYNC_ENDPOINT`,
+ *              `NSE_HOLIDAYS_2026`, `NSE_HOLIDAYS_2027`,
+ *              `NSE_SPECIAL_SESSIONS`, `IstDateKey`, `DayOfWeek`,
+ *              `CalendarDayKind`, `HolidaySegment`, `HolidaySource`,
+ *              `ExchangeHolidayEntry`, `SpecialSessionKind`,
+ *              `SpecialSessionEntry`, `CalendarDayStatus`,
+ *              `BusinessDayConvention`, `TradingDayCountOptions`,
+ *              `CalendarOverridePatch`, `CalendarCoverageInfo`,
+ *              `ParsedExternalCalendarPayload`, `CalendarSyncOptions`,
+ *              `CalendarSyncResult`, `isValidDateKey`, `toIstDateKey`,
+ *              `addCalendarDays`, `diffCalendarDays`, `getDayOfWeek`,
+ *              `isWeekend`, `getHolidayInfo`, `isExchangeHoliday`,
+ *              `getSpecialSessionInfo`, `isMuhuratTradingDay`,
+ *              `isSpecialTradingDay`, `isTradingDay`, `isRegularTradingDay`,
+ *              `getCalendarDayStatus`, `getPreviousTradingDay`,
+ *              `getNextTradingDay`, `adjustToTradingDay`,
+ *              `adjustExpiryForHoliday`, `countTradingDaysBetween`,
+ *              `listTradingDaysInRange`, `getUpcomingHolidays`,
+ *              `getCalendarCoverage`, `registerCalendarOverrides`,
+ *              `resetCalendarOverrides`, `subscribeCalendarUpdates`,
+ *              `parseExternalHolidayPayload`, `needsCalendarSync`,
+ *              `syncMarketCalendar`, `ensureMarketCalendarFresh`.
+ *   - State:   Module-scoped indexed holiday/special-session maps hydrated
+ *              from built-in 2026–2027 registries plus persisted `localStorage`
+ *              auto-synced overrides, singleflight sync promise, and listeners.
+ *
+ * Connected Modules:
+ *   - Imports: None (leaf foundation).
+ *   - Used by: `SESSION/MARKET_SESSION.ts`, `FORMAT/TIME_FORMATTERS.ts`,
+ *              `STRATEGIES_LIB/`, `CHART_PAGE/`, `INTRADAY_BOOSTER/`,
+ *              `HEADER_SHELL/`, and `DATA_HUB` consumers via `@/SHARED_LIB`.
  * ============================================================================
  */
 
-const IST_OFFSET_MS = 330 * 60_000;
+export type IstDateKey = `${number}-${string}-${string}`;
+
+/** `0 = Sunday, 1 = Monday, ..., 6 = Saturday`. */
+export type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+export type HolidaySegment = 'EQ' | 'FO' | 'CD' | 'COM';
+
+export type HolidaySource =
+  | 'builtin-official'
+  | 'fixed-national-fallback'
+  | 'synced-upstox'
+  | 'synced-nse'
+  | 'synced-backend'
+  | 'runtime-override';
+
+export type CalendarDayKind =
+  | 'regular-trading'
+  | 'special-weekend-session'
+  | 'muhurat-session'
+  | 'exchange-holiday'
+  | 'weekend';
+
+export type SpecialSessionKind =
+  | 'muhurat-session'
+  | 'special-weekend-session';
+
+export type BusinessDayConvention = 'preceding' | 'following';
+
+export interface ExchangeHolidayEntry {
+  readonly date: string;
+  readonly name: string;
+  readonly segments: readonly HolidaySegment[];
+  readonly verified: boolean;
+  readonly source: HolidaySource;
+  readonly circular?: string;
+}
+
+export interface SpecialSessionEntry {
+  readonly date: string;
+  readonly name: string;
+  readonly kind: SpecialSessionKind;
+  /** Session open minute of day in IST (e.g., `555` = `09:15`, `1095` = `18:15`), or `null` if exchange timings TBA. */
+  readonly openMinuteIst: number | null;
+  /** Session close minute of day in IST (e.g., `930` = `15:30`, `1155` = `19:15`), or `null` if exchange timings TBA. */
+  readonly closeMinuteIst: number | null;
+  /** Optional pre-open start minute in IST (`null` if TBA). */
+  readonly preOpenMinuteIst: number | null;
+  readonly verified: boolean;
+  readonly source: HolidaySource;
+  readonly note?: string;
+}
+
+export interface CalendarDayStatus {
+  readonly date: string;
+  readonly dayOfWeek: DayOfWeek;
+  readonly kind: CalendarDayKind;
+  /** `true` whenever NSE/BSE has an active trading session (regular, weekend budget, or Muhurat). */
+  readonly isTradingDay: boolean;
+  /** `true` only for standard full-length `09:15–15:30` trading sessions. */
+  readonly isRegularSession: boolean;
+  readonly isWeekend: boolean;
+  readonly holiday: ExchangeHolidayEntry | null;
+  readonly specialSession: SpecialSessionEntry | null;
+}
+
+export interface TradingDayCountOptions {
+  readonly includeStart?: boolean;
+  readonly includeEnd?: boolean;
+}
+
+export interface CalendarOverridePatch {
+  readonly holidays?: readonly ExchangeHolidayEntry[];
+  readonly specialSessions?: readonly SpecialSessionEntry[];
+  /** Explicit calendar years now covered by verified/synced exchange data. */
+  readonly coveredYears?: readonly number[];
+  /** Persist synced overrides into `localStorage` (default: `false`). */
+  readonly persist?: boolean;
+  readonly syncedAt?: number;
+  readonly source?: HolidaySource;
+}
+
+export interface CalendarCoverageInfo {
+  readonly builtinYears: readonly number[];
+  readonly syncedYears: readonly number[];
+  readonly coveredYears: readonly number[];
+  readonly totalHolidays: number;
+  readonly totalSpecialSessions: number;
+  readonly lastSyncedAt: number | null;
+  readonly lastSyncSource: HolidaySource | null;
+  readonly version: number;
+}
+
+export interface ParsedExternalCalendarPayload {
+  readonly holidays: readonly ExchangeHolidayEntry[];
+  readonly specialSessions: readonly SpecialSessionEntry[];
+  readonly coveredYears: readonly number[];
+  readonly source: HolidaySource;
+}
+
+export interface CalendarSyncOptions {
+  /** Backend or proxy endpoint returning NSE / Upstox / normalized holiday JSON. */
+  readonly endpoint?: string;
+  /** Optional year query hint (defaults to current IST year, or next year in December). */
+  readonly year?: number;
+  /** Bypass freshness check and force a network refresh. */
+  readonly force?: boolean;
+  /** Suppress network/404 errors and return `{ ok: false }` gracefully (default: `false`). */
+  readonly silent?: boolean;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal | null;
+}
+
+export interface CalendarSyncResult {
+  readonly ok: boolean;
+  readonly skipped: boolean;
+  readonly source: HolidaySource | null;
+  readonly holidaysApplied: number;
+  readonly specialSessionsApplied: number;
+  readonly coveredYears: readonly number[];
+  readonly syncedAt: number;
+  readonly error: string | null;
+}
+
+export const CALENDAR_STORAGE_KEY = 'sp_market_calendar_cache_v1';
+export const DEFAULT_CALENDAR_SYNC_ENDPOINT = '/api/calendar/holidays';
+
 const DAY_MS = 86_400_000;
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1_000;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SYNC_STALE_MS = 7 * DAY_MS;
+const DEFAULT_SYNC_TIMEOUT_MS = 8_000;
 
-export interface MuhuratSessionBounds {
-  readonly openMin: number;
-  readonly closeMin: number;
-}
-
-/**
- * NSE trading holidays (2025–2026 verified; 2027 tentative until NSE circular).
- * Format: YYYY-MM-DD.
- */
-const NSE_HOLIDAYS_RAW = [
-  // 2025 NSE trading holidays
-  '2025-02-26', // Mahashivratri
-  '2025-03-14', // Holi
-  '2025-03-31', // Id-Ul-Fitr
-  '2025-04-10', // Mahavir Jayanti
-  '2025-04-14', // Ambedkar Jayanti
-  '2025-04-18', // Good Friday
-  '2025-05-01', // Maharashtra Day
-  '2025-08-15', // Independence Day
-  '2025-08-27', // Ganesh Chaturthi
-  '2025-10-02', // Gandhi Jayanti / Dussehra
-  '2025-10-21', // Diwali Laxmi Pujan (Regular session closed; Muhurat session only)
-  '2025-10-22', // Diwali Balipratipada
-  '2025-11-05', // Guru Nanak Jayanti
-  '2025-12-25', // Christmas
-
-  // 2026 NSE trading holidays
-  '2026-01-15', // Municipal Corporation Election (Maharashtra)
-  '2026-01-26', // Republic Day
-  '2026-03-03', // Holi
-  '2026-03-26', // Shri Ram Navami
-  '2026-03-31', // Shri Mahavir Jayanti
-  '2026-04-03', // Good Friday
-  '2026-04-14', // Dr. Ambedkar Jayanti
-  '2026-05-01', // Maharashtra Day
-  '2026-05-28', // Bakri Id (Eid ul-Adha)
-  '2026-06-26', // Muharram
-  '2026-09-14', // Ganesh Chaturthi
-  '2026-10-02', // Mahatma Gandhi Jayanti
-  '2026-10-20', // Dussehra
-  '2026-11-10', // Diwali (Balipratipada)
-  '2026-11-24', // Guru Nanak Jayanti
-  '2026-12-25', // Christmas
-
-  // 2027 Holidays (Tentative until official NSE circular)
-  '2027-01-26', // Republic Day (Tue)
-  '2027-03-06', // Maha Shivaratri (Sat)
-  '2027-03-10', // Id-Ul-Fitr / Ramzan Eid (Wed, tentative lunar)
-  '2027-03-22', // Holi (Mon, tentative)
-  '2027-03-26', // Good Friday (Fri)
-  '2027-04-14', // Dr. Ambedkar Jayanti (Wed)
-  '2027-04-15', // Shri Ram Navami (Thu)
-  '2027-04-19', // Shri Mahavir Jayanti (Mon)
-  '2027-05-01', // Maharashtra Day (Sat)
-  '2027-05-17', // Bakri Id / Eid-ul-Zuha (Mon, tentative lunar)
-  '2027-06-16', // Muharram (Wed, tentative lunar)
-  '2027-08-15', // Independence Day (Sun)
-  '2027-09-04', // Ganesh Chaturthi (Sat)
-  '2027-10-02', // Mahatma Gandhi Jayanti (Sat)
-  '2027-10-09', // Dussehra (Sat)
-  '2027-10-29', // Diwali Laxmi Pujan (Fri; regular closed, Muhurat session only)
-  '2027-11-14', // Guru Nanak Jayanti (Sun)
-  '2027-12-25', // Christmas (Sat)
-] as const;
+const ALL_EQUITY_FO_SEGMENTS: readonly HolidaySegment[] = Object.freeze([
+  'EQ',
+  'FO',
+]);
 
 /**
- * Precomputed O(1) Integer Hash Set for Holidays (e.g. 20261002).
- * Eliminates string allocation and parsing on every high-frequency tick.
+ * Official 2026 NSE Equity & F&O weekday trading holidays
+ * (retained for 365-day daily/swing candle lookbacks and prior-year DTE math).
  */
-const HOLIDAY_SET = new Set<number>(
-  NSE_HOLIDAYS_RAW.map((dateStr) => parseInt(dateStr.replace(/-/g, ''), 10))
-);
+export const NSE_HOLIDAYS_2026: readonly ExchangeHolidayEntry[] = Object.freeze([
+  Object.freeze({ date: '2026-01-26', name: 'Republic Day', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-03-03', name: 'Holi', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-03-26', name: 'Shri Ram Navami', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-03-31', name: 'Shri Mahavir Jayanti', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-04-03', name: 'Good Friday', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-04-14', name: 'Dr. Baba Saheb Ambedkar Jayanti', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-05-01', name: 'Maharashtra Day', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-05-28', name: 'Bakri Id', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-06-26', name: 'Muharram', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-09-14', name: 'Ganesh Chaturthi', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-10-02', name: 'Mahatma Gandhi Jayanti', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-10-20', name: 'Dussehra', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-11-10', name: 'Diwali-Balipratipada', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-11-24', name: 'Prakash Gurpurb Sri Guru Nanak Dev', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+  Object.freeze({ date: '2026-12-25', name: 'Christmas', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official' }),
+]);
 
 /**
- * Special Muhurat Trading Session Schedule (Diwali Laxmi Pujan) keyed by YYYYMMDD integer.
- * - 2025-10-21: 13:45 – 14:45 IST
- * - 2026-11-08: 14:20 – 15:40 IST
- * - 2027-10-29: 18:15 – 19:15 IST (Provisional until NSE circular)
+ * Official 2027 NSE Equity & F&O weekday trading holidays
+ * (NSE Circular `NSE/FAOP/78112` issued 22 Dec 2026).
  */
-const MUHURAT_SESSION_BOUNDS: ReadonlyMap<number, MuhuratSessionBounds> =
-  new Map<number, MuhuratSessionBounds>([
-    [20251021, Object.freeze({ openMin: 13 * 60 + 45, closeMin: 14 * 60 + 45 })],
-    [20261108, Object.freeze({ openMin: 14 * 60 + 20, closeMin: 15 * 60 + 40 })],
-    [20271029, Object.freeze({ openMin: 18 * 60 + 15, closeMin: 19 * 60 + 15 })],
-  ]);
+export const NSE_HOLIDAYS_2027: readonly ExchangeHolidayEntry[] = Object.freeze([
+  Object.freeze({ date: '2027-01-26', name: 'Republic Day', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-03-10', name: 'Id-Ul-Fitr (Ramadan Eid)', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-03-22', name: 'Holi', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-03-26', name: 'Good Friday', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-04-14', name: 'Dr. Baba Saheb Ambedkar Jayanti', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-04-15', name: 'Shri Ram Navami', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-04-19', name: 'Shri Mahavir Jayanti', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-05-17', name: 'Bakri Id', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-06-16', name: 'Muharram', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+  Object.freeze({ date: '2027-10-29', name: 'Diwali Laxmi Pujan', segments: ALL_EQUITY_FO_SEGMENTS, verified: true, source: 'builtin-official', circular: 'NSE/FAOP/78112' }),
+]);
 
-const MAX_MAPPED_HOLIDAY_YEAR = 2027;
-const warnedUnmappedYears = new Set<number>();
+/** Special live exchange sessions (Union Budget weekend & Diwali Muhurat). */
+export const NSE_SPECIAL_SESSIONS: readonly SpecialSessionEntry[] = Object.freeze([
+  Object.freeze({
+    date: '2026-02-01',
+    name: 'Union Budget Special Live Session',
+    kind: 'special-weekend-session',
+    preOpenMinuteIst: 540,
+    openMinuteIst: 555,
+    closeMinuteIst: 930,
+    verified: true,
+    source: 'builtin-official',
+  }),
+  Object.freeze({
+    date: '2026-11-08',
+    name: 'Diwali Laxmi Pujan Muhurat Trading',
+    kind: 'muhurat-session',
+    preOpenMinuteIst: 1080,
+    openMinuteIst: 1095,
+    closeMinuteIst: 1155,
+    verified: true,
+    source: 'builtin-official',
+  }),
+  Object.freeze({
+    date: '2027-10-29',
+    name: 'Diwali Laxmi Pujan Muhurat Trading',
+    kind: 'muhurat-session',
+    preOpenMinuteIst: null,
+    openMinuteIst: null,
+    closeMinuteIst: null,
+    verified: true,
+    source: 'builtin-official',
+    note: 'Muhurat session timings are notified separately by NSE closer to Diwali.',
+  }),
+]);
 
-function assertFiniteEpoch(epochMs: number): number {
-  if (!Number.isFinite(epochMs)) {
-    throw new RangeError('Invalid time value');
+const BUILTIN_YEARS: readonly number[] = Object.freeze([2026, 2027]);
+
+const FIXED_NATIONAL_HOLIDAYS: readonly {
+  readonly mmdd: string;
+  readonly name: string;
+}[] = Object.freeze([
+  Object.freeze({ mmdd: '01-26', name: 'Republic Day' }),
+  Object.freeze({ mmdd: '08-15', name: 'Independence Day' }),
+  Object.freeze({ mmdd: '10-02', name: 'Mahatma Gandhi Jayanti' }),
+  Object.freeze({ mmdd: '12-25', name: 'Christmas' }),
+]);
+
+/** Validates a real calendar date string strictly in `YYYY-MM-DD` format. */
+export function isValidDateKey(value: unknown): value is IstDateKey {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) {
+    return false;
   }
-  return epochMs;
-}
-
-/**
- * Fast Integer Date Generator (YYYYMMDD) aligned to IST.
- */
-export function getIstDateInt(epochMs: number = Date.now()): number {
-  const safeMs = assertFiniteEpoch(epochMs);
-  const ist = new Date(safeMs + IST_OFFSET_MS);
+  const parsed = new Date(`${value}T00:00:00Z`);
   return (
-    ist.getUTCFullYear() * 10000 +
-    (ist.getUTCMonth() + 1) * 100 +
-    ist.getUTCDate()
+    Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === value
   );
 }
 
 /**
- * Zero-Allocation Weekday Math.
- * 1970-01-01 was a Thursday (index 4).
- * Returns 0 (Sun) to 6 (Sat) in IST.
+ * Converts a Unix epoch ms, `Date`, or `YYYY-MM-DD` string into a canonical
+ * IST calendar date key (`YYYY-MM-DD`), completely immune to device timezone.
  */
-export function getIstWeekday(epochMs: number = Date.now()): number {
-  const safeMs = assertFiniteEpoch(epochMs);
-  const daysSinceEpoch = Math.floor((safeMs + IST_OFFSET_MS) / DAY_MS);
-  return (((daysSinceEpoch + 4) % 7) + 7) % 7;
+export function toIstDateKey(input: number | Date | string = Date.now()): string {
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (isValidDateKey(trimmed)) {
+      return trimmed;
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed + IST_OFFSET_MS).toISOString().slice(0, 10);
+    }
+    throw new RangeError(`Invalid calendar date input "${trimmed.slice(0, 32)}".`);
+  }
+
+  const ms = input instanceof Date ? input.getTime() : input;
+  if (!Number.isFinite(ms)) {
+    throw new RangeError('Invalid numeric/Date timestamp for IST date key.');
+  }
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
-/**
- * Returns true if the given IST timestamp falls on a declared NSE holiday.
- */
-export function isMarketHoliday(epochMs: number = Date.now()): boolean {
-  const dateInt = getIstDateInt(epochMs);
+function parseValidatedDateParts(dateKey: string): {
+  readonly y: number;
+  readonly m: number;
+  readonly d: number;
+} {
+  if (!isValidDateKey(dateKey)) {
+    throw new RangeError(
+      `Invalid calendar date "${String(dateKey).slice(0, 32)}" (expected YYYY-MM-DD).`
+    );
+  }
+  const parts = dateKey.split('-');
+  return {
+    y: Number(parts[0]),
+    m: Number(parts[1]),
+    d: Number(parts[2]),
+  };
+}
 
-  const isDev =
-    typeof import.meta !== 'undefined' && Boolean(import.meta.env?.DEV);
-  if (isDev) {
-    const year = Math.floor(dateInt / 10000);
-    if (year > MAX_MAPPED_HOLIDAY_YEAR && !warnedUnmappedYears.has(year)) {
-      warnedUnmappedYears.add(year);
-      console.warn(
-        `[MARKET_CALENDAR] NSE holidays are unmapped for ${year}. Update NSE_HOLIDAYS_RAW.`
+/** Pure UTC civil-date shift (`YYYY-MM-DD` + `deltaDays`) with zero DST drift. */
+export function addCalendarDays(dateKey: string, deltaDays: number): string {
+  const { y, m, d } = parseValidatedDateParts(dateKey);
+  const safeDelta = Number.isFinite(deltaDays) ? Math.trunc(deltaDays) : 0;
+  return new Date(Date.UTC(y, m - 1, d + safeDelta)).toISOString().slice(0, 10);
+}
+
+/** Signed integer calendar days between two dates (`toDateKey - fromDateKey`). */
+export function diffCalendarDays(fromDateKey: string, toDateKey: string): number {
+  const from = parseValidatedDateParts(fromDateKey);
+  const to = parseValidatedDateParts(toDateKey);
+  const a = Date.UTC(from.y, from.m - 1, from.d);
+  const b = Date.UTC(to.y, to.m - 1, to.d);
+  return Math.round((b - a) / DAY_MS);
+}
+
+/** Returns civil day of week (`0 = Sun .. 6 = Sat`) strictly in UTC civil math. */
+export function getDayOfWeek(dateKey: string): DayOfWeek {
+  const { y, m, d } = parseValidatedDateParts(dateKey);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() as DayOfWeek;
+}
+
+/** Returns `true` for Saturday (`6`) or Sunday (`0`). */
+export function isWeekend(dateKey: string): boolean {
+  const dow = getDayOfWeek(dateKey);
+  return dow === 0 || dow === 6;
+}
+interface PersistedCalendarBlob {
+  readonly schema: 1;
+  readonly syncedAt: number;
+  readonly source: HolidaySource;
+  readonly coveredYears: readonly number[];
+  readonly holidays: readonly ExchangeHolidayEntry[];
+  readonly specialSessions: readonly SpecialSessionEntry[];
+}
+
+const holidayMap = new Map<string, ExchangeHolidayEntry>();
+const specialSessionMap = new Map<string, SpecialSessionEntry>();
+const syncedYearsSet = new Set<number>();
+const coveredYearsSet = new Set<number>();
+const calendarListeners = new Set<() => void>();
+
+let sortedHolidayDates: string[] = [];
+let sortedSpecialDates: string[] = [];
+let lastSyncedAt: number | null = null;
+let lastSyncSource: HolidaySource | null = null;
+let calendarVersion = 1;
+
+function rebuildSortedIndexes(): void {
+  sortedHolidayDates = [...holidayMap.keys()].sort((a, b) => a.localeCompare(b));
+  sortedSpecialDates = [...specialSessionMap.keys()].sort((a, b) =>
+    a.localeCompare(b)
+  );
+  calendarVersion += 1;
+}
+
+function notifyCalendarListeners(): void {
+  for (const listener of calendarListeners) {
+    try {
+      listener();
+    } catch {
+      // Isolate subscriber failures.
+    }
+  }
+}
+
+function loadBuiltinEntries(): void {
+  holidayMap.clear();
+  specialSessionMap.clear();
+  syncedYearsSet.clear();
+  coveredYearsSet.clear();
+
+  for (const year of BUILTIN_YEARS) {
+    coveredYearsSet.add(year);
+  }
+  for (const h of NSE_HOLIDAYS_2026) {
+    holidayMap.set(h.date, h);
+  }
+  for (const h of NSE_HOLIDAYS_2027) {
+    holidayMap.set(h.date, h);
+  }
+  for (const s of NSE_SPECIAL_SESSIONS) {
+    specialSessionMap.set(s.date, s);
+  }
+  lastSyncedAt = null;
+  lastSyncSource = null;
+}
+
+function readPersistedBlob(): PersistedCalendarBlob | null {
+  if (typeof globalThis.localStorage === 'undefined') {
+    return null;
+  }
+  try {
+    const raw = globalThis.localStorage.getItem(CALENDAR_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      (parsed as Record<string, unknown>).schema !== 1
+    ) {
+      return null;
+    }
+    const rec = parsed as Record<string, unknown>;
+    if (
+      !Array.isArray(rec.holidays) ||
+      !Array.isArray(rec.specialSessions) ||
+      !Array.isArray(rec.coveredYears) ||
+      typeof rec.syncedAt !== 'number'
+    ) {
+      return null;
+    }
+    return parsed as PersistedCalendarBlob;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedBlob(blob: PersistedCalendarBlob): void {
+  if (typeof globalThis.localStorage === 'undefined') {
+    return;
+  }
+  try {
+    globalThis.localStorage.setItem(CALENDAR_STORAGE_KEY, JSON.stringify(blob));
+  } catch {
+    // Ignore private-mode / quota storage errors gracefully.
+  }
+}
+
+function clearPersistedBlob(): void {
+  if (typeof globalThis.localStorage === 'undefined') {
+    return;
+  }
+  try {
+    globalThis.localStorage.removeItem(CALENDAR_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
+function applyPatchInternal(patch: CalendarOverridePatch): void {
+  if (Array.isArray(patch.holidays)) {
+    for (const h of patch.holidays) {
+      if (!h || !isValidDateKey(h.date) || typeof h.name !== 'string') {
+        continue;
+      }
+      const cleanName = h.name.trim();
+      if (!cleanName) {
+        continue;
+      }
+      holidayMap.set(
+        h.date,
+        Object.freeze({
+          date: h.date,
+          name: cleanName,
+          segments:
+            Array.isArray(h.segments) && h.segments.length > 0
+              ? Object.freeze([...h.segments])
+              : ALL_EQUITY_FO_SEGMENTS,
+          verified: Boolean(h.verified),
+          source: h.source ?? patch.source ?? 'runtime-override',
+          circular: h.circular,
+        })
       );
+      const yr = Number(h.date.slice(0, 4));
+      if (Number.isInteger(yr) && yr >= 2026) {
+        syncedYearsSet.add(yr);
+        coveredYearsSet.add(yr);
+      }
     }
   }
 
-  return HOLIDAY_SET.has(dateInt);
-}
-
-/**
- * Checks if a specific date is designated for special Muhurat Trading.
- */
-export function isMuhuratTradingDay(epochMs: number = Date.now()): boolean {
-  return MUHURAT_SESSION_BOUNDS.has(getIstDateInt(epochMs));
-}
-
-/**
- * Returns exact IST open/close minutes for a Muhurat Trading date, or null for regular days.
- */
-export function getMuhuratSessionBoundsMinutes(
-  epochMs: number = Date.now()
-): MuhuratSessionBounds | null {
-  return MUHURAT_SESSION_BOUNDS.get(getIstDateInt(epochMs)) ?? null;
-}
-
-/**
- * Strict check if a specific epoch ms falls on an NSE Trading Day (IST).
- * Returns true for Muhurat Trading days even if they fall on a weekend or regular holiday.
- */
-export function isTradingDay(epochMs: number = Date.now()): boolean {
-  const dateInt = getIstDateInt(epochMs);
-  if (MUHURAT_SESSION_BOUNDS.has(dateInt)) return true;
-
-  const weekday = getIstWeekday(epochMs);
-  if (weekday === 0 || weekday === 6) return false;
-  return !HOLIDAY_SET.has(dateInt);
-}
-
-/**
- * Bounded LRU cache storing exact integer `calendarDaysBack` per (dateInt, daysBack)
- * so any intraday time-of-day query returns the exact prior trading session without
- * ever dropping a day due to timestamp ordering.
- */
-const prevTradingDayCache = new Map<string, number>();
-const MAX_CACHE_SIZE = 64;
-
-/**
- * Returns the epoch timestamp of the exact same time `daysBack` trading days ago.
- * Skips weekends and official NSE holidays while preserving exact time-of-day.
- */
-export function getPreviousTradingDay(
-  daysBack: number,
-  fromMs: number = Date.now()
-): number {
-  const safeMs = assertFiniteEpoch(fromMs);
-  const safeDaysBack = Number.isFinite(daysBack)
-    ? Math.max(0, Math.floor(daysBack))
-    : 0;
-  if (safeDaysBack === 0) return safeMs;
-
-  const dateInt = getIstDateInt(safeMs);
-  const cacheKey = `${dateInt}_${safeDaysBack}`;
-  const cachedCalendarDays = prevTradingDayCache.get(cacheKey);
-
-  if (cachedCalendarDays !== undefined) {
-    // True LRU promotion on hit
-    prevTradingDayCache.delete(cacheKey);
-    prevTradingDayCache.set(cacheKey, cachedCalendarDays);
-    return safeMs - cachedCalendarDays * DAY_MS;
-  }
-
-  let calendarDaysBack = 0;
-  let tradingDaysCounted = 0;
-  const maxCalendarWalk = Math.max(100, safeDaysBack * 3 + 30);
-
-  while (tradingDaysCounted < safeDaysBack && calendarDaysBack < maxCalendarWalk) {
-    calendarDaysBack += 1;
-    if (isTradingDay(safeMs - calendarDaysBack * DAY_MS)) {
-      tradingDaysCounted += 1;
+  if (Array.isArray(patch.specialSessions)) {
+    for (const s of patch.specialSessions) {
+      if (!s || !isValidDateKey(s.date) || typeof s.name !== 'string') {
+        continue;
+      }
+      const cleanName = s.name.trim();
+      if (!cleanName) {
+        continue;
+      }
+      specialSessionMap.set(
+        s.date,
+        Object.freeze({
+          date: s.date,
+          name: cleanName,
+          kind: s.kind,
+          openMinuteIst:
+            typeof s.openMinuteIst === 'number' && Number.isFinite(s.openMinuteIst)
+              ? Math.round(s.openMinuteIst)
+              : null,
+          closeMinuteIst:
+            typeof s.closeMinuteIst === 'number' && Number.isFinite(s.closeMinuteIst)
+              ? Math.round(s.closeMinuteIst)
+              : null,
+          preOpenMinuteIst:
+            typeof s.preOpenMinuteIst === 'number' &&
+            Number.isFinite(s.preOpenMinuteIst)
+              ? Math.round(s.preOpenMinuteIst)
+              : null,
+          verified: Boolean(s.verified),
+          source: s.source ?? patch.source ?? 'runtime-override',
+          note: s.note,
+        })
+      );
+      const yr = Number(s.date.slice(0, 4));
+      if (Number.isInteger(yr) && yr >= 2026) {
+        syncedYearsSet.add(yr);
+        coveredYearsSet.add(yr);
+      }
     }
   }
 
-  if (prevTradingDayCache.size >= MAX_CACHE_SIZE) {
-    const oldestKey = prevTradingDayCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      prevTradingDayCache.delete(oldestKey);
+  if (Array.isArray(patch.coveredYears)) {
+    for (const yr of patch.coveredYears) {
+      if (Number.isInteger(yr) && yr >= 2026) {
+        syncedYearsSet.add(yr);
+        coveredYearsSet.add(yr);
+      }
     }
   }
 
-  prevTradingDayCache.set(cacheKey, calendarDaysBack);
-  return safeMs - calendarDaysBack * DAY_MS;
+  if (typeof patch.syncedAt === 'number' && Number.isFinite(patch.syncedAt)) {
+    lastSyncedAt = Math.round(patch.syncedAt);
+  }
+  if (patch.source) {
+    lastSyncSource = patch.source;
+  }
+
+  rebuildSortedIndexes();
+
+  if (patch.persist) {
+    const persistedHolidays = [...holidayMap.values()].filter(
+      (h) => h.source !== 'builtin-official'
+    );
+    const persistedSpecials = [...specialSessionMap.values()].filter(
+      (s) => s.source !== 'builtin-official'
+    );
+    writePersistedBlob({
+      schema: 1,
+      syncedAt: lastSyncedAt ?? Date.now(),
+      source: lastSyncSource ?? 'synced-backend',
+      coveredYears: [...syncedYearsSet].sort((a, b) => a - b),
+      holidays: persistedHolidays,
+      specialSessions: persistedSpecials,
+    });
+  }
+}
+
+// Initial hydration: built-in 2026–2027 + any previously auto-synced years in localStorage.
+loadBuiltinEntries();
+const initialPersisted = readPersistedBlob();
+if (initialPersisted) {
+  applyPatchInternal({
+    holidays: initialPersisted.holidays,
+    specialSessions: initialPersisted.specialSessions,
+    coveredYears: initialPersisted.coveredYears,
+    syncedAt: initialPersisted.syncedAt,
+    source: initialPersisted.source,
+    persist: false,
+  });
+} else {
+  rebuildSortedIndexes();
+}
+
+function bisectDateLeft(dates: readonly string[], target: string): number {
+  let lo = 0;
+  let hi = dates.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((dates[mid] ?? '') < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function getFixedNationalHolidayFallback(
+  dateKey: string
+): ExchangeHolidayEntry | null {
+  const year = Number(dateKey.slice(0, 4));
+  if (!Number.isInteger(year) || year < 2028 || coveredYearsSet.has(year)) {
+    return null;
+  }
+  const mmdd = dateKey.slice(5);
+  for (const fixed of FIXED_NATIONAL_HOLIDAYS) {
+    if (fixed.mmdd === mmdd && !isWeekend(dateKey)) {
+      return Object.freeze({
+        date: dateKey,
+        name: fixed.name,
+        segments: ALL_EQUITY_FO_SEGMENTS,
+        verified: false,
+        source: 'fixed-national-fallback',
+      });
+    }
+  }
+  return null;
 }
 
 /**
- * Returns canonical IST string date YYYY-MM-DD safely shifted back by `daysBack` trading days.
+ * Returns exchange holiday metadata for `dateKey`, checking verified/synced
+ * entries first and falling back to fixed national holidays on unsynced `2028+` years.
  */
-export function getShiftedTradingDateStr(
-  daysBack: number,
-  fromMs: number = Date.now()
+export function getHolidayInfo(dateKey: string): ExchangeHolidayEntry | null {
+  if (!isValidDateKey(dateKey)) {
+    return null;
+  }
+  const direct = holidayMap.get(dateKey);
+  if (direct) {
+    return direct;
+  }
+  return getFixedNationalHolidayFallback(dateKey);
+}
+
+/** Returns `true` if `dateKey` is an NSE/BSE exchange holiday (including Muhurat day regular close). */
+export function isExchangeHoliday(dateKey: string): boolean {
+  return getHolidayInfo(dateKey) !== null;
+}
+
+/** Returns special live session metadata (Diwali Muhurat or Union Budget weekend), if any. */
+export function getSpecialSessionInfo(
+  dateKey: string
+): SpecialSessionEntry | null {
+  if (!isValidDateKey(dateKey)) {
+    return null;
+  }
+  return specialSessionMap.get(dateKey) ?? null;
+}
+
+/** Returns `true` if `dateKey` is a Diwali Muhurat trading session. */
+export function isMuhuratTradingDay(dateKey: string): boolean {
+  const special = getSpecialSessionInfo(dateKey);
+  return special?.kind === 'muhurat-session';
+}
+
+/** Returns `true` for any special exchange session (Muhurat or weekend Budget session). */
+export function isSpecialTradingDay(dateKey: string): boolean {
+  return getSpecialSessionInfo(dateKey) !== null;
+}
+
+/**
+ * Returns `true` whenever NSE/BSE conducts live trading on `dateKey`:
+ *   - Special sessions (`muhurat-session`, `special-weekend-session`) -> `true`
+ *   - Weekends (`Sat`/`Sun`) without a special session -> `false`
+ *   - Full exchange holidays without a special session -> `false`
+ *   - All other Monday–Friday weekdays -> `true`
+ */
+export function isTradingDay(dateKey: string): boolean {
+  if (!isValidDateKey(dateKey)) {
+    return false;
+  }
+  if (specialSessionMap.has(dateKey)) {
+    return true;
+  }
+  if (isWeekend(dateKey)) {
+    return false;
+  }
+  return getHolidayInfo(dateKey) === null;
+}
+
+/**
+ * Returns `true` strictly for full-hours `09:15–15:30 IST` sessions
+ * (standard trading weekdays + full-hours weekend Budget sessions; excludes
+ * short evening-only Muhurat sessions).
+ */
+export function isRegularTradingDay(dateKey: string): boolean {
+  if (!isValidDateKey(dateKey)) {
+    return false;
+  }
+  const special = specialSessionMap.get(dateKey);
+  if (special) {
+    return special.kind === 'special-weekend-session';
+  }
+  if (isWeekend(dateKey)) {
+    return false;
+  }
+  return getHolidayInfo(dateKey) === null;
+}
+
+/** Returns complete classification for any IST calendar date. */
+export function getCalendarDayStatus(dateKey: string): CalendarDayStatus {
+  const dow = getDayOfWeek(dateKey);
+  const weekend = dow === 0 || dow === 6;
+  const holiday = getHolidayInfo(dateKey);
+  const specialSession = getSpecialSessionInfo(dateKey);
+
+  let kind: CalendarDayKind;
+  if (specialSession) {
+    kind = specialSession.kind;
+  } else if (weekend) {
+    kind = 'weekend';
+  } else if (holiday) {
+    kind = 'exchange-holiday';
+  } else {
+    kind = 'regular-trading';
+  }
+
+  return Object.freeze({
+    date: dateKey,
+    dayOfWeek: dow,
+    kind,
+    isTradingDay:
+      kind === 'regular-trading' ||
+      kind === 'special-weekend-session' ||
+      kind === 'muhurat-session',
+    isRegularSession:
+      kind === 'regular-trading' || kind === 'special-weekend-session',
+    isWeekend: weekend,
+    holiday,
+    specialSession,
+  });
+}
+
+/**
+ * Walks backward `steps` exchange trading days from `dateKey` (default `1`).
+ * Never returns `dateKey` itself when `steps >= 1`.
+ */
+export function getPreviousTradingDay(dateKey: string, steps = 1): string {
+  parseValidatedDateParts(dateKey);
+  const targetSteps = Math.max(1, Math.floor(Number.isFinite(steps) ? steps : 1));
+  let cursor = dateKey;
+  let remaining = targetSteps;
+  let guard = 0;
+
+  while (remaining > 0 && guard < targetSteps * 10 + 30) {
+    cursor = addCalendarDays(cursor, -1);
+    if (isTradingDay(cursor)) {
+      remaining -= 1;
+    }
+    guard += 1;
+  }
+
+  return cursor;
+}
+
+/**
+ * Walks forward `steps` exchange trading days from `dateKey` (default `1`).
+ * Never returns `dateKey` itself when `steps >= 1`.
+ */
+export function getNextTradingDay(dateKey: string, steps = 1): string {
+  parseValidatedDateParts(dateKey);
+  const targetSteps = Math.max(1, Math.floor(Number.isFinite(steps) ? steps : 1));
+  let cursor = dateKey;
+  let remaining = targetSteps;
+  let guard = 0;
+
+  while (remaining > 0 && guard < targetSteps * 10 + 30) {
+    cursor = addCalendarDays(cursor, 1);
+    if (isTradingDay(cursor)) {
+      remaining -= 1;
+    }
+    guard += 1;
+  }
+
+  return cursor;
+}
+
+/**
+ * QuantLib-style business-day adjuster: returns `dateKey` unchanged if it is a
+ * trading day, otherwise rolls to the nearest `'preceding'` or `'following'`
+ * trading day.
+ */
+export function adjustToTradingDay(
+  dateKey: string,
+  convention: BusinessDayConvention = 'preceding'
 ): string {
-  const targetMs = getPreviousTradingDay(daysBack, fromMs);
-  const dateInt = getIstDateInt(targetMs);
-  const y = Math.floor(dateInt / 10000);
-  const m = String(Math.floor((dateInt % 10000) / 100)).padStart(2, '0');
-  const d = String(dateInt % 100).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  parseValidatedDateParts(dateKey);
+  if (isTradingDay(dateKey)) {
+    return dateKey;
+  }
+  return convention === 'following'
+    ? getNextTradingDay(dateKey, 1)
+    : getPreviousTradingDay(dateKey, 1);
+}
+
+/**
+ * NSE/BSE F&O expiry roll rule: if a scheduled expiry falls on a holiday or
+ * weekend, the contract expires on the immediately preceding trading day.
+ */
+export function adjustExpiryForHoliday(dateKey: string): string {
+  return adjustToTradingDay(dateKey, 'preceding');
+}
+
+/**
+ * Exact O(log H + years) exchange trading-day counter between `startDateKey`
+ * and `endDateKey` (default inclusive on both bounds). Returns `0` when
+ * `endDateKey < startDateKey`.
+ */
+export function countTradingDaysBetween(
+  startDateKey: string,
+  endDateKey: string,
+  options?: TradingDayCountOptions
+): number {
+  parseValidatedDateParts(startDateKey);
+  parseValidatedDateParts(endDateKey);
+
+  const includeStart = options?.includeStart !== false;
+  const includeEnd = options?.includeEnd !== false;
+
+  const effStart = includeStart ? startDateKey : addCalendarDays(startDateKey, 1);
+  const effEnd = includeEnd ? endDateKey : addCalendarDays(endDateKey, -1);
+
+  if (effStart > effEnd) {
+    return 0;
+  }
+
+  // 1. O(1) weekday count in [effStart, effEnd]
+  const totalDays = diffCalendarDays(effStart, effEnd) + 1;
+  const fullWeeks = Math.floor(totalDays / 7);
+  const rem = totalDays % 7;
+  const startDow = getDayOfWeek(effStart);
+
+  let count = fullWeeks * 5;
+  for (let r = 0; r < rem; r += 1) {
+    const dow = (startDow + r) % 7;
+    if (dow >= 1 && dow <= 5) {
+      count += 1;
+    }
+  }
+
+  // 2. Subtract registered weekday holidays that do NOT have a special session (e.g. Muhurat)
+  let hIdx = bisectDateLeft(sortedHolidayDates, effStart);
+  while (hIdx < sortedHolidayDates.length) {
+    const hDate = sortedHolidayDates[hIdx]!;
+    if (hDate > effEnd) {
+      break;
+    }
+    if (!isWeekend(hDate) && !specialSessionMap.has(hDate)) {
+      count -= 1;
+    }
+    hIdx += 1;
+  }
+
+  // 3. Subtract automatic fixed national holidays for unsynced 2028+ years
+  const startYear = Number(effStart.slice(0, 4));
+  const endYear = Number(effEnd.slice(0, 4));
+  for (let yr = Math.max(2028, startYear); yr <= endYear; yr += 1) {
+    if (coveredYearsSet.has(yr)) {
+      continue;
+    }
+    for (const fixed of FIXED_NATIONAL_HOLIDAYS) {
+      const candidate = `${yr}-${fixed.mmdd}`;
+      if (
+        candidate >= effStart &&
+        candidate <= effEnd &&
+        !isWeekend(candidate) &&
+        !holidayMap.has(candidate) &&
+        !specialSessionMap.has(candidate)
+      ) {
+        count -= 1;
+      }
+    }
+  }
+
+  // 4. Add special live sessions falling on weekends (e.g. Union Budget / Sunday Muhurat)
+  let sIdx = bisectDateLeft(sortedSpecialDates, effStart);
+  while (sIdx < sortedSpecialDates.length) {
+    const sDate = sortedSpecialDates[sIdx]!;
+    if (sDate > effEnd) {
+      break;
+    }
+    if (isWeekend(sDate)) {
+      count += 1;
+    }
+    sIdx += 1;
+  }
+
+  return Math.max(0, count);
+}
+
+/** Lists all trading dates (ascending `YYYY-MM-DD`) inside inclusive `[startDateKey, endDateKey]`. */
+export function listTradingDaysInRange(
+  startDateKey: string,
+  endDateKey: string
+): readonly string[] {
+  parseValidatedDateParts(startDateKey);
+  parseValidatedDateParts(endDateKey);
+
+  if (startDateKey > endDateKey) {
+    return Object.freeze([]);
+  }
+
+  const out: string[] = [];
+  let cursor = startDateKey;
+  while (cursor <= endDateKey) {
+    if (isTradingDay(cursor)) {
+      out.push(cursor);
+    }
+    cursor = addCalendarDays(cursor, 1);
+  }
+  return Object.freeze(out);
+}
+
+/** Returns the next `limit` upcoming NSE/BSE exchange holidays on or after `fromDateKey`. */
+export function getUpcomingHolidays(
+  fromDateKey: string = toIstDateKey(),
+  limit = 5
+): readonly ExchangeHolidayEntry[] {
+  parseValidatedDateParts(fromDateKey);
+  const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+  const out: ExchangeHolidayEntry[] = [];
+
+  let idx = bisectDateLeft(sortedHolidayDates, fromDateKey);
+  while (idx < sortedHolidayDates.length && out.length < safeLimit) {
+    const entry = holidayMap.get(sortedHolidayDates[idx]!);
+    if (entry) {
+      out.push(entry);
+    }
+    idx += 1;
+  }
+
+  // Append fixed national fallback dates for unsynced future years if needed.
+  if (out.length < safeLimit) {
+    const startYr = Math.max(2028, Number(fromDateKey.slice(0, 4)));
+    for (let yr = startYr; yr <= startYr + 2 && out.length < safeLimit; yr += 1) {
+      if (coveredYearsSet.has(yr)) {
+        continue;
+      }
+      for (const fixed of FIXED_NATIONAL_HOLIDAYS) {
+        const candidate = `${yr}-${fixed.mmdd}`;
+        if (candidate < fromDateKey || holidayMap.has(candidate) || isWeekend(candidate)) {
+          continue;
+        }
+        out.push(
+          Object.freeze({
+            date: candidate,
+            name: fixed.name,
+            segments: ALL_EQUITY_FO_SEGMENTS,
+            verified: false,
+            source: 'fixed-national-fallback',
+          })
+        );
+        if (out.length >= safeLimit) {
+          break;
+        }
+      }
+    }
+  }
+
+  return Object.freeze(out);
+}
+
+/** Returns current calendar year coverage, entry totals, and sync telemetry. */
+export function getCalendarCoverage(): CalendarCoverageInfo {
+  return Object.freeze({
+    builtinYears: BUILTIN_YEARS,
+    syncedYears: Object.freeze([...syncedYearsSet].sort((a, b) => a - b)),
+    coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+    totalHolidays: holidayMap.size,
+    totalSpecialSessions: specialSessionMap.size,
+    lastSyncedAt,
+    lastSyncSource,
+    version: calendarVersion,
+  });
+}
+
+/** Merges runtime or synced exchange holidays/special sessions into the calendar. */
+export function registerCalendarOverrides(patch: CalendarOverridePatch): void {
+  applyPatchInternal(patch);
+  notifyCalendarListeners();
+}
+
+/** Resets runtime overrides (and clears persisted `localStorage` cache) back to built-in 2026–2027. */
+export function resetCalendarOverrides(): void {
+  clearPersistedBlob();
+  loadBuiltinEntries();
+  rebuildSortedIndexes();
+  notifyCalendarListeners();
+}
+
+/** Subscribes to runtime/auto-synced calendar updates (returns unsubscribe disposer). */
+export function subscribeCalendarUpdates(listener: () => void): () => void {
+  calendarListeners.add(listener);
+  return () => {
+    calendarListeners.delete(listener);
+  };
+}
+const NSE_MONTH_MAP: Readonly<Record<string, string>> = Object.freeze({
+  JAN: '01',
+  FEB: '02',
+  MAR: '03',
+  APR: '04',
+  MAY: '05',
+  JUN: '06',
+  JUL: '07',
+  AUG: '08',
+  SEP: '09',
+  OCT: '10',
+  NOV: '11',
+  DEC: '12',
+});
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Parses NSE `DD-Mon-YYYY` (e.g. `26-Jan-2028`) or ISO `YYYY-MM-DD` to `YYYY-MM-DD`. */
+function parseFlexibleExchangeDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (isValidDateKey(trimmed)) {
+    return trimmed;
+  }
+  const match = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const day = match[1]!.padStart(2, '0');
+  const month = NSE_MONTH_MAP[match[2]!.toUpperCase()];
+  const year = match[3]!;
+  if (!month) {
+    return null;
+  }
+  const iso = `${year}-${month}-${day}`;
+  return isValidDateKey(iso) ? iso : null;
+}
+
+function epochMsToIstMinuteOfDay(ms: unknown): number | null {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
+    return null;
+  }
+  const istMod = (((ms + IST_OFFSET_MS) % DAY_MS) + DAY_MS) % DAY_MS;
+  return Math.floor(istMod / 60_000);
+}
+
+function isMuhuratDescription(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('muhurat') ||
+    lower.includes('laxmi pujan') ||
+    lower.includes('lakshmi pujan')
+  );
+}
+
+/**
+ * Parses external holiday JSON from any of three official/backend formats:
+ *   1. **Upstox v2 `/v2/market/holidays`** (`data: [{ date, description, holiday_type, closed_exchanges, open_exchanges }]`)
+ *   2. **NSE Holiday Master API** (`/api/holiday-master?type=trading` -> `{ CM: [...], FO: [...] }`)
+ *   3. **Normalized Backend JSON** (`{ holidays: [...], specialSessions?: [...], coveredYears?: [...] }`)
+ * Returns `null` if the payload does not match any supported format.
+ */
+export function parseExternalHolidayPayload(
+  rawPayload: unknown
+): ParsedExternalCalendarPayload | null {
+  if (!isRecord(rawPayload)) {
+    return null;
+  }
+
+  const holidays: ExchangeHolidayEntry[] = [];
+  const specialSessions: SpecialSessionEntry[] = [];
+  const years = new Set<number>();
+
+  // Format 1: Normalized Stock Pulse backend schema
+  if (Array.isArray(rawPayload.holidays)) {
+    for (const item of rawPayload.holidays) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const date = parseFlexibleExchangeDate(item.date ?? item.tradingDate);
+      const name =
+        typeof item.name === 'string'
+          ? item.name.trim()
+          : typeof item.description === 'string'
+            ? item.description.trim()
+            : '';
+      if (!date || !name) {
+        continue;
+      }
+      holidays.push(
+        Object.freeze({
+          date,
+          name,
+          segments: ALL_EQUITY_FO_SEGMENTS,
+          verified: item.verified !== false,
+          source: 'synced-backend',
+          circular:
+            typeof item.circular === 'string' ? item.circular : undefined,
+        })
+      );
+      years.add(Number(date.slice(0, 4)));
+    }
+
+    if (Array.isArray(rawPayload.specialSessions)) {
+      for (const s of rawPayload.specialSessions) {
+        if (!isRecord(s)) {
+          continue;
+        }
+        const date = parseFlexibleExchangeDate(s.date);
+        const name = typeof s.name === 'string' ? s.name.trim() : '';
+        if (!date || !name) {
+          continue;
+        }
+        specialSessions.push(
+          Object.freeze({
+            date,
+            name,
+            kind:
+              s.kind === 'special-weekend-session'
+                ? 'special-weekend-session'
+                : 'muhurat-session',
+            openMinuteIst:
+              typeof s.openMinuteIst === 'number' ? s.openMinuteIst : null,
+            closeMinuteIst:
+              typeof s.closeMinuteIst === 'number' ? s.closeMinuteIst : null,
+            preOpenMinuteIst:
+              typeof s.preOpenMinuteIst === 'number'
+                ? s.preOpenMinuteIst
+                : null,
+            verified: s.verified !== false,
+            source: 'synced-backend',
+            note: typeof s.note === 'string' ? s.note : undefined,
+          })
+        );
+        years.add(Number(date.slice(0, 4)));
+      }
+    }
+
+    if (Array.isArray(rawPayload.coveredYears)) {
+      for (const yr of rawPayload.coveredYears) {
+        if (typeof yr === 'number' && Number.isInteger(yr) && yr >= 2026) {
+          years.add(yr);
+        }
+      }
+    }
+
+    if (holidays.length === 0 && specialSessions.length === 0) {
+      return null;
+    }
+
+    return Object.freeze({
+      holidays: Object.freeze(holidays),
+      specialSessions: Object.freeze(specialSessions),
+      coveredYears: Object.freeze([...years].sort((a, b) => a - b)),
+      source: 'synced-backend',
+    });
+  }
+
+  // Format 2: Upstox v2 `/v2/market/holidays`
+  if (Array.isArray(rawPayload.data)) {
+    for (const item of rawPayload.data) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const date = parseFlexibleExchangeDate(item.date);
+      const name =
+        typeof item.description === 'string' ? item.description.trim() : '';
+      if (!date || !name) {
+        continue;
+      }
+
+      const closedExchanges = Array.isArray(item.closed_exchanges)
+        ? item.closed_exchanges.map((x) => String(x).toUpperCase())
+        : [];
+      const openExchanges = Array.isArray(item.open_exchanges)
+        ? item.open_exchanges
+        : [];
+
+      const nseClosed =
+        closedExchanges.includes('NSE') || closedExchanges.includes('NFO');
+      const nseOpenEntry = openExchanges.find(
+        (ex) =>
+          isRecord(ex) &&
+          (String(ex.exchange ?? '').toUpperCase() === 'NSE' ||
+            String(ex.exchange ?? '').toUpperCase() === 'NFO')
+      ) as Record<string, unknown> | undefined;
+
+      const holidayType = String(item.holiday_type ?? '').toUpperCase();
+
+      if (nseClosed && holidayType !== 'SETTLEMENT_HOLIDAY') {
+        holidays.push(
+          Object.freeze({
+            date,
+            name,
+            segments: ALL_EQUITY_FO_SEGMENTS,
+            verified: true,
+            source: 'synced-upstox',
+          })
+        );
+        years.add(Number(date.slice(0, 4)));
+      }
+
+      if (
+        nseOpenEntry &&
+        (holidayType === 'SPECIAL_TIMING' ||
+          isMuhuratDescription(name) ||
+          isWeekend(date))
+      ) {
+        const openMin = epochMsToIstMinuteOfDay(nseOpenEntry.start_time);
+        const closeMin = epochMsToIstMinuteOfDay(nseOpenEntry.end_time);
+        specialSessions.push(
+          Object.freeze({
+            date,
+            name,
+            kind: isMuhuratDescription(name)
+              ? 'muhurat-session'
+              : 'special-weekend-session',
+            preOpenMinuteIst: openMin !== null ? Math.max(0, openMin - 15) : null,
+            openMinuteIst: openMin,
+            closeMinuteIst: closeMin,
+            verified: true,
+            source: 'synced-upstox',
+          })
+        );
+        years.add(Number(date.slice(0, 4)));
+      }
+    }
+
+    if (holidays.length === 0 && specialSessions.length === 0) {
+      return null;
+    }
+
+    return Object.freeze({
+      holidays: Object.freeze(holidays),
+      specialSessions: Object.freeze(specialSessions),
+      coveredYears: Object.freeze([...years].sort((a, b) => a - b)),
+      source: 'synced-upstox',
+    });
+  }
+
+  // Format 3: NSE Holiday Master (`/api/holiday-master?type=trading`)
+  const nseRows = Array.isArray(rawPayload.FO)
+    ? rawPayload.FO
+    : Array.isArray(rawPayload.CM)
+      ? rawPayload.CM
+      : null;
+
+  if (nseRows) {
+    for (const item of nseRows) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const date = parseFlexibleExchangeDate(item.tradingDate);
+      const name =
+        typeof item.description === 'string' ? item.description.trim() : '';
+      if (!date || !name) {
+        continue;
+      }
+
+      holidays.push(
+        Object.freeze({
+          date,
+          name,
+          segments: ALL_EQUITY_FO_SEGMENTS,
+          verified: true,
+          source: 'synced-nse',
+        })
+      );
+      years.add(Number(date.slice(0, 4)));
+
+      if (isMuhuratDescription(name)) {
+        specialSessions.push(
+          Object.freeze({
+            date,
+            name: `${name} (Muhurat Trading)`,
+            kind: 'muhurat-session',
+            preOpenMinuteIst: null,
+            openMinuteIst: null,
+            closeMinuteIst: null,
+            verified: true,
+            source: 'synced-nse',
+          })
+        );
+      }
+    }
+
+    if (holidays.length === 0) {
+      return null;
+    }
+
+    return Object.freeze({
+      holidays: Object.freeze(holidays),
+      specialSessions: Object.freeze(specialSessions),
+      coveredYears: Object.freeze([...years].sort((a, b) => a - b)),
+      source: 'synced-nse',
+    });
+  }
+
+  return null;
+}
+
+/**
+ * Returns `true` when the calendar should check for updated exchange holidays:
+ *   - Current IST year is missing from verified/synced coverage, OR
+ *   - It is December (`month === 12`) and next year (`currentYear + 1`) is not
+ *     yet covered (NSE issues next year's circular in December), OR
+ *   - More than 7 days have passed since the last successful sync when a year
+ *     beyond built-in coverage is active.
+ */
+export function needsCalendarSync(nowMs: number = Date.now()): boolean {
+  const today = toIstDateKey(nowMs);
+  const currentYear = Number(today.slice(0, 4));
+  const currentMonth = Number(today.slice(5, 7));
+
+  if (!coveredYearsSet.has(currentYear)) {
+    return true;
+  }
+  if (currentMonth === 12 && !coveredYearsSet.has(currentYear + 1)) {
+    return true;
+  }
+  if (lastSyncedAt !== null && nowMs - lastSyncedAt >= SYNC_STALE_MS) {
+    return true;
+  }
+  return false;
+}
+
+let inFlightCalendarSync: Promise<CalendarSyncResult> | null = null;
+
+/**
+ * Fetches latest NSE/BSE holidays from the configured backend/proxy endpoint,
+ * parses Upstox v2 / NSE Holiday Master / normalized JSON automatically,
+ * merges them into memory + `localStorage`, and notifies subscribers.
+ */
+export async function syncMarketCalendar(
+  options?: CalendarSyncOptions
+): Promise<CalendarSyncResult> {
+  const nowMs = Date.now();
+
+  if (!options?.force && !needsCalendarSync(nowMs)) {
+    return Object.freeze({
+      ok: true,
+      skipped: true,
+      source: lastSyncSource,
+      holidaysApplied: 0,
+      specialSessionsApplied: 0,
+      coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+      syncedAt: lastSyncedAt ?? nowMs,
+      error: null,
+    });
+  }
+
+  if (inFlightCalendarSync && !options?.force) {
+    return inFlightCalendarSync;
+  }
+
+  const run = (async (): Promise<CalendarSyncResult> => {
+    if (typeof globalThis.fetch !== 'function') {
+      return Object.freeze({
+        ok: false,
+        skipped: false,
+        source: null,
+        holidaysApplied: 0,
+        specialSessionsApplied: 0,
+        coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+        syncedAt: nowMs,
+        error: 'Fetch API is not available in this runtime.',
+      });
+    }
+
+    const today = toIstDateKey(nowMs);
+    const currentYear = Number(today.slice(0, 4));
+    const currentMonth = Number(today.slice(5, 7));
+    const targetYear =
+      options?.year ?? (currentMonth === 12 ? currentYear + 1 : currentYear);
+
+    const baseEndpoint =
+      options?.endpoint?.trim() || DEFAULT_CALENDAR_SYNC_ENDPOINT;
+    const separator = baseEndpoint.includes('?') ? '&' : '?';
+    const url = `${baseEndpoint}${separator}year=${encodeURIComponent(String(targetYear))}`;
+
+    const timeoutMs = Math.max(
+      1_500,
+      Math.floor(options?.timeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS)
+    );
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+
+    const externalSignal = options?.signal ?? null;
+    const onExternalAbort = (): void => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      const response = await globalThis.fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const msg = `Calendar sync endpoint returned HTTP ${response.status}.`;
+        if (!options?.silent) {
+          throw new Error(msg);
+        }
+        return Object.freeze({
+          ok: false,
+          skipped: false,
+          source: null,
+          holidaysApplied: 0,
+          specialSessionsApplied: 0,
+          coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+          syncedAt: Date.now(),
+          error: msg,
+        });
+      }
+
+      const rawJson: unknown = await response.json();
+      const parsed = parseExternalHolidayPayload(rawJson);
+      if (!parsed) {
+        const msg = 'Calendar sync response did not match NSE, Upstox, or normalized schema.';
+        if (!options?.silent) {
+          throw new Error(msg);
+        }
+        return Object.freeze({
+          ok: false,
+          skipped: false,
+          source: null,
+          holidaysApplied: 0,
+          specialSessionsApplied: 0,
+          coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+          syncedAt: Date.now(),
+          error: msg,
+        });
+      }
+
+      const syncedAt = Date.now();
+      registerCalendarOverrides({
+        holidays: parsed.holidays,
+        specialSessions: parsed.specialSessions,
+        coveredYears: parsed.coveredYears,
+        syncedAt,
+        source: parsed.source,
+        persist: true,
+      });
+
+      return Object.freeze({
+        ok: true,
+        skipped: false,
+        source: parsed.source,
+        holidaysApplied: parsed.holidays.length,
+        specialSessionsApplied: parsed.specialSessions.length,
+        coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+        syncedAt,
+        error: null,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Market calendar sync failed.';
+      if (!options?.silent) {
+        throw err;
+      }
+      return Object.freeze({
+        ok: false,
+        skipped: false,
+        source: null,
+        holidaysApplied: 0,
+        specialSessionsApplied: 0,
+        coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+        syncedAt: Date.now(),
+        error: msg,
+      });
+    } finally {
+      globalThis.clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  })();
+
+  inFlightCalendarSync = run.finally(() => {
+    if (inFlightCalendarSync === run) {
+      inFlightCalendarSync = null;
+    }
+  });
+
+  return inFlightCalendarSync;
+}
+
+/**
+ * Silent background guard ideal for app boot: checks `needsCalendarSync()`
+ * (year rollover, December circular release, or 7-day staleness) and updates
+ * `localStorage` + runtime memory without ever throwing on offline/404.
+ */
+export function ensureMarketCalendarFresh(
+  options?: Omit<CalendarSyncOptions, 'silent'>
+): Promise<CalendarSyncResult> {
+  return syncMarketCalendar({ ...options, silent: true });
 }

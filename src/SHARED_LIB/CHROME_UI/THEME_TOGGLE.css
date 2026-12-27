@@ -1,160 +1,492 @@
 /* src/SHARED_LIB/CHROME_UI/THEME_TOGGLE.css */
-
 /* ============================================================================
-   SHARED THEME TOGGLE SWITCH STYLESHEET (CAPITAL MODULE)
-   Single Responsibility: Token-driven neutral capsule track, GPU-translated
-   disc thumb (sm / md / lg), invisible hit-target expansion, disabled state,
-   and reduced-motion compliance.
-   ============================================================================ */
+ * FILE: src/SHARED_LIB/CHROME_UI/THEME_TOGGLE.css — STEP 02 (FILE 29/37)
+ * INSTITUTIONAL THEME TOGGLE SWITCH & COMPACT ICON STYLESHEET
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Token-driven neutral capsule switch and compact circular icon variant
+ *   for dark/light/system theme switching:
+ *     - Formula-driven concentric thumb travel (`--theme-travel`) fixing
+ *       asymmetric right-edge gaps across `is-sm` (44x24), `is-md` (56x30),
+ *       and `is-lg` (68x36) footprints.
+ *     - GPU-composited `translate3d(...)` sliding knob with iOS-style
+ *       tactile active-press stretch pinned cleanly to both track walls.
+ *     - Logical CSS properties (`inset-inline-start`, `padding-inline`) and
+ *       `:dir(rtl)` direction multiplier (`--theme-dir: -1`) for RTL parity.
+ *     - Unified ARIA & declarative state matrix (`.is-dark`,
+ *       `[data-state='dark']`, `[aria-checked='true']`, `:disabled`,
+ *       `[aria-disabled='true']`, `[data-disabled]`, `[data-readonly]`).
+ *     - Recessed sun/moon track slots, smooth knob icon transitions, optional
+ *       visible text label, `[data-source='system']` auto-follow dot, and
+ *       compact circular `[data-variant='icon']` mode for tight headers.
+ *     - Invisible 44x44px coarse-pointer `::before` touch halo (zero visual
+ *       track bloat), canonical `--focus-ring-double`, Windows High Contrast
+ *       (`forced-colors: active`), and 1ms reduced-motion `transitionend`
+ *       safety.
+ *
+ * Pseudo-Element Allocation (Zero Collisions):
+ *   - `.ui-theme::before` -> Invisible hit-target / 44x44px coarse touch halo
+ *
+ * Connected Modules:
+ *   - Consumes global design tokens from `ui-colour-system.css`,
+ *     `ui-theme.css`, `ui-typography.css`, and `website-brand.css`
+ *     (zero hex literals).
+ *   - Imported by `src/SHARED_LIB/CHROME_UI/THEME_TOGGLE_UI.tsx` (File 30/37).
+ * ============================================================================
+ */
 
 .ui-theme {
   --theme-dark-surface: var(--capital-black);
   --theme-light-surface: var(--neutral-200);
+  --theme-knob-surface: var(--capital-white);
+  --theme-knob-ink: var(--capital-black);
+  --theme-border-w: 1px;
+  --theme-pad: 3px;
+  --theme-track-w: 56px;
+  --theme-track-h: 30px;
+  --theme-knob-d: 22px;
+  --theme-icon-d: 32px;
+  --theme-mark-d: 14px;
+  --theme-slot-d: 12px;
+  --theme-press-grow: 3px;
+  --theme-dir: 1;
+  --theme-tap: var(--tap-min, 44px);
+  --theme-dur: var(--dur-slide, 220ms);
+  --theme-ease: var(--ease-ios-out, cubic-bezier(0.22, 1, 0.36, 1));
+  --theme-travel: calc(
+    var(--theme-track-w) - (var(--theme-border-w) * 2) -
+      (var(--theme-pad) * 2) - var(--theme-knob-d)
+  );
+
   position: relative;
+  isolation: isolate;
+  contain: layout style;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  gap: 8px;
   flex: none;
+  margin: 0;
   padding: 0;
   border: 0;
-  background: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
   cursor: pointer;
-  font: inherit;
   user-select: none;
+  vertical-align: middle;
   -webkit-tap-highlight-color: transparent;
 }
 
-.ui-theme:disabled {
+.ui-theme:dir(rtl) {
+  --theme-dir: -1;
+}
+
+/* Invisible hit-area halo; expands to 44x44px on touch without bloating track */
+.ui-theme::before {
+  content: '';
+  position: absolute;
+  inset-block: -4px;
+  inset-inline: -2px;
+}
+
+.ui-theme:disabled,
+.ui-theme[aria-disabled='true'],
+.ui-theme[data-disabled] {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.ui-theme__track {
-  position: relative;
-  display: block;
-  box-sizing: border-box;
-  overflow: hidden;
-  border: 1px solid var(--ui-border-subtle, var(--line));
-  border-radius: var(--radius-pill, 999px);
-  background: var(--theme-light-surface);
-}
-
-.ui-theme.is-dark .ui-theme__track {
-  background: var(--theme-dark-surface);
-}
-
-@media (hover: hover) {
-  .ui-theme:hover:not(:disabled) .ui-theme__track {
-    border-color: var(--ui-border-active, var(--line-strong));
-  }
-}
-
-/* Invisible touch target expansion around the compact capsule */
-.ui-theme::before {
-  content: '';
-  position: absolute;
-  inset: -6px -2px;
-}
-
-@media (pointer: coarse) {
-  .ui-theme::before {
-    inset: -10px -2px;
-  }
+.ui-theme[data-readonly],
+.ui-theme[aria-readonly='true'] {
+  cursor: default;
 }
 
 .ui-theme:focus-visible {
   outline: none;
 }
 
-.ui-theme:focus-visible .ui-theme__track {
-  outline: 2px solid var(--ui-border-focus, var(--text-muted));
-  outline-offset: 2px;
+/* ── 3-Step Size Ladder (sm / md / lg) ───────────────────────────────────── */
+
+.ui-theme.is-sm {
+  --theme-track-w: 44px;
+  --theme-track-h: 24px;
+  --theme-knob-d: 16px;
+  --theme-icon-d: 28px;
+  --theme-mark-d: 11px;
+  --theme-slot-d: 10px;
+  --theme-press-grow: 2px;
+  font-size: 11px;
 }
+
+.ui-theme.is-md {
+  --theme-track-w: 56px;
+  --theme-track-h: 30px;
+  --theme-knob-d: 22px;
+  --theme-icon-d: 32px;
+  --theme-mark-d: 14px;
+  --theme-slot-d: 12px;
+  --theme-press-grow: 3px;
+  font-size: 12px;
+}
+
+.ui-theme.is-lg {
+  --theme-track-w: 68px;
+  --theme-track-h: 36px;
+  --theme-knob-d: 28px;
+  --theme-icon-d: 38px;
+  --theme-mark-d: 16px;
+  --theme-slot-d: 14px;
+  --theme-press-grow: 4px;
+  font-size: 13px;
+}
+
+/* ── Capsule Track Surface ───────────────────────────────────────────────── */
+
+.ui-theme__track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+  width: var(--theme-track-w);
+  height: var(--theme-track-h);
+  padding-inline: calc(var(--theme-pad) + 2px);
+  overflow: hidden;
+  border: var(--theme-border-w) solid var(--ui-border-subtle, var(--line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--theme-light-surface);
+  box-shadow: inset 0 1px 2px
+    color-mix(in srgb, var(--capital-black) 10%, transparent);
+  transition:
+    background-color var(--theme-dur) var(--theme-ease),
+    border-color var(--dur-tap, 120ms) var(--theme-ease),
+    box-shadow var(--dur-tap, 120ms) var(--theme-ease);
+}
+
+.ui-theme.is-dark .ui-theme__track,
+.ui-theme[data-state='dark'] .ui-theme__track,
+.ui-theme[aria-checked='true'] .ui-theme__track {
+  background: var(--theme-dark-surface);
+  border-color: var(--ui-border-subtle, var(--line-strong));
+  box-shadow: inset 0 1px 2px
+    color-mix(in srgb, var(--capital-black) 38%, transparent);
+}
+
+@media (hover: hover) {
+  .ui-theme:hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+    .ui-theme__track {
+    border-color: color-mix(
+      in srgb,
+      var(--accent) 44%,
+      var(--ui-border-active, var(--line-strong))
+    );
+  }
+}
+
+.ui-theme:focus-visible .ui-theme__track {
+  box-shadow: var(
+    --focus-ring-double,
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent-ring, var(--accent))
+  );
+}
+
+/* ── Recessed Track Sun / Moon Slots ─────────────────────────────────────── */
+
+.ui-theme__slot {
+  position: relative;
+  z-index: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--theme-slot-d);
+  height: var(--theme-slot-d);
+  pointer-events: none;
+  transition:
+    opacity var(--theme-dur) var(--theme-ease),
+    transform var(--theme-dur) var(--theme-ease);
+}
+
+.ui-theme__slot svg {
+  width: var(--theme-slot-d);
+  height: var(--theme-slot-d);
+}
+
+/* Light mode: dim sun behind knob, hint moon on the opposite wall */
+.ui-theme__slot-sun {
+  color: color-mix(in srgb, var(--capital-white) 76%, transparent);
+  opacity: 0;
+  transform: scale(0.75);
+}
+
+.ui-theme__slot-moon {
+  color: color-mix(in srgb, var(--capital-black) 48%, transparent);
+  opacity: 0.72;
+  transform: scale(1);
+}
+
+/* Dark mode: reveal sun on the left wall, hide moon behind knob */
+.ui-theme.is-dark .ui-theme__slot-sun,
+.ui-theme[data-state='dark'] .ui-theme__slot-sun,
+.ui-theme[aria-checked='true'] .ui-theme__slot-sun {
+  opacity: 0.78;
+  transform: scale(1);
+}
+
+.ui-theme.is-dark .ui-theme__slot-moon,
+.ui-theme[data-state='dark'] .ui-theme__slot-moon,
+.ui-theme[aria-checked='true'] .ui-theme__slot-moon {
+  opacity: 0;
+  transform: scale(0.75);
+}
+/* ── GPU-Composited Sliding Disc Knob & Tactile Press Stretch ────────────── */
 
 .ui-theme__knob {
   position: absolute;
-  top: 50%;
+  inset-block-start: 50%;
+  inset-inline-start: var(--theme-pad);
   z-index: 1;
+  box-sizing: border-box;
   display: grid;
   place-items: center;
-  box-sizing: border-box;
-  border: 1px solid color-mix(in srgb, var(--capital-black) 12%, transparent);
+  width: var(--theme-knob-d);
+  height: var(--theme-knob-d);
+  border: 1px solid color-mix(in srgb, var(--capital-black) 14%, transparent);
   border-radius: var(--radius-pill, 999px);
-  background: var(--capital-white);
-  color: var(--capital-black);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--capital-black) 16%, transparent);
-  transform: translate(0, -50%);
-  transition: transform var(--dur-slide, 220ms) var(--ease-ios-out, ease-out);
+  background: var(--theme-knob-surface);
+  color: var(--theme-knob-ink);
+  box-shadow:
+    var(--edge-highlight),
+    0 1px 3px color-mix(in srgb, var(--capital-black) 22%, transparent);
+  transform: translate3d(0, -50%, 0);
+  will-change: transform, width;
+  transition:
+    transform var(--theme-dur) var(--theme-ease),
+    width var(--dur-tap, 120ms) var(--theme-ease),
+    background-color var(--theme-dur) var(--theme-ease),
+    color var(--theme-dur) var(--theme-ease);
+}
+
+.ui-theme.is-dark .ui-theme__knob,
+.ui-theme[data-state='dark'] .ui-theme__knob,
+.ui-theme[aria-checked='true'] .ui-theme__knob {
+  transform: translate3d(calc(var(--theme-travel) * var(--theme-dir)), -50%, 0);
+}
+
+/* Tactile press stretch stays pinned to the active wall in both LTR & RTL */
+.ui-theme:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+  .ui-theme__knob {
+  width: calc(var(--theme-knob-d) + var(--theme-press-grow));
+}
+
+.ui-theme.is-dark:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+  .ui-theme__knob,
+.ui-theme[data-state='dark']:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+  .ui-theme__knob,
+.ui-theme[aria-checked='true']:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+  .ui-theme__knob {
+  transform: translate3d(
+    calc((var(--theme-travel) - var(--theme-press-grow)) * var(--theme-dir)),
+    -50%,
+    0
+  );
 }
 
 .ui-theme__knob-mark {
-  width: 14px;
-  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--theme-mark-d);
+  height: var(--theme-mark-d);
   pointer-events: none;
+  transition: transform var(--theme-dur) var(--theme-ease);
 }
 
-.ui-theme.is-sm .ui-theme__knob-mark {
-  width: 11px;
-  height: 11px;
+.ui-theme__knob-mark svg {
+  width: var(--theme-mark-d);
+  height: var(--theme-mark-d);
 }
 
-/* Size steps: travel = inner width minus disc and its two 3px insets */
-.ui-theme.is-sm .ui-theme__track {
-  width: 44px;
-  height: 24px;
+.ui-theme.is-dark .ui-theme__knob-mark,
+.ui-theme[data-state='dark'] .ui-theme__knob-mark,
+.ui-theme[aria-checked='true'] .ui-theme__knob-mark {
+  transform: rotate(-16deg);
 }
 
-.ui-theme.is-sm .ui-theme__knob {
-  width: 16px;
-  height: 16px;
-  left: 3px;
+/* ── Optional Visible Label & OS System-Follow Indicator Dot ─────────────── */
+
+.ui-theme__label {
+  color: var(--text2);
+  white-space: nowrap;
+  transition: color var(--dur-tap, 120ms) var(--theme-ease);
 }
 
-.ui-theme.is-sm.is-dark .ui-theme__knob {
-  transform: translate(20px, -50%);
+@media (hover: hover) {
+  .ui-theme:hover:not(:disabled):not([aria-disabled='true']):not([data-disabled])
+    .ui-theme__label {
+    color: var(--text);
+  }
 }
 
-.ui-theme.is-md .ui-theme__track {
-  width: 56px;
-  height: 30px;
+.ui-theme__auto-dot {
+  position: absolute;
+  inset-block-start: -2px;
+  inset-inline-end: -2px;
+  z-index: 2;
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--bg);
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.5);
+  transition:
+    opacity var(--dur-tap, 120ms) var(--theme-ease),
+    transform var(--dur-tap, 120ms) var(--theme-ease);
 }
 
-.ui-theme.is-md .ui-theme__knob {
-  width: 22px;
-  height: 22px;
-  left: 3px;
+.ui-theme[data-source='system'] .ui-theme__auto-dot {
+  opacity: 1;
+  transform: scale(1);
 }
 
-.ui-theme.is-md.is-dark .ui-theme__knob {
-  transform: translate(24px, -50%);
+/* ── Compact Circular Icon Variant (Tight <360px Mobile Headers) ─────────── */
+
+.ui-theme[data-variant='icon'] .ui-theme__track {
+  justify-content: center;
+  width: var(--theme-icon-d);
+  height: var(--theme-icon-d);
+  padding: 0;
+  background: var(--surface2);
+  border-color: var(--border2);
+  color: var(--text);
+  box-shadow: var(--edge-highlight);
 }
 
-.ui-theme.is-lg .ui-theme__track {
-  width: 68px;
-  height: 36px;
+.ui-theme[data-variant='icon'] .ui-theme__slot {
+  display: none;
 }
 
-.ui-theme.is-lg .ui-theme__knob {
-  width: 28px;
-  height: 28px;
-  left: 3px;
+.ui-theme[data-variant='icon'] .ui-theme__knob {
+  position: static;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  box-shadow: none;
+  transform: none;
 }
 
-.ui-theme.is-lg.is-dark .ui-theme__knob {
-  transform: translate(30px, -50%);
+.ui-theme[data-variant='icon']:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+  .ui-theme__track {
+  background: var(--press-wash);
+  transform: scale(0.94);
 }
+
+@media (hover: hover) {
+  .ui-theme[data-variant='icon']:hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+    .ui-theme__track {
+    background: var(--surface3);
+    border-color: color-mix(in srgb, var(--accent) 40%, var(--border2));
+  }
+}
+
+/* ── Coarse Pointer (44x44px Invisible Halo — Zero Visual Track Bloat) ───── */
 
 @media (pointer: coarse) {
-  .ui-theme.is-sm .ui-theme__track {
-    height: 32px;
-  }
-
-  .ui-theme.is-md .ui-theme__track {
-    height: 34px;
+  .ui-theme::before {
+    inset-block: calc((100% - var(--theme-tap, 44px)) / 2);
+    inset-inline: min(0px, calc((100% - var(--theme-tap, 44px)) / 2));
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
+/* ── Forced Colors (Windows High Contrast Mode) ──────────────────────────── */
+
+@media (forced-colors: active) {
+  .ui-theme__track {
+    border: 1px solid ButtonText;
+    background: Canvas;
+    box-shadow: none;
+    forced-color-adjust: auto;
+  }
+
   .ui-theme__knob {
-    transition: none;
+    background: CanvasText;
+    color: Canvas;
+    border-color: ButtonText;
+    box-shadow: none;
+  }
+
+  .ui-theme.is-dark .ui-theme__knob,
+  .ui-theme[data-state='dark'] .ui-theme__knob,
+  .ui-theme[aria-checked='true'] .ui-theme__knob {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .ui-theme[data-variant='icon'] .ui-theme__knob {
+    background: transparent;
+    color: ButtonText;
+    border: 0;
+  }
+
+  .ui-theme__auto-dot {
+    background: Highlight;
+    border-color: Canvas;
+  }
+
+  .ui-theme:focus-visible .ui-theme__track {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+}
+
+/* ── Reduced Motion (1ms Preserves transitionend Listeners) ──────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-theme__track,
+  .ui-theme__knob,
+  .ui-theme__knob-mark,
+  .ui-theme__slot,
+  .ui-theme__label,
+  .ui-theme__auto-dot {
+    transition-duration: 1ms;
+  }
+
+  .ui-theme:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+    .ui-theme__knob {
+    width: var(--theme-knob-d);
+  }
+
+  .ui-theme.is-dark:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+    .ui-theme__knob,
+  .ui-theme[data-state='dark']:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+    .ui-theme__knob,
+  .ui-theme[aria-checked='true']:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([data-readonly]):not([aria-readonly='true'])
+    .ui-theme__knob {
+    transform: translate3d(
+      calc(var(--theme-travel) * var(--theme-dir)),
+      -50%,
+      0
+    );
+  }
+
+  .ui-theme.is-dark .ui-theme__knob-mark,
+  .ui-theme[data-state='dark'] .ui-theme__knob-mark,
+  .ui-theme[aria-checked='true'] .ui-theme__knob-mark,
+  .ui-theme[data-variant='icon']:active:not(:disabled):not([aria-disabled='true']):not([data-disabled])
+    .ui-theme__track {
+    transform: none;
   }
 }

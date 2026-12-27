@@ -1,42 +1,168 @@
 /* src/SHARED_LIB/CHROME_UI/PAGE_BAR.css */
-
 /* ============================================================================
-   SHARED WORKSPACE PAGE BAR STYLESHEET (CAPITAL MODULE)
-   Single Responsibility: Sticky workspace breadcrumb bar, help trigger (ⓘ),
-   optional ticker slot, right-aligned action strip, and mobile viewport collapse.
-   Zero unused legacy selectors.
-   ============================================================================ */
+ * FILE: src/SHARED_LIB/CHROME_UI/PAGE_BAR.css — STEP 02 (FILE 31/37)
+ * INSTITUTIONAL WORKSPACE PAGE BAR STYLESHEET
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Token-driven sticky workspace chrome bar housing optional brand mark,
+ *   breadcrumb trail, help trigger (ⓘ), live tabular ticker slot, and
+ *   overflow-safe right-aligned action strip:
+ *     - Flat single-specificity selectors (zero `#root` specificity hacks).
+ *     - Tokenized sticky geometry (`--pagebar-h`, `--pagebar-top`,
+ *       `--pagebar-z`) with `isolation: isolate`, `contain: layout style`,
+ *       landscape safe-area padding, scroll-aware elevation
+ *       (`[data-scrolled='true']`), glass translucency
+ *       (`[data-surface='glass']`), and compact density
+ *       (`[data-density='compact']`).
+ *     - Safe flex action alignment (`justify-content: safe flex-end`) with
+ *       logical horizontal overflow fade masks (`[data-overflow-start]` /
+ *       `[data-overflow-end]`) preventing left-edge clipping on mobile.
+ *     - Full CSS logical properties + `:dir(rtl)` chevron & back-arrow
+ *       mirroring (`--pagebar-dir: -1`).
+ *     - Semantic `.ui-pagebar__back` & `.ui-pagebar__parent` mobile collapse
+ *       (with backward-compatible legacy crumb fallback), modern
+ *       `clip-path: inset(50%)` compact-title SR hiding, 44x44px coarse
+ *       touch halos, `@container ui-pagebar-host` narrow-pane adaptation,
+ *       canonical `--focus-ring-double`, Windows High Contrast
+ *       (`forced-colors: active`), and scoped 1ms reduced-motion transitions.
+ *
+ * Pseudo-Element Allocation (Zero Collisions):
+ *   - `.ui-pagebar__crumbs a::before` -> Mobile legacy back-arrow glyph
+ *   - `.ui-pagebar__crumbs a::after`  -> Coarse-pointer 44px touch halo
+ *   - `.ui-pagebar__secondary::after` -> Coarse-pointer 44px touch halo
+ *   - `.ui-page-info > button::after` -> Coarse-pointer 44px touch halo
+ *
+ * Connected Modules:
+ *   - Consumes global design tokens from `ui-colour-system.css`,
+ *     `ui-theme.css`, `ui-typography.css`, and `website-brand.css`
+ *     (zero hex literals).
+ *   - Imported by `src/SHARED_LIB/CHROME_UI/PAGE_BAR.tsx` (File 32/37).
+ * ============================================================================
+ */
+
+/* Optional container-query host for split-pane workspaces and drawers */
+.ui-pagebar-wrap {
+  container-type: inline-size;
+  container-name: ui-pagebar-host;
+  position: sticky;
+  inset-block-start: var(--pagebar-top, 0px);
+  z-index: var(--pagebar-z, 49);
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.ui-pagebar-wrap > .ui-pagebar {
+  position: relative;
+  inset-block-start: auto;
+  z-index: auto;
+}
+
+/* ── Sticky Bar Surface & Token API ──────────────────────────────────────── */
 
 .ui-pagebar {
-  --ui-pagebar-action-h: 36px;
-  --ui-border-focus: var(--selection-ink, var(--text));
-  
-  box-sizing: border-box;
+  --pagebar-h: 48px;
+  --pagebar-top: 0px;
+  --pagebar-z: 49;
+  --pagebar-pad-inline: 16px;
+  --pagebar-gap: 14px;
+  --ui-pagebar-action-h: 34px;
+  --pagebar-tap: var(--tap-min, 44px);
+  --pagebar-dir: 1;
+  --pagebar-dur: var(--dur-tap, 120ms);
+  --pagebar-ease: var(--ease-ios-out, cubic-bezier(0.22, 1, 0.36, 1));
+
   position: sticky;
-  top: 0;
-  z-index: 49;
+  inset-block-start: var(--pagebar-top, 0px);
+  z-index: var(--pagebar-z, 49);
+  isolation: isolate;
+  contain: layout style;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  height: var(--pagebar-h, 48px);
-  min-height: var(--pagebar-h, 48px);
+  gap: var(--pagebar-gap);
+  width: 100%;
+  min-width: 0;
+  height: var(--pagebar-h);
+  min-height: var(--pagebar-h);
   flex: none;
-  padding: 4px 16px;
-  border-bottom: 1px solid var(--line, var(--border-color));
+  padding-block: 4px;
+  padding-inline-start: max(
+    var(--pagebar-pad-inline),
+    env(safe-area-inset-left, 0px)
+  );
+  padding-inline-end: max(
+    var(--pagebar-pad-inline),
+    env(safe-area-inset-right, 0px)
+  );
+  border-bottom: 1px solid var(--line, var(--border));
   background: var(--bg);
   color: var(--text-primary, var(--text));
   font-family: var(--font-sans);
+  transition:
+    background-color var(--pagebar-dur) var(--pagebar-ease),
+    border-color var(--pagebar-dur) var(--pagebar-ease),
+    box-shadow var(--pagebar-dur) var(--pagebar-ease);
+}
+
+.ui-pagebar:dir(rtl) {
+  --pagebar-dir: -1;
+}
+
+/* Compact density for dense multi-pane analytical screens */
+.ui-pagebar[data-density='compact'] {
+  --pagebar-h: 40px;
+  --pagebar-pad-inline: 12px;
+  --pagebar-gap: 10px;
+  --ui-pagebar-action-h: 28px;
+}
+
+/* Optional translucent glass surface for sticky scrolling over live grids */
+.ui-pagebar[data-surface='glass'] {
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+}
+
+/* Scroll-aware elevation triggered by IntersectionObserver / scroll listener */
+.ui-pagebar[data-scrolled='true'] {
+  border-bottom-color: var(--line-strong, var(--border2));
+  box-shadow: var(--shadow-2, var(--shadow-1));
+}
+
+/* ── Lead Zone: Brand, Breadcrumbs, Subtitle & Help Trigger (ⓘ) ──────────── */
+
+.ui-pagebar__lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.ui-pagebar__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  color: var(--text-primary, var(--text));
 }
 
 .ui-pagebar__crumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
+  flex: 0 1 auto;
 }
 
 .ui-pagebar__crumbs ol {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   margin: 0;
   padding: 0;
@@ -47,147 +173,376 @@
   display: inline-flex;
   align-items: center;
   min-width: 0;
-  color: var(--text-muted);
+  color: var(--text-muted, var(--text2));
   font-size: 11px;
   font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
 }
 
 .ui-pagebar__here {
   display: inline-flex;
   align-items: center;
-  height: 32px;
-  padding-inline: 12px;
-  border-radius: 999px;
-  color: var(--text-muted);
+  height: 28px;
+  padding-inline: 10px;
+  border-radius: var(--radius-pill, 999px);
+  color: var(--text-muted, var(--text2));
   font-weight: 500;
 }
 
 .ui-pagebar__crumbs a {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  min-height: 32px;
-  padding-block: 9px;
+  min-height: 28px;
+  padding-block: 4px;
+  padding-inline: 6px;
   border-radius: var(--radius-sm, 6px);
   color: inherit;
   text-decoration: none;
-  transition: 
-    color var(--dur-fast, 120ms) var(--ease-out, ease-out),
-    background-color var(--dur-fast, 120ms) var(--ease-out, ease-out);
+  transition:
+    color var(--pagebar-dur) var(--pagebar-ease),
+    background-color var(--pagebar-dur) var(--pagebar-ease),
+    box-shadow var(--pagebar-dur) var(--pagebar-ease);
 }
 
 @media (hover: hover) {
   .ui-pagebar__crumbs a:hover {
     color: var(--text-primary, var(--text));
-    background-color: var(--hover-wash);
+    background: var(--hover-wash);
   }
 }
 
+.ui-pagebar__crumbs a:active {
+  background: var(--press-wash);
+}
+
 .ui-pagebar__crumbs a:focus-visible {
-  outline: 2px solid var(--selection-ink, var(--text));
-  outline-offset: 2px;
-  box-shadow: none;
+  outline: none;
+  box-shadow: var(
+    --focus-ring-double,
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent-ring, var(--accent))
+  );
 }
 
 .ui-pagebar__chev {
   width: 5px;
   height: 5px;
   flex: none;
-  border-top: 1px solid currentColor;
-  border-right: 1px solid currentColor;
-  transform: rotate(45deg);
+  margin-inline: 2px;
+  border-top: 1.25px solid currentColor;
+  border-right: 1.25px solid currentColor;
+  opacity: 0.72;
+  transform: scaleX(var(--pagebar-dir)) rotate(45deg);
 }
 
 .ui-pagebar__crumbs .ui-pagebar__current {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
   overflow: hidden;
   color: var(--text-primary, var(--text));
+  font-family: var(--font-display, var(--font-sans));
   font-size: 14px;
   font-weight: 700;
   letter-spacing: -0.01em;
+  line-height: 1.2;
   text-overflow: ellipsis;
-  font-family: var(--font-display, var(--font-sans));
+}
+
+.ui-pagebar__title-full {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ui-pagebar__title-compact {
   display: none;
 }
 
+.ui-pagebar__subtitle {
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--text-muted, var(--text2));
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Explicit semantic mobile back control (hidden on desktop by default) */
+.ui-pagebar__back {
+  position: relative;
+  box-sizing: border-box;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  margin-inline-start: -4px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--text-primary, var(--text));
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--pagebar-dur) var(--pagebar-ease),
+    border-color var(--pagebar-dur) var(--pagebar-ease),
+    box-shadow var(--pagebar-dur) var(--pagebar-ease);
+}
+
+.ui-pagebar__back svg {
+  transform: scaleX(var(--pagebar-dir));
+}
+
+@media (hover: hover) {
+  .ui-pagebar__back:hover {
+    background: var(--hover-wash);
+  }
+}
+
+.ui-pagebar__back:active {
+  background: var(--press-wash);
+}
+
+.ui-pagebar__back:focus-visible {
+  outline: none;
+  box-shadow: var(
+    --focus-ring-double,
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent-ring, var(--accent))
+  );
+}
+
+/* ── Live Ticker Slot (Tabular Numerals) ─────────────────────────────────── */
+
 .ui-pagebar__ticker {
   display: flex;
   align-items: center;
+  gap: 8px;
   min-width: 0;
   flex: 0 1 auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
+/* ── Right-Aligned Action Strip & Overflow Edge-Fade Masks ───────────────── */
 
 .ui-pagebar__actions {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: flex-end;
+  justify-content: safe flex-end;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
+  margin-inline-start: auto;
+}
+
+.ui-pagebar__actions > * {
+  flex-shrink: 0;
+}
+
+.ui-pagebar__divider {
+  width: 1px;
+  height: 18px;
+  flex: none;
+  background: var(--line, var(--border));
 }
 
 .ui-pagebar__secondary {
+  position: relative;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-width: 92px;
+  gap: 6px;
+  min-width: 84px;
   height: var(--ui-pagebar-action-h);
   min-height: var(--ui-pagebar-action-h);
-  padding: 0 12px;
-  border: 1px solid var(--line-strong);
+  padding-block: 0;
+  padding-inline: 12px;
+  border: 1px solid var(--line-strong, var(--border2));
   border-radius: var(--radius-pill, 999px);
-  background: var(--surface-card, var(--surface));
+  background: var(--surface-card, var(--surface2));
   color: var(--text-primary, var(--text));
-  font: 600 var(--nav-text-sm, 12px)/1 var(--font-sans);
+  font: 600 var(--nav-text-sm, 12px) / 1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    border-color var(--dur-quick, 180ms) var(--ease-ios-out, ease),
-    background var(--dur-fast, 120ms) var(--ease-ios-out, ease),
-    color var(--dur-fast, 120ms) var(--ease-ios-out, ease);
+    border-color var(--pagebar-dur) var(--pagebar-ease),
+    background-color var(--pagebar-dur) var(--pagebar-ease),
+    color var(--pagebar-dur) var(--pagebar-ease),
+    box-shadow var(--pagebar-dur) var(--pagebar-ease);
 }
 
 @media (hover: hover) {
-  .ui-pagebar__secondary:hover {
-    border-color: var(--selection-line);
+  .ui-pagebar__secondary:hover:not(:disabled):not([aria-disabled='true']) {
+    border-color: var(--selection-line, var(--accent));
     background: var(--hover-wash);
     color: var(--text-primary, var(--text));
-    box-shadow: none;
   }
 }
 
-.ui-pagebar__secondary.is-active {
-  border-color: var(--selection-line);
-  background: var(--selection-fill);
-  color: var(--selection-text);
+.ui-pagebar__secondary.is-active,
+.ui-pagebar__secondary[aria-pressed='true'],
+.ui-pagebar__secondary[aria-expanded='true'] {
+  border-color: var(--selection-line, var(--accent));
+  background: var(--selection-fill, var(--surface3));
+  color: var(--selection-text, var(--text));
 }
 
-.ui-pagebar__secondary:active:not(:disabled) {
+.ui-pagebar__secondary:active:not(:disabled):not([aria-disabled='true']) {
   background: var(--press-wash);
-  transform: none;
 }
 
 .ui-pagebar__secondary:focus-visible {
-  outline: 2px solid var(--selection-ink, var(--text));
-  outline-offset: 2px;
-  box-shadow: none;
+  outline: none;
+  box-shadow: var(
+    --focus-ring-double,
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent-ring, var(--accent))
+  );
+}
+
+.ui-pagebar__secondary:disabled,
+.ui-pagebar__secondary[aria-disabled='true'] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* ── Inline Page-Info Trigger (ⓘ) ────────────────────────────────────────── */
+
+.ui-page-info {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ui-page-info > button {
+  position: relative;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--line-strong, var(--border2));
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--text-muted, var(--text2));
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    border-color var(--pagebar-dur) var(--pagebar-ease),
+    background-color var(--pagebar-dur) var(--pagebar-ease),
+    color var(--pagebar-dur) var(--pagebar-ease),
+    box-shadow var(--pagebar-dur) var(--pagebar-ease);
+}
+
+.ui-page-info > button[aria-expanded='true'] {
+  color: var(--text-primary, var(--text));
+  border-color: var(--selection-line, var(--accent));
+  background: var(--surface-sunken, var(--surface2));
+}
+
+@media (hover: hover) {
+  .ui-page-info > button:hover:not(:disabled):not([aria-disabled='true']) {
+    color: var(--text-primary, var(--text));
+    background: var(--surface-sunken, var(--hover-wash));
+    border-color: var(--selection-line, var(--accent));
+  }
+}
+
+.ui-page-info > button:active:not(:disabled):not([aria-disabled='true']) {
+  background: var(--press-wash);
+}
+
+.ui-page-info > button:focus-visible {
+  outline: none;
+  box-shadow: var(
+    --focus-ring-double,
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent-ring, var(--accent))
+  );
+}
+
+/* Scrollable action rail overflow edge-fade masks */
+.ui-pagebar__actions[data-overflow-start='true']:not([data-overflow-end='true']) {
+  -webkit-mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+  mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+}
+
+.ui-pagebar__actions[data-overflow-end='true']:not([data-overflow-start='true']) {
+  -webkit-mask-image: linear-gradient(
+    to inline-end,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to inline-end,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+}
+
+.ui-pagebar__actions[data-overflow-start='true'][data-overflow-end='true'] {
+  -webkit-mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black calc(100% - 18px),
+    transparent 100%
+  );
 }
 
 /* ── Tablet & Mobile Collapse (<= 768px) ─────────────────────────────────── */
 
 @media (max-width: 768px) {
+  .ui-pagebar {
+    --pagebar-pad-inline: 10px;
+    --pagebar-gap: 8px;
+    --ui-pagebar-action-h: 36px;
+  }
+
   .ui-pagebar__secondary,
-  .ui-pagebar__ticker {
+  .ui-pagebar__ticker,
+  .ui-pagebar__subtitle,
+  .ui-pagebar__divider {
     display: none;
   }
 
-  .ui-pagebar {
-    --ui-pagebar-action-h: 44px;
-    height: var(--pagebar-h, 48px);
-    min-height: var(--pagebar-h, 48px);
-    gap: 10px;
-    padding: 0 10px;
+  .ui-pagebar__back {
+    display: inline-flex;
   }
 
   .ui-pagebar__crumbs li:not(.ui-pagebar__current),
@@ -195,73 +550,60 @@
     display: none;
   }
 
-  .ui-pagebar__crumbs li:nth-last-child(3) {
+  /* Backward-compatible fallback when a consumer omits `.ui-pagebar__back`
+     and relies on an explicit `.ui-pagebar__parent` or legacy crumb anchor. */
+  .ui-pagebar__crumbs:not(:has(.ui-pagebar__back)) li.ui-pagebar__parent:has(a),
+  .ui-pagebar__crumbs:not(:has(.ui-pagebar__back)):not(:has(.ui-pagebar__parent))
+    li:nth-last-child(3):has(a) {
     display: inline-flex;
   }
 
-  .ui-pagebar__crumbs li:nth-last-child(3):not(:has(a)) {
-    display: none;
-  }
-
-  .ui-pagebar__crumbs:has(li:nth-last-child(3):not(:has(a))) {
-    padding-inline-start: 4px;
-  }
-
-  .ui-pagebar__crumbs li:nth-last-child(3) a {
-    position: relative;
-    overflow: hidden;
+  .ui-pagebar__crumbs:not(:has(.ui-pagebar__back)) li.ui-pagebar__parent a,
+  .ui-pagebar__crumbs:not(:has(.ui-pagebar__back)):not(:has(.ui-pagebar__parent))
+    li:nth-last-child(3) a {
     box-sizing: border-box;
-    width: var(--tap-min, 44px);
-    height: var(--tap-min, 44px);
-    flex: none;
-    margin-inline-start: -8px;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    margin-inline-start: -4px;
+    overflow: hidden;
+    font-size: 0;
     color: var(--text-primary, var(--text));
-    text-indent: -999px;
   }
 
-  .ui-pagebar__crumbs li:nth-last-child(3) a::after {
+  .ui-pagebar__crumbs:not(:has(.ui-pagebar__back)) li.ui-pagebar__parent a::before,
+  .ui-pagebar__crumbs:not(:has(.ui-pagebar__back)):not(:has(.ui-pagebar__parent))
+    li:nth-last-child(3) a::before {
     content: '';
     position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 9px;
-    height: 9px;
+    inset-block-start: 50%;
+    inset-inline-start: 50%;
+    width: 8px;
+    height: 8px;
     border-bottom: 1.5px solid currentColor;
     border-left: 1.5px solid currentColor;
-    transform: translate(-30%, -50%) rotate(45deg);
+    transform: translate(-35%, -50%) scaleX(var(--pagebar-dir)) rotate(45deg);
   }
 
   .ui-pagebar__crumbs {
-    min-width: 0;
     flex: none;
-  }
-
-  .ui-pagebar__crumbs ol {
-    min-width: 0;
   }
 
   .ui-pagebar__crumbs .ui-pagebar__current {
     overflow: visible;
     font-size: 15px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
     text-overflow: clip;
-    white-space: nowrap;
   }
 
   .ui-pagebar__actions {
-    min-width: 0;
-    flex: 1 1 auto;
-    justify-content: flex-start;
     overflow-x: auto;
+    overflow-y: hidden;
     overscroll-behavior-x: contain;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-x pan-y pinch-zoom;
     scrollbar-width: none;
-  }
-
-  .ui-pagebar__actions > :first-child {
-    margin-inline-start: auto;
+    -ms-overflow-style: none;
+    padding-block: 4px;
   }
 
   .ui-pagebar__actions::-webkit-scrollbar {
@@ -271,8 +613,8 @@
 
 @media (max-width: 520px) {
   .ui-pagebar {
-    gap: 8px;
-    padding-inline: 8px;
+    --pagebar-pad-inline: 8px;
+    --pagebar-gap: 6px;
   }
 
   .ui-pagebar__title-full {
@@ -282,7 +624,7 @@
     padding: 0;
     margin: -1px;
     overflow: hidden;
-    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
     white-space: nowrap;
   }
 
@@ -293,8 +635,8 @@
 
 @media (max-width: 360px) {
   .ui-pagebar {
-    gap: 6px;
-    padding-inline: 6px;
+    --pagebar-pad-inline: 6px;
+    --pagebar-gap: 5px;
   }
 
   .ui-pagebar__crumbs ol {
@@ -306,100 +648,94 @@
   }
 }
 
-/* ── Touch Expansion ─────────────────────────────────────────────────────── */
+/* ── Container Queries (Split-Pane & Drawer Hosts) ───────────────────────── */
+
+@container ui-pagebar-host (max-width: 680px) {
+  .ui-pagebar__ticker,
+  .ui-pagebar__subtitle {
+    display: none;
+  }
+}
+
+@container ui-pagebar-host (max-width: 460px) {
+  .ui-pagebar__title-full {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .ui-pagebar__title-compact {
+    display: inline;
+  }
+}
+
+/* ── Coarse Pointer (44x44px Invisible Touch Halos — Zero Bar Bloat) ─────── */
 
 @media (pointer: coarse) {
-  .ui-pagebar {
-    --ui-pagebar-action-h: 44px;
+  .ui-pagebar__crumbs a::after,
+  .ui-pagebar__secondary::after {
+    content: '';
+    position: absolute;
+    inset-block: calc((100% - var(--pagebar-tap, 44px)) / 2);
+    inset-inline: 0;
   }
 
-  .ui-pagebar__crumbs a {
-    min-height: 44px;
-  }
-
-  .ui-page-info > button {
-    position: relative;
-  }
-
+  .ui-pagebar__back::after,
   .ui-page-info > button::after {
     content: '';
     position: absolute;
-    inset: calc((32px - var(--tap-min, 44px)) / 2);
+    inset: calc((100% - var(--pagebar-tap, 44px)) / 2);
   }
 }
 
-/* ── Reduced Motion ──────────────────────────────────────────────────────── */
+/* ── Forced Colors (Windows High Contrast Mode) ──────────────────────────── */
 
-@media (prefers-reduced-motion: reduce) {
-  .ui-pagebar *,
-  .ui-pagebar *::before,
-  .ui-pagebar *::after {
-    transition-duration: 0s !important;
-    animation-duration: 1ms !important;
+@media (forced-colors: active) {
+  .ui-pagebar {
+    border-bottom: 1px solid CanvasText;
+    background: Canvas;
+    box-shadow: none;
+    forced-color-adjust: auto;
   }
-}
 
-/* ── Component specific layout alignments ────────────────────────────────── */
+  .ui-pagebar__secondary,
+  .ui-page-info > button {
+    border: 1px solid ButtonText;
+    background: ButtonFace;
+    color: ButtonText;
+  }
 
-.ui-pagebar.ui-pagebar .ui-pagebar__crumbs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
+  .ui-pagebar__secondary.is-active,
+  .ui-pagebar__secondary[aria-pressed='true'],
+  .ui-page-info > button[aria-expanded='true'] {
+    border-color: Highlight;
+    background: SelectedItem;
+    color: SelectedItemText;
+  }
 
-.ui-page-info {
-  display: inline-flex;
-  flex: none;
-}
-
-.ui-page-info > button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border: 1px solid var(--line-strong);
-  border-radius: 50%;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  transition:
-    border-color var(--dur-quick, 180ms) var(--ease-ios-out, ease),
-    background var(--dur-fast, 120ms) var(--ease-ios-out, ease);
-}
-
-.ui-page-info > button[aria-expanded='true'] {
-  color: var(--text);
-  background: var(--surface-sunken, var(--bg-subtle));
-}
-
-@media (hover: hover) {
-  .ui-page-info > button:hover {
-    color: var(--text);
-    background: var(--surface-sunken, var(--bg-subtle));
-    border-color: var(--selection-line);
+  .ui-pagebar__crumbs a:focus-visible,
+  .ui-pagebar__back:focus-visible,
+  .ui-pagebar__secondary:focus-visible,
+  .ui-page-info > button:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
     box-shadow: none;
   }
 }
 
-.ui-page-info > button:active {
-  background: var(--press-wash);
-}
+/* ── Reduced Motion (Scoped 1ms — Never Clobbers Child Primitives) ───────── */
 
-.ui-page-info > button:focus-visible {
-  outline: 2px solid var(--selection-ink, var(--text));
-  outline-offset: 2px;
-  box-shadow: none;
-}
-
-@media (min-width: 769px) {
-  :root body #root .ui-pagebar.ui-pagebar .ui-pagebar__actions {
-    margin-left: auto;
-    justify-content: flex-start;
-  }
-
-  :root body #root .ui-pagebar.ui-pagebar .ui-pagebar__actions > :first-child {
-    margin-inline-start: auto;
+@media (prefers-reduced-motion: reduce) {
+  .ui-pagebar,
+  .ui-pagebar__crumbs a,
+  .ui-pagebar__back,
+  .ui-pagebar__secondary,
+  .ui-page-info > button {
+    transition-duration: 1ms;
   }
 }

@@ -18,12 +18,14 @@
  *       & `resolveUniverseQuoteSymbol`) with bidirectional historical rename
  *       support (`ICICILIFE` <-> `ICICIPRULI.ico`, `ETERNAL` <-> `ZOMATO`,
  *       `TMPV` <-> `TATAMOTORS`, `NIFTY_FIN_SERVICE` -> `FINNIFTY`).
- *     - Centralizes bounded LRU loaded/failed URL tracking (single owner so
- *       `STOCK_LOGO_BADGE.tsx` needs zero duplicate global caches), bounded
- *       concurrency (`<= 4` workers) `Image.decode()` preloading with
- *       `AbortSignal` cancellation, runtime `registerLogoEntries()` extension,
- *       React 19 `useSyncExternalStore` frozen snapshots, and deterministic
- *       `disposeLogoManifest()` teardown.
+ *     - Separates tearing-free React 19 `useSyncExternalStore` snapshots
+ *       (`getLogoManifestSnapshot()` — strictly reactive fields) from
+ *       imperative decode telemetry (`getLogoManifestStats()`) to prevent
+ *       O(N^2) badge re-render storms and snapshot tearing.
+ *     - Implements bounded LRU loaded/failed URL tracking, ref-counted shared
+ *       preload abort protection, SVG-aware dimension validation, per-image
+ *       preload timeout guards (`<= 4` workers), runtime `registerLogoEntries()`,
+ *       and deterministic `disposeLogoManifest()` teardown.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  `../../DATA_HUB` barrel (`getUniverseInstrument`,
@@ -31,21 +33,22 @@
  *              `isAbortError`) and `import.meta.env.BASE_URL`.
  *   - Exports: Types (`LogoAssetKind`, `LogoAssetFormat`, `LogoAssetStatus`,
  *              `UnderlyingLogoEntry`, `UnderlyingLogo`, `LogoManifestSnapshot`,
- *              `PreloadLogosOptions`, `PreloadLogosResult`,
- *              `RegisterLogoInput`), constants (`LOGO_BASE_PATH`,
- *              `LOGO_MANIFEST_PATH`), resolvers (`resolveLogoBasePath`,
- *              `buildLogoAssetUrl`, `loadUnderlyingLogos`, `getLogoEntry`,
- *              `hasLogoEntry`, `underlyingLogoUrl`, `getAllLogoSymbols`),
- *              asset-state cache (`getLogoAssetStatus`, `isLogoUrlLoaded`,
- *              `markLogoUrlLoaded`, `markLogoUrlFailed`, `isLogoUrlFailed`,
- *              `clearFailedLogoUrls`, `clearLogoAssetCache`), store hooks
+ *              `LogoManifestStats`, `PreloadLogosOptions`,
+ *              `PreloadLogosResult`, `RegisterLogoInput`), constants
+ *              (`LOGO_BASE_PATH`, `LOGO_MANIFEST_PATH`), resolvers
+ *              (`resolveLogoBasePath`, `buildLogoAssetUrl`,
+ *              `loadUnderlyingLogos`, `getLogoEntry`, `hasLogoEntry`,
+ *              `underlyingLogoUrl`, `getAllLogoSymbols`), asset-state cache
+ *              (`getLogoAssetStatus`, `isLogoUrlLoaded`, `markLogoUrlLoaded`,
+ *              `markLogoUrlFailed`, `isLogoUrlFailed`, `clearFailedLogoUrls`,
+ *              `clearLogoAssetCache`), store & telemetry
  *              (`isLogoManifestLoaded`, `getLogoCount`,
  *              `getLogoManifestVersion`, `getLogoManifestSnapshot`,
- *              `subscribeLogoManifest`), preloader & lifecycle
- *              (`preloadUnderlyingLogos`, `registerLogoEntries`,
+ *              `getLogoManifestStats`, `subscribeLogoManifest`), preloader &
+ *              lifecycle (`preloadUnderlyingLogos`, `registerLogoEntries`,
  *              `disposeLogoManifest`).
  *   - State:   Compiled O(1) entry map, bounded LRU loaded/failed URL sets,
- *              in-flight preload coalescing map, frozen React 19 snapshot
+ *              ref-counted in-flight preload map, reactive frozen snapshot
  *              cache, and subscriber set (all reset via `disposeLogoManifest()`).
  *
  * Connected Modules:
@@ -77,19 +80,32 @@ export interface UnderlyingLogoEntry {
 /** Backward-compatible type alias preserved for legacy consumers. */
 export type UnderlyingLogo = UnderlyingLogoEntry;
 
+/**
+ * Tearing-free reactive snapshot for React 19 `useSyncExternalStore`.
+ * Strictly contains fields mutated only on `notifyListeners()` transitions.
+ */
 export interface LogoManifestSnapshot {
   readonly version: number;
   readonly loaded: true;
   readonly totalEntries: number;
-  readonly loadedUrlCount: number;
   readonly failedUrlCount: number;
+}
+
+/**
+ * Imperative non-reactive diagnostics snapshot including live decode & worker
+ * counters (call outside `useSyncExternalStore` to avoid O(N^2) re-renders).
+ */
+export interface LogoManifestStats extends LogoManifestSnapshot {
+  readonly loadedUrlCount: number;
   readonly inFlightCount: number;
 }
 
 export interface PreloadLogosOptions {
   /** Max concurrent image decode workers (clamped to `1..4`). Default: `4`. */
   readonly concurrency?: number;
-  /** Optional cancellation signal aborting queued and active preloads. */
+  /** Per-image timeout ceiling in ms (clamped to `1_000..30_000`). Default: `10_000`. */
+  readonly timeoutMs?: number;
+  /** Optional cancellation signal aborting this caller's wait cleanly. */
   readonly signal?: AbortSignal;
 }
 
@@ -117,6 +133,9 @@ export const LOGO_MANIFEST_PATH = `${LOGO_BASE_PATH}/manifest.json`;
 const SAFE_FILENAME_RE = /^[A-Za-z0-9._&()-]+\.(svg|png|jpe?g|webp|ico)$/i;
 const MAX_ASSET_STATE_ENTRIES = 500;
 const MAX_PRELOAD_WORKERS = 4;
+const DEFAULT_PRELOAD_TIMEOUT_MS = 10_000;
+const MIN_PRELOAD_TIMEOUT_MS = 1_000;
+const MAX_PRELOAD_TIMEOUT_MS = 30_000;
 
 type EmbeddedLogoTuple = readonly [
   symbol: string,
@@ -190,10 +209,10 @@ const EMBEDDED_LOGO_TUPLES_PART_A: readonly EmbeddedLogoTuple[] = [
   ['DABUR', 'DABUR.png', 'Dabur India', 'stock'],
   ['DALBHARAT', 'DALBHARAT.svg', 'Dalmia Bharat', 'stock'],
   ['DELHIVERY', 'DELHIVERY.svg', 'Delhivery', 'stock'],
-  ['DIVISLAB', 'DIVISLAB.svg', 'Divi\'s Laboratories', 'stock'],
+  ['DIVISLAB', 'DIVISLAB.svg', "Divi's Laboratories", 'stock'],
   ['DIXON', 'DIXON.png', 'Dixon Technologies India', 'stock'],
   ['DLF', 'DLF.png', 'DLF', 'stock'],
-  ['DRREDDY', 'DRREDDY.svg', 'Dr Reddy\'s Laboratories', 'stock'],
+  ['DRREDDY', 'DRREDDY.svg', "Dr Reddy's Laboratories", 'stock'],
   ['EICHERMOT', 'EICHERMOT.svg', 'Eicher Motors', 'stock'],
   ['ETERNAL', 'ETERNAL.png', 'Eternal (Zomato)', 'stock'],
   ['FEDERALBNK', 'FEDERALBNK.svg', 'Federal Bank', 'stock'],
@@ -357,6 +376,12 @@ const LOCAL_LOGO_ALIASES: Readonly<Record<string, string>> = Object.freeze({
   ADANITRANS: 'ADANIENSOL',
 });
 
+interface InFlightPreloadEntry {
+  readonly promise: Promise<boolean>;
+  readonly abortUnderlying: () => void;
+  activeCallers: number;
+}
+
 function detectLogoFormat(file: string): LogoAssetFormat | null {
   const match = SAFE_FILENAME_RE.exec(file);
   if (!match || !match[1]) return null;
@@ -378,6 +403,10 @@ function isSafeLocalFilename(file: string): boolean {
     return false;
   }
   return detectLogoFormat(file) !== null;
+}
+
+function isSvgAssetUrl(url: string): boolean {
+  return /\.svg$/i.test(url);
 }
 
 function readViteBaseUrl(): string {
@@ -448,7 +477,7 @@ let cachedSnapshot: LogoManifestSnapshot | null = null;
 
 const loadedUrls = new Set<string>();
 const failedUrls = new Set<string>();
-const inFlightPreloads = new Map<string, Promise<boolean>>();
+const inFlightPreloads = new Map<string, InFlightPreloadEntry>();
 const activePreloadAborters = new Set<() => void>();
 const listeners = new Set<() => void>();
 
@@ -462,10 +491,9 @@ function rebuildRecordCache(): Readonly<Record<string, UnderlyingLogoEntry>> {
   return frozenRecordCache;
 }
 
-function invalidateDerivedCaches(): void {
+function invalidateRegistryCaches(): void {
   frozenRecordCache = null;
   frozenSymbolListCache = null;
-  cachedSnapshot = null;
 }
 
 function notifyListeners(): void {
@@ -620,14 +648,15 @@ export function isLogoUrlLoaded(url: string): boolean {
 
 /**
  * Records a local logo URL as decoded so subsequent remounts render with zero
- * opacity flash (centralized single owner shared across all badge instances).
+ * opacity flash. Notifies subscribers ONLY if a previously failed URL recovers
+ * (prevents O(N^2) badge re-render cascades and snapshot tearing).
  */
 export function markLogoUrlLoaded(url: string): void {
   if (!url) return;
   const clearedFailure = failedUrls.delete(url);
-  const addedLoaded = addBoundedUrl(loadedUrls, url);
-  if (clearedFailure || addedLoaded) {
-    cachedSnapshot = null;
+  addBoundedUrl(loadedUrls, url);
+  if (clearedFailure) {
+    notifyListeners();
   }
 }
 
@@ -680,8 +709,8 @@ export function getLogoManifestVersion(): number {
 }
 
 /**
- * Referentially stable frozen snapshot for React 19 `useSyncExternalStore`
- * diagnostics and badge readiness selectors.
+ * Referentially stable frozen snapshot for React 19 `useSyncExternalStore`.
+ * Guaranteed never to allocate a new reference unless `notifyListeners()` fired.
  */
 export function getLogoManifestSnapshot(): LogoManifestSnapshot {
   if (cachedSnapshot !== null) return cachedSnapshot;
@@ -689,11 +718,22 @@ export function getLogoManifestSnapshot(): LogoManifestSnapshot {
     version: manifestVersion,
     loaded: true,
     totalEntries: entryMap.size,
-    loadedUrlCount: loadedUrls.size,
     failedUrlCount: failedUrls.size,
-    inFlightCount: inFlightPreloads.size,
   });
   return cachedSnapshot;
+}
+
+/**
+ * Imperative non-reactive diagnostics including live decoded & active preload
+ * counts (for system doctor / dev tools — do not bind to `useSyncExternalStore`).
+ */
+export function getLogoManifestStats(): LogoManifestStats {
+  const snap = getLogoManifestSnapshot();
+  return Object.freeze({
+    ...snap,
+    loadedUrlCount: loadedUrls.size,
+    inFlightCount: inFlightPreloads.size,
+  });
 }
 
 /** Subscribes to manifest registry mutations and failed-URL state updates. */
@@ -704,74 +744,93 @@ export function subscribeLogoManifest(listener: () => void): () => void {
   };
 }
 
-function decodeSingleImageUrl(
-  url: string,
-  signal?: AbortSignal
-): Promise<boolean> {
-  if (loadedUrls.has(url)) return Promise.resolve(true);
-  if (failedUrls.has(url)) return Promise.resolve(false);
-  if (typeof Image === 'undefined') return Promise.resolve(false);
-
-  const existing = inFlightPreloads.get(url);
-  if (existing) {
-    if (!signal) return existing;
-    if (signal.aborted) return Promise.resolve(false);
-    return new Promise<boolean>((resolve) => {
-      const onAbort = (): void => resolve(false);
-      signal.addEventListener('abort', onAbort, { once: true });
-      void existing.then((ok) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(ok);
-      });
-    });
+function clampPreloadTimeoutMs(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_PRELOAD_TIMEOUT_MS;
   }
+  return Math.max(
+    MIN_PRELOAD_TIMEOUT_MS,
+    Math.min(MAX_PRELOAD_TIMEOUT_MS, Math.round(raw))
+  );
+}
 
-  const task = new Promise<boolean>((resolve) => {
-    if (signal?.aborted) {
-      resolve(false);
-      return;
+/**
+ * Creates a ref-counted, timeout-guarded `Image` decode task.
+ * - Strict `naturalWidth > 0` check runs only on raster images so `viewBox`-only
+ *   `.svg` files are never falsely poisoned as failed.
+ * - Timeouts cancel the worker cleanly without permanently poisoning `failedUrls`.
+ */
+function createSharedImagePreload(
+  url: string,
+  timeoutMs: number
+): { readonly entry: InFlightPreloadEntry; readonly start: () => void } {
+  const isSvg = isSvgAssetUrl(url);
+  let settled = false;
+  let timerId: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let img: HTMLImageElement | null = null;
+  let resolvePromise: ((ok: boolean) => void) | null = null;
+
+  const cleanup = (): void => {
+    if (timerId !== null) {
+      globalThis.clearTimeout(timerId);
+      timerId = null;
     }
-
-    const img = new Image();
-    img.decoding = 'async';
-    let settled = false;
-
-    const cleanup = (): void => {
+    if (img) {
       img.onload = null;
       img.onerror = null;
-      if (signal) {
-        signal.removeEventListener('abort', onAbort);
-      }
-      activePreloadAborters.delete(onAbort);
-    };
-
-    const finish = (ok: boolean, recordFailure: boolean): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      inFlightPreloads.delete(url);
-      if (ok) {
-        markLogoUrlLoaded(url);
-      } else if (recordFailure) {
-        markLogoUrlFailed(url);
-      } else {
-        cachedSnapshot = null;
-      }
-      resolve(ok);
-    };
-
-    const onAbort = (): void => {
-      img.src = '';
-      finish(false, false);
-    };
-
-    activePreloadAborters.add(onAbort);
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
     }
+    activePreloadAborters.delete(abortUnderlying);
+  };
+
+  const finish = (ok: boolean, recordFailure: boolean): void => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    inFlightPreloads.delete(url);
+    if (ok) {
+      markLogoUrlLoaded(url);
+    } else if (recordFailure) {
+      markLogoUrlFailed(url);
+    }
+    if (resolvePromise) {
+      resolvePromise(ok);
+    }
+  };
+
+  const abortUnderlying = (): void => {
+    if (settled) return;
+    if (img) {
+      img.src = '';
+    }
+    finish(false, false);
+  };
+
+  const promise = new Promise<boolean>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const entry: InFlightPreloadEntry = {
+    promise,
+    abortUnderlying,
+    activeCallers: 0,
+  };
+
+  const start = (): void => {
+    if (settled) return;
+    img = new Image();
+    img.decoding = 'async';
+
+    activePreloadAborters.add(abortUnderlying);
+    timerId = globalThis.setTimeout(() => {
+      if (img) {
+        img.src = '';
+      }
+      finish(false, false);
+    }, timeoutMs);
 
     img.onload = (): void => {
-      if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+      if (settled || !img) return;
+      if (!isSvg && (img.naturalWidth <= 0 || img.naturalHeight <= 0)) {
         finish(false, true);
         return;
       }
@@ -790,17 +849,80 @@ function decodeSingleImageUrl(
     };
 
     img.src = url;
-  });
+  };
 
-  inFlightPreloads.set(url, task);
-  cachedSnapshot = null;
-  return task;
+  return { entry, start };
+}
+
+function attachPreloadCaller(
+  entry: InFlightPreloadEntry,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (signal?.aborted) {
+    return Promise.resolve(false);
+  }
+
+  entry.activeCallers += 1;
+
+  if (!signal) {
+    return entry.promise.then((ok) => {
+      entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+      return ok;
+    });
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let callerSettled = false;
+
+    const onAbort = (): void => {
+      if (callerSettled) return;
+      callerSettled = true;
+      signal.removeEventListener('abort', onAbort);
+      entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+      if (entry.activeCallers === 0) {
+        entry.abortUnderlying();
+      }
+      resolve(false);
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    void entry.promise.then((ok) => {
+      if (callerSettled) return;
+      callerSettled = true;
+      signal.removeEventListener('abort', onAbort);
+      entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+      resolve(ok);
+    });
+  });
+}
+
+function decodeSingleImageUrl(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (loadedUrls.has(url)) return Promise.resolve(true);
+  if (failedUrls.has(url)) return Promise.resolve(false);
+  if (signal?.aborted) return Promise.resolve(false);
+  if (typeof Image === 'undefined') return Promise.resolve(false);
+
+  const existing = inFlightPreloads.get(url);
+  if (existing) {
+    return attachPreloadCaller(existing, signal);
+  }
+
+  const { entry, start } = createSharedImagePreload(url, timeoutMs);
+  inFlightPreloads.set(url, entry);
+  const callerPromise = attachPreloadCaller(entry, signal);
+  start();
+  return callerPromise;
 }
 
 /**
- * Background image warmer with bounded concurrency (`<= 4` workers) and
- * `AbortSignal` support. Pre-decodes visible index/mover logos so tab switches
- * and dropdowns render instantaneously with zero flicker.
+ * Background image warmer with bounded concurrency (`<= 4` workers), ref-counted
+ * `AbortSignal` safety, and per-image timeout protection. Pre-decodes visible
+ * index/mover logos so tab switches and dropdowns render with zero flicker.
  */
 export async function preloadUnderlyingLogos(
   symbols: readonly string[],
@@ -852,6 +974,7 @@ export async function preloadUnderlyingLogos(
       uniqueUrls.length
     )
   );
+  const timeoutMs = clampPreloadTimeoutMs(options.timeoutMs);
 
   let cursor = 0;
   let loaded = 0;
@@ -866,7 +989,7 @@ export async function preloadUnderlyingLogos(
       if (!url) continue;
 
       try {
-        const ok = await decodeSingleImageUrl(url, signal);
+        const ok = await decodeSingleImageUrl(url, timeoutMs, signal);
         if (signal?.aborted) return;
         if (ok) {
           loaded += 1;
@@ -948,7 +1071,7 @@ export function registerLogoEntries(
   }
 
   if (addedOrUpdated > 0) {
-    invalidateDerivedCaches();
+    invalidateRegistryCaches();
     notifyListeners();
   }
   return addedOrUpdated;
@@ -973,5 +1096,6 @@ export function disposeLogoManifest(): void {
   failedUrls.clear();
   listeners.clear();
   entryMap = compileBaseRegistry();
-  invalidateDerivedCaches();
+  invalidateRegistryCaches();
+  cachedSnapshot = null;
 }

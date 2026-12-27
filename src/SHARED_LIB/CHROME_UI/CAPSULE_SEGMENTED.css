@@ -1,159 +1,636 @@
 /* src/SHARED_LIB/CHROME_UI/CAPSULE_SEGMENTED.css */
-
 /* ============================================================================
-   SHARED ANIMATED CAPSULE SEGMENTED CONTROL STYLESHEET (CAPITAL MODULE)
-   Single Responsibility: Neutral token-driven capsule track, sliding thumb,
-   tabular counts, status badges, responsive narrow-phone compacting, and
-   44px coarse-pointer touch target expansion.
-   ============================================================================ */
+ * FILE: src/SHARED_LIB/CHROME_UI/CAPSULE_SEGMENTED.css — STEP 02 (FILE 27/37)
+ * INSTITUTIONAL CAPSULE SEGMENTED CONTROL STYLESHEET
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Token-driven geometry, concentric capsule radius math, GPU-composited
+ *   sliding thumb (`translate3d`), first-paint anti-flash gate (`data-ready`),
+ *   4-step density ladder (`L` 44px, `M` 36px, `S` 30px, `XS` 26px),
+ *   horizontal & vertical orientations, equal-width grid mode, 4 semantic
+ *   thumb intents (`neutral`, `accent`, `positive`, `critical`), zero-jitter
+ *   bold label reservation, fading inter-segment hairline dividers,
+ *   scrollbar-free overflow edge-fade masks, container-query narrow-rail
+ *   adaptation, 44px coarse-pointer `::after` touch halos, Windows High
+ *   Contrast (`forced-colors`) fallbacks, and 1ms reduced-motion transitions.
+ *
+ * Pseudo-Element Allocation (Zero Collisions):
+ *   - `.ui-seg-item::before`  -> Inter-segment hairline divider (`.is-dividers`)
+ *   - `.ui-seg-item::after`   -> Coarse-pointer 44px hit-target halo
+ *   - `.ui-seg-label::before` -> Zero-jitter bold ghost text (`attr(data-label)`)
+ *
+ * Connected Modules:
+ *   - Consumes global design tokens from `ui-colour-system.css`,
+ *     `ui-theme.css`, `ui-typography.css`, and `website-brand.css`
+ *     (zero hex literals).
+ *   - Imported by `src/SHARED_LIB/CHROME_UI/CAPSULE_SEGMENTED.tsx` (File 28/37).
+ * ============================================================================
+ */
 
-.ui-capsule.ui-capsule {
+:root {
+  --seg-h-xs: 26px;
+  --seg-h-s: 30px;
+  --seg-h-m: 36px;
+  --seg-h-l: 44px;
+  --seg-pad: 3px;
+  --seg-gap: 2px;
+  --seg-radius: var(--radius-pill, 999px);
+  --seg-tap: var(--tap-min, 44px);
+  --seg-dur-thumb: 220ms;
+  --seg-ease-thumb: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Optional container-query host for narrow sidebars and mobile panels */
+.ui-seg-wrap {
+  container-type: inline-size;
+  container-name: ui-seg-host;
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ui-seg-wrap.is-full {
+  display: block;
+  width: 100%;
+}
+
+/* ── Track Surface & Isolation Context ───────────────────────────────────── */
+
+.ui-seg {
+  --seg-h: var(--seg-h-m, 36px);
+  --seg-inner-radius: max(2px, calc(var(--seg-radius) - var(--seg-pad)));
+  --seg-bg: var(--surface1);
+  --seg-border: var(--border);
+  --seg-ink: var(--text2);
+  --seg-ink-hover: var(--text);
+  --seg-thumb-bg: var(--surface3);
+  --seg-thumb-border: var(--border2);
+  --seg-thumb-ink: var(--text);
+  --seg-thumb-shadow: var(--edge-highlight), var(--shadow-1);
+  --seg-divider-color: color-mix(in srgb, var(--border2) 72%, transparent);
+  --seg-thumb-x: 0px;
+  --seg-thumb-y: 0px;
+  --seg-thumb-w: 0px;
+  --seg-thumb-h: 0px;
+
   position: relative;
-  display: inline-flex;
-  align-items: stretch;
-  gap: 2px;
+  isolation: isolate;
+  contain: layout style;
   box-sizing: border-box;
-  padding: 3px;
-  border: 1px solid var(--line, var(--border-color));
-  border-radius: 999px;
-  background: var(--selection-track);
-  box-shadow: none;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: var(--seg-gap);
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--seg-pad);
+  border: 1px solid var(--seg-border);
+  border-radius: var(--seg-radius);
+  background: var(--seg-bg);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
 }
 
-.ui-capsule--page.ui-capsule {
-  height: var(--ui-pagebar-action-h, 42px);
-}
-
-.ui-capsule--panel.ui-capsule {
-  height: 36px;
-}
-
-.ui-capsule--fill.ui-capsule {
+.ui-seg.is-full {
   display: flex;
   width: 100%;
 }
 
-.ui-capsule.ui-capsule .ui-capsule__option {
+.ui-seg.is-equal {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+
+.ui-seg.is-full.is-equal {
+  display: grid;
+  width: 100%;
+}
+
+.ui-seg.is-disabled,
+.ui-seg[data-disabled] {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+/* ── Vertical Orientation (Sidebar Filters & Stacked Controls) ───────────── */
+
+.ui-seg.is-vertical,
+.ui-seg[data-orientation='vertical'] {
+  --seg-radius: var(--radius-lg, 14px);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.ui-seg.is-full.is-vertical,
+.ui-seg.is-full[data-orientation='vertical'] {
+  display: flex;
+  width: 100%;
+}
+
+.ui-seg.is-equal.is-vertical,
+.ui-seg.is-equal[data-orientation='vertical'] {
+  display: inline-grid;
+  grid-auto-flow: row;
+  grid-auto-rows: minmax(0, 1fr);
+  grid-auto-columns: auto;
+}
+
+.ui-seg.is-full.is-equal.is-vertical,
+.ui-seg.is-full.is-equal[data-orientation='vertical'] {
+  display: grid;
+  width: 100%;
+}
+
+/* ── Scrollable Overflow Rail (Dense Mobile Timeframe Strips) ────────────── */
+
+.ui-seg.is-scrollable {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: var(--seg-pad);
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.ui-seg.is-scrollable::-webkit-scrollbar {
+  display: none;
+}
+
+.ui-seg.is-scrollable[data-overflow-start='true']:not([data-overflow-end='true']) {
+  -webkit-mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+  mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+}
+
+.ui-seg.is-scrollable[data-overflow-end='true']:not([data-overflow-start='true']) {
+  -webkit-mask-image: linear-gradient(
+    to inline-end,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to inline-end,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+}
+
+.ui-seg.is-scrollable[data-overflow-start='true'][data-overflow-end='true'] {
+  -webkit-mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to inline-end,
+    transparent 0%,
+    black 18px,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+}
+
+/* ── 4-Step Density Ladder (L / M / S / XS) ──────────────────────────────── */
+
+.ui-seg-l {
+  --seg-h: var(--seg-h-l, 44px);
+  --seg-pad: 4px;
+}
+
+.ui-seg-m {
+  --seg-h: var(--seg-h-m, 36px);
+  --seg-pad: 3px;
+}
+
+.ui-seg-s {
+  --seg-h: var(--seg-h-s, 30px);
+  --seg-pad: 3px;
+}
+
+.ui-seg-xs {
+  --seg-h: var(--seg-h-xs, 26px);
+  --seg-pad: 2px;
+}
+
+/* ── 4 Semantic Thumb Intents (Zero Hex Literals) ────────────────────────── */
+
+.ui-seg-intent-neutral {
+  --seg-thumb-bg: var(--surface3);
+  --seg-thumb-border: var(--border2);
+  --seg-thumb-ink: var(--text);
+  --seg-thumb-shadow: var(--edge-highlight), var(--shadow-1);
+}
+
+.ui-seg-intent-accent {
+  --seg-thumb-bg: var(--cta-fill, var(--accent));
+  --seg-thumb-border: color-mix(
+    in srgb,
+    var(--cta-fill, var(--accent)) 72%,
+    var(--cta-text, var(--capital-white))
+  );
+  --seg-thumb-ink: var(--cta-text, var(--capital-white));
+  --seg-thumb-shadow: var(--edge-highlight), var(--shadow-1);
+}
+
+.ui-seg-intent-positive {
+  --seg-thumb-bg: var(--buy-fill, var(--success-650));
+  --seg-thumb-border: color-mix(
+    in srgb,
+    var(--buy-fill, var(--success-650)) 72%,
+    var(--capital-white)
+  );
+  --seg-thumb-ink: var(--capital-white);
+  --seg-thumb-shadow: var(--edge-highlight), var(--shadow-1);
+}
+
+.ui-seg-intent-critical {
+  --seg-thumb-bg: var(--toast-negative-bg);
+  --seg-thumb-border: var(--toast-negative-border);
+  --seg-thumb-ink: var(--toast-negative-text);
+  --seg-thumb-shadow: var(--shadow-1);
+}
+
+/* ── GPU-Composited Sliding Thumb (First-Paint Anti-Flash Gated) ─────────── */
+
+.ui-seg-thumb {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  z-index: 0;
+  box-sizing: border-box;
+  width: var(--seg-thumb-w, 0px);
+  height: var(--seg-thumb-h, 0px);
+  border: 1px solid var(--seg-thumb-border);
+  border-radius: var(--seg-inner-radius);
+  background: var(--seg-thumb-bg);
+  box-shadow: var(--seg-thumb-shadow);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(var(--seg-thumb-x, 0px), var(--seg-thumb-y, 0px), 0);
+  will-change: transform, width, height;
+}
+
+.ui-seg[data-ready='true'] .ui-seg-thumb {
+  opacity: 1;
+}
+
+.ui-seg[data-ready='true']:not([data-dragging='true']) .ui-seg-thumb {
+  transition:
+    transform var(--seg-dur-thumb) var(--seg-ease-thumb),
+    width var(--seg-dur-thumb) var(--seg-ease-thumb),
+    height var(--seg-dur-thumb) var(--seg-ease-thumb),
+    background-color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    border-color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    opacity var(--dur-tap, 120ms) var(--ease-ios-out, ease);
+}
+/* ── Segment Option Button & Multi-Role ARIA Parity ──────────────────────── */
+
+.ui-seg-item {
   position: relative;
-  isolation: isolate;
+  z-index: 1;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
+  flex: 1 0 auto;
   min-width: 0;
+  min-height: calc(var(--seg-h) - (var(--seg-pad) * 2) - 2px);
+  padding-block: 0;
+  padding-inline: 12px;
   margin: 0;
-  padding: 0 14px;
-  border: 0;
-  border-radius: 999px;
+  border: 1px solid transparent;
+  border-radius: var(--seg-inner-radius);
   background: transparent;
-  color: var(--text-muted);
-  font: 600 12px/1 var(--font-sans);
+  color: var(--seg-ink);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
   letter-spacing: 0;
-  text-align: center;
+  text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
-  transition: color var(--dur-fast, 120ms) var(--ease-out, ease-out);
+  scroll-snap-align: center;
+  transition:
+    color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    background-color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    border-color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    box-shadow var(--dur-tap, 120ms) var(--ease-ios-out, ease),
+    transform var(--dur-tap, 120ms) var(--ease-ios-out, ease);
 }
 
-.ui-capsule--fill.ui-capsule .ui-capsule__option {
-  flex: 1 1 0;
-  padding: 0 8px;
+.ui-seg.is-equal .ui-seg-item {
+  flex: 1 1 0%;
+  width: 100%;
 }
 
-.ui-capsule.ui-capsule .ui-capsule__option.is-active {
-  color: var(--selection-text);
+.ui-seg.is-vertical .ui-seg-item,
+.ui-seg[data-orientation='vertical'] .ui-seg-item {
+  justify-content: flex-start;
+  width: 100%;
 }
 
-.ui-capsule.ui-capsule .ui-capsule__pill {
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: 999px;
-  background: var(--selection-fill);
-  box-shadow: none;
+/* Density typography & inline padding */
+.ui-seg-l .ui-seg-item {
+  padding-inline: 16px;
+  font-size: 13px;
+  gap: 8px;
+}
+
+.ui-seg-m .ui-seg-item {
+  padding-inline: 12px;
+  font-size: 12px;
+  gap: 6px;
+}
+
+.ui-seg-s .ui-seg-item {
+  padding-inline: 10px;
+  font-size: 11px;
+  gap: 5px;
+}
+
+.ui-seg-xs .ui-seg-item {
+  padding-inline: 8px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+/* Active state unified across class, data-state, Radio, Tab, and Toggle roles */
+.ui-seg-item.is-active,
+.ui-seg-item[data-state='active'],
+.ui-seg-item[aria-checked='true'],
+.ui-seg-item[aria-selected='true'],
+.ui-seg-item[aria-pressed='true'] {
+  color: var(--seg-thumb-ink);
+  font-weight: 700;
+}
+
+/* SSR / pre-measurement fallback pill before JS sets data-ready="true" */
+.ui-seg:not([data-ready='true']) .ui-seg-item.is-active,
+.ui-seg:not([data-ready='true']) .ui-seg-item[data-state='active'],
+.ui-seg:not([data-ready='true']) .ui-seg-item[aria-checked='true'],
+.ui-seg:not([data-ready='true']) .ui-seg-item[aria-selected='true'],
+.ui-seg:not([data-ready='true']) .ui-seg-item[aria-pressed='true'] {
+  background: var(--seg-thumb-bg);
+  border-color: var(--seg-thumb-border);
+  box-shadow: var(--seg-thumb-shadow);
+}
+
+/* Sticky-hover protection on touch devices */
+@media (hover: hover) {
+  .ui-seg-item:hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]):not(.is-active):not([data-state='active']):not([aria-checked='true']):not([aria-selected='true']):not([aria-pressed='true']) {
+    color: var(--seg-ink-hover);
+    background: var(--hover-wash);
+  }
+}
+
+.ui-seg-item:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+  transform: scale(0.97);
+}
+
+/* Elevated unclipped keyboard focus ring */
+.ui-seg-item:focus-visible {
+  z-index: 2;
+  outline: none;
+  box-shadow: var(
+    --focus-ring-double,
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent-ring, var(--accent))
+  );
+}
+
+.ui-seg.is-scrollable .ui-seg-item:focus-visible {
+  box-shadow:
+    inset 0 0 0 2px var(--accent-ring, var(--accent)),
+    inset 0 0 0 3px var(--bg);
+}
+
+.ui-seg-item:disabled,
+.ui-seg-item[aria-disabled='true'],
+.ui-seg-item[data-disabled] {
+  opacity: 0.44;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* ── Inner Slots (Icon, Zero-Jitter Label, Counter Badge) ────────────────── */
+
+.ui-seg-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.ui-seg-l .ui-seg-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.ui-seg-m .ui-seg-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ui-seg-s .ui-seg-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ui-seg-xs .ui-seg-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* Reserves bold width via invisible ::before ghost so active weight-700
+   never shifts adjacent segments horizontally. */
+.ui-seg-label {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.ui-seg-label::before {
+  content: attr(data-label);
+  display: block;
+  height: 0;
+  font-weight: 700;
+  overflow: hidden;
+  visibility: hidden;
+  user-select: none;
   pointer-events: none;
 }
 
-.ui-capsule.ui-capsule .ui-capsule__label {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.ui-seg.is-vertical .ui-seg-label,
+.ui-seg[data-orientation='vertical'] .ui-seg-label {
+  align-items: flex-start;
 }
 
-.ui-capsule.ui-capsule .ui-capsule__count {
-  flex: 0 0 auto;
+.ui-seg-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 18px;
+  height: 16px;
+  padding-inline: 5px;
+  border-radius: var(--radius-pill, 999px);
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  color: inherit;
+  font-size: 10px;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
-  opacity: 0.6;
+  line-height: 1;
 }
 
-.ui-capsule.ui-capsule .ui-capsule__badge {
-  flex: 0 0 auto;
-  padding: 2px 5px;
-  border: 1px solid currentColor;
-  border-radius: 999px;
-  font: 600 10px/1 var(--font-sans);
-  letter-spacing: 0.02em;
-  opacity: 0.8;
+/* ── Fading Inter-Segment Hairline Dividers (`.is-dividers`) ─────────────── */
+
+.ui-seg.is-dividers .ui-seg-item::before {
+  content: '';
+  position: absolute;
+  inset-block-start: 24%;
+  inset-inline-start: calc((var(--seg-gap) * -0.5) - 0.5px);
+  width: 1px;
+  height: 52%;
+  border-radius: 1px;
+  background: var(--seg-divider-color);
+  pointer-events: none;
+  transition: opacity var(--dur-tap, 120ms) var(--ease-ios-out, ease);
 }
 
-.ui-capsule.ui-capsule .ui-capsule__badge--brand {
-  border-color: var(--status-badge-fill);
-  background: var(--status-badge-fill);
-  color: var(--status-badge-text);
-  opacity: 1;
+.ui-seg.is-dividers.is-vertical .ui-seg-item::before,
+.ui-seg.is-dividers[data-orientation='vertical'] .ui-seg-item::before {
+  inset-block-start: calc((var(--seg-gap) * -0.5) - 0.5px);
+  inset-inline-start: 10px;
+  width: calc(100% - 20px);
+  height: 1px;
 }
 
-.ui-capsule.ui-capsule .ui-capsule__option:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
+.ui-seg.is-dividers .ui-seg-item:first-of-type::before {
+  opacity: 0;
+}
+
+/* Fade dividers adjacent to active, hovered, or focused segments */
+.ui-seg.is-dividers .ui-seg-item.is-active::before,
+.ui-seg.is-dividers .ui-seg-item[data-state='active']::before,
+.ui-seg.is-dividers .ui-seg-item[aria-checked='true']::before,
+.ui-seg.is-dividers .ui-seg-item[aria-selected='true']::before,
+.ui-seg.is-dividers .ui-seg-item[aria-pressed='true']::before,
+.ui-seg.is-dividers .ui-seg-item:focus-visible::before,
+.ui-seg.is-dividers .ui-seg-item.is-active + .ui-seg-item::before,
+.ui-seg.is-dividers .ui-seg-item[data-state='active'] + .ui-seg-item::before,
+.ui-seg.is-dividers .ui-seg-item[aria-checked='true'] + .ui-seg-item::before,
+.ui-seg.is-dividers .ui-seg-item[aria-selected='true'] + .ui-seg-item::before,
+.ui-seg.is-dividers .ui-seg-item[aria-pressed='true'] + .ui-seg-item::before,
+.ui-seg.is-dividers .ui-seg-item:focus-visible + .ui-seg-item::before {
+  opacity: 0;
 }
 
 @media (hover: hover) {
-  .ui-capsule.ui-capsule
-    .ui-capsule__option:not(.is-active):not(:disabled):hover {
-    color: var(--text, var(--text-primary));
+  .ui-seg.is-dividers .ui-seg-item:hover:not(:disabled):not([aria-disabled='true'])::before,
+  .ui-seg.is-dividers .ui-seg-item:hover:not(:disabled):not([aria-disabled='true']) + .ui-seg-item::before {
+    opacity: 0;
   }
 }
 
-.ui-capsule.ui-capsule .ui-capsule__option:focus-visible {
-  outline: 2px solid var(--selection-ink);
-  outline-offset: 1px;
-}
+/* ── Coarse Pointer (44px Touch Halo Without Visual Bloat) ───────────────── */
 
-@media (max-width: 768px) {
-  .ui-capsule--page.ui-capsule {
-    height: 34px;
-  }
-
-  .ui-capsule--page.ui-capsule .ui-capsule__option {
-    padding: 0 10px;
-  }
-}
-
-@media (max-width: 400px) {
-  .ui-capsule--page.ui-capsule .ui-capsule__option {
-    padding: 0 8px;
-    gap: 5px;
-  }
-
-  .ui-capsule--page.ui-capsule .ui-capsule__badge {
-    padding: 2px 4px;
-    letter-spacing: 0;
-  }
-}
-
-/* Coarse pointer: expand vertical hit area to 44px without growing visual track */
 @media (pointer: coarse) {
-  .ui-capsule.ui-capsule .ui-capsule__option::after {
+  .ui-seg-m .ui-seg-item::after,
+  .ui-seg-s .ui-seg-item::after,
+  .ui-seg-xs .ui-seg-item::after {
     content: '';
     position: absolute;
-    inset: calc((100% - var(--tap-min, 44px)) / 2) 0;
+    inset-block: calc((100% - var(--seg-tap, 44px)) / 2);
+    inset-inline: 0;
+  }
+
+  .ui-seg.is-vertical .ui-seg-item::after,
+  .ui-seg[data-orientation='vertical'] .ui-seg-item::after {
+    inset-block: 0;
   }
 }
 
+/* ── Container Queries (Tight Sidebar / Narrow Drawer Adaptation) ────────── */
+
+@container ui-seg-host (max-width: 280px) {
+  .ui-seg .ui-seg-item {
+    padding-inline: 8px;
+    gap: 4px;
+  }
+
+  .ui-seg .ui-seg-badge {
+    display: none;
+  }
+}
+
+/* ── Forced Colors (Windows High Contrast Mode) ──────────────────────────── */
+
+@media (forced-colors: active) {
+  .ui-seg {
+    border: 1px solid ButtonText;
+    forced-color-adjust: auto;
+  }
+
+  .ui-seg-thumb {
+    background: SelectedItem;
+    border: 2px solid Highlight;
+    box-shadow: none;
+  }
+
+  .ui-seg-item.is-active,
+  .ui-seg-item[data-state='active'],
+  .ui-seg-item[aria-checked='true'],
+  .ui-seg-item[aria-selected='true'],
+  .ui-seg-item[aria-pressed='true'] {
+    color: SelectedItemText;
+  }
+
+  .ui-seg-item:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+}
+
+/* ── Reduced Motion (1ms Preserves transitionend Listeners) ──────────────── */
+
 @media (prefers-reduced-motion: reduce) {
-  .ui-capsule.ui-capsule .ui-capsule__option {
-    transition: none;
+  .ui-seg[data-ready='true']:not([data-dragging='true']) .ui-seg-thumb,
+  .ui-seg-item,
+  .ui-seg.is-dividers .ui-seg-item::before {
+    transition-duration: 1ms;
+  }
+
+  .ui-seg-item:active:not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+    transform: none;
   }
 }

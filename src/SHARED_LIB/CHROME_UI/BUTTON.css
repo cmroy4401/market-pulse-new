@@ -1,11 +1,22 @@
 /* src/SHARED_LIB/CHROME_UI/BUTTON.css */
-
 /* ============================================================================
-   SHARED DESIGN-SYSTEM BUTTON STYLESHEET (CAPITAL MODULE)
-   Single Responsibility: Token-driven geometry, 4-step height ladder
-   (M 48px, S 40px, SM 34px, XS 28px + 44px touch floor), 6 semantic intents,
-   square icon-only parity, full-width mode, and accessible loading spinner.
-   ============================================================================ */
+ * FILE: src/SHARED_LIB/CHROME_UI/BUTTON.css — STEP 02 (FILE 25/37)
+ * SHARED DESIGN-SYSTEM BUTTON STYLESHEET (CAPITAL MODULE)
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Token-driven geometry, 4-step height ladder (M 48px, S 40px, SM 34px,
+ *   XS 28px), 6 theme-safe semantic intents, square icon-only parity,
+ *   full-width mode, ellipsis-safe labels, zero-shift loading spinner,
+ *   44px coarse-pointer ::after touch halo, forced-colors high-contrast
+ *   support, and 1ms reduced-motion transitionend safety.
+ *
+ * Connected Modules:
+ *   - Consumes global tokens from `ui-colour-system.css`, `ui-theme.css`,
+ *     `ui-typography.css`, and `website-brand.css` (zero hex literals).
+ *   - Imported by `src/SHARED_LIB/CHROME_UI/BUTTON_UI.tsx` (File 26/37).
+ * ============================================================================
+ */
 
 :root {
   --btn-h-xs: 28px;
@@ -13,6 +24,7 @@
   --btn-h-md: 40px;
   --btn-h-lg: 48px;
   --btn-h-tap: var(--tap-min, 44px);
+  --btn-radius: var(--radius-pill, 999px);
 }
 
 @keyframes ui-btn-spin {
@@ -22,6 +34,7 @@
 }
 
 .ui-btn {
+  position: relative;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -29,13 +42,16 @@
   gap: var(--spacing-small, 8px);
   min-width: 0;
   max-width: 100%;
+  margin: 0;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--btn-radius);
   font-family: var(--font-sans);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
+  line-height: 1;
   text-decoration: none;
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
@@ -52,17 +68,21 @@
   width: 100%;
 }
 
-.ui-btn:active:not(:disabled) {
+.ui-btn:active:not(:disabled):not([aria-disabled='true']) {
   transform: scale(0.97);
 }
 
 .ui-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 22%, transparent);
+  outline: none;
+  box-shadow: var(
+    --focus-ring-double,
+    0 0 0 2px var(--bg),
+    0 0 0 4px var(--accent-ring, var(--accent))
+  );
 }
 
-.ui-btn:disabled {
+.ui-btn:disabled,
+.ui-btn[aria-disabled='true'] {
   opacity: 0.5;
   cursor: not-allowed;
   transform: none;
@@ -121,33 +141,38 @@
   width: var(--btn-h-xs, 28px);
 }
 
-/* Coarse pointer (touch) 44px floor */
+/* Coarse pointer (touch): invisible 44x44px hit-area halo without bloating
+   visual geometry inside dense trading toolbars and header strips. */
 @media (pointer: coarse) {
-  .ui-btn-m,
-  .ui-btn-s,
-  .ui-btn-sm,
-  .ui-btn-xs {
-    min-height: var(--btn-h-tap, 44px);
+  .ui-btn-s::after,
+  .ui-btn-sm::after,
+  .ui-btn-xs::after {
+    content: '';
+    position: absolute;
+    inset: calc((100% - var(--btn-h-tap, 44px)) / 2) 0;
   }
 
-  .ui-btn-s,
-  .ui-btn-sm,
-  .ui-btn-xs,
-  .ui-btn.is-icon-only:not(.ui-btn-intent-underline) {
-    min-width: var(--btn-h-tap, 44px);
+  .ui-btn-s.is-icon-only::after,
+  .ui-btn-sm.is-icon-only::after,
+  .ui-btn-xs.is-icon-only::after {
+    inset: calc((100% - var(--btn-h-tap, 44px)) / 2);
   }
 
-  .ui-btn-intent-underline {
-    min-width: 0;
+  .ui-btn-intent-underline::after {
+    content: '';
+    position: absolute;
+    inset: calc((100% - var(--btn-h-tap, 44px)) / 2) -6px;
   }
 }
 
 /* ── Inner Elements (Label, Leading/Trailing Icons, Spinner) ─────────────── */
 
 .ui-btn-label {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   line-height: 1.2;
 }
 
@@ -161,8 +186,8 @@
 
 .ui-btn-m .ui-btn-icon-leading svg,
 .ui-btn-m .ui-btn-icon-trailing svg {
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
 }
 
 .ui-btn-s .ui-btn-icon-leading svg,
@@ -199,8 +224,7 @@
   width: 16px;
   height: 16px;
 }
-
-/* ── Semantic Intents (Fill & Ink Only) ──────────────────────────────────── */
+/* ── Semantic Intents (Fill & Ink Only — Zero Hex Literals) ──────────────── */
 
 .ui-btn-intent-primary {
   background: var(--cta-fill, var(--brand-600));
@@ -210,7 +234,7 @@
 }
 
 @media (hover: hover) {
-  .ui-btn-intent-primary:hover:not(:disabled) {
+  .ui-btn-intent-primary:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(
       in srgb,
       var(--cta-fill, var(--brand-700)) 86%,
@@ -220,29 +244,33 @@
   }
 }
 
-.ui-btn-intent-primary:active:not(:disabled) {
-  background: var(--brand-700);
-  box-shadow: var(--shadow-2);
+.ui-btn-intent-primary:active:not(:disabled):not([aria-disabled='true']) {
+  background: color-mix(
+    in srgb,
+    var(--cta-fill, var(--brand-700)) 76%,
+    var(--cta-text, var(--capital-white))
+  );
+  box-shadow: var(--shadow-1);
 }
 
 .ui-btn-intent-secondary {
   background: var(--surface2);
   color: var(--text);
   border-color: var(--border2);
-  box-shadow: var(--shadow-smooth-L1);
+  box-shadow: var(--edge-highlight);
 }
 
 @media (hover: hover) {
-  .ui-btn-intent-secondary:hover:not(:disabled) {
+  .ui-btn-intent-secondary:hover:not(:disabled):not([aria-disabled='true']) {
     background: var(--surface3);
     border-color: color-mix(in srgb, var(--accent) 38%, var(--border2));
     box-shadow:
-      0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent),
-      0 0 16px color-mix(in srgb, var(--accent) 14%, transparent);
+      var(--edge-highlight),
+      var(--glow-accent-soft);
   }
 }
 
-.ui-btn-intent-secondary:active:not(:disabled) {
+.ui-btn-intent-secondary:active:not(:disabled):not([aria-disabled='true']) {
   background: var(--press-wash);
 }
 
@@ -253,25 +281,22 @@
 }
 
 @media (hover: hover) {
-  .ui-btn-intent-tertiary:hover:not(:disabled) {
+  .ui-btn-intent-tertiary:hover:not(:disabled):not([aria-disabled='true']) {
     color: var(--text);
-    background: var(--chip-surface-unselected);
-    border-color: color-mix(
-      in srgb,
-      var(--accent) 34%,
-      var(--chip-stroke-unselected)
-    );
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
+    background: var(--hover-wash);
+    border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+    box-shadow: var(--glow-accent-soft);
   }
 }
 
-.ui-btn-intent-tertiary:active:not(:disabled) {
+.ui-btn-intent-tertiary:active:not(:disabled):not([aria-disabled='true']) {
   background: var(--press-wash);
 }
 
 .ui-btn-intent-underline {
   height: auto;
   padding: 0;
+  border-radius: 2px;
   background: transparent;
   color: var(--text2);
   box-shadow: none;
@@ -282,16 +307,17 @@
 }
 
 @media (hover: hover) {
-  .ui-btn-intent-underline:hover:not(:disabled) {
+  .ui-btn-intent-underline:hover:not(:disabled):not([aria-disabled='true']) {
     color: var(--text);
   }
 
-  .ui-btn-intent-underline:hover:not(:disabled) .ui-btn-label {
+  .ui-btn-intent-underline:hover:not(:disabled):not([aria-disabled='true'])
+    .ui-btn-label {
     box-shadow: inset 0 -1px 0 currentColor;
   }
 }
 
-.ui-btn-intent-underline:active:not(:disabled) {
+.ui-btn-intent-underline:active:not(:disabled):not([aria-disabled='true']) {
   transform: none;
   opacity: 0.72;
 }
@@ -304,7 +330,7 @@
 }
 
 @media (hover: hover) {
-  .ui-btn-intent-critical:hover:not(:disabled) {
+  .ui-btn-intent-critical:hover:not(:disabled):not([aria-disabled='true']) {
     background: color-mix(
       in srgb,
       var(--toast-negative-bg) 78%,
@@ -313,7 +339,7 @@
   }
 }
 
-.ui-btn-intent-critical:active:not(:disabled) {
+.ui-btn-intent-critical:active:not(:disabled):not([aria-disabled='true']) {
   background: color-mix(
     in srgb,
     var(--toast-negative-bg) 78%,
@@ -322,37 +348,61 @@
 }
 
 .ui-btn-intent-positive {
-  background: linear-gradient(
-    180deg,
-    var(--ui-positive-strong, var(--positive)),
-    var(--ui-positive, var(--positive))
-  );
+  background: var(--buy-fill, var(--success-650));
   color: var(--capital-white);
-  border-color: var(--line-strong);
+  border-color: color-mix(
+    in srgb,
+    var(--buy-fill, var(--success-650)) 72%,
+    var(--capital-white)
+  );
+  box-shadow: var(--edge-highlight);
 }
 
 @media (hover: hover) {
-  .ui-btn-intent-positive:hover:not(:disabled) {
-    filter: brightness(1.04) saturate(1.04);
+  .ui-btn-intent-positive:hover:not(:disabled):not([aria-disabled='true']) {
+    filter: brightness(1.06) saturate(1.04);
   }
 }
 
-.ui-btn-intent-positive:active:not(:disabled) {
-  filter: brightness(0.97);
+.ui-btn-intent-positive:active:not(:disabled):not([aria-disabled='true']) {
+  filter: brightness(0.95);
 }
 
-/* Sticky selected state */
-.ui-btn.is-active {
+/* Sticky selected / toggled state */
+.ui-btn.is-active,
+.ui-btn[aria-pressed='true'] {
   border-color: var(--selection-line);
   box-shadow: 0 0 0 1px var(--selection-ink) inset;
 }
+
+/* ── Forced Colors (Windows High Contrast Mode) ──────────────────────────── */
+
+@media (forced-colors: active) {
+  .ui-btn {
+    border: 1px solid ButtonText;
+    forced-color-adjust: auto;
+  }
+
+  .ui-btn:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  .ui-btn-spinner {
+    border-color: transparent;
+    border-top-color: CanvasText;
+  }
+}
+
+/* ── Reduced Motion (1ms preserves transitionend events) ─────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
   .ui-btn {
     transition-duration: 1ms;
   }
 
-  .ui-btn:active:not(:disabled) {
+  .ui-btn:active:not(:disabled):not([aria-disabled='true']) {
     transform: none;
   }
 

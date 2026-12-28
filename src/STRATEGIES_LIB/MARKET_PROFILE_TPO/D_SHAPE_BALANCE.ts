@@ -1,238 +1,245 @@
 // src/STRATEGIES_LIB/MARKET_PROFILE_TPO/D_SHAPE_BALANCE.ts
-
-import type { LabCandle } from '../CORE/FEATURE_BUILDER';
-import type { TpoReport } from './TPO_DISTRIBUTION_ENGINE';
-
 /**
  * ============================================================================
- * D-SHAPE BALANCED MARKET PROFILE CONFIRMATION ENGINE
+ * FILE: src/STRATEGIES_LIB/MARKET_PROFILE_TPO/D_SHAPE_BALANCE.ts — STEP 03 (#25)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Detects a balanced D-shape (Gaussian / rotational) TPO profile with a
+ *   central POC, symmetric upper/lower volume tails, and low distribution
+ *   skew, outputting flat detection metrics (`detected`, `strength`,
+ *   `pocCenterDistancePct`, `tailSymmetryScore`, `reason`) plus
+ *   `StructuralOverlayPayload`. Zero trade boxes, zero UI, zero fake prints.
  *
- * Single Responsibility: Detects D-Shape Profile using real 70% TPO Value Area
- * (VAH/VAL) and evaluates Fade signals strictly enforcing >= 1.5R structural
- * target distance to POC.
+ * INPUTS:
+ *   - `FeatureFrame`, `StructuralOverlayPayload`, `OverlayDataRecord` (from `../CORE`)
+ *   - `TpoDistributionResult` (from `TPO_DISTRIBUTION_ENGINE.ts` #21)
+ *   - `DShapeConfigPatch` (`maxPocCenterOffsetPct`, `minTailSymmetryScore`,
+ *     `maxSkewMagnitude`)
+ *
+ * EXPORTS:
+ *   - Types: DShapeConfig, DShapeConfigPatch, DShapeDetectionResult
+ *   - Constants: DEFAULT_D_SHAPE_CONFIG
+ *   - Functions: detectDShapeBalance, toDShapeOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless detector).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE`, `TPO_DISTRIBUTION_ENGINE.ts` (#21)
+ *   - Downstream: `THIN_PROFILE_TREND.ts` (#26), `index.ts` (#27)
  * ============================================================================
  */
 
-export interface DShapeAnalysis {
-  isDShape: boolean;
-  pocPrice: number | null;
-  vahEstimate: number | null;
-  valEstimate: number | null;
-  confidencePct: number;
-  description: string;
+import type {
+  FeatureFrame,
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import type {
+  TpoBalanceState,
+  TpoDistributionResult,
+} from "./TPO_DISTRIBUTION_ENGINE";
+
+/** Configuration thresholds for D-shape (balanced bell) detection. */
+export interface DShapeConfig {
+  readonly maxPocCenterOffsetPct: number;
+  readonly minTailSymmetryScore: number;
+  readonly maxSkewMagnitude: number;
 }
 
-export interface DShapeSignalResult {
-  triggered: boolean;
-  side: 'CE' | 'PE';
-  entryPrice: number;
-  stopLoss: number;
-  target: number;
-  reason: string;
+/** Optional partial overrides for `DShapeConfig`. */
+export interface DShapeConfigPatch {
+  readonly maxPocCenterOffsetPct?: number;
+  readonly minTailSymmetryScore?: number;
+  readonly maxSkewMagnitude?: number;
 }
 
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Typed D-shape balance output (no entry/SL/target/RR fields). */
+export interface DShapeDetectionResult {
+  readonly available: boolean;
+  readonly detected: boolean;
+  readonly strength: number;
+  readonly pocCenterOffsetPct: number;
+  readonly tailSymmetryScore: number;
+  readonly skewMagnitude: number;
+  readonly balance: TpoBalanceState;
+  readonly reason: string;
 }
 
-function calcLocalAtr(candles: LabCandle[], period = 14): number {
-  if (!candles || candles.length === 0) return 0;
-  if (candles.length === 1) {
-    return Math.max(candles[0].high - candles[0].low, 1e-6);
-  }
+/** Default thresholds for balanced rotational D-shape profiles. */
+export const DEFAULT_D_SHAPE_CONFIG: DShapeConfig = Object.freeze({
+  maxPocCenterOffsetPct: 0.22,
+  minTailSymmetryScore: 0.6,
+  maxSkewMagnitude: 0.35,
+});
 
-  const start = Math.max(1, candles.length - period);
-  let sum = 0;
-  let count = 0;
-  for (let i = start; i < candles.length; i++) {
-    const cur = candles[i];
-    const prev = candles[i - 1];
-    const tr = Math.max(
-      cur.high - cur.low,
-      Math.abs(cur.high - prev.close),
-      Math.abs(cur.low - prev.close)
-    );
-    if (Number.isFinite(tr) && tr > 0) {
-      sum += tr;
-      count++;
-    }
-  }
-  const last = candles[candles.length - 1];
-  return count > 0 ? sum / count : Math.max(last.high - last.low, 1e-6);
+function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  if (v < 0) return 0;
+  if (v > 1) return 1;
+  return v;
 }
 
-function computeTrueTpoValueArea(report: TpoReport): {
-  vah: number;
-  val: number;
-} {
-  const bins = report.bins;
-  const n = bins.length;
-  const targetTpos = report.totalTpos * 0.7;
-
-  let pocIdx = bins.findIndex((b) => b.isPoc);
-  if (pocIdx < 0) {
-    let best = -1;
-    for (let i = 0; i < n; i++) {
-      if (bins[i].tpoCount > best) {
-        best = bins[i].tpoCount;
-        pocIdx = i;
-      }
-    }
-  }
-  if (pocIdx < 0) return { vah: bins[n - 1].price, val: bins[0].price };
-
-  let acc = bins[pocIdx].tpoCount;
-  let up = pocIdx;
-  let dn = pocIdx;
-
-  while (acc < targetTpos && (up < n - 1 || dn > 0)) {
-    const upCount = up < n - 1 ? bins[up + 1].tpoCount : -1;
-    const dnCount = dn > 0 ? bins[dn - 1].tpoCount : -1;
-
-    if (upCount >= dnCount && up < n - 1) {
-      up++;
-      acc += bins[up].tpoCount;
-    } else if (dn > 0) {
-      dn--;
-      acc += bins[dn].tpoCount;
-    } else if (up < n - 1) {
-      up++;
-      acc += bins[up].tpoCount;
-    } else {
-      break;
-    }
-  }
+function resolveDShapeConfig(patch?: DShapeConfigPatch): DShapeConfig {
+  const d = DEFAULT_D_SHAPE_CONFIG;
+  const maxOffset =
+    patch?.maxPocCenterOffsetPct !== undefined &&
+    Number.isFinite(patch.maxPocCenterOffsetPct) &&
+    patch.maxPocCenterOffsetPct > 0 &&
+    patch.maxPocCenterOffsetPct < 1
+      ? patch.maxPocCenterOffsetPct
+      : d.maxPocCenterOffsetPct;
+  const minSym =
+    patch?.minTailSymmetryScore !== undefined &&
+    Number.isFinite(patch.minTailSymmetryScore) &&
+    patch.minTailSymmetryScore >= 0 &&
+    patch.minTailSymmetryScore <= 1
+      ? patch.minTailSymmetryScore
+      : d.minTailSymmetryScore;
+  const maxSkew =
+    patch?.maxSkewMagnitude !== undefined &&
+    Number.isFinite(patch.maxSkewMagnitude) &&
+    patch.maxSkewMagnitude >= 0
+      ? patch.maxSkewMagnitude
+      : d.maxSkewMagnitude;
 
   return {
-    vah: round2(Math.max(bins[up].price, bins[dn].price)),
-    val: round2(Math.min(bins[up].price, bins[dn].price)),
+    maxPocCenterOffsetPct: maxOffset,
+    minTailSymmetryScore: minSym,
+    maxSkewMagnitude: maxSkew,
   };
 }
+/**
+ * Evaluates whether a `TpoDistributionResult` forms a balanced D-shape
+ * (central POC, symmetric upper/lower distribution, rotational regime).
+ */
+export function detectDShapeBalance(
+  tpo: TpoDistributionResult,
+  configPatch?: DShapeConfigPatch
+): DShapeDetectionResult {
+  const cfg = resolveDShapeConfig(configPatch);
+  const rows = tpo.rowCount;
+  const counts = tpo.bucketCounts;
 
-export function analyzeDShapeProfile(
-  report: TpoReport | null
-): DShapeAnalysis {
-  if (!report || !report.bins || report.bins.length < 5) {
+  if (
+    !tpo.available ||
+    rows < 6 ||
+    tpo.totalTpos <= 0 ||
+    tpo.pocIndex < 0 ||
+    counts.length < rows
+  ) {
     return {
-      isDShape: false,
-      pocPrice: null,
-      vahEstimate: null,
-      valEstimate: null,
-      confidencePct: 0,
-      description: 'Insufficient TPO bins to classify D-Shape',
+      available: false,
+      detected: false,
+      strength: 0,
+      pocCenterOffsetPct: 1,
+      tailSymmetryScore: 0,
+      skewMagnitude: 1,
+      balance: "UNAVAILABLE",
+      reason: "TPO_UNAVAILABLE",
     };
   }
 
-  const minP = report.bins[0].price;
-  const maxP = report.bins[report.bins.length - 1].price;
-  const range = Math.max(maxP - minP, 1);
-  const pocP = report.tpoPocPrice;
+  const midIdx = Math.floor(rows * 0.5);
+  let lowerSum = 0;
+  let upperSum = 0;
+  for (let i = 0; i < midIdx; i += 1) {
+    lowerSum += counts[i];
+  }
+  for (let i = midIdx; i < rows; i += 1) {
+    upperSum += counts[i];
+  }
 
-  const pocPosPct = (pocP - minP) / range;
-  const pocCentered = pocPosPct >= 0.38 && pocPosPct <= 0.62;
+  const total = lowerSum + upperSum;
+  if (total <= 0) {
+    return {
+      available: false,
+      detected: false,
+      strength: 0,
+      pocCenterOffsetPct: 1,
+      tailSymmetryScore: 0,
+      skewMagnitude: 1,
+      balance: "UNAVAILABLE",
+      reason: "EMPTY_TPO_BUCKETS",
+    };
+  }
 
-  const topTpoAvg =
-    (report.bins[report.bins.length - 1].tpoCount +
-      report.bins[report.bins.length - 2].tpoCount) /
-    2;
-  const botTpoAvg = (report.bins[0].tpoCount + report.bins[1].tpoCount) / 2;
-  const isBalancedShape =
-    pocCentered &&
-    report.tpoPocCount > topTpoAvg * 1.5 &&
-    report.tpoPocCount > botTpoAvg * 1.5;
+  const pocPos = rows > 1 ? tpo.pocIndex / (rows - 1) : 0.5;
+  const pocCenterOffsetPct = Math.abs(pocPos - 0.5) * 2;
 
-  const { vah, val } = computeTrueTpoValueArea(report);
-  const confidencePct = isBalancedShape
-    ? Math.min(
-        90,
-        Math.round(70 + (1 - Math.abs(pocPosPct - 0.5) * 4) * 20)
-      )
-    : 0;
+  const tailBand = Math.max(1, Math.floor(rows * 0.2));
+  let lowerTail = 0;
+  let upperTail = 0;
+  for (let i = 0; i < tailBand; i += 1) {
+    lowerTail += counts[i];
+    upperTail += counts[rows - 1 - i];
+  }
+
+  const tailMax = Math.max(lowerTail, upperTail);
+  const tailSymmetryScore =
+    tailMax > 0 ? Math.min(lowerTail, upperTail) / tailMax : 1;
+
+  const skewMagnitude = Math.abs(upperSum - lowerSum) / total;
+
+  const centerOk = pocCenterOffsetPct <= cfg.maxPocCenterOffsetPct;
+  const symOk = tailSymmetryScore >= cfg.minTailSymmetryScore;
+  const skewOk = skewMagnitude <= cfg.maxSkewMagnitude;
+  const detected = centerOk && symOk && skewOk;
+
+  const centerScore = clamp01(1 - pocCenterOffsetPct);
+  const skewScore = clamp01(1 - skewMagnitude);
+  const strength = clamp01(
+    0.4 * centerScore + 0.35 * tailSymmetryScore + 0.25 * skewScore
+  );
+
+  const reason = detected
+    ? "D_SHAPE_BALANCE_CONFIRMED"
+    : !centerOk
+      ? "POC_OFF_CENTER"
+      : !symOk
+        ? "TAIL_ASYMMETRY_HIGH"
+        : "DISTRIBUTION_SKEW_HIGH";
 
   return {
-    isDShape: isBalancedShape,
-    pocPrice: pocP,
-    vahEstimate: vah,
-    valEstimate: val,
-    confidencePct,
-    description: isBalancedShape
-      ? `D-Shape Profile (Balanced Range) · POC @ ${pocP} · Fade Edges [${val}–${vah}]`
-      : 'Not a D-Shape profile',
+    available: true,
+    detected,
+    strength,
+    pocCenterOffsetPct,
+    tailSymmetryScore,
+    skewMagnitude,
+    balance: tpo.balance,
+    reason,
   };
 }
 
-/**
- * Evaluates fade setups strictly enforcing >= 1.5R target feasibility to POC.
- */
-export function evaluateDShapeFadeSignal(
-  analysis: DShapeAnalysis,
-  candles: LabCandle[]
-): DShapeSignalResult | null {
-  if (
-    !analysis.isDShape ||
-    !analysis.pocPrice ||
-    !analysis.vahEstimate ||
-    !analysis.valEstimate ||
-    !candles ||
-    candles.length < 3
-  ) {
-    return null;
-  }
+/** Converts `DShapeDetectionResult` into a flat `StructuralOverlayPayload`. */
+export function toDShapeOverlayPayload(
+  frame: FeatureFrame,
+  result: DShapeDetectionResult,
+  id: string = "D_SHAPE_BALANCE",
+  name: string = "D-Shape Balance TPO"
+): StructuralOverlayPayload {
+  const data: OverlayDataRecord = {
+    balance: result.balance,
+    available: result.available,
+    shape: result.detected ? "D_SHAPE" : "NONE",
+    detected: result.detected,
+    strength: result.available ? result.strength : null,
+    pocCenterOffsetPct: result.available ? result.pocCenterOffsetPct : null,
+    tailSymmetryScore: result.available ? result.tailSymmetryScore : null,
+    skewMagnitude: result.available ? result.skewMagnitude : null,
+    reason: result.reason,
+  };
 
-  const { pocPrice, vahEstimate, valEstimate } = analysis;
-  const last = candles[candles.length - 1];
-  const prev = candles[candles.length - 2];
-  const atr = calcLocalAtr(candles, 14);
-
-  // 1. Fade VAH Edge -> Target POC
-  if (
-    last.high >= vahEstimate - atr * 0.25 &&
-    last.close < last.open &&
-    last.close < prev.close
-  ) {
-    const entryPrice = round2(last.close);
-    const stopLoss = round2(Math.max(last.high, vahEstimate) + atr * 0.35);
-    const target = round2(pocPrice);
-    const risk = stopLoss - entryPrice;
-    const reward = entryPrice - target;
-
-    if (risk > 0 && reward > 0 && reward >= 1.5 * risk) {
-      return {
-        triggered: true,
-        side: 'PE',
-        entryPrice,
-        stopLoss,
-        target,
-        reason: `D-Shape Fade VAH Edge @ ${vahEstimate} (R:R >=1.5x secured to Target POC ${pocPrice})`,
-      };
-    }
-  }
-
-  // 2. Fade VAL Edge -> Target POC
-  if (
-    last.low <= valEstimate + atr * 0.25 &&
-    last.close > last.open &&
-    last.close > prev.close
-  ) {
-    const entryPrice = round2(last.close);
-    const stopLoss = round2(Math.min(last.low, valEstimate) - atr * 0.35);
-    const target = round2(pocPrice);
-    const risk = entryPrice - stopLoss;
-    const reward = target - entryPrice;
-
-    if (risk > 0 && reward > 0 && reward >= 1.5 * risk) {
-      return {
-        triggered: true,
-        side: 'CE',
-        entryPrice,
-        stopLoss,
-        target,
-        reason: `D-Shape Fade VAL Edge @ ${valEstimate} (R:R >=1.5x secured to Target POC ${pocPrice})`,
-      };
-    }
-  }
-
-  return null;
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "MARKET_PROFILE_TPO",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    data,
+  };
 }

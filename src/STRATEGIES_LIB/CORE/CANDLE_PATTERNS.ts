@@ -1,198 +1,841 @@
 // src/STRATEGIES_LIB/CORE/CANDLE_PATTERNS.ts
-
 /**
  * ============================================================================
- * 12 CANDLESTICK PATTERNS DETECTION ENGINE
- * Single Responsibility: Detects Engulfing, Hammer, Shooting Star, Marubozu,
- * Morning/Evening Star, 3 Soldiers/Crows, Inside Bar, and Doji.
+ * FILE: src/STRATEGIES_LIB/CORE/CANDLE_PATTERNS.ts — STEP 03 (FILE 03/90)
+ * ============================================================================
+ * SINGLE RESPONSIBILITY:
+ *   Pure symmetric candlestick geometry detectors, Heikin-Ashi transforms,
+ *   NR7 / inside-bar compression masks, and zero-copy `Uint8Array` batch
+ *   bundles over `FeatureFrame`. Zero indicators, zero UI, zero fake data.
+ *
+ * INPUTS:
+ *   - `FeatureFrame` (from `CORE/FEATURE_BUILDER.ts` #01)
+ *   - Optional `Float64Array` ATR series & `CandlePatternConfigPatch`
+ *
+ * EXPORTS:
+ *   - Types: CandlePatternConfig, CandlePatternConfigPatch, HeikinAshiResult,
+ *     CandlePatternFrame
+ *   - Constants: DEFAULT_CANDLE_PATTERN_CONFIG
+ *   - Detectors: bullEngulf, bearEngulf, hammer, shootingStar, insideBar,
+ *     nr7, marubozuBull, marubozuBear, threeWhiteSoldiers, threeBlackCrows,
+ *     morningStar, eveningStar, heikinAshi, computeCandlePatternFrame
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless functions).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `CORE/FEATURE_BUILDER.ts` (#01), `CORE/INCREMENTAL_INDICATORS.ts` (#02)
+ *   - Downstream: `INTRADAY/CANDLE/` (#57–#62), `SWING/PULLBACK/` (#77–#88),
+ *     `CORE/BACKTESTER.ts` (#04), `CORE/STRATEGY_SELECTOR.ts` (#08)
  * ============================================================================
  */
 
-export interface PatternBar {
-  o: number;
-  h: number;
-  l: number;
-  c: number;
+import type { FeatureFrame } from "./FEATURE_BUILDER";
+
+/** Threshold configuration for symmetric candlestick geometry detectors. */
+export interface CandlePatternConfig {
+  readonly respectSessionBreaks: boolean;
+  readonly pinbarBodyMaxRatio: number;
+  readonly pinbarWickMinMultiplier: number;
+  readonly pinbarOppositeWickMaxRatio: number;
+  readonly marubozuBodyMinRatio: number;
+  readonly marubozuWickMaxRatio: number;
+  readonly soldierBodyMinRatio: number;
+  readonly soldierCloseZoneRatio: number;
+  readonly starDojiBodyMaxRatio: number;
+  readonly starPenetrationRatio: number;
+  readonly nr7Lookback: number;
+  readonly haNoWickEpsRatio: number;
+  readonly minAtrRangeRatio: number;
 }
 
-export type AnyCandleInput =
-  | { o: number; h: number; l: number; c: number }
-  | { open: number; high: number; low: number; close: number };
-
-export type CandlePatternCode =
-  | 'ENGULF_BULL'
-  | 'ENGULF_BEAR'
-  | 'HAMMER'
-  | 'SHOOTING_STAR'
-  | 'MARUBOZU_BULL'
-  | 'MARUBOZU_BEAR'
-  | 'MORNING_STAR'
-  | 'EVENING_STAR'
-  | 'THREE_SOLDIERS'
-  | 'THREE_CROWS'
-  | 'INSIDE_BAR'
-  | 'DOJI';
-
-export interface CandlePatternHit {
-  idx: number;
-  code: CandlePatternCode;
-  label: string;
-  shortLabel: string;
-  bull: boolean;
-  price: number;
-  strength: number; // 1 to 3
+/** Optional partial overrides for `CandlePatternConfig`. */
+export interface CandlePatternConfigPatch {
+  readonly respectSessionBreaks?: boolean;
+  readonly pinbarBodyMaxRatio?: number;
+  readonly pinbarWickMinMultiplier?: number;
+  readonly pinbarOppositeWickMaxRatio?: number;
+  readonly marubozuBodyMinRatio?: number;
+  readonly marubozuWickMaxRatio?: number;
+  readonly soldierBodyMinRatio?: number;
+  readonly soldierCloseZoneRatio?: number;
+  readonly starDojiBodyMaxRatio?: number;
+  readonly starPenetrationRatio?: number;
+  readonly nr7Lookback?: number;
+  readonly haNoWickEpsRatio?: number;
+  readonly minAtrRangeRatio?: number;
 }
 
-function normBar(raw: AnyCandleInput): PatternBar {
-  if ('o' in raw) {
-    return { o: raw.o, h: raw.h, l: raw.l, c: raw.c };
+/** Heikin-Ashi OHLC buffers and directional/impulse masks. */
+export interface HeikinAshiResult {
+  readonly haOpen: Float64Array;
+  readonly haHigh: Float64Array;
+  readonly haLow: Float64Array;
+  readonly haClose: Float64Array;
+  readonly haBull: Uint8Array;
+  readonly haBear: Uint8Array;
+  readonly haNoWickBull: Uint8Array;
+  readonly haNoWickBear: Uint8Array;
+}
+
+/** Columnar `Uint8Array` pattern bundle for strategy & backtester lookups. */
+export interface CandlePatternFrame {
+  readonly length: number;
+  readonly bullEngulf: Uint8Array;
+  readonly bearEngulf: Uint8Array;
+  readonly hammer: Uint8Array;
+  readonly shootingStar: Uint8Array;
+  readonly insideBar: Uint8Array;
+  readonly nr7: Uint8Array;
+  readonly marubozuBull: Uint8Array;
+  readonly marubozuBear: Uint8Array;
+  readonly threeWhiteSoldiers: Uint8Array;
+  readonly threeBlackCrows: Uint8Array;
+  readonly morningStar: Uint8Array;
+  readonly eveningStar: Uint8Array;
+  readonly heikinAshi: HeikinAshiResult;
+}
+
+/** Default Option A/A institutional thresholds tuned for NSE/BSE spot & F&O. */
+export const DEFAULT_CANDLE_PATTERN_CONFIG: CandlePatternConfig = Object.freeze({
+  respectSessionBreaks: true,
+  pinbarBodyMaxRatio: 0.35,
+  pinbarWickMinMultiplier: 2.0,
+  pinbarOppositeWickMaxRatio: 0.2,
+  marubozuBodyMinRatio: 0.85,
+  marubozuWickMaxRatio: 0.08,
+  soldierBodyMinRatio: 0.55,
+  soldierCloseZoneRatio: 0.22,
+  starDojiBodyMaxRatio: 0.3,
+  starPenetrationRatio: 0.5,
+  nr7Lookback: 6,
+  haNoWickEpsRatio: 0.0005,
+  minAtrRangeRatio: 0,
+});
+
+function finitePosRatio(
+  patchVal: number | undefined,
+  fallback: number,
+  maxExclusive?: number
+): number {
+  if (patchVal === undefined || !Number.isFinite(patchVal) || patchVal <= 0) {
+    return fallback;
   }
-  return { o: raw.open, h: raw.high, l: raw.low, c: raw.close };
+  if (maxExclusive !== undefined && patchVal >= maxExclusive) {
+    return fallback;
+  }
+  return patchVal;
 }
 
-export function calcBodyStrength(raw: AnyCandleInput): number {
-  const b = normBar(raw);
-  const rng = Math.max(b.h - b.l, 1e-6);
-  return Math.abs(b.c - b.o) / rng;
+function resolvePatternConfig(
+  patch?: CandlePatternConfigPatch
+): CandlePatternConfig {
+  if (!patch) {
+    return DEFAULT_CANDLE_PATTERN_CONFIG;
+  }
+
+  const d = DEFAULT_CANDLE_PATTERN_CONFIG;
+  return Object.freeze({
+    respectSessionBreaks:
+      patch.respectSessionBreaks !== undefined
+        ? patch.respectSessionBreaks
+        : d.respectSessionBreaks,
+    pinbarBodyMaxRatio: finitePosRatio(
+      patch.pinbarBodyMaxRatio,
+      d.pinbarBodyMaxRatio,
+      1
+    ),
+    pinbarWickMinMultiplier: finitePosRatio(
+      patch.pinbarWickMinMultiplier,
+      d.pinbarWickMinMultiplier
+    ),
+    pinbarOppositeWickMaxRatio: finitePosRatio(
+      patch.pinbarOppositeWickMaxRatio,
+      d.pinbarOppositeWickMaxRatio,
+      1
+    ),
+    marubozuBodyMinRatio: finitePosRatio(
+      patch.marubozuBodyMinRatio,
+      d.marubozuBodyMinRatio,
+      1
+    ),
+    marubozuWickMaxRatio: finitePosRatio(
+      patch.marubozuWickMaxRatio,
+      d.marubozuWickMaxRatio,
+      1
+    ),
+    soldierBodyMinRatio: finitePosRatio(
+      patch.soldierBodyMinRatio,
+      d.soldierBodyMinRatio,
+      1
+    ),
+    soldierCloseZoneRatio: finitePosRatio(
+      patch.soldierCloseZoneRatio,
+      d.soldierCloseZoneRatio,
+      1
+    ),
+    starDojiBodyMaxRatio: finitePosRatio(
+      patch.starDojiBodyMaxRatio,
+      d.starDojiBodyMaxRatio,
+      1
+    ),
+    starPenetrationRatio: finitePosRatio(
+      patch.starPenetrationRatio,
+      d.starPenetrationRatio,
+      1
+    ),
+    nr7Lookback:
+      patch.nr7Lookback !== undefined &&
+      Number.isFinite(patch.nr7Lookback) &&
+      patch.nr7Lookback >= 1
+        ? Math.trunc(patch.nr7Lookback)
+        : d.nr7Lookback,
+    haNoWickEpsRatio:
+      patch.haNoWickEpsRatio !== undefined &&
+      Number.isFinite(patch.haNoWickEpsRatio) &&
+      patch.haNoWickEpsRatio >= 0
+        ? patch.haNoWickEpsRatio
+        : d.haNoWickEpsRatio,
+    minAtrRangeRatio:
+      patch.minAtrRangeRatio !== undefined &&
+      Number.isFinite(patch.minAtrRangeRatio) &&
+      patch.minAtrRangeRatio >= 0
+        ? patch.minAtrRangeRatio
+        : d.minAtrRangeRatio,
+  });
 }
 
-function estimateLocalAtr(bars: PatternBar[], endIdx: number, lookback = 14): number {
-  const start = Math.max(1, endIdx - lookback + 1);
-  let sum = 0;
-  let count = 0;
-  for (let i = start; i <= endIdx; i++) {
-    const cur = bars[i];
-    const prev = bars[i - 1];
-    const tr = Math.max(
-      cur.h - cur.l,
-      Math.abs(cur.h - prev.c),
-      Math.abs(cur.l - prev.c)
-    );
-    if (Number.isFinite(tr) && tr > 0) {
-      sum += tr;
-      count++;
+function isBarValid(frame: FeatureFrame, idx: number): boolean {
+  if (idx < 0 || idx >= frame.length) return false;
+  if (frame.validMask[idx] !== 1) return false;
+  const h = frame.high[idx];
+  const l = frame.low[idx];
+  const o = frame.open[idx];
+  const c = frame.close[idx];
+  return (
+    Number.isFinite(h) &&
+    Number.isFinite(l) &&
+    Number.isFinite(o) &&
+    Number.isFinite(c) &&
+    h > l
+  );
+}
+
+function passesAtrFloor(
+  frame: FeatureFrame,
+  idx: number,
+  atrSeries: Float64Array | undefined,
+  ratio: number
+): boolean {
+  if (ratio <= 0 || !atrSeries || idx >= atrSeries.length) return true;
+  const a = atrSeries[idx];
+  if (!Number.isFinite(a) || a <= 0) return true;
+  const range = frame.high[idx] - frame.low[idx];
+  return range >= a * ratio;
+}
+
+function sameSessionSpan(
+  frame: FeatureFrame,
+  startIdx: number,
+  endIdx: number,
+  respectSessionBreaks: boolean
+): boolean {
+  if (!respectSessionBreaks) return true;
+  for (let i = startIdx + 1; i <= endIdx; i += 1) {
+    if (frame.sessionBreakMask[i] === 1) {
+      return false;
     }
   }
-  if (count > 0) return sum / count;
-  const fallback = bars[endIdx];
-  return Math.max(fallback.h - fallback.l, fallback.c * 0.002, 1e-6);
+  return true;
 }
 
-export function detectPatternAt(
-  bars: PatternBar[],
-  i: number,
-  atrValue?: number
-): CandlePatternHit | null {
-  if (i < 1 || i >= bars.length) return null;
+/** Symmetric bullish engulfing mask (`1` where current green bar engulfs prior red bar). */
+export function bullEngulf(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  if (n < 2) return out;
 
-  const cur = bars[i];
-  const prev = bars[i - 1];
-  const prev2 = i >= 2 ? bars[i - 2] : null;
+  const cfg = resolvePatternConfig(configPatch);
+  for (let i = 1; i < n; i += 1) {
+    if (!isBarValid(frame, i - 1) || !isBarValid(frame, i)) continue;
+    if (!sameSessionSpan(frame, i - 1, i, cfg.respectSessionBreaks)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
 
-  const rng = Math.max(cur.h - cur.l, 1e-6);
-  const body = Math.abs(cur.c - cur.o);
-  const uw = cur.h - Math.max(cur.o, cur.c);
-  const lw = Math.min(cur.o, cur.c) - cur.l;
-  const isGreen = cur.c > cur.o;
-  const isRed = cur.c < cur.o;
+    const prevO = frame.open[i - 1];
+    const prevC = frame.close[i - 1];
+    const currO = frame.open[i];
+    const currC = frame.close[i];
 
-  const pRng = Math.max(prev.h - prev.l, 1e-6);
-  const pBody = Math.abs(prev.c - prev.o);
-  const pGreen = prev.c > prev.o;
-  const pRed = prev.c < prev.o;
+    if (prevC < prevO && currC > currO && currO <= prevC && currC >= prevO) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
 
-  const atr =
-    atrValue && Number.isFinite(atrValue) && atrValue > 0
-      ? atrValue
-      : estimateLocalAtr(bars, i);
+/** Symmetric bearish engulfing mask (`1` where current red bar engulfs prior green bar). */
+export function bearEngulf(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  if (n < 2) return out;
 
-  if (prev2) {
-    const p2Body = Math.abs(prev2.c - prev2.o);
-    const p2Mid = (prev2.o + prev2.c) / 2;
+  const cfg = resolvePatternConfig(configPatch);
+  for (let i = 1; i < n; i += 1) {
+    if (!isBarValid(frame, i - 1) || !isBarValid(frame, i)) continue;
+    if (!sameSessionSpan(frame, i - 1, i, cfg.respectSessionBreaks)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
+
+    const prevO = frame.open[i - 1];
+    const prevC = frame.close[i - 1];
+    const currO = frame.open[i];
+    const currC = frame.close[i];
+
+    if (prevC > prevO && currC < currO && currO >= prevC && currC <= prevO) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Bullish hammer / lower-wick rejection pinbar mask. */
+export function hammer(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  const cfg = resolvePatternConfig(configPatch);
+
+  for (let i = 0; i < n; i += 1) {
+    if (!isBarValid(frame, i)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
+
+    const o = frame.open[i];
+    const h = frame.high[i];
+    const l = frame.low[i];
+    const c = frame.close[i];
+    const range = h - l;
+    const body = Math.abs(c - o);
+    const bodyTop = o > c ? o : c;
+    const bodyBot = o < c ? o : c;
+    const lowerWick = bodyBot - l;
+    const upperWick = h - bodyTop;
+
     if (
-      prev2.c < prev2.o &&
-      p2Body > 0.55 * atr &&
-      pBody < 0.4 * p2Body &&
-      isGreen &&
-      body > 0.45 * rng &&
-      cur.c > p2Mid
+      body > 0 &&
+      body / range <= cfg.pinbarBodyMaxRatio &&
+      lowerWick >= body * cfg.pinbarWickMinMultiplier &&
+      upperWick <= range * cfg.pinbarOppositeWickMaxRatio
     ) {
-      return { idx: i, code: 'MORNING_STAR', label: 'Morning Star', shortLabel: 'M-STAR', bull: true, price: cur.l, strength: 3 };
+      out[i] = 1;
     }
+  }
+  return out;
+}
+
+/** Bearish shooting star / upper-wick rejection pinbar mask. */
+export function shootingStar(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  const cfg = resolvePatternConfig(configPatch);
+
+  for (let i = 0; i < n; i += 1) {
+    if (!isBarValid(frame, i)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
+
+    const o = frame.open[i];
+    const h = frame.high[i];
+    const l = frame.low[i];
+    const c = frame.close[i];
+    const range = h - l;
+    const body = Math.abs(c - o);
+    const bodyTop = o > c ? o : c;
+    const bodyBot = o < c ? o : c;
+    const upperWick = h - bodyTop;
+    const lowerWick = bodyBot - l;
 
     if (
-      prev2.c > prev2.o &&
-      p2Body > 0.55 * atr &&
-      pBody < 0.4 * p2Body &&
-      isRed &&
-      body > 0.45 * rng &&
-      cur.c < p2Mid
+      body > 0 &&
+      body / range <= cfg.pinbarBodyMaxRatio &&
+      upperWick >= body * cfg.pinbarWickMinMultiplier &&
+      lowerWick <= range * cfg.pinbarOppositeWickMaxRatio
     ) {
-      return { idx: i, code: 'EVENING_STAR', label: 'Evening Star', shortLabel: 'E-STAR', bull: false, price: cur.h, strength: 3 };
-    }
-
-    if (isGreen && pGreen && prev2.c > prev2.o && cur.c > prev.c && prev.c > prev2.c && body > 0.5 * rng && pBody > 0.45 * pRng) {
-      return { idx: i, code: 'THREE_SOLDIERS', label: '3 White Soldiers', shortLabel: '3-SOL', bull: true, price: cur.l, strength: 3 };
-    }
-
-    if (isRed && pRed && prev2.c < prev2.o && cur.c < prev.c && prev.c < prev2.c && body > 0.5 * rng && pBody > 0.45 * pRng) {
-      return { idx: i, code: 'THREE_CROWS', label: '3 Black Crows', shortLabel: '3-CROW', bull: false, price: cur.h, strength: 3 };
+      out[i] = 1;
     }
   }
-
-  if (isGreen && pRed && cur.c >= prev.o && cur.o <= prev.c && body > 0.52 * rng && rng > 0.55 * atr) {
-    return { idx: i, code: 'ENGULF_BULL', label: 'Bullish Engulfing', shortLabel: 'ENGULF↑', bull: true, price: cur.l, strength: 2 };
-  }
-
-  if (isRed && pGreen && cur.c <= prev.o && cur.o >= prev.c && body > 0.52 * rng && rng > 0.55 * atr) {
-    return { idx: i, code: 'ENGULF_BEAR', label: 'Bearish Engulfing', shortLabel: 'ENGULF↓', bull: false, price: cur.h, strength: 2 };
-  }
-
-  if (lw >= 2.0 * Math.max(body, rng * 0.08) && uw <= 0.25 * rng && rng >= 0.55 * atr) {
-    return { idx: i, code: 'HAMMER', label: 'Hammer', shortLabel: 'HAMMER', bull: true, price: cur.l, strength: 2 };
-  }
-
-  if (uw >= 2.0 * Math.max(body, rng * 0.08) && lw <= 0.25 * rng && rng >= 0.55 * atr) {
-    return { idx: i, code: 'SHOOTING_STAR', label: 'Shooting Star', shortLabel: 'STAR↓', bull: false, price: cur.h, strength: 2 };
-  }
-
-  if (body >= 0.78 * rng && rng >= 1.1 * atr) {
-    return { idx: i, code: isGreen ? 'MARUBOZU_BULL' : 'MARUBOZU_BEAR', label: isGreen ? 'Bull Marubozu' : 'Bear Marubozu', shortLabel: isGreen ? 'MARU↑' : 'MARU↓', bull: isGreen, price: isGreen ? cur.l : cur.h, strength: 2 };
-  }
-
-  if (cur.h < prev.h && cur.l > prev.l && pRng >= 0.7 * atr) {
-    return { idx: i, code: 'INSIDE_BAR', label: 'Inside Bar', shortLabel: 'INSIDE', bull: isGreen, price: isGreen ? cur.l : cur.h, strength: 1 };
-  }
-
-  if (body <= 0.1 * rng && rng >= 0.5 * atr) {
-    return { idx: i, code: 'DOJI', label: 'Doji', shortLabel: 'DOJI', bull: cur.c >= prev.c, price: cur.h, strength: 1 };
-  }
-
-  return null;
+  return out;
 }
 
-export function detectCandlePatterns(
-  rawBars: AnyCandleInput[],
-  maxLookback = 120,
-  maxResults = 14
-): CandlePatternHit[] {
-  if (!rawBars || rawBars.length < 3) return [];
-  const bars = rawBars.map(normBar);
-  const start = Math.max(1, bars.length - maxLookback);
-  const hits: CandlePatternHit[] = [];
+/** Inside-bar mask (`high[i] <= high[i-1]` and `low[i] >= low[i-1]`). */
+export function insideBar(
+  frame: FeatureFrame,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  if (n < 2) return out;
 
-  for (let i = start; i < bars.length; i++) {
-    const hit = detectPatternAt(bars, i);
-    if (hit) hits.push(hit);
+  const cfg = resolvePatternConfig(configPatch);
+  for (let i = 1; i < n; i += 1) {
+    if (!isBarValid(frame, i - 1) || !isBarValid(frame, i)) continue;
+    if (!sameSessionSpan(frame, i - 1, i, cfg.respectSessionBreaks)) continue;
+
+    if (
+      frame.high[i] <= frame.high[i - 1] &&
+      frame.low[i] >= frame.low[i - 1]
+    ) {
+      out[i] = 1;
+    }
   }
-  return hits.slice(-maxResults);
+  return out;
 }
 
-export function detectLatestCandlePattern(
-  rawBars: AnyCandleInput[],
-  atrValue?: number
-): CandlePatternHit | null {
-  if (!rawBars || rawBars.length < 3) return null;
-  const tail = rawBars.slice(-16).map(normBar);
-  return detectPatternAt(tail, tail.length - 1, atrValue);
+/** NR7 narrowest-range compression mask using O(n)-amortized monotonic deque. */
+export function nr7(
+  frame: FeatureFrame,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  const cfg = resolvePatternConfig(configPatch);
+  const lookback = cfg.nr7Lookback;
+  if (n <= lookback) return out;
+
+  const ranges = new Float64Array(n);
+  for (let i = 0; i < n; i += 1) {
+    ranges[i] = isBarValid(frame, i) ? frame.high[i] - frame.low[i] : NaN;
+  }
+
+  const deque = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const currR = ranges[i];
+    if (!Number.isFinite(currR) || currR <= 0) {
+      head = 0;
+      tail = 0;
+      continue;
+    }
+
+    if (i >= lookback) {
+      while (head < tail && deque[head] < i - lookback) {
+        head += 1;
+      }
+      if (tail - head === lookback && currR < ranges[deque[head]]) {
+        out[i] = 1;
+      }
+    }
+
+    while (head < tail && deque[tail - 1] <= i - lookback) {
+      tail -= 1;
+    }
+    while (head < tail && ranges[deque[tail - 1]] >= currR) {
+      tail -= 1;
+    }
+    deque[tail] = i;
+    tail += 1;
+  }
+
+  return out;
+}
+/** Bullish Marubozu impulse bar mask. */
+export function marubozuBull(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  const cfg = resolvePatternConfig(configPatch);
+
+  for (let i = 0; i < n; i += 1) {
+    if (!isBarValid(frame, i)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
+
+    const o = frame.open[i];
+    const h = frame.high[i];
+    const l = frame.low[i];
+    const c = frame.close[i];
+    const range = h - l;
+    const body = c - o;
+
+    if (
+      body > 0 &&
+      body / range >= cfg.marubozuBodyMinRatio &&
+      (h - c) / range <= cfg.marubozuWickMaxRatio &&
+      (o - l) / range <= cfg.marubozuWickMaxRatio
+    ) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Bearish Marubozu impulse bar mask. */
+export function marubozuBear(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  const cfg = resolvePatternConfig(configPatch);
+
+  for (let i = 0; i < n; i += 1) {
+    if (!isBarValid(frame, i)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
+
+    const o = frame.open[i];
+    const h = frame.high[i];
+    const l = frame.low[i];
+    const c = frame.close[i];
+    const range = h - l;
+    const body = o - c;
+
+    if (
+      body > 0 &&
+      body / range >= cfg.marubozuBodyMinRatio &&
+      (h - o) / range <= cfg.marubozuWickMaxRatio &&
+      (c - l) / range <= cfg.marubozuWickMaxRatio
+    ) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Three White Soldiers symmetric bullish 3-bar continuation mask. */
+export function threeWhiteSoldiers(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  if (n < 3) return out;
+
+  const cfg = resolvePatternConfig(configPatch);
+  for (let i = 2; i < n; i += 1) {
+    if (
+      !isBarValid(frame, i - 2) ||
+      !isBarValid(frame, i - 1) ||
+      !isBarValid(frame, i)
+    ) {
+      continue;
+    }
+    if (!sameSessionSpan(frame, i - 2, i, cfg.respectSessionBreaks)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
+
+    let ok = true;
+    for (let k = i - 2; k <= i; k += 1) {
+      const o = frame.open[k];
+      const h = frame.high[k];
+      const l = frame.low[k];
+      const c = frame.close[k];
+      const range = h - l;
+      if (
+        c <= o ||
+        (c - o) / range < cfg.soldierBodyMinRatio ||
+        (h - c) / range > cfg.soldierCloseZoneRatio
+      ) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+
+    if (
+      frame.close[i - 1] > frame.close[i - 2] &&
+      frame.close[i] > frame.close[i - 1] &&
+      frame.open[i - 1] >= frame.open[i - 2] &&
+      frame.open[i - 1] <= frame.close[i - 2] &&
+      frame.open[i] >= frame.open[i - 1] &&
+      frame.open[i] <= frame.close[i - 1]
+    ) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Three Black Crows symmetric bearish 3-bar continuation mask. */
+export function threeBlackCrows(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  if (n < 3) return out;
+
+  const cfg = resolvePatternConfig(configPatch);
+  for (let i = 2; i < n; i += 1) {
+    if (
+      !isBarValid(frame, i - 2) ||
+      !isBarValid(frame, i - 1) ||
+      !isBarValid(frame, i)
+    ) {
+      continue;
+    }
+    if (!sameSessionSpan(frame, i - 2, i, cfg.respectSessionBreaks)) continue;
+    if (!passesAtrFloor(frame, i, atrSeries, cfg.minAtrRangeRatio)) continue;
+
+    let ok = true;
+    for (let k = i - 2; k <= i; k += 1) {
+      const o = frame.open[k];
+      const h = frame.high[k];
+      const l = frame.low[k];
+      const c = frame.close[k];
+      const range = h - l;
+      if (
+        c >= o ||
+        (o - c) / range < cfg.soldierBodyMinRatio ||
+        (c - l) / range > cfg.soldierCloseZoneRatio
+      ) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+
+    if (
+      frame.close[i - 1] < frame.close[i - 2] &&
+      frame.close[i] < frame.close[i - 1] &&
+      frame.open[i - 1] <= frame.open[i - 2] &&
+      frame.open[i - 1] >= frame.close[i - 2] &&
+      frame.open[i] <= frame.open[i - 1] &&
+      frame.open[i] >= frame.close[i - 1]
+    ) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Morning Star 3-bar bullish reversal with midpoint penetration gate. */
+export function morningStar(
+  frame: FeatureFrame,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  if (n < 3) return out;
+
+  const cfg = resolvePatternConfig(configPatch);
+  for (let i = 2; i < n; i += 1) {
+    if (
+      !isBarValid(frame, i - 2) ||
+      !isBarValid(frame, i - 1) ||
+      !isBarValid(frame, i)
+    ) {
+      continue;
+    }
+    if (!sameSessionSpan(frame, i - 2, i, cfg.respectSessionBreaks)) continue;
+
+    const o1 = frame.open[i - 2];
+    const c1 = frame.close[i - 2];
+    const r1 = frame.high[i - 2] - frame.low[i - 2];
+    const body1 = o1 - c1;
+
+    const r2 = frame.high[i - 1] - frame.low[i - 1];
+    const body2 = Math.abs(frame.close[i - 1] - frame.open[i - 1]);
+    const top2 = Math.max(frame.open[i - 1], frame.close[i - 1]);
+
+    const o3 = frame.open[i];
+    const c3 = frame.close[i];
+    const body3 = c3 - o3;
+
+    const midpoint1 = c1 + body1 * cfg.starPenetrationRatio;
+    if (
+      body1 > 0 &&
+      body1 / r1 >= cfg.soldierBodyMinRatio &&
+      body2 / r2 <= cfg.starDojiBodyMaxRatio &&
+      top2 <= c1 &&
+      body3 > 0 &&
+      c3 >= midpoint1
+    ) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Evening Star 3-bar bearish reversal with midpoint penetration gate. */
+export function eveningStar(
+  frame: FeatureFrame,
+  configPatch?: CandlePatternConfigPatch
+): Uint8Array {
+  const n = frame.length;
+  const out = new Uint8Array(n);
+  if (n < 3) return out;
+
+  const cfg = resolvePatternConfig(configPatch);
+  for (let i = 2; i < n; i += 1) {
+    if (
+      !isBarValid(frame, i - 2) ||
+      !isBarValid(frame, i - 1) ||
+      !isBarValid(frame, i)
+    ) {
+      continue;
+    }
+    if (!sameSessionSpan(frame, i - 2, i, cfg.respectSessionBreaks)) continue;
+
+    const o1 = frame.open[i - 2];
+    const c1 = frame.close[i - 2];
+    const r1 = frame.high[i - 2] - frame.low[i - 2];
+    const body1 = c1 - o1;
+
+    const r2 = frame.high[i - 1] - frame.low[i - 1];
+    const body2 = Math.abs(frame.close[i - 1] - frame.open[i - 1]);
+    const bot2 = Math.min(frame.open[i - 1], frame.close[i - 1]);
+
+    const o3 = frame.open[i];
+    const c3 = frame.close[i];
+    const body3 = o3 - c3;
+
+    const midpoint1 = c1 - body1 * cfg.starPenetrationRatio;
+    if (
+      body1 > 0 &&
+      body1 / r1 >= cfg.soldierBodyMinRatio &&
+      body2 / r2 <= cfg.starDojiBodyMaxRatio &&
+      bot2 >= c1 &&
+      body3 > 0 &&
+      c3 <= midpoint1
+    ) {
+      out[i] = 1;
+    }
+  }
+  return out;
+}
+
+/** Causal Heikin-Ashi OHLC transform and bullish/bearish no-wick masks. */
+export function heikinAshi(
+  frame: FeatureFrame,
+  configPatch?: CandlePatternConfigPatch
+): HeikinAshiResult {
+  const n = frame.length;
+  const haOpen = new Float64Array(n);
+  const haHigh = new Float64Array(n);
+  const haLow = new Float64Array(n);
+  const haClose = new Float64Array(n);
+  const haBull = new Uint8Array(n);
+  const haBear = new Uint8Array(n);
+  const haNoWickBull = new Uint8Array(n);
+  const haNoWickBear = new Uint8Array(n);
+
+  haOpen.fill(NaN);
+  haHigh.fill(NaN);
+  haLow.fill(NaN);
+  haClose.fill(NaN);
+
+  if (n === 0) {
+    return {
+      haOpen,
+      haHigh,
+      haLow,
+      haClose,
+      haBull,
+      haBear,
+      haNoWickBull,
+      haNoWickBear,
+    };
+  }
+
+  const cfg = resolvePatternConfig(configPatch);
+  let prevOpen = NaN;
+  let prevClose = NaN;
+  let seeded = false;
+
+  for (let i = 0; i < n; i += 1) {
+    if (!isBarValid(frame, i)) {
+      continue;
+    }
+
+    const o = frame.open[i];
+    const h = frame.high[i];
+    const l = frame.low[i];
+    const c = frame.close[i];
+    const hc = (o + h + l + c) * 0.25;
+
+    let ho: number;
+    if (!seeded) {
+      ho = (o + c) * 0.5;
+      seeded = true;
+    } else {
+      ho = (prevOpen + prevClose) * 0.5;
+    }
+
+    const hh = Math.max(h, ho, hc);
+    const hl = Math.min(l, ho, hc);
+
+    haOpen[i] = ho;
+    haHigh[i] = hh;
+    haLow[i] = hl;
+    haClose[i] = hc;
+
+    const tol = Math.max(1e-9, hc * cfg.haNoWickEpsRatio);
+    if (hc > ho) {
+      haBull[i] = 1;
+      if (Math.abs(hl - ho) <= tol) {
+        haNoWickBull[i] = 1;
+      }
+    } else if (hc < ho) {
+      haBear[i] = 1;
+      if (Math.abs(hh - ho) <= tol) {
+        haNoWickBear[i] = 1;
+      }
+    }
+
+    prevOpen = ho;
+    prevClose = hc;
+  }
+
+  return {
+    haOpen,
+    haHigh,
+    haLow,
+    haClose,
+    haBull,
+    haBear,
+    haNoWickBull,
+    haNoWickBear,
+  };
+}
+
+/** Single-pass columnar pattern bundle for strategies and backtester lookups. */
+export function computeCandlePatternFrame(
+  frame: FeatureFrame,
+  atrSeries?: Float64Array,
+  configPatch?: CandlePatternConfigPatch
+): CandlePatternFrame {
+  return Object.freeze({
+    length: frame.length,
+    bullEngulf: bullEngulf(frame, atrSeries, configPatch),
+    bearEngulf: bearEngulf(frame, atrSeries, configPatch),
+    hammer: hammer(frame, atrSeries, configPatch),
+    shootingStar: shootingStar(frame, atrSeries, configPatch),
+    insideBar: insideBar(frame, configPatch),
+    nr7: nr7(frame, configPatch),
+    marubozuBull: marubozuBull(frame, atrSeries, configPatch),
+    marubozuBear: marubozuBear(frame, atrSeries, configPatch),
+    threeWhiteSoldiers: threeWhiteSoldiers(frame, atrSeries, configPatch),
+    threeBlackCrows: threeBlackCrows(frame, atrSeries, configPatch),
+    morningStar: morningStar(frame, configPatch),
+    eveningStar: eveningStar(frame, configPatch),
+    heikinAshi: heikinAshi(frame, configPatch),
+  });
 }

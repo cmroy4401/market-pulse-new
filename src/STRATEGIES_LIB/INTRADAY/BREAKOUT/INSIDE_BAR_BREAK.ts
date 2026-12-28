@@ -1,97 +1,170 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/INSIDE_BAR_BREAK.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/INSIDE_BAR_BREAK.ts
- * INSIDE BAR INTRADAY BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates Mother/Inside Bar compression breakout and breakdown signals
+ *   strictly causally up to `ctx.evalIndex`, anchoring stops beyond the
+ *   mother bar range with ATR buffering and structural R:R validation.
  *
- * Single Responsibility: Evaluates Inside Bar compression & mother-bar breakout strategy
- * over vectorized FeatureFrame typed buffers. Triggers when prior bar was an Inside Bar
- * (insidePrev === 1) and current candle closes above mother-bar High (h2), validating
- * session window lock (09:20-14:45 IST) and protected Mother Bar Low + ATR stop-loss.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `InsideBarBreakConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Inside Bar compression & breakout validator.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (min(Mother Low, Prior Low) - ATR buffer).
+ * EXPORTS:
+ *   - Types: InsideBarBreakConfig, InsideBarBreakConfigPatch
+ *   - Constants: DEFAULT_INSIDE_BAR_BREAK_CONFIG
+ *   - Functions: evaluateInsideBarBreak, createInsideBarBreakDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`insideBar`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  shiftArr,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  insideBar,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Inside Bar breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function insideBreak(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 6) {
-    return { signal, stop };
-  }
-
-  const ph = shiftArr(f.h, 1);
-  const pl = shiftArr(f.l, 1);
-  const h2 = shiftArr(f.h, 2);
-  const l2 = shiftArr(f.l, 2);
-
-  for (let i = 2; i < n; i++) {
-    // 1. Inside Bar Guard: Prior bar must be an Inside Bar inside mother bar (index i-2)
-    if (f.insidePrev[i] !== 1) continue;
-
-    const motherH = h2[i];
-    const motherL = l2[i];
-    const priorH = ph[i];
-    const priorL = pl[i];
-
-    if (
-      !Number.isFinite(motherH) ||
-      !Number.isFinite(motherL) ||
-      motherH <= 0 ||
-      motherL <= 0
-    ) {
-      continue;
-    }
-
-    // 2. Mother Bar Breakout Guard: Current candle close > Mother Bar High & Prior High
-    if (f.c[i] <= motherH || f.c[i] <= priorH) continue;
-
-    // 3. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    // 4. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: min(Mother Bar Low, Prior Low, Current Low) - (0.15 * ATR)
-    const refSlBase = Math.min(motherL, priorL, f.l[i]);
-    stop[i] = refSlBase - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface InsideBarBreakConfig {
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'INSIDE_BAR_BREAK',
-  name: 'Inside bar break',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: insideBreak,
+export interface InsideBarBreakConfigPatch {
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_INSIDE_BAR_BREAK_CONFIG: InsideBarBreakConfig = Object.freeze({
+  slAtrBuffer: 0.2,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: InsideBarBreakConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateInsideBarBreak(
+  ctx: StrategyContext,
+  patch?: InsideBarBreakConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "INSIDE_BAR_BREAK";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 3) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(2, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: InsideBarBreakConfig = { ...DEFAULT_INSIDE_BAR_BREAK_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const ibFlags = insideBar(sliced);
+  if (ibFlags[barIndex - 1] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_PRIOR_INSIDE_BAR" };
+  }
+
+  const motherHigh = sliced.high[barIndex - 2];
+  const motherLow = sliced.low[barIndex - 2];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = close > motherHigh;
+  const isShort = close < motherLow;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_MOTHER_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? motherLow - atrVal * cfg.slAtrBuffer
+      : motherHigh + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Inside Bar Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.75,
+    reasons: [direction === "LONG" ? "MOTHER_HIGH_BREAK" : "MOTHER_LOW_BREAK"],
+    metadata: { motherHigh, motherLow },
+  };
+}
+
+export function createInsideBarBreakDescriptor(
+  patch?: InsideBarBreakConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "INSIDE_BAR_BREAK",
+    name: "Inside Bar Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateInsideBarBreak(ctx, patch),
+  };
+}

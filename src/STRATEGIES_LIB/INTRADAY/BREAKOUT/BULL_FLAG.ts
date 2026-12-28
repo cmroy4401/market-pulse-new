@@ -1,98 +1,192 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/BULL_FLAG.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/BULL_FLAG.ts
- * BULL FLAG INTRADAY BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Bull Flag (LONG) and Bear Flag (SHORT) continuation
+ *   breakout signals combining an ATR-scaled impulse leg, tight counter-trend
+ *   consolidation range, causal breakout close, and structural R:R gates.
  *
- * Single Responsibility: Evaluates Bull Flag pattern strategy over vectorized
- * FeatureFrame typed buffers. Validates 6-bar impulse pole (> 2x ATR), 4-bar tight
- * flag consolidation in the upper half of pole range, 09:20-14:45 IST window lock,
- * and protected Flag Low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `BullFlagConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Flag/Pennant impulse pole & consolidation breakout engine.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (Flag Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: BullFlagConfig, BullFlagConfigPatch
+ *   - Constants: DEFAULT_BULL_FLAG_CONFIG
+ *   - Functions: evaluateBullFlag, createBullFlagDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`atr`, `sliceFeatureFrame`, `toIstMinuteOfDay`,
+ *     `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  rollingMax,
-  rollingMin,
-  shiftArr,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Bull Flag strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function bullFlag(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 13) {
-    return { signal, stop };
-  }
-
-  const fh = shiftArr(rollingMax(f.h, 4), 1);
-  const fl = shiftArr(rollingMin(f.l, 4), 1);
-  const poleTop = shiftArr(f.c, 5);
-  const poleBot = shiftArr(f.c, 11);
-
-  for (let i = 12; i < n; i++) {
-    // 1. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const pTop = poleTop[i];
-    const pBot = poleBot[i];
-    const flagH = fh[i];
-    const flagL = fl[i];
-
-    if (
-      !Number.isFinite(pTop) ||
-      !Number.isFinite(pBot) ||
-      !Number.isFinite(flagH) ||
-      !Number.isFinite(flagL)
-    ) {
-      continue;
-    }
-
-    const pole = pTop - pBot;
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 2. Impulse Pole Filter: Pole height > 2x ATR
-    if (pole <= 2 * barAtr) continue;
-
-    // 3. Tight Flag Consolidation Filter: Flag range < 0.8x ATR & Flag Low in upper half of pole
-    if (flagH - flagL >= 0.8 * barAtr) continue;
-    if (flagL <= pBot + 0.5 * pole) continue;
-
-    // 4. Flag Breakout Guard: Current candle close > Flag High
-    if (f.c[i] <= flagH) continue;
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: Flag Low - (0.15 * ATR)
-    stop[i] = flagL - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface BullFlagConfig {
+  readonly impulseBars: number;
+  readonly flagBars: number;
+  readonly minImpulseAtr: number;
+  readonly maxFlagRangeAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'BULL_FLAG',
-  name: 'Bull flag',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: bullFlag,
+export interface BullFlagConfigPatch {
+  readonly impulseBars?: number;
+  readonly flagBars?: number;
+  readonly minImpulseAtr?: number;
+  readonly maxFlagRangeAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_BULL_FLAG_CONFIG: BullFlagConfig = Object.freeze({
+  impulseBars: 5,
+  flagBars: 4,
+  minImpulseAtr: 1.8,
+  maxFlagRangeAtr: 1.4,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: BullFlagConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateBullFlag(
+  ctx: StrategyContext,
+  patch?: BullFlagConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "BULL_FLAG";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  const cfg: BullFlagConfig = { ...DEFAULT_BULL_FLAG_CONFIG, ...patch };
+  const needed = cfg.impulseBars + cfg.flagBars + 1;
+  if (len < needed) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(needed - 1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
+  }
+
+  const flagStart = barIndex - cfg.flagBars;
+  const impStart = flagStart - cfg.impulseBars;
+
+  let flagHigh = -Infinity;
+  let flagLow = Infinity;
+  for (let i = flagStart; i < barIndex; i += 1) {
+    if (sliced.high[i] > flagHigh) flagHigh = sliced.high[i];
+    if (sliced.low[i] < flagLow) flagLow = sliced.low[i];
+  }
+
+  const flagRange = flagHigh - flagLow;
+  if (!Number.isFinite(flagRange) || flagRange > atrVal * cfg.maxFlagRangeAtr) {
+    return { kind: "NONE", id, asOfMs, reason: "FLAG_RANGE_TOO_WIDE" };
+  }
+
+  const impDelta = sliced.close[flagStart] - sliced.open[impStart];
+  const close = sliced.close[barIndex];
+
+  const isBullFlag = impDelta >= atrVal * cfg.minImpulseAtr && close > flagHigh;
+  const isBearFlag = impDelta <= -atrVal * cfg.minImpulseAtr && close < flagLow;
+  if (!isBullFlag && !isBearFlag) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_FLAG_BREAKOUT" };
+  }
+
+  const direction = isBullFlag ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? flagLow - atrVal * cfg.slAtrBuffer
+      : flagHigh + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Flag Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.77,
+    reasons: [direction === "LONG" ? "BULL_FLAG_BREAK" : "BEAR_FLAG_BREAK"],
+    metadata: { flagHigh, flagLow, impDelta },
+  };
+}
+
+export function createBullFlagDescriptor(
+  patch?: BullFlagConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "BULL_FLAG",
+    name: "Flag Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateBullFlag(ctx, patch),
+  };
+}

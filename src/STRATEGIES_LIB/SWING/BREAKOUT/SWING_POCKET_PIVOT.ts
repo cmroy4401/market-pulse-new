@@ -1,136 +1,199 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_POCKET_PIVOT.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_POCKET_PIVOT.ts
- * POCKET PIVOT BREAKOUT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric O'Neil-style Pocket Pivot swing signals requiring
+ *   mandatory real volume exceeding the prior 10-bar opposite-day peak
+ *   volume, EMA/SMA support proximity, and structural R:R validation.
  *
- * Single Responsibility: Evaluates Gil Morales & Chris Kacher's O'Neil Pocket Pivot
- * breakout strategy over vectorized daily/swing FeatureFrame typed buffers. Triggers
- * on an up-day closing above its open and prior close, emerging out of the 10 EMA
- * and within 5% of the 50 SMA baseline, where breakout volume exceeds the maximum
- * down-day volume of the prior 10 sessions AND clears the 20-day average volume baseline,
- * supported by macro uptrend alignment (200 SMA/EMA), finite level validation, and
- * a protected stop-loss anchored below the pocket pivot low with an ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingPocketPivotConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Gil Morales & Chris Kacher (In the Trading Cockpit with the O'Neil Disciples): Pocket Pivot.
- *   - QuantConnect Lean: Institutional Volume Accumulation & Pocket Pivot Algorithm.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Protected pivot bar low structural SL with volatility clamping.
+ * EXPORTS:
+ *   - Types: SwingPocketPivotConfig, SwingPocketPivotConfigPatch
+ *   - Constants: DEFAULT_SWING_POCKET_PIVOT_CONFIG
+ *   - Functions: evaluateSwingPocketPivot, createSwingPocketPivotDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`ema`, `sma`, `atr`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  rollingMax,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import { atr, ema, hasValidStructuralRR, sliceFeatureFrame, sma } from "../../CORE";
 
-/**
- * Evaluates Pocket Pivot strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingPocketPivot(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 20) {
-    return { signal, stop };
-  }
-
-  // Pre-shift prior close to avoid lookahead bias
-  const pc = shiftArr(f.c, 1);
-
-  // Precalculate down-day volume vector using Float64Array without heap garbage collection
-  const downVol = new Float64Array(n);
-  for (let j = 1; j < n; j++) {
-    const prevC = pc[j];
-    downVol[j] = Number.isFinite(prevC) && f.c[j] < prevC ? f.v[j] : 0;
-  }
-
-  // Max down-day volume over prior 10 sessions (shifted by 1 to exclude current bar)
-  const maxDownVol = shiftArr(rollingMax(downVol, 10), 1);
-
-  for (let i = 10; i < n; i++) {
-    const prevCloseVal = pc[i];
-    const ema10Val = f.ema10[i];
-    const sma50Val = f.sma50[i];
-    const maxDown = maxDownVol[i];
-
-    // 1. Finite Level Guard: Prior close, moving averages, and volume benchmarks must be valid
-    if (
-      !Number.isFinite(prevCloseVal) ||
-      !Number.isFinite(ema10Val) ||
-      !Number.isFinite(sma50Val) ||
-      !Number.isFinite(maxDown) ||
-      prevCloseVal <= 0 ||
-      sma50Val <= 0
-    ) {
-      continue;
-    }
-
-    // 2. Up Day Confirmation: Bar must close higher than prior close and close green
-    if (f.c[i] <= prevCloseVal || f.c[i] <= f.o[i]) {
-      continue;
-    }
-
-    // 3. Pocket Pivot Volume Signature:
-    // Volume must exceed the highest down-day volume of the last 10 sessions
-    // AND must clear the 20-bar average volume baseline (guards against low-volume dry-up anomalies)
-    const volOk =
-      f.v[i] > maxDown && (f.vavg[i] > 0 ? f.v[i] >= f.vavg[i] : true);
-    if (!volOk) {
-      continue;
-    }
-
-    // 4. Moving Average Eruption: Price must close above the 10-day EMA
-    if (f.c[i] <= ema10Val) {
-      continue;
-    }
-
-    // 5. Proximity to 50 SMA: Price must be emerging within 5% of the 50-day SMA
-    // (Works symmetrically on mirrored fBear frame)
-    const near50 =
-      f.sign > 0
-        ? f.l[i] <= sma50Val * 1.05 && f.c[i] >= sma50Val * 0.95
-        : f.l[i] <= sma50Val * 0.95 && f.c[i] >= sma50Val * 1.05;
-
-    if (!near50) {
-      continue;
-    }
-
-    // 6. Macro Trend Alignment: Must be in confirmed structural uptrend (Price > SMA200, SMA50 >= SMA200)
-    if (f.uptrend[i] !== 1) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 7. Signal Confirmed
-    signal[i] = 1;
-
-    // 8. Structural Protected Initial SL: Anchored below the pocket pivot bar low with 0.35x ATR buffer,
-    // capped at 2.2x ATR to prevent excessive capital drawdown.
-    const structuralSl = f.l[i] - 0.35 * curAtr;
-    const cappedSl = f.c[i] - 2.2 * curAtr;
-    stop[i] = Math.max(structuralSl, cappedSl);
-  }
-
-  return { signal, stop };
+export interface SwingPocketPivotConfig {
+  readonly lookbackDays: number;
+  readonly slAtrMult: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_POCKET_PIVOT',
-  name: 'Pocket pivot',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingPocketPivot,
-});
+export interface SwingPocketPivotConfigPatch {
+  readonly lookbackDays?: number;
+  readonly slAtrMult?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_POCKET_PIVOT_CONFIG: SwingPocketPivotConfig =
+  Object.freeze({
+    lookbackDays: 10,
+    slAtrMult: 1.1,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingPocketPivotConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingPocketPivot(
+  ctx: StrategyContext,
+  patch?: SwingPocketPivotConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_POCKET_PIVOT";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 52) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(10, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const vol = frame.volume[barIndex];
+  if (!Number.isFinite(vol) || vol <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VOLUME_UNAVAILABLE" };
+  }
+
+  const cfg: SwingPocketPivotConfig = {
+    ...DEFAULT_SWING_POCKET_PIVOT_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const ema10 = ema(sliced.close, 10)[barIndex];
+  const ema20 = ema(sliced.close, 20)[barIndex];
+  const sma50 = sma(sliced.close, 50)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (
+    !Number.isFinite(ema10) ||
+    !Number.isFinite(ema20) ||
+    !Number.isFinite(sma50) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
+  }
+
+  const start = Math.max(0, barIndex - Math.max(1, cfg.lookbackDays));
+  let maxDownVol = 0;
+  let maxUpVol = 0;
+  for (let i = start; i < barIndex; i += 1) {
+    const v = sliced.volume[i];
+    if (!Number.isFinite(v) || v <= 0) continue;
+    if (sliced.close[i] < sliced.close[i - 1] && v > maxDownVol) maxDownVol = v;
+    if (sliced.close[i] > sliced.close[i - 1] && v > maxUpVol) maxUpVol = v;
+  }
+
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+  const nearSupport =
+    sliced.low[barIndex] <= Math.max(ema10, ema20, sma50) &&
+    close >= Math.min(ema10, ema20, sma50);
+  const nearResistance =
+    sliced.high[barIndex] >= Math.min(ema10, ema20, sma50) &&
+    close <= Math.max(ema10, ema20, sma50);
+
+  const isLong = close > open && maxDownVol > 0 && vol > maxDownVol && nearSupport;
+  const isShort = close < open && maxUpVol > 0 && vol > maxUpVol && nearResistance;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_POCKET_PIVOT" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Pocket Pivot",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.78,
+    reasons: [isLong ? "POCKET_PIVOT_LONG" : "POCKET_PIVOT_SHORT"],
+    metadata: { volume: vol, maxDownVol, maxUpVol },
+  };
+}
+
+export function createSwingPocketPivotDescriptor(
+  patch?: SwingPocketPivotConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_POCKET_PIVOT",
+    name: "Pocket Pivot",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["1d"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingPocketPivot(ctx, patch),
+  };
+}

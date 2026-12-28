@@ -117,6 +117,7 @@
     --font-num: var(--font-figures);
     --ui-proto-font: var(--font-sans);
     --oc-approved-font: var(--font-sans);
+    --nav-text-sm: var(--font-size-caption);
   }
 
   /* ── 6. Root & Form Control Inheritance (zero !important) ───────────────── */

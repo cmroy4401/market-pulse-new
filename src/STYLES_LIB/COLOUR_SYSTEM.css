@@ -363,7 +363,9 @@
     --ui-surface-2: var(--surface-raised);
     --ui-surface-3: var(--surface-high);
     --ui-border-soft: var(--line);
+    --ui-border-subtle: var(--line);
     --ui-border-strong: var(--line-strong);
+    --ui-border-active: var(--line-strong);
     --ui-text-1: var(--text);
     --ui-text-2: var(--text-muted);
     --ui-text-3: var(--text-subtle);

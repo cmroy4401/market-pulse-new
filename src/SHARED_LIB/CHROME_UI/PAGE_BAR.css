@@ -62,7 +62,6 @@
 /* ── Sticky Bar Surface & Token API ──────────────────────────────────────── */
 
 .ui-pagebar {
-  --pagebar-h: 48px;
   --pagebar-top: 0px;
   --pagebar-z: 49;
   --pagebar-pad-inline: 16px;
@@ -85,8 +84,8 @@
   gap: var(--pagebar-gap);
   width: 100%;
   min-width: 0;
-  height: var(--pagebar-h);
-  min-height: var(--pagebar-h);
+  height: var(--pagebar-h, 48px);
+  min-height: var(--pagebar-h, 48px);
   flex: none;
   padding-block: 4px;
   padding-inline-start: max(

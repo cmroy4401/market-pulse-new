@@ -7,28 +7,23 @@
  *
  * Single Responsibility:
  *   Render the header alert bell button, `tabular-nums` unread badge, and
- *   accessible popover/drawer using `SHARED_LIB` hooks (`useDialog`,
- *   `useOutsideDismiss`, `Button`, icons, `formatRelativeTime`), `DATA_HUB`
- *   selectors, `ALERT_RULES.ts`, and `ALERT_STORE.ts`:
- *     - Filters alerts by `"all" | "unread" | "system"` without duplicating
- *       `SHARED_LIB` icon components.
- *     - Syncs IST day rollover on mount/tick and supports single dismiss,
- *       mark-all-read, restore-dismissed, and guarded reconnect triggers.
- *     - Closes cleanly on Escape or outside click via `useDialog` and
- *       `useOutsideDismiss`.
+ *   accessible popover/drawer using verified `SHARED_LIB` and `DATA_HUB` APIs:
+ *     - Reads `useMarketAvailability()` directly (`MarketAvailabilityBanner | null`).
+ *     - Calls `dataHubCoordinator.reconnect()` (not nonexistent `.reconnectDataHub`).
+ *     - Wires `useOutsideDismiss(isOpen, popoverRef, closePopover, ...)` with
+ *       positional arguments + Escape focus return to `triggerRef`.
+ *     - Samples `marketStore.getState().quotes` on a lightweight cadence
+ *       (and whenever opened/connection changes) to avoid whole-header tick storms.
+ *     - Uses uppercase `Button` sizes (`"XS"` / `"SM"`), `intent`, and `iconOnly`.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  `dataHubCoordinator`, `useConnectionStatus`,
- *              `useMarketAvailability`, `useMarketStore` from `../DATA_HUB`;
- *              `AlertTriangleIcon`, `Button`, `CheckMarkIcon`, `CloseIcon`,
- *              `formatRelativeTime`, `getMarketSessionSnapshot`,
- *              `RefreshIcon`, `useDialog`, `useOutsideDismiss` from
- *              `../SHARED_LIB`; `deriveShellAlerts`, `ShellAlert` from
- *              `./ALERT_RULES`; `useAlertStore` from `./ALERT_STORE`.
+ *   - Inputs:  `dataHubCoordinator`, `marketStore`, `useConnectionStatus`,
+ *              `useMarketAvailability` from `../DATA_HUB`; `SHARED_LIB` icons,
+ *              `Button`, `formatRelativeTime`, `getMarketSessionSnapshot`,
+ *              `useOutsideDismiss`; `ALERT_RULES`, `ALERT_STORE`.
  *   - Exports: `ALERT_NOTIFICATION_CENTER` (named),
  *              `AlertNotificationCenterProps`.
- *   - State:   Local `isOpen` (`useState`), `filter` (`useState`),
- *              `isReconnecting` (`useState`), and ref-guarded reconnect timer.
+ *   - State:   Local `isOpen`, `filter`, `isReconnecting`, and periodic `sampleMs`.
  *
  * Connected Modules:
  *   - Consumed by: `APP_HEADER.tsx` (6/20) and `index.ts` (20/20).
@@ -37,12 +32,19 @@
  * ============================================================================
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   dataHubCoordinator,
+  marketStore,
   useConnectionStatus,
   useMarketAvailability,
-  useMarketStore,
 } from "../DATA_HUB";
 import {
   AlertTriangleIcon,
@@ -52,7 +54,6 @@ import {
   formatRelativeTime,
   getMarketSessionSnapshot,
   RefreshIcon,
-  useDialog,
   useOutsideDismiss,
 } from "../SHARED_LIB";
 import { deriveShellAlerts, type ShellAlert } from "./ALERT_RULES";
@@ -72,7 +73,6 @@ export function ALERT_NOTIFICATION_CENTER({
 }: AlertNotificationCenterProps) {
   const connection = useConnectionStatus();
   const availability = useMarketAvailability();
-  const quotes = useMarketStore((state) => state.quotes);
 
   const readIds = useAlertStore((s) => s.readIds);
   const dismissedIds = useAlertStore((s) => s.dismissedIds);
@@ -85,8 +85,9 @@ export function ALERT_NOTIFICATION_CENTER({
   const [isOpen, setIsOpen] = useState(false);
   const [filter, setFilter] = useState<AlertFilterKey>("all");
   const [isReconnecting, setIsReconnecting] = useState(false);
+  const [sampleMs, setSampleMs] = useState<number>(() => Date.now());
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
@@ -94,8 +95,15 @@ export function ALERT_NOTIFICATION_CENTER({
   useEffect(() => {
     mountedRef.current = true;
     syncDayRollover(Date.now());
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      syncDayRollover(now);
+      setSampleMs(now);
+    }, 15_000);
     return () => {
       mountedRef.current = false;
+      window.clearInterval(timer);
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -103,34 +111,29 @@ export function ALERT_NOTIFICATION_CENTER({
     };
   }, [syncDayRollover]);
 
-  const closePopover = useCallback(() => {
+  const closePopover = useCallback((reason?: string) => {
     setIsOpen(false);
+    if (reason === "escape") {
+      window.requestAnimationFrame(() => triggerRef.current?.focus());
+    }
   }, []);
 
-  useDialog({
-    open: isOpen,
-    onClose: closePopover,
-    returnFocusTo: triggerRef,
+  useOutsideDismiss(isOpen, popoverRef, closePopover, {
+    triggers: [triggerRef],
+    dismissOnEscape: true,
   });
 
-  useOutsideDismiss({
-    open: isOpen,
-    refs: [containerRef],
-    onDismiss: closePopover,
-  });
-
-  const sessionSnapshot = getMarketSessionSnapshot(new Date());
-  const allAlerts = useMemo(
-    () =>
-      deriveShellAlerts({
-        nowMs: Date.now(),
-        sessionPhase: sessionSnapshot.phase,
-        connection,
-        availabilityBanner: availability.banner,
-        quotes,
-      }),
-    [availability.banner, connection, quotes, sessionSnapshot.phase],
-  );
+  const allAlerts = useMemo(() => {
+    const snapshot = getMarketSessionSnapshot(new Date(sampleMs));
+    const quotes = marketStore.getState().quotes;
+    return deriveShellAlerts({
+      nowMs: sampleMs,
+      sessionPhase: snapshot.phase,
+      connection,
+      availabilityBanner: availability,
+      quotes,
+    });
+  }, [availability, connection, sampleMs]);
 
   const visibleAlerts = useMemo(
     () =>
@@ -164,7 +167,9 @@ export function ALERT_NOTIFICATION_CENTER({
     if (isReconnecting) return;
     setIsReconnecting(true);
     try {
-      void dataHubCoordinator.reconnectDataHub();
+      dataHubCoordinator.reconnect();
+    } catch {
+      // Keep UI resilient if coordinator is inactive.
     } finally {
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
@@ -172,21 +177,36 @@ export function ALERT_NOTIFICATION_CENTER({
       reconnectTimerRef.current = window.setTimeout(() => {
         if (mountedRef.current) {
           setIsReconnecting(false);
+          setSampleMs(Date.now());
         }
       }, 1500);
     }
   }, [isReconnecting]);
 
   const handleMarkAllRead = useCallback(() => {
-    syncDayRollover(Date.now());
-    markAllRead(visibleAlerts.map((a) => a.id));
+    const now = Date.now();
+    syncDayRollover(now);
+    markAllRead(
+      visibleAlerts.map((a) => a.id),
+      now,
+    );
   }, [markAllRead, syncDayRollover, visibleAlerts]);
+
+  const handleRowKeyDown = (e: KeyboardEvent<HTMLDivElement>, alertId: string) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      markRead(alertId);
+    }
+  };
 
   const renderAlertRow = (alert: ShellAlert) => {
     const isRead = Object.prototype.hasOwnProperty.call(readIds, alert.id);
     return (
       <div
         key={alert.id}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => handleRowKeyDown(e, alert.id)}
         style={{
           display: "flex",
           flexDirection: "column",
@@ -194,6 +214,7 @@ export function ALERT_NOTIFICATION_CENTER({
           padding: "10px 12px",
           borderBottom: "1px solid var(--hairline)",
           background: isRead ? "transparent" : "var(--surface-card)",
+          cursor: "pointer",
         }}
         onClick={() => markRead(alert.id)}
       >
@@ -255,8 +276,8 @@ export function ALERT_NOTIFICATION_CENTER({
           </span>
           {alert.retryable ? (
             <Button
-              size="xs"
-              variant="secondary"
+              size="XS"
+              intent="secondary"
               disabled={isReconnecting}
               onClick={(e) => {
                 e.stopPropagation();
@@ -273,19 +294,19 @@ export function ALERT_NOTIFICATION_CENTER({
   };
 
   return (
-    <div
-      ref={containerRef}
-      className={`sp-bell ${className}`.trim()}
-    >
+    <div className={`sp-bell ${className}`.trim()}>
       <Button
         ref={triggerRef}
-        size="sm"
-        variant="secondary"
+        size="SM"
+        intent="secondary"
+        iconOnly
         aria-expanded={isOpen}
         aria-haspopup="dialog"
         aria-label={`Alerts${unreadCount > 0 ? `, ${unreadCount} unread` : ""}`}
         onClick={() => {
-          syncDayRollover(Date.now());
+          const now = Date.now();
+          syncDayRollover(now);
+          setSampleMs(now);
           setIsOpen((prev) => !prev);
         }}
       >
@@ -300,6 +321,7 @@ export function ALERT_NOTIFICATION_CENTER({
 
       {isOpen ? (
         <div
+          ref={popoverRef}
           role="dialog"
           aria-label="Market and system alerts"
           className="sp-bell__popover"
@@ -321,8 +343,8 @@ export function ALERT_NOTIFICATION_CENTER({
 
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <Button
-                size="xs"
-                variant="secondary"
+                size="XS"
+                intent="secondary"
                 disabled={unreadCount === 0}
                 onClick={handleMarkAllRead}
               >
@@ -332,7 +354,7 @@ export function ALERT_NOTIFICATION_CENTER({
               <button
                 type="button"
                 aria-label="Close alerts popover"
-                onClick={closePopover}
+                onClick={() => closePopover()}
                 style={{
                   border: 0,
                   background: "transparent",
@@ -359,8 +381,8 @@ export function ALERT_NOTIFICATION_CENTER({
             {(["all", "unread", "system"] as const).map((key) => (
               <Button
                 key={key}
-                size="xs"
-                variant={filter === key ? "primary" : "secondary"}
+                size="XS"
+                intent={filter === key ? "primary" : "secondary"}
                 onClick={() => setFilter(key)}
               >
                 {key === "all" ? "All" : key === "unread" ? "Unread" : "System"}
@@ -369,8 +391,8 @@ export function ALERT_NOTIFICATION_CENTER({
 
             {Object.keys(dismissedIds).length > 0 ? (
               <Button
-                size="xs"
-                variant="secondary"
+                size="XS"
+                intent="secondary"
                 onClick={() => clearDismissed(Date.now())}
               >
                 Restore ({Object.keys(dismissedIds).length})

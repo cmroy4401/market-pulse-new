@@ -2,28 +2,24 @@
 /**
  * ============================================================================
  * FILE: src/HEADER_SHELL/ALERT_STORE.ts — STEP 04 (FILE 16/20)
- * LIGHTWEIGHT ZUSTAND STORE FOR SHELL ALERT READ / DISMISS STATE & IST ROLLOVER
+ * PERSISTED ZUSTAND STORE FOR SHELL ALERT READ / DISMISS STATE & IST ROLLOVER
  * ============================================================================
  *
  * Single Responsibility:
  *   Track client-side alert acknowledgment state for `ALERT_NOTIFICATION_CENTER`
- *   using Zustand without mixing React component state or live quote data:
- *     - Stores `readIds` and `dismissedIds` as immutable timestamp records
- *       (`Record<string, number>`) for stable serialization and O(1) lookups.
- *     - Tracks `lastClearedAt` and `activeIstDayKey` via `toIstDateKey()` from
- *       `../SHARED_LIB`.
- *     - Automatically prunes stale `readIds` and `dismissedIds` on IST day
- *       rollover so previous-session alerts never permanently suppress today's
- *       signals.
- *     - Exposes deterministic actions: `markRead`, `dismiss`, `markAllRead`,
- *       `clearDismissed`, and `syncDayRollover`.
+ *   using Zustand with safe `localStorage` persistence and monotonic IST
+ *   day-rollover pruning:
+ *     - Uses `todayKey > state.activeIstDayKey` so backward/stale clocks never
+ *       wipe today's state.
+ *     - Clears both `readIds` and `dismissedIds` on IST rollover across all
+ *       mutators (including `clearDismissed`).
+ *     - Trims alert IDs inside selectors as well as mutators.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  `create` from `zustand`; `toIstDateKey` from `../SHARED_LIB`.
  *   - Exports: `AlertIdTimestampMap`, `AlertStoreState`, `useAlertStore`,
  *              `selectIsAlertRead`, `selectIsAlertDismissed`.
- *   - State:   In-memory Zustand store (`activeIstDayKey`, `readIds`,
- *              `dismissedIds`, `lastClearedAt`).
+ *   - State:   Zustand store persisted under `stock-pulse:shell-alerts:v1`.
  *
  * Connected Modules:
  *   - Consumed by: `ALERT_NOTIFICATION_CENTER.tsx` (17/20) and `index.ts` (20/20).
@@ -49,6 +45,7 @@ export interface AlertStoreState {
 }
 
 const EMPTY_MAP: AlertIdTimestampMap = Object.freeze({});
+const STORAGE_KEY = "stock-pulse:shell-alerts:v1";
 
 function resolveTimestamp(nowMs?: number): number {
   return typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs > 0
@@ -64,126 +61,201 @@ function normalizeId(rawId: string): string {
   return rawId.trim();
 }
 
+interface PersistedAlertSnapshot {
+  activeIstDayKey: string;
+  readIds: Record<string, number>;
+  dismissedIds: Record<string, number>;
+  lastClearedAt: number | null;
+}
+
+function sanitizeRecord(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k.trim() && typeof v === "number" && Number.isFinite(v) && v > 0) {
+      out[k.trim()] = v;
+    }
+  }
+  return out;
+}
+
+function loadInitialSnapshot(): PersistedAlertSnapshot {
+  const todayKey = resolveDayKey(Date.now());
+  const empty: PersistedAlertSnapshot = {
+    activeIstDayKey: todayKey,
+    readIds: {},
+    dismissedIds: {},
+    lastClearedAt: null,
+  };
+  if (typeof window === "undefined") return empty;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<PersistedAlertSnapshot>;
+    if (typeof parsed.activeIstDayKey !== "string" || parsed.activeIstDayKey < todayKey) {
+      return empty;
+    }
+    return {
+      activeIstDayKey: parsed.activeIstDayKey,
+      readIds: sanitizeRecord(parsed.readIds),
+      dismissedIds: sanitizeRecord(parsed.dismissedIds),
+      lastClearedAt:
+        typeof parsed.lastClearedAt === "number" && Number.isFinite(parsed.lastClearedAt)
+          ? parsed.lastClearedAt
+          : null,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function persistSnapshot(snapshot: PersistedAlertSnapshot): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Ignore storage quota/privacy-mode errors gracefully.
+  }
+}
+
+const initial = loadInitialSnapshot();
+
 /**
  * Zustand store managing read/dismiss state for shell alerts with automatic
- * IST trading-day rollover pruning.
+ * IST trading-day rollover pruning and safe `localStorage` persistence.
  */
-export const useAlertStore = create<AlertStoreState>((set, get) => ({
-  activeIstDayKey: resolveDayKey(Date.now()),
-  readIds: EMPTY_MAP,
-  dismissedIds: EMPTY_MAP,
-  lastClearedAt: null,
+export const useAlertStore = create<AlertStoreState>((set, get) => {
+  const commit = (next: PersistedAlertSnapshot) => {
+    set(next);
+    persistSnapshot(next);
+  };
 
-  syncDayRollover: (nowMs) => {
-    const ts = resolveTimestamp(nowMs);
-    const todayKey = resolveDayKey(ts);
-    if (get().activeIstDayKey === todayKey) return;
+  return {
+    activeIstDayKey: initial.activeIstDayKey,
+    readIds: initial.readIds,
+    dismissedIds: initial.dismissedIds,
+    lastClearedAt: initial.lastClearedAt,
 
-    set({
-      activeIstDayKey: todayKey,
-      readIds: EMPTY_MAP,
-      dismissedIds: EMPTY_MAP,
-      lastClearedAt: ts,
-    });
-  },
+    syncDayRollover: (nowMs) => {
+      const ts = resolveTimestamp(nowMs);
+      const todayKey = resolveDayKey(ts);
+      if (todayKey <= get().activeIstDayKey) return;
 
-  markRead: (rawId, nowMs) => {
-    const id = normalizeId(rawId);
-    if (!id) return;
-    const ts = resolveTimestamp(nowMs);
-    const todayKey = resolveDayKey(ts);
-    const state = get();
-
-    if (state.activeIstDayKey !== todayKey) {
-      set({
+      commit({
         activeIstDayKey: todayKey,
-        readIds: { [id]: ts },
-        dismissedIds: EMPTY_MAP,
+        readIds: {},
+        dismissedIds: {},
         lastClearedAt: ts,
       });
-      return;
-    }
+    },
 
-    if (Object.prototype.hasOwnProperty.call(state.readIds, id)) return;
-    set({
-      readIds: {
-        ...state.readIds,
-        [id]: ts,
-      },
-    });
-  },
-
-  dismiss: (rawId, nowMs) => {
-    const id = normalizeId(rawId);
-    if (!id) return;
-    const ts = resolveTimestamp(nowMs);
-    const todayKey = resolveDayKey(ts);
-    const state = get();
-
-    if (state.activeIstDayKey !== todayKey) {
-      set({
-        activeIstDayKey: todayKey,
-        readIds: { [id]: ts },
-        dismissedIds: { [id]: ts },
-        lastClearedAt: ts,
-      });
-      return;
-    }
-
-    const alreadyDismissed = Object.prototype.hasOwnProperty.call(
-      state.dismissedIds,
-      id,
-    );
-    const alreadyRead = Object.prototype.hasOwnProperty.call(state.readIds, id);
-    if (alreadyDismissed && alreadyRead) return;
-
-    set({
-      readIds: alreadyRead ? state.readIds : { ...state.readIds, [id]: ts },
-      dismissedIds: alreadyDismissed
-        ? state.dismissedIds
-        : { ...state.dismissedIds, [id]: ts },
-    });
-  },
-
-  markAllRead: (ids, nowMs) => {
-    if (ids.length === 0) return;
-    const ts = resolveTimestamp(nowMs);
-    const todayKey = resolveDayKey(ts);
-    const state = get();
-
-    const baseRead: Record<string, number> =
-      state.activeIstDayKey === todayKey ? { ...state.readIds } : {};
-    const baseDismissed: AlertIdTimestampMap =
-      state.activeIstDayKey === todayKey ? state.dismissedIds : EMPTY_MAP;
-
-    let changed = state.activeIstDayKey !== todayKey;
-    for (const rawId of ids) {
+    markRead: (rawId, nowMs) => {
       const id = normalizeId(rawId);
-      if (!id) continue;
-      if (!Object.prototype.hasOwnProperty.call(baseRead, id)) {
-        baseRead[id] = ts;
-        changed = true;
+      if (!id) return;
+      const ts = resolveTimestamp(nowMs);
+      const todayKey = resolveDayKey(ts);
+      const state = get();
+
+      if (todayKey > state.activeIstDayKey) {
+        commit({
+          activeIstDayKey: todayKey,
+          readIds: { [id]: ts },
+          dismissedIds: {},
+          lastClearedAt: ts,
+        });
+        return;
       }
-    }
 
-    if (!changed) return;
-    set({
-      activeIstDayKey: todayKey,
-      readIds: baseRead,
-      dismissedIds: baseDismissed,
-    });
-  },
+      if (Object.prototype.hasOwnProperty.call(state.readIds, id)) return;
+      commit({
+        activeIstDayKey: state.activeIstDayKey,
+        readIds: { ...state.readIds, [id]: ts },
+        dismissedIds: { ...state.dismissedIds },
+        lastClearedAt: state.lastClearedAt,
+      });
+    },
 
-  clearDismissed: (nowMs) => {
-    const ts = resolveTimestamp(nowMs);
-    const todayKey = resolveDayKey(ts);
-    set({
-      activeIstDayKey: todayKey,
-      dismissedIds: EMPTY_MAP,
-      lastClearedAt: ts,
-    });
-  },
-}));
+    dismiss: (rawId, nowMs) => {
+      const id = normalizeId(rawId);
+      if (!id) return;
+      const ts = resolveTimestamp(nowMs);
+      const todayKey = resolveDayKey(ts);
+      const state = get();
+
+      if (todayKey > state.activeIstDayKey) {
+        commit({
+          activeIstDayKey: todayKey,
+          readIds: { [id]: ts },
+          dismissedIds: { [id]: ts },
+          lastClearedAt: ts,
+        });
+        return;
+      }
+
+      const alreadyDismissed = Object.prototype.hasOwnProperty.call(
+        state.dismissedIds,
+        id,
+      );
+      const alreadyRead = Object.prototype.hasOwnProperty.call(state.readIds, id);
+      if (alreadyDismissed && alreadyRead) return;
+
+      commit({
+        activeIstDayKey: state.activeIstDayKey,
+        readIds: alreadyRead ? { ...state.readIds } : { ...state.readIds, [id]: ts },
+        dismissedIds: alreadyDismissed
+          ? { ...state.dismissedIds }
+          : { ...state.dismissedIds, [id]: ts },
+        lastClearedAt: state.lastClearedAt,
+      });
+    },
+
+    markAllRead: (ids, nowMs) => {
+      const ts = resolveTimestamp(nowMs);
+      const todayKey = resolveDayKey(ts);
+      const state = get();
+      const rolledOver = todayKey > state.activeIstDayKey;
+
+      if (ids.length === 0 && !rolledOver) return;
+
+      const baseRead: Record<string, number> = rolledOver ? {} : { ...state.readIds };
+      const baseDismissed: Record<string, number> = rolledOver
+        ? {}
+        : { ...state.dismissedIds };
+
+      let changed = rolledOver;
+      for (const rawId of ids) {
+        const id = normalizeId(rawId);
+        if (!id) continue;
+        if (!Object.prototype.hasOwnProperty.call(baseRead, id)) {
+          baseRead[id] = ts;
+          changed = true;
+        }
+      }
+
+      if (!changed) return;
+      commit({
+        activeIstDayKey: rolledOver ? todayKey : state.activeIstDayKey,
+        readIds: baseRead,
+        dismissedIds: baseDismissed,
+        lastClearedAt: rolledOver ? ts : state.lastClearedAt,
+      });
+    },
+
+    clearDismissed: (nowMs) => {
+      const ts = resolveTimestamp(nowMs);
+      const todayKey = resolveDayKey(ts);
+      const state = get();
+      const rolledOver = todayKey > state.activeIstDayKey;
+
+      commit({
+        activeIstDayKey: rolledOver ? todayKey : state.activeIstDayKey,
+        readIds: rolledOver ? {} : { ...state.readIds },
+        dismissedIds: {},
+        lastClearedAt: ts,
+      });
+    },
+  };
+});
 
 /**
  * Pure selector helper returning true when the given alert ID is marked read.
@@ -192,7 +264,8 @@ export function selectIsAlertRead(
   state: AlertStoreState,
   id: string,
 ): boolean {
-  return Object.prototype.hasOwnProperty.call(state.readIds, id);
+  const normalized = normalizeId(id);
+  return normalized ? Object.prototype.hasOwnProperty.call(state.readIds, normalized) : false;
 }
 
 /**
@@ -202,5 +275,11 @@ export function selectIsAlertDismissed(
   state: AlertStoreState,
   id: string,
 ): boolean {
-  return Object.prototype.hasOwnProperty.call(state.dismissedIds, id);
+  const normalized = normalizeId(id);
+  return normalized
+    ? Object.prototype.hasOwnProperty.call(state.dismissedIds, normalized)
+    : false;
 }
+
+// Keep unused reference guard clean.
+void EMPTY_MAP;

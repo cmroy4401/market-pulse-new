@@ -2,26 +2,24 @@
 /**
  * ============================================================================
  * FILE: src/HEADER_SHELL/INDICES_TICKER.tsx — STEP 04 (FILE 12/20)
- * GPU-COMPOSITED LOOPING INDICES TICKER STRIP (REDUCED-MOTION SAFE)
+ * GPU-COMPOSITED LOOPING INDICES TICKER STRIP (REDUCED-MOTION & A11Y SAFE)
  * ============================================================================
  *
  * Single Responsibility:
  *   Render the horizontal looping index ticker shown on non-Intraday tabs:
- *     - Reads `TICKER_INDICES` quotes via `useCoreIndexQuotes` and
- *       `useMarketShallow` (`state.quotes`) with alias-safe resolution.
- *     - Uses `.sp-ticker__track` (`translate3d` GPU marquee) with a cloned
- *       group for seamless looping; pauses on hover/focus-within and hides
- *       the clone under `prefers-reduced-motion: reduce` so users keep a
- *       clean static scrollable strip.
- *     - Never fabricates LTP, change, or status labels.
+ *     - Uses per-symbol `useSpotQuote(config.symbol)` subscriptions (zero
+ *       whole-store `state.quotes` tick storms!).
+ *     - Marks cloned loop items `inert`, `tabIndex={-1}`, and `disableFlash`
+ *       so invisible clones are unreachable by keyboard and avoid duplicate
+ *       flash timers.
+ *     - Pauses on hover/focus-within and switches to a static scrollable strip
+ *       under `prefers-reduced-motion: reduce`.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  `Quote`, `useCoreIndexQuotes`, `useMarketShallow` from
- *              `../DATA_HUB`; `TICKER_INDICES`, `resolveIndexLookupKeys`,
- *              `ShellIndexConfigItem` from `./INDICES_CONFIG`; `INDEX_CARD`
- *              from `./INDEX_CARD`.
+ *   - Inputs:  `useSpotQuote` from `../DATA_HUB`; `TICKER_INDICES`,
+ *              `ShellIndexConfigItem` from `./INDICES_CONFIG`; `INDEX_CARD`.
  *   - Exports: `INDICES_TICKER` (named) and `IndicesTickerProps`.
- *   - State:   Stateless selector-driven view (`useMemo` quote mapping).
+ *   - State:   Isolated per-slot Zustand selector subscription.
  *
  * Connected Modules:
  *   - Consumed by: `APP_SHELL.tsx` (19/20) and `index.ts` (20/20).
@@ -30,48 +28,39 @@
  * ============================================================================
  */
 
-import { useMemo } from "react";
-import {
-  type Quote,
-  useCoreIndexQuotes,
-  useMarketShallow,
-} from "../DATA_HUB";
+import { memo } from "react";
+import { useSpotQuote } from "../DATA_HUB";
 import { INDEX_CARD } from "./INDEX_CARD";
-import {
-  resolveIndexLookupKeys,
-  type ShellIndexConfigItem,
-  TICKER_INDICES,
-} from "./INDICES_CONFIG";
+import { TICKER_INDICES, type ShellIndexConfigItem } from "./INDICES_CONFIG";
 
 export interface IndicesTickerProps {
   readonly onSelectIndex?: (symbol: string) => void;
   readonly className?: string;
 }
 
-function normalizeLookupKey(value: string): string {
-  return value.trim().toUpperCase().replace(/\s+/g, " ");
+interface TickerSlotProps {
+  readonly config: ShellIndexConfigItem;
+  readonly onSelect?: (symbol: string) => void;
+  readonly isClone?: boolean;
 }
 
-function resolveQuoteForTicker(
-  config: ShellIndexConfigItem,
-  coreQuotes: Readonly<Record<string, Quote | undefined>>,
-  storeQuotes: Readonly<Record<string, Quote | undefined>>,
-): Quote | undefined {
-  const keys = resolveIndexLookupKeys(config);
-  for (const key of keys) {
-    const direct = coreQuotes[key] ?? storeQuotes[key];
-    if (direct) return direct;
-  }
-
-  const normalizedTargets = new Set(keys.map(normalizeLookupKey));
-  for (const [k, q] of Object.entries(coreQuotes)) {
-    if (q && normalizedTargets.has(normalizeLookupKey(k))) return q;
-  }
-  for (const [k, q] of Object.entries(storeQuotes)) {
-    if (q && normalizedTargets.has(normalizeLookupKey(k))) return q;
-  }
-  return undefined;
-}
+const IndexTickerSlot = memo(function IndexTickerSlot({
+  config,
+  onSelect,
+  isClone = false,
+}: TickerSlotProps) {
+  const quote = useSpotQuote(config.symbol);
+  return (
+    <INDEX_CARD
+      config={config}
+      quote={quote}
+      variant="ticker"
+      onSelect={onSelect}
+      disableFlash={isClone}
+      tabIndex={isClone ? -1 : undefined}
+    />
+  );
+});
 
 /**
  * Seamless GPU-composited indices ticker strip with reduced-motion fallback.
@@ -80,18 +69,6 @@ export function INDICES_TICKER({
   onSelectIndex,
   className = "",
 }: IndicesTickerProps) {
-  const coreQuotes = useCoreIndexQuotes();
-  const storeQuotes = useMarketShallow((state) => state.quotes);
-
-  const items = useMemo(
-    () =>
-      TICKER_INDICES.map((config) => ({
-        config,
-        quote: resolveQuoteForTicker(config, coreQuotes, storeQuotes),
-      })),
-    [coreQuotes, storeQuotes],
-  );
-
   return (
     <section
       aria-label="Live market indices ticker"
@@ -99,12 +76,10 @@ export function INDICES_TICKER({
     >
       <div className="sp-ticker__track">
         <div className="sp-ticker__group">
-          {items.map(({ config, quote }) => (
-            <INDEX_CARD
+          {TICKER_INDICES.map((config) => (
+            <IndexTickerSlot
               key={config.symbol}
               config={config}
-              quote={quote}
-              variant="ticker"
               onSelect={onSelectIndex}
             />
           ))}
@@ -112,15 +87,15 @@ export function INDICES_TICKER({
 
         <div
           aria-hidden="true"
+          inert={true}
           className="sp-ticker__group sp-ticker__group--clone"
         >
-          {items.map(({ config, quote }) => (
-            <INDEX_CARD
+          {TICKER_INDICES.map((config) => (
+            <IndexTickerSlot
               key={`clone-${config.symbol}`}
               config={config}
-              quote={quote}
-              variant="ticker"
               onSelect={onSelectIndex}
+              isClone={true}
             />
           ))}
         </div>

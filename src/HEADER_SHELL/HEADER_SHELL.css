@@ -6,42 +6,23 @@
  * ============================================================================
  *
  * Single Responsibility:
- *   Own the layout geometry, safe-area framing, and GPU-composited motion
- *   primitives for `src/HEADER_SHELL/` without re-declaring theme colours or
- *   adding global `!important` overrides:
- *     - Responsive app shell grid (mobile single-column + bottom dock with
- *       `env(safe-area-inset-bottom)`, tablet, desktop sticky top bar + nav).
- *     - Top header bar, brand mark, desktop IST clock + session phase pills,
- *       and honest feed-status LED (`live` / `stale` / `connecting` / `offline`).
- *     - Mobile IST date/time strip and slim offline/availability banner states
- *       (`warn` / `error`).
- *     - Accessible `.sp-sonar` keyframe pulse (disabled under
- *       `prefers-reduced-motion: reduce`).
- *     - GPU-composited `.sp-ticker-track` marquee (`translate3d`, paused on
- *       hover/focus-within, switches to static scrollable strip with clone
- *       hidden under `prefers-reduced-motion: reduce`).
- *     - Responsive `/intraday` indices grid (2 / 3 / 6 cols) and reusable
- *       `.sp-index-card` with `--up-text` / `--down-text` delta tones.
- *     - `.sp-num` (`tabular-nums lining-nums`, `tnum`/`lnum`) and subtle
- *       `.sp-flash-up` / `.sp-flash-down` tick-flash transitions.
- *     - Alert bell badge, bounded popover shell, and route error-boundary card.
+ *   Own layout geometry, z-index layering (safely above `PAGE_BAR` z=49),
+ *   safe-area framing, WCAG AA contrast, focus-visible rings, and
+ *   GPU-composited motion primitives for `src/HEADER_SHELL/`:
+ *     - Responsive shell grid with `env(safe-area-inset-{top,right,bottom,left})`.
+ *     - Sticky top chrome (`z-index: 60`), mobile bottom dock (`z-index: 55`),
+ *       and alert popover (`z-index: 70`) above `PAGE_BAR` (`--pagebar-z: 49`).
+ *     - Seamless `.sp-ticker-track` loop (`padding-inline-end: 6px` seam match),
+ *       `overflow: hidden` during animation, static `overflow-x: auto` under
+ *       `prefers-reduced-motion: reduce`.
+ *     - Accessible focus rings, 44px coarse-pointer touch targets, compact
+ *       `360px` mobile header layout, and `INDICES_VIEW` search/accordion CSS.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  CSS custom properties from `src/STYLES_LIB/index.css` (`--bg`,
- *              --bg-subtle, --surface, --surface-raised, --surface-high,
- *              --surface-card, --surface-sunken, --surface-active,
- *              --surface-hover, --hover-wash, --line, --line-strong,
- *              --hairline, --text, --text-muted, --text-subtle, --accent,
- *              --accent-text, --accent-wash, --text-on-accent, --up, --down,
- *              --up-ink, --down-ink, --up-text, --down-text, --up-wash,
- *              --down-wash, --warn, --warn-text, --warn-wash, --radius-xs,
- *              --radius-sm, --radius-lg, --radius-pill, --font-sans,
- *              --text-dense, --text-caption, --text-meta, --fluid-space-sm,
- *              --fluid-space-lg, --fluid-gutter, --pagebar-h, --shadow-2,
- *              --shadow-3, --edge-highlight, --dur-tap, --ease-ios-out).
+ *   - Inputs:  CSS custom properties from `src/STYLES_LIB/index.css`.
  *   - Exports: `.sp-shell*`, `.sp-header*`, `.sp-phase-pill*`, `.sp-status-dot*`,
  *              `.sp-sonar*`, `.sp-datetime-bar*`, `.sp-banner*`, `.sp-nav-*`,
- *              `.sp-indices-grid`, `.sp-index-card*`, `.sp-delta--*`,
+ *              `.sp-indices-*`, `.sp-index-card*`, `.sp-delta--*`,
  *              `.sp-ticker*`, `.sp-num`, `.sp-flash-{up,down}`, `.sp-bell*`,
  *              and `.sp-error-boundary`.
  *   - State:   Pure CSS sheet (zero runtime JS state).
@@ -49,7 +30,6 @@
  * Connected Modules:
  *   - Imported by: `src/HEADER_SHELL/APP_SHELL.tsx` (19/20) and
  *                  `src/HEADER_SHELL/index.ts` (20/20).
- *   - Paired with: `src/STYLES_LIB/index.css` (`@layer sp-tokens`..`sp-surface`).
  * ============================================================================
  */
 
@@ -66,7 +46,8 @@
 .sp-shell__sticky-top {
   position: sticky;
   top: 0;
-  z-index: 30;
+  z-index: 60;
+  padding-top: env(safe-area-inset-top, 0px);
   background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
@@ -74,13 +55,15 @@
 .sp-shell__main {
   min-width: 0;
   width: 100%;
-  padding: var(--fluid-space-sm, 12px) var(--fluid-gutter, 14px)
-    calc(var(--fluid-space-lg, 24px) + env(safe-area-inset-bottom, 0px));
+  padding: var(--fluid-space-sm, 12px)
+    calc(var(--fluid-gutter, 14px) + env(safe-area-inset-right, 0px))
+    calc(var(--fluid-space-lg, 24px) + env(safe-area-inset-bottom, 0px))
+    calc(var(--fluid-gutter, 14px) + env(safe-area-inset-left, 0px));
 }
 
 @media (max-width: 767px) {
   .sp-shell__main {
-    padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -88,9 +71,12 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   min-height: var(--pagebar-h, 48px);
-  padding: 6px var(--fluid-gutter, 14px);
+  padding: 6px
+    calc(var(--fluid-gutter, 14px) + env(safe-area-inset-right, 0px))
+    6px
+    calc(var(--fluid-gutter, 14px) + env(safe-area-inset-left, 0px));
   background: var(--surface);
   border-bottom: 1px solid var(--hairline);
 }
@@ -108,12 +94,42 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  min-height: 36px;
+  border-radius: var(--radius-sm, 6px);
   color: var(--text);
   text-decoration: none;
   font-weight: 700;
   font-size: var(--text-dense, 13px);
   letter-spacing: -0.01em;
   white-space: nowrap;
+}
+
+.sp-header__wordmark {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 400px) {
+  .sp-header__wordmark {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .sp-header__brand,
+  .sp-nav-desktop__link {
+    min-height: 44px;
+  }
+}
+
+.sp-header__brand:focus-visible,
+.sp-nav-desktop__link:focus-visible,
+.sp-nav-mobile__link:focus-visible,
+.sp-index-card:focus-visible,
+.sp-ticker__item:focus-visible,
+.sp-indices-accordion__trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .sp-header__mark {
@@ -174,6 +190,13 @@
   border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
   background: var(--warn-wash);
   color: var(--warn-text);
+}
+
+:root[data-theme="light"] .sp-phase-pill--pre,
+:root[data-theme="light"] .sp-phase-pill--post,
+:root[data-theme="light"] .sp-phase-pill--special,
+:root[data-theme="light"] .sp-banner--warn {
+  color: #5c3a28;
 }
 
 .sp-status-dot {
@@ -238,7 +261,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px var(--fluid-gutter, 14px);
+  padding: 5px
+    calc(var(--fluid-gutter, 14px) + env(safe-area-inset-right, 0px))
+    5px
+    calc(var(--fluid-gutter, 14px) + env(safe-area-inset-left, 0px));
   background: var(--surface-sunken);
   border-bottom: 1px solid var(--hairline);
   color: var(--text-muted);
@@ -292,10 +318,18 @@
 }
 
 .sp-banner__copy {
+  margin: 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .sp-banner__copy {
+    white-space: normal;
+    line-height: 1.3;
+  }
 }
 
 .sp-banner__title {
@@ -360,13 +394,14 @@
   position: fixed;
   inset-inline: 0;
   bottom: 0;
-  z-index: 40;
+  z-index: 55;
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   background: var(--surface);
   border-top: 1px solid var(--line);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px)
+    env(safe-area-inset-left, 0px);
   box-shadow: var(--shadow-2);
 }
 
@@ -433,14 +468,17 @@
   background: var(--surface-card);
   color: var(--text);
   text-align: left;
-  cursor: pointer;
   transition:
     border-color var(--dur-tap, 120ms) var(--ease-ios-out, ease),
     background-color var(--dur-tap, 120ms) var(--ease-ios-out, ease);
 }
 
+button.sp-index-card {
+  cursor: pointer;
+}
+
 @media (hover: hover) {
-  .sp-index-card:hover {
+  button.sp-index-card:hover {
     border-color: var(--line-strong);
     background: var(--surface-hover);
   }
@@ -489,6 +527,54 @@
   color: var(--text-subtle);
 }
 
+.sp-indices-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--line);
+  background: var(--surface-card);
+}
+
+.sp-indices-search:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sp-indices-search__input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-dense, 13px);
+  outline: none;
+}
+
+.sp-indices-accordion__trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border: 0;
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--text-caption, 12px);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sp-indices-accordion__chevron {
+  display: inline-flex;
+  transition: transform var(--dur-tap, 120ms) var(--ease-ios-out, ease);
+}
+
+.sp-indices-accordion__chevron.is-open {
+  transform: rotate(180deg);
+}
+
 @keyframes sp-ticker-scroll {
   0% {
     transform: translate3d(0, 0, 0);
@@ -500,15 +586,9 @@
 
 .sp-ticker {
   position: relative;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: hidden;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--hairline);
-  scrollbar-width: none;
-}
-
-.sp-ticker::-webkit-scrollbar {
-  display: none;
 }
 
 .sp-ticker__track {
@@ -528,7 +608,7 @@
   display: flex;
   align-items: stretch;
   gap: 6px;
-  padding: 5px var(--fluid-gutter, 14px);
+  padding: 5px 6px 5px 0;
 }
 
 .sp-ticker__item {
@@ -542,11 +622,14 @@
   color: var(--text);
   font-size: var(--text-meta, 11px);
   white-space: nowrap;
+}
+
+button.sp-ticker__item {
   cursor: pointer;
 }
 
 @media (hover: hover) {
-  .sp-ticker__item:hover {
+  button.sp-ticker__item:hover {
     border-color: var(--line-strong);
     background: var(--surface-hover);
   }
@@ -562,7 +645,7 @@
     background-color: var(--up-wash);
   }
   100% {
-    background-color: transparent;
+    background-color: var(--surface-card);
   }
 }
 
@@ -571,7 +654,7 @@
     background-color: var(--down-wash);
   }
   100% {
-    background-color: transparent;
+    background-color: var(--surface-card);
   }
 }
 
@@ -598,7 +681,7 @@
   padding: 0 4px;
   border-radius: var(--radius-pill, 999px);
   background: var(--accent);
-  color: var(--text-on-accent);
+  color: #ffffff;
   font-size: 10px;
   font-weight: 700;
   line-height: 16px;
@@ -610,7 +693,7 @@
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  z-index: 60;
+  z-index: 70;
   width: min(360px, calc(100vw - 24px));
   max-height: min(440px, 70dvh);
   display: flex;
@@ -640,11 +723,24 @@
     display: none;
   }
 
+  .sp-ticker {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .sp-ticker::-webkit-scrollbar {
+    display: none;
+  }
+
   .sp-ticker__track {
     animation: none;
     will-change: auto;
     width: auto;
     flex-wrap: nowrap;
+  }
+
+  .sp-ticker__group {
+    padding: 5px var(--fluid-gutter, 14px);
   }
 
   .sp-ticker__group--clone {

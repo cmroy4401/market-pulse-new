@@ -40,7 +40,7 @@ import { INDICES_GRID } from "./INDICES_GRID";
 import { INDICES_TICKER } from "./INDICES_TICKER";
 import { MOBILE_DATETIME_BAR } from "./MOBILE_DATETIME_BAR";
 import { MOBILE_NAV } from "./MOBILE_NAV";
-import { normalizePathname } from "./NAV_ROUTES";
+import { isRouteActive, NAV_ROUTE_MAP, normalizePathname } from "./NAV_ROUTES";
 import { OFFLINE_BANNER } from "./OFFLINE_BANNER";
 import { SHELL_ERROR_BOUNDARY } from "./SHELL_ERROR_BOUNDARY";
 
@@ -62,8 +62,7 @@ export function APP_SHELL({
 }: AppShellProps) {
   const { pathname } = useLocation();
   const normalizedPath = normalizePathname(pathname);
-  const showIntradayGrid =
-    normalizedPath === "/" || normalizedPath === "/intraday";
+  const showIntradayGrid = isRouteActive(normalizedPath, NAV_ROUTE_MAP.intraday);
 
   return (
     <div className={`sp-shell ${className}`.trim()}>

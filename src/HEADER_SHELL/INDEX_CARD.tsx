@@ -8,21 +8,20 @@
  * Single Responsibility:
  *   Render a memoized index readout in either `"grid"` card mode (for
  *   `INDICES_GRID`) or `"ticker"` pill mode (for `INDICES_TICKER`):
- *     - Reads only finite numeric `ltp`, `change`, and `changePercent` from
- *       `Quote`; shows `DEFAULT_MISSING_DISPLAY` (`—`) when missing.
- *     - Applies `--up-text` / `--down-text` semantic classes via `HEADER_SHELL.css`
- *       and fires a subtle one-shot tick-flash class (`"up" | "down" | null`)
- *       only on genuine finite LTP changes without mutating layout.
- *     - Uses `TrendUpIcon` / `TrendDownIcon` from `../SHARED_LIB` and avoids
- *       any legacy store, service, or hardcoded price state.
+ *     - Reads real `ltp`, `changePts`, and `changePct` from `Quote`; shows
+ *       `DEFAULT_MISSING_DISPLAY` (`—`) when missing or non-finite.
+ *     - Fires a GPU-safe one-shot tick-flash on finite LTP changes (skipped on
+ *       marquee clones via `disableFlash`).
+ *     - Renders a non-interactive `<div>` when `onSelect` is omitted and
+ *       supports `tabIndex` override for inert marquee clones.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  `Quote` from `../DATA_HUB`; `DEFAULT_MISSING_DISPLAY`,
  *              `fmtPct`, `fmtPrice`, `TrendDownIcon`, `TrendUpIcon` from
  *              `../SHARED_LIB`; `ShellIndexConfigItem` from `./INDICES_CONFIG`.
  *   - Exports: `INDEX_CARD` (named), `IndexCardVariant`, `IndexCardProps`.
- *   - State:   Local `flashDir` (`"up" | "down" | null`) + `prevLtpRef` and
- *              `flashTimerRef` with deterministic unmount cleanup.
+ *   - State:   Local `flashState` (`dir` + monotonic `seq` to restart CSS
+ *              animation cleanly on consecutive same-direction ticks).
  *
  * Connected Modules:
  *   - Consumed by: `INDICES_GRID.tsx` (11/20), `INDICES_TICKER.tsx` (12/20),
@@ -49,6 +48,8 @@ export interface IndexCardProps {
   readonly quote: Quote | null | undefined;
   readonly variant?: IndexCardVariant;
   readonly onSelect?: (symbol: string) => void;
+  readonly disableFlash?: boolean;
+  readonly tabIndex?: number;
   readonly className?: string;
 }
 
@@ -66,38 +67,62 @@ export const INDEX_CARD = memo(function INDEX_CARD({
   quote,
   variant = "grid",
   onSelect,
+  disableFlash = false,
+  tabIndex,
   className = "",
 }: IndexCardProps) {
   const ltp = readFiniteNumber(quote?.ltp);
-  const change = readFiniteNumber(quote?.change);
-  const changePct = readFiniteNumber(quote?.changePercent);
+  const change = readFiniteNumber(quote?.changePts);
+  const changePct = readFiniteNumber(quote?.changePct);
 
-  const [flashDir, setFlashDir] = useState<FlashDirection>(null);
+  const [flashState, setFlashState] = useState<{ dir: FlashDirection; seq: number }>({
+    dir: null,
+    seq: 0,
+  });
   const prevLtpRef = useRef<number | null>(ltp);
   const flashTimerRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
 
   useEffect(() => {
     const prev = prevLtpRef.current;
     prevLtpRef.current = ltp;
 
-    if (prev !== null && ltp !== null && ltp !== prev) {
-      const nextFlash: FlashDirection = ltp > prev ? "up" : "down";
-      setFlashDir(nextFlash);
-      if (flashTimerRef.current !== null) {
-        window.clearTimeout(flashTimerRef.current);
-      }
+    if (disableFlash || prev === null || ltp === null || ltp === prev) {
+      return;
+    }
+
+    const nextFlash: FlashDirection = ltp > prev ? "up" : "down";
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    // Clear then re-apply on the next animation frame so consecutive
+    // same-direction ticks restart the keyframe flash reliably.
+    setFlashState((cur) => ({ dir: null, seq: cur.seq + 1 }));
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      setFlashState((cur) => ({ dir: nextFlash, seq: cur.seq }));
       flashTimerRef.current = window.setTimeout(() => {
-        setFlashDir(null);
+        setFlashState((cur) => ({ dir: null, seq: cur.seq }));
         flashTimerRef.current = null;
       }, 560);
-    }
-  }, [ltp]);
+    });
+  }, [ltp, disableFlash]);
 
   useEffect(() => {
     return () => {
       if (flashTimerRef.current !== null) {
         window.clearTimeout(flashTimerRef.current);
         flashTimerRef.current = null;
+      }
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
       }
     };
   }, []);
@@ -121,16 +146,14 @@ export const INDEX_CARD = memo(function INDEX_CARD({
         : "sp-delta--flat";
 
   const flashClass =
-    flashDir === "up"
+    flashState.dir === "up"
       ? "sp-flash-up"
-      : flashDir === "down"
+      : flashState.dir === "down"
         ? "sp-flash-down"
         : "";
 
   const ltpDisplay =
-    ltp !== null
-      ? fmtPrice(ltp, { decimals: config.symbol === "INDIA VIX" ? 2 : 2 })
-      : DEFAULT_MISSING_DISPLAY;
+    ltp !== null ? fmtPrice(ltp, { decimals: 2 }) : DEFAULT_MISSING_DISPLAY;
 
   const pctDisplay =
     changePct !== null ? fmtPct(changePct) : DEFAULT_MISSING_DISPLAY;
@@ -140,34 +163,49 @@ export const INDEX_CARD = memo(function INDEX_CARD({
       ? `${change > 0 ? "+" : ""}${fmtPrice(change, { decimals: 2 })}`
       : null;
 
-  const handleClick = () => {
-    onSelect?.(config.symbol);
-  };
+  const titleText = `${config.fullLabel} (${config.symbol})`;
 
   if (variant === "ticker") {
-    return (
-      <button
-        type="button"
-        onClick={handleClick}
-        title={`${config.fullLabel} (${config.symbol})`}
-        className={`sp-ticker__item ${flashClass} ${className}`.trim()}
-      >
+    const tickerClasses = `sp-ticker__item ${flashClass} ${className}`.trim();
+    const content = (
+      <>
         <span className="sp-index-card__label">{config.shortLabel}</span>
         <span className="sp-index-card__ltp sp-num">{ltpDisplay}</span>
         <span className={`sp-index-card__delta sp-num ${deltaClass}`}>
           {pctDisplay}
         </span>
+      </>
+    );
+
+    if (!onSelect) {
+      return (
+        <div
+          title={titleText}
+          data-flash-seq={flashState.seq}
+          className={tickerClasses}
+        >
+          {content}
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        tabIndex={tabIndex}
+        onClick={() => onSelect(config.symbol)}
+        title={titleText}
+        data-flash-seq={flashState.seq}
+        className={tickerClasses}
+      >
+        {content}
       </button>
     );
   }
 
-  return (
-    <button
-      type="button"
-      onClick={handleClick}
-      title={`${config.fullLabel} (${config.symbol})`}
-      className={`sp-index-card ${flashClass} ${className}`.trim()}
-    >
+  const cardClasses = `sp-index-card ${flashClass} ${className}`.trim();
+  const cardContent = (
+    <>
       <div className="sp-index-card__top">
         <span className="sp-index-card__label">{config.shortLabel}</span>
         {direction === "up" ? (
@@ -183,6 +221,31 @@ export const INDEX_CARD = memo(function INDEX_CARD({
           {ptsDisplay ? `${ptsDisplay} (${pctDisplay})` : pctDisplay}
         </span>
       </div>
+    </>
+  );
+
+  if (!onSelect) {
+    return (
+      <div
+        title={titleText}
+        data-flash-seq={flashState.seq}
+        className={cardClasses}
+      >
+        {cardContent}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      tabIndex={tabIndex}
+      onClick={() => onSelect(config.symbol)}
+      title={titleText}
+      data-flash-seq={flashState.seq}
+      className={cardClasses}
+    >
+      {cardContent}
     </button>
   );
 });

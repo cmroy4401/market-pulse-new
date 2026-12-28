@@ -8,14 +8,14 @@
  * Single Responsibility:
  *   Derive typed, deterministic `ShellAlert[]` items without React, DOM, or
  *   fabricated market alerts:
- *     - Emits system alerts only for genuine connection disconnects, stale
- *       feeds during active IST sessions, availability banners (token/rate-
- *       limit/capacity/restart), and finite quote-age warnings.
- *     - Emits index/market move alerts only when `sessionPhase === "OPEN"`,
- *       quote `ltp` and `changePercent` are finite, and `|changePercent|`
- *       meets or exceeds the configured threshold (default `1.5%`).
- *     - Generates stable deterministic `id` keys so `ALERT_STORE` dismissal and
- *       read states survive across live ticks.
+ *     - Uses exact lowercase `MarketSessionPhase` values from `SHARED_LIB`,
+ *       `ConnectionSummary.connectionStatus` / `availability` and
+ *       `Quote.changePct` from `DATA_HUB`.
+ *     - Uses canonical `DATA_HUB` index symbols (`NIFTY`, `SENSEX`,
+ *       `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`, `INDIAVIX`).
+ *     - Preserves stable event timestamps (`availabilityBanner.at`,
+ *       `connection.lastTickAt`, `quote.updatedAt`) so alert ages advance
+ *       truthfully instead of resetting to "Just now".
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  `ConnectionSummary`, `MarketAvailabilityBanner`, `Quote` from
@@ -66,12 +66,12 @@ export interface DeriveShellAlertsInput {
 export const DEFAULT_MOVE_THRESHOLD_PCT = 1.5;
 
 const CORE_ALERT_SYMBOLS: readonly string[] = Object.freeze([
-  "NIFTY 50",
+  "NIFTY",
   "SENSEX",
-  "NIFTY BANK",
-  "NIFTY FIN SERVICE",
-  "NIFTY MID SELECT",
-  "INDIA VIX",
+  "BANKNIFTY",
+  "FINNIFTY",
+  "MIDCPNIFTY",
+  "INDIAVIX",
 ]);
 
 function isFiniteNum(value: unknown): value is number {
@@ -79,11 +79,18 @@ function isFiniteNum(value: unknown): value is number {
 }
 
 function isLiveSession(phase: MarketSessionPhase): boolean {
-  return phase === "OPEN" || phase === "PRE_OPEN" || phase === "SPECIAL";
+  return (
+    phase === "continuous" ||
+    phase === "muhurat-live" ||
+    phase === "pre-open-order-entry" ||
+    phase === "pre-open-matching" ||
+    phase === "pre-open-buffer" ||
+    phase === "closing-vwap"
+  );
 }
 
-function normalizeSymbolKey(value: string): string {
-  return value.trim().toUpperCase().replace(/\s+/g, " ");
+function isContinuousOpen(phase: MarketSessionPhase): boolean {
+  return phase === "continuous" || phase === "muhurat-live";
 }
 
 function findQuoteBySymbol(
@@ -91,11 +98,8 @@ function findQuoteBySymbol(
   targetSymbol: string,
 ): Quote | undefined {
   if (quotes[targetSymbol]) return quotes[targetSymbol];
-  const targetNorm = normalizeSymbolKey(targetSymbol);
-  for (const [key, q] of Object.entries(quotes)) {
-    if (!q) continue;
-    if (normalizeSymbolKey(key) === targetNorm) return q;
-    if (q.symbol && normalizeSymbolKey(q.symbol) === targetNorm) return q;
+  for (const q of Object.values(quotes)) {
+    if (q && q.symbol === targetSymbol) return q;
   }
   return undefined;
 }
@@ -124,67 +128,89 @@ export function deriveShellAlerts(
   const activeSession = isLiveSession(sessionPhase);
   const alerts: ShellAlert[] = [];
 
-  if (availabilityBanner) {
-    const code = String(availabilityBanner.code ?? "AVAILABILITY").trim();
+  if (
+    availabilityBanner &&
+    availabilityBanner.kind !== "closed" &&
+    availabilityBanner.kind !== "warming"
+  ) {
+    const code = String(availabilityBanner.code ?? availabilityBanner.kind).trim();
     const msg = String(availabilityBanner.message ?? "").trim();
     if (msg) {
-      const upper = `${code} ${msg}`.toUpperCase();
-      const isNoToken = upper.includes("NO_TOKEN") || upper.includes("TOKEN");
-      const isFatal = upper.includes("OFFLINE") || upper.includes("SHUTTING");
+      const isNoToken =
+        availabilityBanner.kind === "no-token" ||
+        availabilityBanner.kind === "token-expired";
+      const isFatal =
+        availabilityBanner.kind === "offline" ||
+        availabilityBanner.kind === "shutting-down";
       alerts.push({
         id: `sys:banner:${code.toLowerCase()}`,
         category: "system",
         severity: isFatal ? "error" : "warn",
         title: isNoToken ? "Feed Token Required" : "Feed Status Notice",
         message: msg,
-        timestampMs: nowMs,
-        retryable: !isNoToken,
+        timestampMs:
+          isFiniteNum(availabilityBanner.at) && availabilityBanner.at > 0
+            ? availabilityBanner.at
+            : nowMs,
+        retryable: Boolean(availabilityBanner.retryable) && !isNoToken,
       });
     }
   }
 
-  if (connection.status === "offline" || connection.status === "error") {
+  const connStatus = connection.connectionStatus;
+  if (connStatus === "offline") {
     alerts.push({
       id: "sys:connection:offline",
       category: "system",
       severity: activeSession ? "error" : "warn",
       title: activeSession ? "Feed Disconnected" : "Backend Unreachable",
       message:
-        connection.lastError ||
+        connection.availability?.message ||
         "Unable to reach the Stock Pulse live feed stream.",
-      timestampMs: nowMs,
+      timestampMs:
+        isFiniteNum(connection.lastTickAt) && connection.lastTickAt > 0
+          ? connection.lastTickAt
+          : isFiniteNum(connection.availability?.at) && connection.availability.at > 0
+            ? connection.availability.at
+            : nowMs,
       retryable: true,
     });
-  } else if (connection.isFeedStale && activeSession) {
+  } else if (
+    (connection.isFeedStale || connStatus === "stale" || connStatus === "degraded") &&
+    activeSession
+  ) {
     alerts.push({
       id: "sys:feed:stale",
       category: "system",
       severity: "warn",
       title: "Feed Stale",
       message: "Live tick updates are delayed during the active session.",
-      timestampMs: nowMs,
+      timestampMs:
+        isFiniteNum(connection.lastTickAt) && connection.lastTickAt > 0
+          ? connection.lastTickAt
+          : nowMs,
       retryable: true,
     });
   }
 
-  if (sessionPhase === "OPEN") {
+  if (isContinuousOpen(sessionPhase)) {
     for (const symbol of CORE_ALERT_SYMBOLS) {
       const quote = findQuoteBySymbol(quotes, symbol);
       if (!quote) continue;
-      if (!isFiniteNum(quote.ltp) || !isFiniteNum(quote.changePercent)) {
+      if (!isFiniteNum(quote.ltp) || !isFiniteNum(quote.changePct)) {
         continue;
       }
-      const absPct = Math.abs(quote.changePercent);
+      const absPct = Math.abs(quote.changePct);
       if (absPct < threshold) continue;
 
-      const dir = quote.changePercent >= 0 ? "up" : "down";
-      const bucket = Math.floor(absPct * 2) / 2;
+      const dir = quote.changePct >= 0 ? "up" : "down";
+      const bucket = Math.floor(absPct);
       alerts.push({
-        id: `mkt:move:${normalizeSymbolKey(symbol)}:${dir}:${bucket}`,
+        id: `mkt:move:${symbol}:${dir}:${bucket}`,
         category: "market",
         severity: absPct >= threshold * 2 ? "warn" : "info",
         title: `${symbol} ${dir === "up" ? "Surge" : "Drop"}`,
-        message: `${symbol} moved ${fmtPct(quote.changePercent)} in the current session.`,
+        message: `${symbol} moved ${fmtPct(quote.changePct)} in the current session.`,
         symbol,
         timestampMs:
           isFiniteNum(quote.updatedAt) && quote.updatedAt > 0

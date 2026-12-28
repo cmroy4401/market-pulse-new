@@ -125,8 +125,8 @@ export class SHELL_ERROR_BOUNDARY extends Component<
         </p>
 
         <Button
-          size="sm"
-          variant="secondary"
+          size="SM"
+          intent="secondary"
           onClick={this.handleReloadTab}
         >
           <RefreshIcon size={14} />

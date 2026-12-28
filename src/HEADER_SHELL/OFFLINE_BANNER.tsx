@@ -9,21 +9,17 @@
  *   Render the slim top-shell connection and market-availability banner using
  *   live `DATA_HUB` selectors, `SHARED_LIB` session/chrome primitives, and
  *   pure `BANNER_STATE.ts` classification:
- *     - Subscribes to `useConnectionStatus`, `useMarketAvailability`, and
- *       `dataHubCoordinator` (zero legacy store/service imports).
- *     - Evaluates `getMarketSessionSnapshot()` so closed-market hours do not
- *       trigger false offline/stale alarms.
- *     - Emits `role="alert"` for error banners and `role="status"` for
- *       informational/warning states, with a guarded retry/reconnect button
- *       that prevents overlapping reconnect requests.
+ *     - Reads `useMarketAvailability()` directly (`MarketAvailabilityBanner | null`).
+ *     - Calls `dataHubCoordinator.reconnect()` on guarded Retry clicks.
+ *     - Refreshes session phase across IST market transitions via
+ *       `getNextSessionTransition()`.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  Live `ConnectionSummary` & `MarketAvailabilityBanner` from
- *              `../DATA_HUB`; session snapshot + `Button` / icons from
- *              `../SHARED_LIB`; `resolveShellBannerState` from `./BANNER_STATE`.
+ *   - Inputs:  `dataHubCoordinator`, `useConnectionStatus`,
+ *              `useMarketAvailability` from `../DATA_HUB`; session helpers +
+ *              `Button` / icons from `../SHARED_LIB`; `resolveShellBannerState`.
  *   - Exports: `OFFLINE_BANNER` (named) and `OfflineBannerProps`.
- *   - State:   Local `isRetrying` boolean (`useState`) + `isMountedRef`
- *              cleanup guard.
+ *   - State:   Local `isRetrying` flag + `nowMs` updated on session transitions.
  *
  * Connected Modules:
  *   - Consumed by: `APP_SHELL.tsx` (19/20) and `index.ts` (20/20).
@@ -41,6 +37,7 @@ import {
   AlertTriangleIcon,
   Button,
   getMarketSessionSnapshot,
+  getNextSessionTransition,
   RefreshIcon,
 } from "../SHARED_LIB";
 import { resolveShellBannerState } from "./BANNER_STATE";
@@ -57,6 +54,7 @@ export function OFFLINE_BANNER({ className = "" }: OfflineBannerProps) {
   const connection = useConnectionStatus();
   const availability = useMarketAvailability();
   const [isRetrying, setIsRetrying] = useState(false);
+  const [phaseTickMs, setPhaseTickMs] = useState<number>(() => Date.now());
   const mountedRef = useRef(true);
   const retryTimerRef = useRef<number | null>(null);
 
@@ -71,11 +69,24 @@ export function OFFLINE_BANNER({ className = "" }: OfflineBannerProps) {
     };
   }, []);
 
+  useEffect(() => {
+    const next = getNextSessionTransition(new Date(phaseTickMs));
+    const waitMs = next ? Math.max(1_000, Math.min(next.msUntil + 250, 3_600_000)) : 60_000;
+    const timer = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setPhaseTickMs(Date.now());
+      }
+    }, waitMs);
+    return () => window.clearTimeout(timer);
+  }, [phaseTickMs]);
+
   const handleRetry = useCallback(() => {
     if (isRetrying) return;
     setIsRetrying(true);
     try {
-      void dataHubCoordinator.reconnectDataHub();
+      dataHubCoordinator.reconnect();
+    } catch {
+      // Coordinator may reject when stopped; keep UI resilient.
     } finally {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
@@ -88,10 +99,10 @@ export function OFFLINE_BANNER({ className = "" }: OfflineBannerProps) {
     }
   }, [isRetrying]);
 
-  const sessionSnapshot = getMarketSessionSnapshot(new Date());
+  const sessionSnapshot = getMarketSessionSnapshot(new Date(phaseTickMs));
   const banner = resolveShellBannerState({
     connection,
-    availabilityBanner: availability.banner,
+    availabilityBanner: availability,
     sessionPhase: sessionSnapshot.phase,
   });
 
@@ -117,7 +128,7 @@ export function OFFLINE_BANNER({ className = "" }: OfflineBannerProps) {
     >
       <div className="sp-banner__content">
         <AlertTriangleIcon size={15} />
-        <p className="sp-banner__copy">
+        <p className="sp-banner__copy" title={banner.message}>
           <span className="sp-banner__title">{banner.title}:</span>
           <span>{banner.message}</span>
         </p>
@@ -125,8 +136,8 @@ export function OFFLINE_BANNER({ className = "" }: OfflineBannerProps) {
 
       {banner.retryable ? (
         <Button
-          size="xs"
-          variant="secondary"
+          size="XS"
+          intent="secondary"
           disabled={isRetrying}
           onClick={handleRetry}
           aria-label="Reconnect market feed"

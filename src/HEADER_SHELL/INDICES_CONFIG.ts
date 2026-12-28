@@ -9,20 +9,18 @@
  *   Define and freeze the canonical Indian index slots used by `INDICES_GRID`
  *   (Intraday tab) and `INDICES_TICKER` (non-Intraday tabs) without any
  *   hardcoded LTP, points, percentage change, or synthetic quote state:
- *     - Groups canonical symbols into `"core" | "sectoral" | "volatility"`.
+ *     - Uses canonical `DATA_HUB` symbols (`NIFTY`, `BANKNIFTY`, `FINNIFTY`,
+ *       `MIDCPNIFTY`, `SENSEX`, `INDIAVIX`, `NIFTY_IT`, etc.).
  *     - Resolves display labels and lookup keys deterministically against
- *       `MASTER_INDICES` and `UNIVERSE_STORE` from `../DATA_HUB`.
- *     - Provides slot filters (`GRID_INDICES`, `TICKER_INDICES`) and helper
- *       lookups (`findIndexConfig`, `resolveIndexLookupKeys`).
+ *       `ALL_MASTER_INDICES` and `universeStore` from `../DATA_HUB`.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  `MASTER_INDICES`, `UNIVERSE_STORE`, `MasterInstrument` from
+ *   - Inputs:  `ALL_MASTER_INDICES`, `universeStore`, `MasterInstrument` from
  *              `../DATA_HUB`.
  *   - Exports: `IndexGroupKey`, `IndexSlotKind`, `ShellIndexConfigItem`,
  *              `SHELL_INDICES_CONFIG`, `GRID_INDICES`, `TICKER_INDICES`,
  *              `findIndexConfig`, `resolveIndexLookupKeys`.
- *   - State:   Pure immutable constants (`Object.freeze`); zero runtime or
- *              quote state.
+ *   - State:   Pure immutable constants (`Object.freeze`); zero quote state.
  *
  * Connected Modules:
  *   - Consumed by: `INDEX_CARD.tsx` (10/20), `INDICES_GRID.tsx` (11/20),
@@ -31,8 +29,8 @@
  */
 
 import {
-  MASTER_INDICES,
-  UNIVERSE_STORE,
+  ALL_MASTER_INDICES,
+  universeStore,
   type MasterInstrument,
 } from "../DATA_HUB";
 
@@ -60,12 +58,12 @@ interface RawIndexSlotSpec {
 
 const RAW_INDEX_SPECS: readonly RawIndexSlotSpec[] = [
   {
-    symbol: "NIFTY 50",
+    symbol: "NIFTY",
     shortLabel: "NIFTY 50",
     fullLabel: "Nifty 50",
     group: "core",
     slots: "both",
-    aliases: ["NIFTY", "NIFTY50", "NSE_INDEX|Nifty 50"],
+    aliases: ["NIFTY 50", "NIFTY50", "NSE_INDEX|Nifty 50"],
   },
   {
     symbol: "SENSEX",
@@ -76,84 +74,84 @@ const RAW_INDEX_SPECS: readonly RawIndexSlotSpec[] = [
     aliases: ["BSE SENSEX", "SENSEX 30", "BSE_INDEX|SENSEX"],
   },
   {
-    symbol: "NIFTY BANK",
+    symbol: "BANKNIFTY",
     shortLabel: "BANKNIFTY",
     fullLabel: "Nifty Bank",
     group: "core",
     slots: "both",
-    aliases: ["BANKNIFTY", "BANK NIFTY", "NSE_INDEX|Nifty Bank"],
+    aliases: ["NIFTY BANK", "BANK NIFTY", "NSE_INDEX|Nifty Bank"],
   },
   {
-    symbol: "NIFTY FIN SERVICE",
+    symbol: "FINNIFTY",
     shortLabel: "FINNIFTY",
     fullLabel: "Nifty Fin Service",
     group: "core",
     slots: "both",
-    aliases: ["FINNIFTY", "FIN SERVICE", "NSE_INDEX|Nifty Fin Service"],
+    aliases: ["NIFTY FIN SERVICE", "FIN SERVICE", "NSE_INDEX|Nifty Fin Service"],
   },
   {
-    symbol: "NIFTY MID SELECT",
+    symbol: "MIDCPNIFTY",
     shortLabel: "MIDCPNIFTY",
     fullLabel: "Nifty Midcap Select",
     group: "core",
     slots: "both",
-    aliases: ["MIDCPNIFTY", "MIDCAP NIFTY", "NSE_INDEX|NIFTY MID SELECT"],
+    aliases: ["NIFTY MID SELECT", "MIDCAP NIFTY", "NSE_INDEX|NIFTY MID SELECT"],
   },
   {
-    symbol: "INDIA VIX",
+    symbol: "INDIAVIX",
     shortLabel: "INDIA VIX",
     fullLabel: "India VIX",
     group: "volatility",
     slots: "both",
-    aliases: ["VIX", "INDIAVIX", "NSE_INDEX|India VIX"],
+    aliases: ["INDIA VIX", "VIX", "NSE_INDEX|India VIX"],
   },
   {
-    symbol: "NIFTY IT",
+    symbol: "NIFTY_IT",
     shortLabel: "IT",
     fullLabel: "Nifty IT",
     group: "sectoral",
     slots: "ticker",
-    aliases: ["CNXIT", "NSE_INDEX|Nifty IT"],
+    aliases: ["NIFTY IT", "CNXIT", "NSE_INDEX|Nifty IT"],
   },
   {
-    symbol: "NIFTY AUTO",
+    symbol: "NIFTY_AUTO",
     shortLabel: "AUTO",
     fullLabel: "Nifty Auto",
     group: "sectoral",
     slots: "ticker",
-    aliases: ["CNXAUTO", "NSE_INDEX|Nifty Auto"],
+    aliases: ["NIFTY AUTO", "CNXAUTO", "NSE_INDEX|Nifty Auto"],
   },
   {
-    symbol: "NIFTY PHARMA",
+    symbol: "NIFTY_PHARMA",
     shortLabel: "PHARMA",
     fullLabel: "Nifty Pharma",
     group: "sectoral",
     slots: "ticker",
-    aliases: ["CNXPHARMA", "NSE_INDEX|Nifty Pharma"],
+    aliases: ["NIFTY PHARMA", "CNXPHARMA", "NSE_INDEX|Nifty Pharma"],
   },
   {
-    symbol: "NIFTY FMCG",
+    symbol: "NIFTY_FMCG",
     shortLabel: "FMCG",
     fullLabel: "Nifty FMCG",
     group: "sectoral",
     slots: "ticker",
-    aliases: ["CNXFMCG", "NSE_INDEX|Nifty FMCG"],
+    aliases: ["NIFTY FMCG", "CNXFMCG", "NSE_INDEX|Nifty FMCG"],
   },
   {
-    symbol: "NIFTY METAL",
+    symbol: "NIFTY_METAL",
     shortLabel: "METAL",
     fullLabel: "Nifty Metal",
     group: "sectoral",
     slots: "ticker",
-    aliases: ["CNXMETAL", "NSE_INDEX|Nifty Metal"],
+    aliases: ["NIFTY METAL", "CNXMETAL", "NSE_INDEX|Nifty Metal"],
   },
   {
-    symbol: "NIFTY ENERGY",
+    symbol: "NIFTY_ENERGY",
     shortLabel: "ENERGY",
     fullLabel: "Nifty Energy",
     group: "sectoral",
     slots: "ticker",
-    aliases: ["CNXENERGY", "NSE_INDEX|Nifty Energy"],
+    aliases: ["NIFTY ENERGY", "CNXENERGY", "NSE_INDEX|Nifty Energy"],
   },
 ];
 
@@ -172,8 +170,8 @@ function collectCatalogueAliases(symbol: string, aliases: readonly string[]): re
   add(symbol);
   for (const alias of aliases) add(alias);
 
-  const masterList: readonly MasterInstrument[] = Array.isArray(MASTER_INDICES)
-    ? MASTER_INDICES
+  const masterList: readonly MasterInstrument[] = Array.isArray(ALL_MASTER_INDICES)
+    ? ALL_MASTER_INDICES
     : [];
   const targetNorm = normalizeKey(symbol);
 
@@ -192,8 +190,8 @@ function collectCatalogueAliases(symbol: string, aliases: readonly string[]): re
   }
 
   const runtimeInstrument =
-    typeof UNIVERSE_STORE?.getInstrument === "function"
-      ? UNIVERSE_STORE.getInstrument(symbol)
+    typeof universeStore?.getInstrument === "function"
+      ? universeStore.getInstrument(symbol)
       : undefined;
   if (runtimeInstrument) {
     add(runtimeInstrument.symbol);

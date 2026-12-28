@@ -6,20 +6,19 @@
  * ============================================================================
  *
  * Single Responsibility:
- *   Render the mobile-only (`md:hidden`) IST date/time strip that ticks
- *   once per second with deterministic interval cleanup:
- *     - Displays `formatISTDate` and `formatISTClock` in `tabular-nums`.
- *     - Shows the current NSE/IST session phase pill (`OPEN`, `PRE_OPEN`,
- *       `POST_CLOSE`, `CLOSED`, `HOLIDAY`, `SPECIAL`) from `SHARED_LIB`.
- *     - Shows an honest connection LED (`Live` / `Stale` / `Syncing` / `Offline`)
- *       derived from `useConnectionStatus()` without fake status labels.
+ *   Render the mobile-only (`< 768px`) IST date/time strip cleanly without
+ *   running timers on desktop or hidden browser tabs:
+ *     - Displays `formatISTDate` and `formatISTClock` (already includes IST).
+ *     - Maps real lowercase `MarketSessionPhase` values from `SHARED_LIB`.
+ *     - Shows honest connection status (`Live` / `Standby` / `Stale` /
+ *       `Syncing` / `Idle` / `Offline`) from `connection.connectionStatus`.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  `useConnectionStatus` from `../DATA_HUB`; `formatISTClock`,
- *              `formatISTDate`, `getMarketSessionSnapshot` from `../SHARED_LIB`.
+ *              `formatISTDate`, `getMarketSessionSnapshot`, `useMediaQuery`
+ *              from `../SHARED_LIB`.
  *   - Exports: `MOBILE_DATETIME_BAR` (named) and `MobileDateTimeBarProps`.
- *   - State:   Local `nowMs` (`useState`) synced on a 1s interval and
- *              resumed cleanly on tab visibility change.
+ *   - State:   Local `nowMs` ticked every 1s only on mobile + visible tab.
  *
  * Connected Modules:
  *   - Consumed by: `APP_SHELL.tsx` (19/20) and `index.ts` (20/20).
@@ -34,6 +33,7 @@ import {
   formatISTDate,
   getMarketSessionSnapshot,
   type MarketSessionPhase,
+  useMediaQuery,
 } from "../SHARED_LIB";
 
 export interface MobileDateTimeBarProps {
@@ -42,13 +42,18 @@ export interface MobileDateTimeBarProps {
 
 function phaseBadgeClass(phase: MarketSessionPhase): string {
   switch (phase) {
-    case "OPEN":
+    case "continuous":
+    case "muhurat-live":
       return "sp-phase-pill--open";
-    case "PRE_OPEN":
+    case "pre-open-order-entry":
+    case "pre-open-matching":
+    case "pre-open-buffer":
+    case "pre-market":
       return "sp-phase-pill--pre";
-    case "POST_CLOSE":
+    case "closing-vwap":
+    case "post-close":
       return "sp-phase-pill--post";
-    case "SPECIAL":
+    case "muhurat-tba":
       return "sp-phase-pill--special";
     default:
       return "";
@@ -57,16 +62,26 @@ function phaseBadgeClass(phase: MarketSessionPhase): string {
 
 function formatPhaseLabel(phase: MarketSessionPhase): string {
   switch (phase) {
-    case "OPEN":
+    case "continuous":
       return "Market Open";
-    case "PRE_OPEN":
+    case "muhurat-live":
+      return "Muhurat Live";
+    case "muhurat-tba":
+      return "Muhurat TBA";
+    case "pre-open-order-entry":
+    case "pre-open-matching":
+    case "pre-open-buffer":
       return "Pre-Open";
-    case "POST_CLOSE":
+    case "pre-market":
+      return "Pre-Market";
+    case "closing-vwap":
+      return "Closing";
+    case "post-close":
       return "Post-Close";
-    case "SPECIAL":
-      return "Special Session";
-    case "HOLIDAY":
+    case "holiday":
       return "NSE Holiday";
+    case "weekend":
+      return "Weekend";
     default:
       return "Closed";
   }
@@ -78,60 +93,89 @@ function formatPhaseLabel(phase: MarketSessionPhase): string {
 export function MOBILE_DATETIME_BAR({
   className = "",
 }: MobileDateTimeBarProps) {
+  const isMobile = useMediaQuery("(max-width: 767px)");
   const connection = useConnectionStatus();
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    setNowMs(Date.now());
-    const intervalId = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
+    if (!isMobile) return undefined;
 
+    let intervalId: number | null = null;
+
+    const startTimer = () => {
+      if (intervalId !== null) return;
+      intervalId = window.setInterval(() => setNowMs(Date.now()), 1000);
+    };
+    const stopTimer = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
     const handleVisibility = () => {
       if (document.visibilityState === "visible") {
         setNowMs(Date.now());
+        startTimer();
+      } else {
+        stopTimer();
       }
     };
+
+    if (document.visibilityState === "visible") {
+      startTimer();
+    }
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
-      window.clearInterval(intervalId);
+      stopTimer();
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, []);
+  }, [isMobile]);
+
+  if (!isMobile) {
+    return null;
+  }
 
   const nowDate = new Date(nowMs);
   const snapshot = getMarketSessionSnapshot(nowDate);
-  const isLive =
-    connection.status === "connected" &&
-    snapshot.phase === "OPEN" &&
-    !connection.isFeedStale;
+  const connStatus = connection.connectionStatus;
+  const isHealthyConn = connStatus === "connected" || connStatus === "live";
+  const isSyncing = connStatus === "connecting" || connStatus === "reconnecting";
+  const isStale = connection.isFeedStale || connStatus === "stale" || connStatus === "degraded";
+  const isLive = isHealthyConn && snapshot.isOpen && !isStale;
 
   const statusTone = isLive
     ? "live"
-    : connection.isFeedStale
+    : isStale
       ? "stale"
-      : connection.status === "connecting"
+      : isSyncing
         ? "connecting"
-        : "offline";
+        : isHealthyConn
+          ? "live"
+          : "offline";
 
   const statusLabel = isLive
     ? "Live"
-    : connection.isFeedStale
+    : isStale
       ? "Stale"
-      : connection.status === "connecting"
+      : isSyncing
         ? "Syncing"
-        : "Offline";
+        : isHealthyConn
+          ? "Standby"
+          : connStatus === "idle"
+            ? "Idle"
+            : "Offline";
 
   return (
     <div
+      role="group"
       className={`sp-datetime-bar ${className}`.trim()}
       aria-label="Indian Standard Time and market session status"
     >
       <div className="sp-datetime-bar__group sp-num">
         <span>{formatISTDate(nowDate)}</span>
         <span aria-hidden="true">·</span>
-        <span>{formatISTClock(nowDate)} IST</span>
+        <span>{formatISTClock(nowDate)}</span>
       </div>
 
       <div className="sp-datetime-bar__group">

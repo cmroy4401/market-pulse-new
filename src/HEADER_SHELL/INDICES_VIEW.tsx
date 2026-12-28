@@ -7,24 +7,23 @@
  *
  * Single Responsibility:
  *   Render the searchable, accordion-expandable Indian index directory using
- *   `buildIndicesViewSections`, `MASTER_INDICES`, `useMarketStore`, and
- *   `SHARED_LIB` primitives (`StockLogoBadge`, `SearchIcon`, `ChevronDownIcon`,
- *   `fmtPrice`, `fmtPct`, `DEFAULT_MISSING_DISPLAY`):
- *     - Filters across symbols, labels, instrument keys, and aliases without
- *       fabricating LTP or delta values.
- *     - Exposes accessible `aria-expanded` section headers and an explicit
- *       empty-search state.
- *     - Forwards optional `onSelectIndex(symbol)` callbacks.
+ *   `ALL_MASTER_INDICES`, per-row `useSpotQuote`, and `SHARED_LIB` primitives:
+ *     - Removes whole-store `state.quotes` subscription from the parent so
+ *       single-symbol ticks only re-render that one row.
+ *     - Auto-expands sections when searching so matches (including `VIX`)
+ *       are always visible immediately.
+ *     - Uses unique `key={row.symbol}` (safe for shared `FINNIFTY` /
+ *       `NIFTY_FIN_SERVICE` instrumentKey), accessible `aria-controls` +
+ *       panel `id`, chevron rotation, decorative `StockLogoBadge`, and live
+ *       availability label.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  `MASTER_INDICES`, `useMarketStore`, `useSpotQuote` from
- *              `../DATA_HUB`; `ChevronDownIcon`, `DEFAULT_MISSING_DISPLAY`,
- *              `fmtPct`, `fmtPrice`, `SearchIcon`, `StockLogoBadge` from
- *              `../SHARED_LIB`; `buildIndicesViewSections` from
- *              `./INDICES_VIEW_MODEL`.
+ *   - Inputs:  `ALL_MASTER_INDICES`, `useSpotQuote` from `../DATA_HUB`;
+ *              `ChevronDownIcon`, `DEFAULT_MISSING_DISPLAY`, `fmtPct`,
+ *              `fmtPrice`, `SearchIcon`, `StockLogoBadge` from `../SHARED_LIB`;
+ *              `buildIndicesViewSections` from `./INDICES_VIEW_MODEL`.
  *   - Exports: `INDICES_VIEW` (named) and `IndicesViewProps`.
- *   - State:   Local `query` string (`useState`) and `openSections` map
- *              (`Record<string, boolean>`).
+ *   - State:   Local `query` string and `openSections` map.
  *
  * Connected Modules:
  *   - Consumed by: `index.ts` (20/20) and optional directory drawers.
@@ -32,8 +31,8 @@
  * ============================================================================
  */
 
-import { useMemo, useState } from "react";
-import { MASTER_INDICES, useMarketStore, useSpotQuote } from "../DATA_HUB";
+import { memo, useMemo, useState } from "react";
+import { ALL_MASTER_INDICES, useSpotQuote } from "../DATA_HUB";
 import {
   ChevronDownIcon,
   DEFAULT_MISSING_DISPLAY,
@@ -57,19 +56,24 @@ interface IndexRowItemProps {
   readonly onSelect?: (symbol: string) => void;
 }
 
-function IndexRowItem({ row, onSelect }: IndexRowItemProps) {
+const EMPTY_QUOTES = Object.freeze({});
+
+const IndexRowItem = memo(function IndexRowItem({
+  row,
+  onSelect,
+}: IndexRowItemProps) {
   const spotQuote = useSpotQuote(row.symbol);
-  const effectiveQuote = spotQuote ?? row.quote;
 
   const ltp =
-    typeof effectiveQuote?.ltp === "number" && Number.isFinite(effectiveQuote.ltp)
-      ? effectiveQuote.ltp
-      : row.ltp;
+    typeof spotQuote?.ltp === "number" && Number.isFinite(spotQuote.ltp)
+      ? spotQuote.ltp
+      : null;
   const pct =
-    typeof effectiveQuote?.changePercent === "number" &&
-    Number.isFinite(effectiveQuote.changePercent)
-      ? effectiveQuote.changePercent
-      : row.changePercent;
+    typeof spotQuote?.changePct === "number" &&
+    Number.isFinite(spotQuote.changePct)
+      ? spotQuote.changePct
+      : null;
+  const isAvailable = ltp !== null;
 
   const toneClass =
     pct === null || pct === 0
@@ -78,13 +82,8 @@ function IndexRowItem({ row, onSelect }: IndexRowItemProps) {
         ? "sp-delta--up"
         : "sp-delta--down";
 
-  return (
-    <button
-      type="button"
-      onClick={() => onSelect?.(row.symbol)}
-      className="sp-index-card"
-      style={{ width: "100%" }}
-    >
+  const content = (
+    <>
       <div className="sp-index-card__top">
         <span
           style={{
@@ -94,7 +93,7 @@ function IndexRowItem({ row, onSelect }: IndexRowItemProps) {
             minWidth: 0,
           }}
         >
-          <StockLogoBadge symbol={row.symbol} size={20} />
+          <StockLogoBadge symbol={row.symbol} size={20} decorative />
           <span className="sp-index-card__label">{row.label}</span>
         </span>
         <span className="sp-index-card__ltp sp-num">
@@ -104,25 +103,43 @@ function IndexRowItem({ row, onSelect }: IndexRowItemProps) {
 
       <div className="sp-index-card__bottom">
         <span className="sp-delta--flat" style={{ fontSize: 11 }}>
-          {row.available ? row.symbol : "Quote unavailable"}
+          {isAvailable ? row.symbol : "Quote unavailable"}
         </span>
         <span className={`sp-index-card__delta sp-num ${toneClass}`}>
           {pct !== null ? fmtPct(pct) : DEFAULT_MISSING_DISPLAY}
         </span>
       </div>
+    </>
+  );
+
+  if (!onSelect) {
+    return (
+      <div className="sp-index-card" style={{ width: "100%" }}>
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(row.symbol)}
+      className="sp-index-card"
+      style={{ width: "100%" }}
+    >
+      {content}
     </button>
   );
-}
+});
 
 /**
- * Searchable, expandable index directory backed by `MASTER_INDICES` and live
- * `DATA_HUB` quotes.
+ * Searchable, expandable index directory backed by `ALL_MASTER_INDICES` and
+ * per-row live `DATA_HUB` quotes.
  */
 export function INDICES_VIEW({
   onSelectIndex,
   className = "",
 }: IndicesViewProps) {
-  const quotes = useMarketStore((state) => state.quotes);
   const [query, setQuery] = useState("");
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     broad: true,
@@ -131,9 +148,11 @@ export function INDICES_VIEW({
   });
 
   const sections = useMemo(
-    () => buildIndicesViewSections(quotes, MASTER_INDICES, query),
-    [quotes, query],
+    () => buildIndicesViewSections(EMPTY_QUOTES, ALL_MASTER_INDICES, query),
+    [query],
   );
+
+  const isSearching = query.trim().length > 0;
 
   const totalMatches = useMemo(
     () => sections.reduce((sum, sec) => sum + sec.rows.length, 0),
@@ -153,17 +172,7 @@ export function INDICES_VIEW({
       className={`sp-indices-view ${className}`.trim()}
       style={{ display: "flex", flexDirection: "column", gap: 10 }}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          padding: "8px 10px",
-          borderRadius: "var(--radius-sm, 6px)",
-          border: "1px solid var(--line)",
-          background: "var(--surface-card)",
-        }}
-      >
+      <div className="sp-indices-search">
         <SearchIcon size={15} />
         <input
           type="search"
@@ -171,15 +180,7 @@ export function INDICES_VIEW({
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Search indices (NIFTY, BANK, VIX, IT...)"
           aria-label="Search indices"
-          style={{
-            flex: 1,
-            minWidth: 0,
-            border: 0,
-            background: "transparent",
-            color: "var(--text)",
-            fontSize: "var(--text-dense, 13px)",
-            outline: "none",
-          }}
+          className="sp-indices-search__input"
         />
         <span className="sp-num sp-delta--flat" style={{ fontSize: 11 }}>
           {totalMatches}
@@ -199,7 +200,11 @@ export function INDICES_VIEW({
         </div>
       ) : (
         sections.map((section) => {
-          const isOpen = openSections[section.key] ?? true;
+          if (isSearching && section.rows.length === 0) {
+            return null;
+          }
+          const isOpen = isSearching ? true : (openSections[section.key] ?? true);
+          const panelId = `sp-indices-panel-${section.key}`;
           return (
             <div
               key={section.key}
@@ -213,20 +218,9 @@ export function INDICES_VIEW({
               <button
                 type="button"
                 aria-expanded={isOpen}
+                aria-controls={panelId}
                 onClick={() => toggleSection(section.key)}
-                style={{
-                  width: "100%",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "10px 12px",
-                  border: 0,
-                  background: "var(--surface-raised)",
-                  color: "var(--text)",
-                  fontSize: "var(--text-caption, 12px)",
-                  fontWeight: 700,
-                  cursor: "pointer",
-                }}
+                className="sp-indices-accordion__trigger"
               >
                 <span>
                   {section.title}{" "}
@@ -234,11 +228,17 @@ export function INDICES_VIEW({
                     ({section.rows.length})
                   </span>
                 </span>
-                <ChevronDownIcon size={15} />
+                <span
+                  aria-hidden="true"
+                  className={`sp-indices-accordion__chevron${isOpen ? " is-open" : ""}`}
+                >
+                  <ChevronDownIcon size={15} />
+                </span>
               </button>
 
               {isOpen ? (
                 <div
+                  id={panelId}
                   style={{
                     display: "grid",
                     gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
@@ -248,7 +248,7 @@ export function INDICES_VIEW({
                 >
                   {section.rows.map((row) => (
                     <IndexRowItem
-                      key={row.instrumentKey}
+                      key={row.symbol}
                       row={row}
                       onSelect={onSelectIndex}
                     />

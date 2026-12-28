@@ -6,15 +6,15 @@
  * ============================================================================
  *
  * Single Responsibility:
- *   Transform live `Quote` records and `MASTER_INDICES` catalogue entries into
- *   deterministically grouped, searchable, and sorted directory sections
- *   (`Broad Market`, `Sectoral`, `Thematic / Volatility`) with zero React,
- *   DOM, or fabricated market numbers:
- *     - Normalizes alias/instrument-key lookups without mutating input maps.
- *     - Marks missing or non-finite quotes as `available: false` and sorts
- *       them deterministically after available instruments.
- *     - Filters across symbol, label, category, and alias tokens for
- *       `INDICES_VIEW.tsx`.
+ *   Transform `ALL_MASTER_INDICES` catalogue entries (and optional live `Quote`
+ *   records) into deterministically grouped, searchable, and sorted directory
+ *   sections (`Broad Market`, `Sectoral`, `Thematic & Volatility`):
+ *     - Uses real `MasterInstrument.name` (not nonexistent `.label`) and real
+ *       `Quote.changePts` / `Quote.changePct`.
+ *     - Classifies sections primarily by `item.category` (`core-index` and
+ *       `extended-index` -> `"broad"`, `INDIAVIX` & thematic allowlist ->
+ *       `"thematic"`, `sector-index` -> `"sectoral"`) — no substring `"IT"`
+ *       misclassification bugs.
  *
  * Inputs / Exports / In-Memory State:
  *   - Inputs:  `MasterInstrument`, `Quote` from `../DATA_HUB`.
@@ -58,6 +58,15 @@ const SECTION_META: readonly {
   { key: "thematic", title: "Thematic & Volatility" },
 ]);
 
+const THEMATIC_SYMBOLS: ReadonlySet<string> = new Set([
+  "INDIAVIX",
+  "NIFTY_PSE",
+  "NIFTY_DEFENCE",
+  "NIFTY_INDIA_MFG",
+  "NIFTY_COMMODITIES",
+  "NIFTY_CONSUMPTION",
+]);
+
 function normalizeKey(value: string): string {
   return value.trim().toUpperCase().replace(/\s+/g, " ");
 }
@@ -67,38 +76,14 @@ function readFiniteNumber(value: unknown): number | null {
 }
 
 function classifySection(item: MasterInstrument): IndicesSectionKey {
-  const hay = normalizeKey(
-    `${item.symbol ?? ""} ${item.label ?? ""} ${item.category ?? ""}`,
-  );
-  if (
-    hay.includes("VIX") ||
-    hay.includes("CPSE") ||
-    hay.includes("PSE") ||
-    hay.includes("MNC") ||
-    hay.includes("COMMODIT") ||
-    hay.includes("INDIA MFG") ||
-    hay.includes("THEMATIC")
-  ) {
+  const sym = normalizeKey(item.symbol ?? "").replace(/\s+/g, "_");
+  if (THEMATIC_SYMBOLS.has(sym)) {
     return "thematic";
   }
-  if (
-    hay.includes("BANK") ||
-    hay.includes("IT") ||
-    hay.includes("AUTO") ||
-    hay.includes("PHARMA") ||
-    hay.includes("FMCG") ||
-    hay.includes("METAL") ||
-    hay.includes("ENERGY") ||
-    hay.includes("REALTY") ||
-    hay.includes("MEDIA") ||
-    hay.includes("PSU") ||
-    hay.includes("FIN SERVICE") ||
-    hay.includes("HEALTHCARE") ||
-    hay.includes("CONSUMER") ||
-    hay.includes("OIL") ||
-    hay.includes("INFRA") ||
-    hay.includes("SECTOR")
-  ) {
+  if (item.category === "core-index" || item.category === "extended-index") {
+    return "broad";
+  }
+  if (item.category === "sector-index") {
     return "sectoral";
   }
   return "broad";
@@ -150,7 +135,7 @@ function compareRows(a: IndicesDirectoryRow, b: IndicesDirectoryRow): number {
 
 /**
  * Builds deterministically grouped, filtered, and sorted index directory
- * sections from live quotes and the canonical index catalogue.
+ * sections from quotes (optional) and the canonical index catalogue.
  */
 export function buildIndicesViewSections(
   quotes: Readonly<Record<string, Quote | undefined>>,
@@ -158,7 +143,8 @@ export function buildIndicesViewSections(
   searchQuery: string,
 ): readonly IndicesDirectorySection[] {
   const query = normalizeKey(searchQuery);
-  const lookup = buildQuoteLookup(quotes);
+  const hasQuotes = Object.keys(quotes).length > 0;
+  const lookup = hasQuotes ? buildQuoteLookup(quotes) : null;
 
   const buckets: Record<IndicesSectionKey, IndicesDirectoryRow[]> = {
     broad: [],
@@ -170,20 +156,20 @@ export function buildIndicesViewSections(
     const symbol = String(item.symbol ?? "").trim();
     if (!symbol) continue;
 
-    const label = String(item.label ?? symbol).trim();
+    const label = String(item.name ?? symbol).trim();
     const aliasText = Array.isArray(item.aliases) ? item.aliases.join(" ") : "";
 
     if (query) {
       const haystack = normalizeKey(
-        `${symbol} ${label} ${item.instrumentKey ?? ""} ${aliasText}`,
+        `${symbol} ${label} ${item.instrumentKey ?? ""} ${item.sector ?? ""} ${aliasText}`,
       );
       if (!haystack.includes(query)) continue;
     }
 
-    const quote = matchQuote(item, lookup);
+    const quote = lookup ? matchQuote(item, lookup) : null;
     const ltp = readFiniteNumber(quote?.ltp);
-    const change = readFiniteNumber(quote?.change);
-    const changePercent = readFiniteNumber(quote?.changePercent);
+    const change = readFiniteNumber(quote?.changePts);
+    const changePercent = readFiniteNumber(quote?.changePct);
     const available = quote !== null && ltp !== null;
 
     const section = classifySection(item);

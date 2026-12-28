@@ -7,23 +7,25 @@
  *
  * Single Responsibility:
  *   Render the sticky Stock Pulse top header bar without fake taglines,
- *   hardcoded metrics, or legacy store/service imports:
+ *   hardcoded metrics, or tick-storm re-renders:
  *     - Brand mark + "STOCK PULSE" wordmark linking to `DEFAULT_ROUTE`.
- *     - Desktop IST date/clock readout (`tabular-nums`) and live session phase
- *       pill (`OPEN`, `PRE_OPEN`, `POST_CLOSE`, `CLOSED`, `HOLIDAY`, `SPECIAL`).
- *     - Honest feed-status LED with `.sp-sonar` pulse ONLY when connected,
- *       market phase is `OPEN`, and `!connection.isFeedStale`.
+ *     - Desktop IST date/clock readout (`formatISTClock` already includes IST)
+ *       and live NSE/BSE `MarketSessionPhase` pill.
+ *     - Honest feed-status LED reading `connection.connectionStatus` with
+ *       `.sp-sonar` pulse ONLY when connected/live, `snapshot.isOpen`, and
+ *       `!connection.isFeedStale`.
+ *     - Reads `marketStore.getState().lastTickAt` inside the 1s clock tick to
+ *       avoid re-rendering the entire header on every quote tick batch.
  *     - `ThemeToggle` from `../SHARED_LIB` and `<ALERT_NOTIFICATION_CENTER />`.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  `useConnectionStatus`, `useMarketStoreMeta` from `../DATA_HUB`;
+ *   - Inputs:  `marketStore`, `useConnectionStatus` from `../DATA_HUB`;
  *              `ThemeToggle`, `formatISTClock`, `formatISTDate`,
  *              `getMarketSessionSnapshot` from `../SHARED_LIB`;
- *              `ALERT_NOTIFICATION_CENTER` from `./ALERT_NOTIFICATION_CENTER`;
- *              `DEFAULT_ROUTE` from `./NAV_ROUTES`.
+ *              `ALERT_NOTIFICATION_CENTER`, `DEFAULT_ROUTE`.
  *   - Exports: `APP_HEADER` (named) and `AppHeaderProps`.
- *   - State:   Local `nowMs` (`useState`) ticked on a 1s interval + synced on
- *              `visibilitychange`, plus deterministic unmount cleanup.
+ *   - State:   Local `nowMs` (`useState`) ticked on a 1s interval paused while
+ *              tab is hidden.
  *
  * Connected Modules:
  *   - Consumed by: `APP_SHELL.tsx` (19/20) and `index.ts` (20/20).
@@ -35,7 +37,7 @@
 
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { useConnectionStatus, useMarketStoreMeta } from "../DATA_HUB";
+import { marketStore, useConnectionStatus } from "../DATA_HUB";
 import {
   formatISTClock,
   formatISTDate,
@@ -52,13 +54,18 @@ export interface AppHeaderProps {
 
 function phaseClassName(phase: MarketSessionPhase): string {
   switch (phase) {
-    case "OPEN":
+    case "continuous":
+    case "muhurat-live":
       return "sp-phase-pill--open";
-    case "PRE_OPEN":
+    case "pre-open-order-entry":
+    case "pre-open-matching":
+    case "pre-open-buffer":
+    case "pre-market":
       return "sp-phase-pill--pre";
-    case "POST_CLOSE":
+    case "closing-vwap":
+    case "post-close":
       return "sp-phase-pill--post";
-    case "SPECIAL":
+    case "muhurat-tba":
       return "sp-phase-pill--special";
     default:
       return "";
@@ -67,16 +74,26 @@ function phaseClassName(phase: MarketSessionPhase): string {
 
 function phaseLabel(phase: MarketSessionPhase): string {
   switch (phase) {
-    case "OPEN":
+    case "continuous":
       return "OPEN";
-    case "PRE_OPEN":
+    case "muhurat-live":
+      return "MUHURAT LIVE";
+    case "muhurat-tba":
+      return "MUHURAT TBA";
+    case "pre-open-order-entry":
+    case "pre-open-matching":
+    case "pre-open-buffer":
       return "PRE-OPEN";
-    case "POST_CLOSE":
+    case "pre-market":
+      return "PRE-MARKET";
+    case "closing-vwap":
+      return "CLOSING";
+    case "post-close":
       return "POST-CLOSE";
-    case "SPECIAL":
-      return "SPECIAL";
-    case "HOLIDAY":
+    case "holiday":
       return "HOLIDAY";
+    case "weekend":
+      return "WEEKEND";
     default:
       return "CLOSED";
   }
@@ -88,55 +105,99 @@ function phaseLabel(phase: MarketSessionPhase): string {
  */
 export function APP_HEADER({ className = "" }: AppHeaderProps) {
   const connection = useConnectionStatus();
-  const meta = useMarketStoreMeta();
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [clockState, setClockState] = useState<{ nowMs: number; lastTickAt: number | null }>(
+    () => ({
+      nowMs: Date.now(),
+      lastTickAt: marketStore.getState().lastTickAt,
+    })
+  );
 
   useEffect(() => {
-    setNowMs(Date.now());
-    const timerId = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
+    let timerId: number | null = null;
+
+    const sample = () => {
+      setClockState({
+        nowMs: Date.now(),
+        lastTickAt: marketStore.getState().lastTickAt,
+      });
+    };
+
+    const startTimer = () => {
+      if (timerId !== null) return;
+      timerId = window.setInterval(sample, 1000);
+    };
+
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
 
     const handleVisibility = () => {
       if (document.visibilityState === "visible") {
-        setNowMs(Date.now());
+        sample();
+        startTimer();
+      } else {
+        stopTimer();
       }
     };
+
+    if (document.visibilityState === "visible") {
+      startTimer();
+    }
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
-      window.clearInterval(timerId);
+      stopTimer();
       document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, []);
 
-  const nowDate = new Date(nowMs);
+  const nowDate = new Date(clockState.nowMs);
   const snapshot = getMarketSessionSnapshot(nowDate);
-  const isLiveOpen =
-    connection.status === "connected" &&
-    snapshot.phase === "OPEN" &&
-    !connection.isFeedStale;
+  const connStatus = connection.connectionStatus;
+  const isHealthyConn = connStatus === "connected" || connStatus === "live";
+  const isSyncing = connStatus === "connecting" || connStatus === "reconnecting";
+  const isStale = connection.isFeedStale || connStatus === "stale" || connStatus === "degraded";
+  const isLiveOpen = isHealthyConn && snapshot.isOpen && !isStale;
 
   const statusTone = isLiveOpen
     ? "live"
-    : connection.isFeedStale
+    : isStale
       ? "stale"
-      : connection.status === "connecting"
+      : isSyncing
         ? "connecting"
-        : "offline";
+        : isHealthyConn
+          ? "live"
+          : "offline";
 
   const statusLabel = isLiveOpen
     ? "LIVE"
-    : connection.isFeedStale
+    : isStale
       ? "STALE"
-      : connection.status === "connecting"
+      : isSyncing
         ? "SYNC"
-        : "OFFLINE";
+        : isHealthyConn
+          ? "STANDBY"
+          : connStatus === "idle"
+            ? "IDLE"
+            : "OFFLINE";
 
-  const latencyLabel =
-    typeof meta.lastTickAgeMs === "number" && Number.isFinite(meta.lastTickAgeMs)
-      ? `${Math.max(0, Math.round(meta.lastTickAgeMs / 100) / 10)}s`
+  const lastTickAgeMs =
+    typeof clockState.lastTickAt === "number" && Number.isFinite(clockState.lastTickAt)
+      ? Math.max(0, clockState.nowMs - clockState.lastTickAt)
       : null;
+  const latencyLabel =
+    lastTickAgeMs !== null ? `${Math.round(lastTickAgeMs / 100) / 10}s` : null;
+
+  const phaseTitle =
+    snapshot.dayStatus.holiday?.name ??
+    snapshot.dayStatus.specialSession?.name ??
+    snapshot.casPhase?.label ??
+    undefined;
+
+  const statusTitle = connection.availability?.message ?? `Feed status: ${statusLabel}`;
 
   return (
     <header className={`sp-header ${className}`.trim()}>
@@ -149,18 +210,18 @@ export function APP_HEADER({ className = "" }: AppHeaderProps) {
           <span className="sp-header__mark" aria-hidden="true">
             SP
           </span>
-          <span>STOCK PULSE</span>
+          <span className="sp-header__wordmark">STOCK PULSE</span>
         </Link>
 
         <div className="sp-header__clock sp-num">
           <span>{formatISTDate(nowDate)}</span>
           <span aria-hidden="true">·</span>
-          <span>{formatISTClock(nowDate)} IST</span>
+          <span>{formatISTClock(nowDate)}</span>
         </div>
 
         <span
           className={`sp-phase-pill ${phaseClassName(snapshot.phase)}`.trim()}
-          title={snapshot.reason ?? undefined}
+          title={phaseTitle}
         >
           {phaseLabel(snapshot.phase)}
         </span>
@@ -169,7 +230,7 @@ export function APP_HEADER({ className = "" }: AppHeaderProps) {
       <div className="sp-header__right">
         <span
           className={`sp-status-dot sp-status-dot--${statusTone}`}
-          title={connection.lastError ?? `Feed status: ${statusLabel}`}
+          title={statusTitle}
         >
           <span
             className={`sp-status-dot__led ${isLiveOpen ? "sp-sonar" : ""}`.trim()}

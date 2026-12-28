@@ -41,11 +41,9 @@ import {
   crossDown,
   crossUp,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   prevDayLevels,
   sessionVwap,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface VwapGapFillConfig {
@@ -74,17 +72,23 @@ export const DEFAULT_VWAP_GAP_FILL_CONFIG: VwapGapFillConfig = Object.freeze({
 
 function findSessionOpenPrice(frame: FeatureFrame, barIndex: number): number {
   const keys = frame.istDayKeys;
-  if (!keys || keys.length <= barIndex) return frame.open[0];
+  if (!keys || keys.length <= barIndex) return NaN;
   const active = keys[barIndex];
-  if (active <= 0) return frame.open[0];
+  if (active <= 0) return NaN;
+  let startIdx = 0;
   for (let i = barIndex; i >= 0; i -= 1) {
     const k = keys[i];
     if (k > 0 && k !== active) {
-      const next = i + 1;
-      return next <= barIndex ? frame.open[next] : frame.open[barIndex];
+      startIdx = i + 1;
+      break;
     }
   }
-  return frame.open[0];
+  for (let i = startIdx; i <= barIndex; i += 1) {
+    if (frame.validMask[i] === 1 && keys[i] === active && Number.isFinite(frame.open[i])) {
+      return frame.open[i];
+    }
+  }
+  return NaN;
 }
 
 function buildTargets(
@@ -98,10 +102,12 @@ function buildTargets(
   const sign = direction === "LONG" ? 1 : -1;
   const gapDist = Math.abs(pdcTarget - entry);
   const t1Dist = Math.max(risk * cfg.t1R, gapDist);
+  const t2Dist = Math.max(risk * cfg.t2R, t1Dist + 0.5 * risk);
+  const t3Dist = Math.max(risk * cfg.t3R, t2Dist + 0.5 * risk);
   return [
-    { label: "T1", price: entry + sign * t1Dist, rMultiple: t1Dist / risk },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * t1Dist, rr: t1Dist / risk },
+    { label: "T2", price: entry + sign * t2Dist, rr: t2Dist / risk },
+    { label: "T3", price: entry + sign * t3Dist, rr: t3Dist / risk },
   ];
 }
 
@@ -114,12 +120,14 @@ export function evaluateVwapGapFill(
   const len = frame.length;
   if (len < 2) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (barIndex < 1) return { kind: "NONE", id, asOfMs: frame.timestampsMs[barIndex] ?? 0, reason: "INSUFFICIENT_BARS" };
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -173,7 +181,7 @@ export function evaluateVwapGapFill(
       ? Math.min(sliced.low[barIndex], vwapVal) - atrVal * cfg.slAtrBuffer
       : Math.max(sliced.high[barIndex], vwapVal) + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, pdc, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

@@ -37,9 +37,7 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface BullFlagConfig {
@@ -84,9 +82,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -101,12 +99,14 @@ export function evaluateBullFlag(
   const needed = cfg.impulseBars + cfg.flagBars + 1;
   if (len < needed) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
-  const barIndex = Math.max(needed - 1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (barIndex < needed - 1) return { kind: "NONE", id, asOfMs: frame.timestampsMs[barIndex] ?? 0, reason: "INSUFFICIENT_BARS" };
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -118,6 +118,16 @@ export function evaluateBullFlag(
 
   const flagStart = barIndex - cfg.flagBars;
   const impStart = flagStart - cfg.impulseBars;
+  const sessionKey = sliced.istDayKeys[barIndex];
+  if (sessionKey <= 0 || flagStart <= impStart) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_SESSION_OR_WINDOW" };
+  }
+
+  for (let i = impStart; i <= barIndex; i += 1) {
+    if (sliced.validMask[i] !== 1 || sliced.istDayKeys[i] !== sessionKey) {
+      return { kind: "NONE", id, asOfMs, reason: "CROSS_SESSION_OR_INVALID_BAR" };
+    }
+  }
 
   let flagHigh = -Infinity;
   let flagLow = Infinity;
@@ -127,11 +137,15 @@ export function evaluateBullFlag(
   }
 
   const flagRange = flagHigh - flagLow;
-  if (!Number.isFinite(flagRange) || flagRange > atrVal * cfg.maxFlagRangeAtr) {
+  if (
+    !Number.isFinite(flagRange) ||
+    flagRange <= 0 ||
+    flagRange > atrVal * cfg.maxFlagRangeAtr
+  ) {
     return { kind: "NONE", id, asOfMs, reason: "FLAG_RANGE_TOO_WIDE" };
   }
 
-  const impDelta = sliced.close[flagStart] - sliced.open[impStart];
+  const impDelta = sliced.close[flagStart - 1] - sliced.open[impStart];
   const close = sliced.close[barIndex];
 
   const isBullFlag = impDelta >= atrVal * cfg.minImpulseAtr && close > flagHigh;
@@ -147,7 +161,7 @@ export function evaluateBullFlag(
       ? flagLow - atrVal * cfg.slAtrBuffer
       : flagHigh + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

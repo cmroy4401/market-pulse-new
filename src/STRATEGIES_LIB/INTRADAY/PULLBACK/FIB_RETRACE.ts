@@ -38,10 +38,8 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
   swingPoints,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface FibRetraceConfig {
@@ -94,10 +92,12 @@ function buildTargets(
   const sign = direction === "LONG" ? 1 : -1;
   const structDist = Math.abs(swingTarget - entry);
   const t1Dist = Math.max(risk * cfg.t1R, structDist);
+  const t2Dist = Math.max(risk * cfg.t2R, t1Dist + 0.5 * risk);
+  const t3Dist = Math.max(risk * cfg.t3R, t2Dist + 0.5 * risk);
   return [
-    { label: "T1", price: entry + sign * t1Dist, rMultiple: t1Dist / risk },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * t1Dist, rr: t1Dist / risk },
+    { label: "T2", price: entry + sign * t2Dist, rr: t2Dist / risk },
+    { label: "T3", price: entry + sign * t3Dist, rr: t3Dist / risk },
   ];
 }
 
@@ -114,12 +114,13 @@ export function evaluateFibRetrace(
     return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
   }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -129,21 +130,26 @@ export function evaluateFibRetrace(
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
   }
 
-  const swings = swingPoints(sliced, k);
-  const maxConfirmedIdx = barIndex - k;
+  const swings = swingPoints(sliced, k, k);
   let lastSwlIdx = -1;
   let lastSwlPrice = NaN;
   let lastSwhIdx = -1;
   let lastSwhPrice = NaN;
+  let prevSwl = NaN;
+  let prevSwh = NaN;
 
-  for (let i = k; i <= maxConfirmedIdx; i += 1) {
-    if (Number.isFinite(swings.swl[i])) {
-      lastSwlIdx = i;
-      lastSwlPrice = swings.swl[i];
+  for (let i = k; i <= barIndex; i += 1) {
+    const sl = swings.swl[i];
+    if (Number.isFinite(sl) && sl !== prevSwl) {
+      lastSwlIdx = Math.max(0, i - k);
+      lastSwlPrice = sl;
+      prevSwl = sl;
     }
-    if (Number.isFinite(swings.swh[i])) {
-      lastSwhIdx = i;
-      lastSwhPrice = swings.swh[i];
+    const sh = swings.swh[i];
+    if (Number.isFinite(sh) && sh !== prevSwh) {
+      lastSwhIdx = Math.max(0, i - k);
+      lastSwhPrice = sh;
+      prevSwh = sh;
     }
   }
 
@@ -203,7 +209,7 @@ export function evaluateFibRetrace(
       ? Math.min(low, fibInvalidLevel) - atrVal * cfg.slAtrBuffer
       : Math.max(high, fibInvalidLevel) + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, swingTarget, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

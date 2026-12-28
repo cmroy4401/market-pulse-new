@@ -38,10 +38,8 @@ import {
   atr,
   ema,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   roc,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface RsPullbackConfig {
@@ -83,24 +81,19 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
 function findCausalBenchmarkIndex(bench: FeatureFrame, targetMs: number): number {
-  let lo = 0;
-  let hi = bench.length - 1;
   let best = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (bench.timestampsMs[mid] <= targetMs) {
-      best = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
+  for (let i = 0; i < bench.length; i += 1) {
+    const ts = bench.timestampsMs[i];
+    if (!Number.isFinite(ts) || bench.validMask[i] !== 1) continue;
+    if (ts <= targetMs) best = i;
+    else break;
   }
   return best;
 }
@@ -114,22 +107,28 @@ export function evaluateRsPullback(
   const len = frame.length;
   if (len < 21) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
   const bench = ctx.benchmarkFrame;
-  if (!bench || bench.length === 0) {
+  if (!bench || bench.length === 0 || bench.timeframe !== frame.timeframe) {
     return { kind: "NONE", id, asOfMs, reason: "BENCHMARK_UNAVAILABLE" };
   }
 
   const benchIdx = findCausalBenchmarkIndex(bench, asOfMs);
-  if (benchIdx < 0 || bench.validMask[benchIdx] !== 1) {
+  if (
+    benchIdx < 0 ||
+    bench.validMask[benchIdx] !== 1 ||
+    frame.istDayKeys[barIndex] <= 0 ||
+    bench.istDayKeys[benchIdx] !== frame.istDayKeys[barIndex]
+  ) {
     return { kind: "NONE", id, asOfMs, reason: "BENCHMARK_UNAVAILABLE" };
   }
 
@@ -169,7 +168,7 @@ export function evaluateRsPullback(
       ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
       : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

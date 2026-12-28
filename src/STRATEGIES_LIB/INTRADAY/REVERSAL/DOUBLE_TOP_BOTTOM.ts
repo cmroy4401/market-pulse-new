@@ -37,10 +37,8 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
   swingPoints,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface DoubleTopBottomConfig {
@@ -86,9 +84,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -108,12 +106,13 @@ export function evaluateDoubleTopBottom(
     return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
   }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -123,18 +122,28 @@ export function evaluateDoubleTopBottom(
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
   }
 
-  const swings = swingPoints(sliced, k);
-  const maxConfirmedIdx = barIndex - k;
+  const swings = swingPoints(sliced, k, k);
   const highs: Array<{ idx: number; price: number }> = [];
   const lows: Array<{ idx: number; price: number }> = [];
+  let prevSwh = NaN;
+  let prevSwl = NaN;
 
-  for (let i = k; i <= maxConfirmedIdx; i += 1) {
-    if (Number.isFinite(swings.swh[i])) highs.push({ idx: i, price: swings.swh[i] });
-    if (Number.isFinite(swings.swl[i])) lows.push({ idx: i, price: swings.swl[i] });
+  for (let i = k; i <= barIndex; i += 1) {
+    const sh = swings.swh[i];
+    if (Number.isFinite(sh) && sh !== prevSwh) {
+      highs.push({ idx: Math.max(0, i - k), price: sh });
+      prevSwh = sh;
+    }
+    const sl = swings.swl[i];
+    if (Number.isFinite(sl) && sl !== prevSwl) {
+      lows.push({ idx: Math.max(0, i - k), price: sl });
+      prevSwl = sl;
+    }
   }
 
   const tol = atrVal * cfg.toleranceAtr;
   const close = sliced.close[barIndex];
+  const prevClose = barIndex > 0 ? sliced.close[barIndex - 1] : close;
 
   let isDoubleTop = false;
   let topExtreme = -Infinity;
@@ -151,7 +160,7 @@ export function evaluateDoubleTopBottom(
       for (let i = h1.idx; i <= h2.idx; i += 1) {
         if (sliced.low[i] < neckline) neckline = sliced.low[i];
       }
-      if (Number.isFinite(neckline) && close < neckline) {
+      if (Number.isFinite(neckline) && prevClose >= neckline && close < neckline) {
         isDoubleTop = true;
         topExtreme = Math.max(h1.price, h2.price);
       }
@@ -160,7 +169,7 @@ export function evaluateDoubleTopBottom(
 
   let isDoubleBottom = false;
   let botExtreme = Infinity;
-  if (!isDoubleTop && lows.length >= 2) {
+  if (lows.length >= 2) {
     const l2 = lows[lows.length - 1];
     const l1 = lows[lows.length - 2];
     const dist = l2.idx - l1.idx;
@@ -173,14 +182,14 @@ export function evaluateDoubleTopBottom(
       for (let i = l1.idx; i <= l2.idx; i += 1) {
         if (sliced.high[i] > neckline) neckline = sliced.high[i];
       }
-      if (Number.isFinite(neckline) && close > neckline) {
+      if (Number.isFinite(neckline) && prevClose <= neckline && close > neckline) {
         isDoubleBottom = true;
         botExtreme = Math.min(l1.price, l2.price);
       }
     }
   }
 
-  if (!isDoubleTop && !isDoubleBottom) {
+  if ((!isDoubleTop && !isDoubleBottom) || (isDoubleTop && isDoubleBottom)) {
     return { kind: "NONE", id, asOfMs, reason: "NO_DOUBLE_TOP_BOTTOM" };
   }
 
@@ -191,7 +200,7 @@ export function evaluateDoubleTopBottom(
       ? botExtreme - atrVal * cfg.slAtrBuffer
       : topExtreme + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
@@ -216,7 +225,11 @@ export function evaluateDoubleTopBottom(
     rr: Math.abs(targets[0].price - entry) / risk,
     confidence: 0.77,
     reasons: [direction === "LONG" ? "DOUBLE_BOTTOM_BREAK" : "DOUBLE_TOP_BREAK"],
-    metadata: { topExtreme, botExtreme, atr: atrVal },
+    metadata: {
+      topExtreme: Number.isFinite(topExtreme) ? topExtreme : null,
+      botExtreme: Number.isFinite(botExtreme) ? botExtreme : null,
+      atr: atrVal,
+    },
   };
 }
 

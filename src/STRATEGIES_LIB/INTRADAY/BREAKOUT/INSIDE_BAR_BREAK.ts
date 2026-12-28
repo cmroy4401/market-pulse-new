@@ -38,9 +38,7 @@ import {
   atr,
   hasValidStructuralRR,
   insideBar,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface InsideBarBreakConfig {
@@ -73,9 +71,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -88,12 +86,14 @@ export function evaluateInsideBarBreak(
   const len = frame.length;
   if (len < 3) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
-  const barIndex = Math.max(2, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (barIndex < 2) return { kind: "NONE", id, asOfMs: frame.timestampsMs[barIndex] ?? 0, reason: "INSUFFICIENT_BARS" };
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -102,6 +102,9 @@ export function evaluateInsideBarBreak(
   const ibFlags = insideBar(sliced);
   if (ibFlags[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "NO_PRIOR_INSIDE_BAR" };
+  }
+  if (sliced.sessionBreakMask[barIndex] === 1) {
+    return { kind: "NONE", id, asOfMs, reason: "CROSS_SESSION_BAR" };
   }
 
   const motherHigh = sliced.high[barIndex - 2];
@@ -125,7 +128,7 @@ export function evaluateInsideBarBreak(
       ? motherLow - atrVal * cfg.slAtrBuffer
       : motherHigh + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

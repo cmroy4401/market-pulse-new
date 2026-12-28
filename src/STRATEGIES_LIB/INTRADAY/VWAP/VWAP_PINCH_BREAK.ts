@@ -38,10 +38,8 @@ import {
   atr,
   ema,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sessionVwap,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface VwapPinchBreakConfig {
@@ -87,9 +85,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -102,12 +100,13 @@ export function evaluateVwapPinchBreak(
   const len = frame.length;
   if (len < 22) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -130,9 +129,17 @@ export function evaluateVwapPinchBreak(
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
   }
 
+  const sessionKey = sliced.istDayKeys[barIndex];
+  if (sessionKey <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_SESSION_KEY" };
+  }
+
   let pinchHigh = -Infinity;
   let pinchLow = Infinity;
   for (let i = barIndex - pinchBars; i < barIndex; i += 1) {
+    if (sliced.validMask[i] !== 1 || sliced.istDayKeys[i] !== sessionKey) {
+      return { kind: "NONE", id, asOfMs, reason: "CROSS_SESSION_PINCH" };
+    }
     const f = ema9[i];
     const s = ema21[i];
     const v = vwap[i];
@@ -164,6 +171,9 @@ export function evaluateVwapPinchBreak(
   const fCurr = ema9[barIndex];
   const sCurr = ema21[barIndex];
   const vCurr = vwap[barIndex];
+  if (!Number.isFinite(fCurr) || !Number.isFinite(sCurr) || !Number.isFinite(vCurr)) {
+    return { kind: "NONE", id, asOfMs, reason: "PINCH_DATA_UNAVAILABLE" };
+  }
 
   const isLong =
     close > pinchHigh &&
@@ -185,7 +195,7 @@ export function evaluateVwapPinchBreak(
       ? pinchLow - atrVal * cfg.slAtrBuffer
       : pinchHigh + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

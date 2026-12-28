@@ -39,11 +39,9 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   prevDayLevels,
   sliceFeatureFrame,
   swingPoints,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface SrFlipPullbackConfig {
@@ -86,9 +84,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -108,12 +106,13 @@ export function evaluateSrFlipPullback(
     return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
   }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -123,27 +122,33 @@ export function evaluateSrFlipPullback(
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
   }
 
-  const swings = swingPoints(sliced, k);
+  const swings = swingPoints(sliced, k, k);
   const prev = prevDayLevels(sliced);
-  const maxConfirmed = barIndex - k;
 
   const candidates: Array<{ level: number; kind: "RES" | "SUP" }> = [];
-  for (let i = k; i <= maxConfirmed; i += 1) {
-    if (Number.isFinite(swings.swh[i])) {
-      candidates.push({ level: swings.swh[i], kind: "RES" });
-    }
-    if (Number.isFinite(swings.swl[i])) {
-      candidates.push({ level: swings.swl[i], kind: "SUP" });
-    }
-  }
   if (Number.isFinite(prev.pdh[barIndex])) {
     candidates.push({ level: prev.pdh[barIndex], kind: "RES" });
   }
   if (Number.isFinite(prev.pdl[barIndex])) {
     candidates.push({ level: prev.pdl[barIndex], kind: "SUP" });
   }
+  let prevSwh = NaN;
+  let prevSwl = NaN;
+  for (let i = k; i <= barIndex; i += 1) {
+    const sh = swings.swh[i];
+    if (Number.isFinite(sh) && sh !== prevSwh) {
+      candidates.push({ level: sh, kind: "RES" });
+      prevSwh = sh;
+    }
+    const sl = swings.swl[i];
+    if (Number.isFinite(sl) && sl !== prevSwl) {
+      candidates.push({ level: sl, kind: "SUP" });
+      prevSwl = sl;
+    }
+  }
 
-  const winStart = Math.max(1, barIndex - Math.max(1, cfg.retestWindowBars));
+  const sessionKey = sliced.istDayKeys[barIndex];
+  const winStart = Math.max(1, barIndex - Math.max(1, Math.trunc(cfg.retestWindowBars)));
   const tol = atrVal * cfg.tolAtr;
   const open = sliced.open[barIndex];
   const close = sliced.close[barIndex];
@@ -159,7 +164,13 @@ export function evaluateSrFlipPullback(
     if (item.kind === "RES") {
       let brokeUp = false;
       for (let i = winStart; i < barIndex; i += 1) {
-        if (sliced.close[i] > item.level) {
+        if (
+          sliced.validMask[i] === 1 &&
+          sessionKey > 0 &&
+          sliced.istDayKeys[i] === sessionKey &&
+          sliced.close[i - 1] <= item.level &&
+          sliced.close[i] > item.level
+        ) {
           brokeUp = true;
           break;
         }
@@ -177,7 +188,13 @@ export function evaluateSrFlipPullback(
     } else {
       let brokeDown = false;
       for (let i = winStart; i < barIndex; i += 1) {
-        if (sliced.close[i] < item.level) {
+        if (
+          sliced.validMask[i] === 1 &&
+          sessionKey > 0 &&
+          sliced.istDayKeys[i] === sessionKey &&
+          sliced.close[i - 1] >= item.level &&
+          sliced.close[i] < item.level
+        ) {
           brokeDown = true;
           break;
         }
@@ -206,7 +223,7 @@ export function evaluateSrFlipPullback(
       ? Math.min(low, flippedLevel) - atrVal * cfg.slAtrBuffer
       : Math.max(high, flippedLevel) + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

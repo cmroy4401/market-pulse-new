@@ -76,9 +76,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -91,6 +91,7 @@ export function evaluateAfternoonHod(
   const len = frame.length;
   if (len < 2) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
@@ -101,15 +102,20 @@ export function evaluateAfternoonHod(
   if (minIst < IST_SESSION_CONSTANTS.AFTERNOON_START_MIN) {
     return { kind: "NONE", id, asOfMs, reason: "BEFORE_AFTERNOON_WINDOW" };
   }
-  if (minIst > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (minIst < 0 || minIst >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
   const cfg: AfternoonHodConfig = { ...DEFAULT_AFTERNOON_HOD_CONFIG, ...patch };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const extremes = sessionExtremes(sliced);
-  const priorHod = shiftArr(extremes.high, 1)[barIndex];
-  const priorLod = shiftArr(extremes.low, 1)[barIndex];
+  const sameDayPrev =
+    barIndex > 0 && frame.istDayKeys[barIndex - 1] === frame.istDayKeys[barIndex];
+  if (!sameDayPrev) {
+    return { kind: "NONE", id, asOfMs, reason: "FIRST_BAR_OF_SESSION" };
+  }
+  const priorHod = shiftArr(extremes.hod, 1)[barIndex];
+  const priorLod = shiftArr(extremes.lod, 1)[barIndex];
   const atrVal = atr(sliced, 14)[barIndex];
 
   if (
@@ -136,7 +142,7 @@ export function evaluateAfternoonHod(
       ? anchor - atrVal * cfg.slAtrBuffer
       : anchor + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

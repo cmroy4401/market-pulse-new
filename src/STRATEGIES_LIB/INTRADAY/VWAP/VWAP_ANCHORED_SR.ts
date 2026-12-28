@@ -38,10 +38,8 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
   swingPoints,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface VwapAnchoredSrConfig {
@@ -74,9 +72,9 @@ export const DEFAULT_VWAP_ANCHORED_SR_CONFIG: VwapAnchoredSrConfig =
 
 function findSessionAnchor(frame: FeatureFrame, barIndex: number): number {
   const keys = frame.istDayKeys;
-  if (!keys || keys.length <= barIndex) return 0;
+  if (!keys || keys.length <= barIndex) return -1;
   const active = keys[barIndex];
-  if (active <= 0) return 0;
+  if (active <= 0) return -1;
   for (let i = barIndex; i >= 0; i -= 1) {
     const k = keys[i];
     if (k > 0 && k !== active) return i + 1;
@@ -89,12 +87,16 @@ function computeAnchoredVwap(
   anchorIdx: number,
   barIndex: number
 ): { readonly avwap: number; readonly prevAvwap: number; readonly valid: boolean } {
+  const sessionKey = frame.istDayKeys[barIndex];
+  if (anchorIdx < 0 || sessionKey <= 0) {
+    return { avwap: NaN, prevAvwap: NaN, valid: false };
+  }
   let cumVol = 0;
   let cumPv = 0;
   let prevAvwap = NaN;
 
   for (let i = anchorIdx; i <= barIndex; i += 1) {
-    if (frame.validMask[i] !== 1) continue;
+    if (frame.validMask[i] !== 1 || frame.istDayKeys[i] !== sessionKey) continue;
     const vol = frame.volume[i];
     if (!Number.isFinite(vol) || vol <= 0) continue;
     const tp = (frame.high[i] + frame.low[i] + frame.close[i]) / 3;
@@ -122,9 +124,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -137,12 +139,13 @@ export function evaluateVwapAnchoredSr(
   const len = frame.length;
   if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -151,23 +154,36 @@ export function evaluateVwapAnchoredSr(
     ...patch,
   };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const sessionAnchor = findSessionAnchor(sliced, barIndex);
+  if (sessionAnchor < 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_SESSION_KEY" };
+  }
+
   const atrVal = atr(sliced, 14)[barIndex];
   if (!Number.isFinite(atrVal) || atrVal <= 0) {
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
   }
 
   const k = Math.max(1, Math.trunc(cfg.pivotLeftRight));
-  const swings = swingPoints(sliced, k);
-  const maxConfirmed = barIndex - k;
+  const swings = swingPoints(sliced, k, k);
 
   let lastSwlIdx = -1;
   let lastSwhIdx = -1;
-  for (let i = k; i <= maxConfirmed; i += 1) {
-    if (Number.isFinite(swings.swl[i])) lastSwlIdx = i;
-    if (Number.isFinite(swings.swh[i])) lastSwhIdx = i;
+  let prevSwl = NaN;
+  let prevSwh = NaN;
+  for (let i = k; i <= barIndex; i += 1) {
+    const swl = swings.swl[i];
+    if (Number.isFinite(swl) && swl !== prevSwl) {
+      lastSwlIdx = Math.max(0, i - k);
+      prevSwl = swl;
+    }
+    const swh = swings.swh[i];
+    if (Number.isFinite(swh) && swh !== prevSwh) {
+      lastSwhIdx = Math.max(0, i - k);
+      prevSwh = swh;
+    }
   }
 
-  const sessionAnchor = findSessionAnchor(sliced, barIndex);
   const bullAnchor = lastSwlIdx >= sessionAnchor ? lastSwlIdx : sessionAnchor;
   const bearAnchor = lastSwhIdx >= sessionAnchor ? lastSwhIdx : sessionAnchor;
 
@@ -209,7 +225,7 @@ export function evaluateVwapAnchoredSr(
       ? Math.min(low, anchorAvwap) - atrVal * cfg.slAtrBuffer
       : Math.max(high, anchorAvwap) + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

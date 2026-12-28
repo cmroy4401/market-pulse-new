@@ -39,9 +39,7 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface VwapBandBounceConfig {
@@ -84,39 +82,44 @@ interface SessionBandState {
 function computeCausalSessionBands(frame: FeatureFrame, barIndex: number): SessionBandState {
   const keys = frame.istDayKeys;
   const activeDayKey = keys && keys.length > barIndex ? keys[barIndex] : 0;
+  if (activeDayKey <= 0) {
+    return { vwap: NaN, stdDev: 0, hasVolume: false };
+  }
 
   let startIdx = 0;
-  if (keys && keys.length > barIndex && activeDayKey > 0) {
-    for (let i = barIndex; i >= 0; i -= 1) {
-      const k = keys[i];
-      if (k > 0 && k !== activeDayKey) {
-        startIdx = i + 1;
-        break;
-      }
+  for (let i = barIndex; i >= 0; i -= 1) {
+    const k = keys[i];
+    if (k > 0 && k !== activeDayKey) {
+      startIdx = i + 1;
+      break;
     }
   }
 
   let cumVol = 0;
-  let cumPv = 0;
-  let cumPv2 = 0;
+  let cumPvShift = 0;
+  let cumPv2Shift = 0;
+  let tpRef = NaN;
 
   for (let i = startIdx; i <= barIndex; i += 1) {
-    if (frame.validMask[i] !== 1) continue;
+    if (frame.validMask[i] !== 1 || keys[i] !== activeDayKey) continue;
     const vol = frame.volume[i];
     if (!Number.isFinite(vol) || vol <= 0) continue;
     const tp = (frame.high[i] + frame.low[i] + frame.close[i]) / 3;
     if (!Number.isFinite(tp)) continue;
+    if (!Number.isFinite(tpRef)) tpRef = tp;
+    const d = tp - tpRef;
     cumVol += vol;
-    cumPv += tp * vol;
-    cumPv2 += tp * tp * vol;
+    cumPvShift += d * vol;
+    cumPv2Shift += d * d * vol;
   }
 
-  if (cumVol <= 0) {
+  if (cumVol <= 0 || !Number.isFinite(tpRef)) {
     return { vwap: NaN, stdDev: 0, hasVolume: false };
   }
 
-  const vwap = cumPv / cumVol;
-  const variance = Math.max(0, cumPv2 / cumVol - vwap * vwap);
+  const meanShift = cumPvShift / cumVol;
+  const vwap = tpRef + meanShift;
+  const variance = Math.max(0, cumPv2Shift / cumVol - meanShift * meanShift);
   return { vwap, stdDev: Math.sqrt(variance), hasVolume: true };
 }
 
@@ -131,10 +134,12 @@ function buildTargets(
   const sign = direction === "LONG" ? 1 : -1;
   const meanDist = Math.abs(vwapTarget - entry);
   const t1Dist = Math.max(risk * cfg.t1R, meanDist);
+  const t2Dist = Math.max(risk * cfg.t2R, t1Dist + 0.5 * risk);
+  const t3Dist = Math.max(risk * cfg.t3R, t2Dist + 0.5 * risk);
   return [
-    { label: "T1", price: entry + sign * t1Dist, rMultiple: t1Dist / risk },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * t1Dist, rr: t1Dist / risk },
+    { label: "T2", price: entry + sign * t2Dist, rr: t2Dist / risk },
+    { label: "T3", price: entry + sign * t3Dist, rr: t3Dist / risk },
   ];
 }
 
@@ -147,12 +152,13 @@ export function evaluateVwapBandBounce(
   const len = frame.length;
   if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -205,7 +211,7 @@ export function evaluateVwapBandBounce(
       ? low - atrVal * cfg.slAtrBuffer
       : high + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, bands.vwap, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

@@ -39,10 +39,8 @@ import {
   atr,
   ema,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
   swingPoints,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface SwingLegPullbackConfig {
@@ -88,9 +86,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -106,16 +104,18 @@ export function evaluateSwingLegPullback(
     ...patch,
   };
   const k = Math.max(1, Math.trunc(cfg.pivotK));
-  if (len < Math.max(51, k * 2 + 4)) {
+  const minBars = Math.max(cfg.slowEmaPeriod + 1, cfg.fastEmaPeriod + 1, 15, k * 2 + 4);
+  if (len < minBars) {
     return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
   }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -132,13 +132,22 @@ export function evaluateSwingLegPullback(
     return { kind: "NONE", id, asOfMs, reason: "EMA_ATR_UNAVAILABLE" };
   }
 
-  const swings = swingPoints(sliced, k);
-  const maxConfirmed = barIndex - k;
+  const swings = swingPoints(sliced, k, k);
   const highs: number[] = [];
   const lows: number[] = [];
-  for (let i = k; i <= maxConfirmed; i += 1) {
-    if (Number.isFinite(swings.swh[i])) highs.push(swings.swh[i]);
-    if (Number.isFinite(swings.swl[i])) lows.push(swings.swl[i]);
+  let prevSwh = NaN;
+  let prevSwl = NaN;
+  for (let i = k; i <= barIndex; i += 1) {
+    const sh = swings.swh[i];
+    if (Number.isFinite(sh) && sh !== prevSwh) {
+      highs.push(sh);
+      prevSwh = sh;
+    }
+    const sl = swings.swl[i];
+    if (Number.isFinite(sl) && sl !== prevSwl) {
+      lows.push(sl);
+      prevSwl = sl;
+    }
   }
   if (highs.length < 2 || lows.length < 2) {
     return { kind: "NONE", id, asOfMs, reason: "INSUFFICIENT_SWINGS" };
@@ -180,7 +189,7 @@ export function evaluateSwingLegPullback(
       ? Math.min(low, lCurr) - atrVal * cfg.slAtrBuffer
       : Math.max(high, hCurr) + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

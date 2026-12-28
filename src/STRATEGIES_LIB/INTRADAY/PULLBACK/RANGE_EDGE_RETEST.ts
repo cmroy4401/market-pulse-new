@@ -39,11 +39,9 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   rollingMaxDeque,
   rollingMinDeque,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface RangeEdgeRetestConfig {
@@ -89,9 +87,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -111,17 +109,19 @@ export function evaluateRangeEdgeRetest(
     return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
   }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
-  const atrVal = atr(sliced, 14)[barIndex];
+  const atrSeries = atr(sliced, 14);
+  const atrVal = atrSeries[barIndex];
   if (!Number.isFinite(atrVal) || atrVal <= 0) {
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
   }
@@ -129,7 +129,8 @@ export function evaluateRangeEdgeRetest(
   const rollHigh = rollingMaxDeque(sliced.high, lookback);
   const rollLow = rollingMinDeque(sliced.low, lookback);
 
-  const winStart = Math.max(1, barIndex - Math.max(1, cfg.retestWindowBars));
+  const sessionKey = sliced.istDayKeys[barIndex];
+  const winStart = Math.max(1, barIndex - Math.max(1, Math.trunc(cfg.retestWindowBars)));
   const tol = atrVal * cfg.tolAtr;
   const open = sliced.open[barIndex];
   const close = sliced.close[barIndex];
@@ -141,19 +142,35 @@ export function evaluateRangeEdgeRetest(
   let isLong = false;
   let isShort = false;
 
-  for (let b = winStart; b < barIndex; b += 1) {
+  for (let b = barIndex - 1; b >= winStart; b -= 1) {
+    if (sliced.validMask[b] !== 1 || sessionKey <= 0 || sliced.istDayKeys[b] !== sessionKey) {
+      continue;
+    }
     const bh = rollHigh[b - 1];
     const bl = rollLow[b - 1];
+    const bAtr = Number.isFinite(atrSeries[b]) && atrSeries[b] > 0 ? atrSeries[b] : atrVal;
     if (!Number.isFinite(bh) || !Number.isFinite(bl) || bh <= bl) continue;
-    if (bh - bl > atrVal * cfg.maxBoxAtr) continue;
+    if (bh - bl > bAtr * cfg.maxBoxAtr) continue;
 
-    if (sliced.close[b] > bh && low <= bh + tol && close > bh && close > open) {
+    if (
+      sliced.close[b - 1] <= bh &&
+      sliced.close[b] > bh &&
+      low <= bh + tol &&
+      close > bh &&
+      close > open
+    ) {
       boxHigh = bh;
       boxLow = bl;
       isLong = true;
       break;
     }
-    if (sliced.close[b] < bl && high >= bl - tol && close < bl && close < open) {
+    if (
+      sliced.close[b - 1] >= bl &&
+      sliced.close[b] < bl &&
+      high >= bl - tol &&
+      close < bl &&
+      close < open
+    ) {
       boxHigh = bh;
       boxLow = bl;
       isShort = true;
@@ -172,7 +189,7 @@ export function evaluateRangeEdgeRetest(
       ? boxHigh - atrVal * cfg.slAtrBuffer
       : boxLow + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

@@ -41,6 +41,7 @@ import {
   IST_SESSION_CONSTANTS,
   openingRange,
   prevDayLevels,
+  sessionExtremes,
   sliceFeatureFrame,
   toIstMinuteOfDay,
 } from "../../CORE";
@@ -78,9 +79,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -93,6 +94,7 @@ export function evaluateGapAndGo(
   const len = frame.length;
   if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
@@ -103,21 +105,24 @@ export function evaluateGapAndGo(
   if (minIst < IST_SESSION_CONSTANTS.ORB_15_END_MIN) {
     return { kind: "NONE", id, asOfMs, reason: "ORB_15_FORMING" };
   }
-  if (minIst > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (minIst < 0 || minIst >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
   const cfg: GapAndGoConfig = { ...DEFAULT_GAP_AND_GO_CONFIG, ...patch };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const prev = prevDayLevels(sliced);
-  const or = openingRange(sliced, 15);
+  const or = openingRange(sliced);
+  const extremes = sessionExtremes(sliced);
   const atrVal = atr(sliced, 14)[barIndex];
   const pdc = prev.pdc[barIndex];
-  const orHigh = or.high[barIndex];
-  const orLow = or.low[barIndex];
+  const dopen = extremes.dopen[barIndex];
+  const orHigh = or.or15h[barIndex];
+  const orLow = or.or15l[barIndex];
 
   if (
     !Number.isFinite(pdc) ||
+    !Number.isFinite(dopen) ||
     !Number.isFinite(orHigh) ||
     !Number.isFinite(orLow) ||
     !Number.isFinite(atrVal) ||
@@ -127,7 +132,7 @@ export function evaluateGapAndGo(
   }
 
   const close = sliced.close[barIndex];
-  const gapSize = close - pdc;
+  const gapSize = dopen - pdc;
   const isGapUpGo = gapSize >= atrVal * cfg.minGapAtr && close > orHigh && orLow > pdc;
   const isGapDownGo = gapSize <= -atrVal * cfg.minGapAtr && close < orLow && orHigh < pdc;
   if (!isGapUpGo && !isGapDownGo) {
@@ -141,7 +146,7 @@ export function evaluateGapAndGo(
       ? Math.max(pdc, orLow - atrVal * cfg.slAtrBuffer)
       : Math.min(pdc, orHigh + atrVal * cfg.slAtrBuffer);
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

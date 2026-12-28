@@ -80,9 +80,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -95,6 +95,7 @@ export function evaluateOpeningDrive(
   const len = frame.length;
   if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
@@ -129,8 +130,8 @@ export function evaluateOpeningDrive(
     return { kind: "NONE", id, asOfMs, reason: "WEAK_OPENING_DRIVE" };
   }
 
-  const isLong = close > open && high >= extremes.high[barIndex];
-  const isShort = close < open && low <= extremes.low[barIndex];
+  const isLong = close > open && high >= extremes.hod[barIndex];
+  const isShort = close < open && low <= extremes.lod[barIndex];
   if (!isLong && !isShort) {
     return { kind: "NONE", id, asOfMs, reason: "NO_DRIVE_DIRECTION" };
   }
@@ -142,7 +143,7 @@ export function evaluateOpeningDrive(
       ? low - atrVal * cfg.slAtrBuffer
       : high + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

@@ -42,9 +42,7 @@ import {
   crossUp,
   ema,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface AdxTrendConfig {
@@ -89,9 +87,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -104,12 +102,13 @@ export function evaluateAdxTrend(
   const len = frame.length;
   if (len < 22) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -120,8 +119,8 @@ export function evaluateAdxTrend(
   const atrVal = atr(sliced, 14)[barIndex];
 
   const adxVal = dmi.adx[barIndex];
-  const plusDi = dmi.plusDi[barIndex];
-  const minusDi = dmi.minusDi[barIndex];
+  const plusDi = dmi.pdi[barIndex];
+  const minusDi = dmi.mdi[barIndex];
   const emaCurr = emaSeries[barIndex];
   const emaPrev = barIndex > 0 ? emaSeries[barIndex - 1] : emaCurr;
 
@@ -139,8 +138,8 @@ export function evaluateAdxTrend(
     return { kind: "NONE", id, asOfMs, reason: "ADX_BELOW_THRESHOLD" };
   }
 
-  const upCross = crossUp(dmi.plusDi, dmi.minusDi)[barIndex] === 1;
-  const dnCross = crossDown(dmi.plusDi, dmi.minusDi)[barIndex] === 1;
+  const upCross = crossUp(dmi.pdi, dmi.mdi)[barIndex] === 1;
+  const dnCross = crossDown(dmi.pdi, dmi.mdi)[barIndex] === 1;
   const close = sliced.close[barIndex];
 
   const isLong =
@@ -165,7 +164,7 @@ export function evaluateAdxTrend(
       ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
       : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

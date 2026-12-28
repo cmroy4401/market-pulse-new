@@ -41,9 +41,7 @@ import {
   ema,
   hasValidStructuralRR,
   heikinAshi,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface HeikinAshiImpulseConfig {
@@ -89,9 +87,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -111,12 +109,13 @@ export function evaluateHeikinAshiImpulse(
     return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
   }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -139,21 +138,27 @@ export function evaluateHeikinAshiImpulse(
   }
 
   const wickTol = atrVal * cfg.wickTolAtr;
-  let allBull = barIndex + 1 >= streak;
-  let allBear = barIndex + 1 >= streak;
+  const sessionKey = sliced.istDayKeys[barIndex];
+  let allBull = barIndex + 1 >= streak && sessionKey > 0;
+  let allBear = barIndex + 1 >= streak && sessionKey > 0;
   let windowLow = Infinity;
   let windowHigh = -Infinity;
 
   for (let i = barIndex - streak + 1; i <= barIndex; i += 1) {
-    if (i < 0) {
+    if (i < 0 || sliced.validMask[i] !== 1 || sliced.istDayKeys[i] !== sessionKey) {
       allBull = false;
       allBear = false;
       break;
     }
-    const o = ha.open[i];
-    const c = ha.close[i];
-    const h = ha.high[i];
-    const l = ha.low[i];
+    const o = ha.haOpen[i];
+    const c = ha.haClose[i];
+    const h = ha.haHigh[i];
+    const l = ha.haLow[i];
+    if (!Number.isFinite(o) || !Number.isFinite(c) || !Number.isFinite(h) || !Number.isFinite(l)) {
+      allBull = false;
+      allBear = false;
+      break;
+    }
     if (l < windowLow) windowLow = l;
     if (h > windowHigh) windowHigh = h;
 
@@ -175,7 +180,7 @@ export function evaluateHeikinAshiImpulse(
       ? windowLow - atrVal * cfg.slAtrBuffer
       : windowHigh + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

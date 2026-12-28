@@ -37,11 +37,9 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   rsi,
   sliceFeatureFrame,
   swingPoints,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface DivergenceRsiConfig {
@@ -87,9 +85,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -109,12 +107,13 @@ export function evaluateDivergenceRsi(
     return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
   }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -125,24 +124,31 @@ export function evaluateDivergenceRsi(
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
   }
 
-  const swings = swingPoints(sliced, k);
-  const maxConfirmedIdx = barIndex - k;
+  const swings = swingPoints(sliced, k, k);
   const lowPivots: Array<{ idx: number; price: number; rsiVal: number }> = [];
   const highPivots: Array<{ idx: number; price: number; rsiVal: number }> = [];
+  let prevSwl = NaN;
+  let prevSwh = NaN;
 
-  for (let i = k; i <= maxConfirmedIdx; i += 1) {
-    const rv = rsiSeries[i];
-    if (!Number.isFinite(rv)) continue;
-    if (Number.isFinite(swings.swl[i])) {
-      lowPivots.push({ idx: i, price: swings.swl[i], rsiVal: rv });
+  for (let i = k; i <= barIndex; i += 1) {
+    const pIdx = Math.max(0, i - k);
+    const rv = rsiSeries[pIdx];
+    const sl = swings.swl[i];
+    if (Number.isFinite(sl) && sl !== prevSwl) {
+      if (Number.isFinite(rv)) lowPivots.push({ idx: pIdx, price: sl, rsiVal: rv });
+      prevSwl = sl;
     }
-    if (Number.isFinite(swings.swh[i])) {
-      highPivots.push({ idx: i, price: swings.swh[i], rsiVal: rv });
+    const sh = swings.swh[i];
+    if (Number.isFinite(sh) && sh !== prevSwh) {
+      if (Number.isFinite(rv)) highPivots.push({ idx: pIdx, price: sh, rsiVal: rv });
+      prevSwh = sh;
     }
   }
 
   const close = sliced.close[barIndex];
   const open = sliced.open[barIndex];
+  const low = sliced.low[barIndex];
+  const high = sliced.high[barIndex];
   const tol = atrVal * cfg.priceToleranceAtr;
 
   let isBullDiv = false;
@@ -162,7 +168,7 @@ export function evaluateDivergenceRsi(
 
   let isBearDiv = false;
   let bearSwingHigh = -Infinity;
-  if (!isBullDiv && highPivots.length >= 2) {
+  if (highPivots.length >= 2) {
     const h2 = highPivots[highPivots.length - 1];
     const h1 = highPivots[highPivots.length - 2];
     if (
@@ -175,7 +181,7 @@ export function evaluateDivergenceRsi(
     }
   }
 
-  if (!isBullDiv && !isBearDiv) {
+  if ((!isBullDiv && !isBearDiv) || (isBullDiv && isBearDiv)) {
     return { kind: "NONE", id, asOfMs, reason: "NO_RSI_DIVERGENCE" };
   }
 
@@ -183,10 +189,10 @@ export function evaluateDivergenceRsi(
   const entry = close;
   const protectedSl =
     direction === "LONG"
-      ? bullSwingLow - atrVal * cfg.slAtrBuffer
-      : bearSwingHigh + atrVal * cfg.slAtrBuffer;
+      ? Math.min(bullSwingLow, low) - atrVal * cfg.slAtrBuffer
+      : Math.max(bearSwingHigh, high) + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
@@ -211,7 +217,11 @@ export function evaluateDivergenceRsi(
     rr: Math.abs(targets[0].price - entry) / risk,
     confidence: 0.76,
     reasons: [direction === "LONG" ? "BULLISH_RSI_DIVERGENCE" : "BEARISH_RSI_DIVERGENCE"],
-    metadata: { bullSwingLow, bearSwingHigh, atr: atrVal },
+    metadata: {
+      bullSwingLow: Number.isFinite(bullSwingLow) ? bullSwingLow : null,
+      bearSwingHigh: Number.isFinite(bearSwingHigh) ? bearSwingHigh : null,
+      atr: atrVal,
+    },
   };
 }
 

@@ -38,9 +38,7 @@ import {
   atr,
   ema,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface MultiEmaStackConfig {
@@ -86,9 +84,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -99,21 +97,23 @@ export function evaluateMultiEmaStack(
   const id = "MULTI_EMA_STACK";
   const frame: FeatureFrame = ctx.frame;
   const len = frame.length;
-  if (len < 51) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+  const cfg: MultiEmaStackConfig = {
+    ...DEFAULT_MULTI_EMA_STACK_CONFIG,
+    ...patch,
+  };
+  const minBars = Math.max(cfg.slowPeriod, cfg.midPeriod, cfg.fastPeriod, 14) + 1;
+  if (len < minBars) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
-  const cfg: MultiEmaStackConfig = {
-    ...DEFAULT_MULTI_EMA_STACK_CONFIG,
-    ...patch,
-  };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const ema9Series = ema(sliced.close, cfg.fastPeriod);
   const ema20Series = ema(sliced.close, cfg.midPeriod);
@@ -128,6 +128,7 @@ export function evaluateMultiEmaStack(
   if (
     !Number.isFinite(e9) ||
     !Number.isFinite(e20) ||
+    !Number.isFinite(e20Prev) ||
     !Number.isFinite(e50) ||
     !Number.isFinite(atrVal) ||
     atrVal <= 0
@@ -172,7 +173,7 @@ export function evaluateMultiEmaStack(
       ? Math.max(e50 - atrVal * cfg.slAtrBuffer, Math.min(low, e20) - atrVal * cfg.slAtrBuffer)
       : Math.min(e50 + atrVal * cfg.slAtrBuffer, Math.max(high, e20) + atrVal * cfg.slAtrBuffer);
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

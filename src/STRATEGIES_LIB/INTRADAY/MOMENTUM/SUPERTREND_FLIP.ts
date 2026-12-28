@@ -36,10 +36,8 @@ import type {
 } from "../../CORE";
 import {
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
   supertrend,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface SupertrendFlipConfig {
@@ -76,9 +74,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -91,12 +89,14 @@ export function evaluateSupertrendFlip(
   const len = frame.length;
   if (len < 12) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  if (barIndex < 1) return { kind: "NONE", id, asOfMs: frame.timestampsMs[barIndex] ?? 0, reason: "INSUFFICIENT_BARS" };
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -106,8 +106,8 @@ export function evaluateSupertrendFlip(
   };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const st = supertrend(sliced, cfg.atrPeriod, cfg.multiplier);
-  const dirCurr = st.direction[barIndex];
-  const dirPrev = st.direction[barIndex - 1];
+  const dirCurr = st.dir[barIndex];
+  const dirPrev = st.dir[barIndex - 1];
   const line = st.line[barIndex];
 
   if (!Number.isFinite(line) || line <= 0) {
@@ -124,7 +124,7 @@ export function evaluateSupertrendFlip(
   const entry = sliced.close[barIndex];
   const protectedSl = line;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

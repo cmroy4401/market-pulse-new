@@ -39,11 +39,9 @@ import type {
 import {
   atr,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   openingRange,
   prevDayLevels,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface FailedBreakoutConfig {
@@ -85,10 +83,12 @@ function buildTargets(
   const sign = direction === "LONG" ? 1 : -1;
   const structDist = Math.abs(targetAnchor - entry);
   const t1Dist = Math.max(risk * cfg.t1R, structDist);
+  const t2Dist = Math.max(risk * cfg.t2R, t1Dist + 0.5 * risk);
+  const t3Dist = Math.max(risk * cfg.t3R, t2Dist + 0.5 * risk);
   return [
-    { label: "T1", price: entry + sign * t1Dist, rMultiple: t1Dist / risk },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * t1Dist, rr: t1Dist / risk },
+    { label: "T2", price: entry + sign * t2Dist, rr: t2Dist / risk },
+    { label: "T3", price: entry + sign * t3Dist, rr: t3Dist / risk },
   ];
 }
 
@@ -101,12 +101,14 @@ export function evaluateFailedBreakout(
   const len = frame.length;
   if (len < 3) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  const minIst = frame.istMinutes[barIndex];
+  if (minIst < 0 || minIst >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
@@ -116,7 +118,7 @@ export function evaluateFailedBreakout(
   };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const prev = prevDayLevels(sliced);
-  const or = openingRange(sliced, 15);
+  const or = openingRange(sliced);
   const atrVal = atr(sliced, 14)[barIndex];
   if (!Number.isFinite(atrVal) || atrVal <= 0) {
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
@@ -131,24 +133,30 @@ export function evaluateFailedBreakout(
     return { kind: "NONE", id, asOfMs, reason: "WEAK_REJECTION_BODY" };
   }
 
-  const lookStart = Math.max(0, barIndex - Math.max(1, cfg.lookbackBars));
+  const lookStart = Math.max(0, barIndex - Math.max(1, Math.trunc(cfg.lookbackBars)));
+  const sessionKey = sliced.istDayKeys[barIndex];
   let sweepHigh = high;
   let sweepLow = low;
   let sweptUpper = false;
   let sweptLower = false;
 
-  const upperCandidates = [
-    prev.pdh[barIndex],
-    or.or15h[barIndex],
-    or.or30h[barIndex],
-  ].filter((v) => Number.isFinite(v));
-  const lowerCandidates = [
-    prev.pdl[barIndex],
-    or.or15l[barIndex],
-    or.or30l[barIndex],
-  ].filter((v) => Number.isFinite(v));
+  const upperRaw = [prev.pdh[barIndex]];
+  const lowerRaw = [prev.pdl[barIndex]];
+  if (minIst >= 570) {
+    upperRaw.push(or.or15h[barIndex]);
+    lowerRaw.push(or.or15l[barIndex]);
+  }
+  if (minIst >= 585) {
+    upperRaw.push(or.or30h[barIndex]);
+    lowerRaw.push(or.or30l[barIndex]);
+  }
+  const upperCandidates = upperRaw.filter((v) => Number.isFinite(v));
+  const lowerCandidates = lowerRaw.filter((v) => Number.isFinite(v));
 
   for (let i = lookStart; i <= barIndex; i += 1) {
+    if (sliced.validMask[i] !== 1 || sessionKey <= 0 || sliced.istDayKeys[i] !== sessionKey) {
+      continue;
+    }
     if (sliced.high[i] > sweepHigh) sweepHigh = sliced.high[i];
     if (sliced.low[i] < sweepLow) sweepLow = sliced.low[i];
     for (let u = 0; u < upperCandidates.length; u += 1) {
@@ -173,7 +181,7 @@ export function evaluateFailedBreakout(
     close > lowerRef &&
     close > open;
 
-  if (!isLong && !isShort) {
+  if ((!isLong && !isShort) || (isLong && isShort)) {
     return { kind: "NONE", id, asOfMs, reason: "NO_FAILED_BREAKOUT" };
   }
 
@@ -197,7 +205,7 @@ export function evaluateFailedBreakout(
       ? fallbackAnchor
       : entry + (direction === "LONG" ? atrVal * 2 : -atrVal * 2);
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, anchor, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

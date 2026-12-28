@@ -38,9 +38,7 @@ import {
   atr,
   ema,
   hasValidStructuralRR,
-  IST_SESSION_CONSTANTS,
   sliceFeatureFrame,
-  toIstMinuteOfDay,
 } from "../../CORE";
 
 export interface ExhaustionExtConfig {
@@ -85,10 +83,12 @@ function buildTargets(
   const sign = direction === "LONG" ? 1 : -1;
   const meanDist = Math.abs(emaMean - entry);
   const t1Dist = Math.max(risk * cfg.t1R, meanDist);
+  const t2Dist = Math.max(risk * cfg.t2R, t1Dist + 0.5 * risk);
+  const t3Dist = Math.max(risk * cfg.t3R, t2Dist + 0.5 * risk);
   return [
-    { label: "T1", price: entry + sign * t1Dist, rMultiple: t1Dist / risk },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * t1Dist, rr: t1Dist / risk },
+    { label: "T2", price: entry + sign * t2Dist, rr: t2Dist / risk },
+    { label: "T3", price: entry + sign * t3Dist, rr: t3Dist / risk },
   ];
 }
 
@@ -99,21 +99,24 @@ export function evaluateExhaustionExt(
   const id = "EXHAUSTION_EXT";
   const frame: FeatureFrame = ctx.frame;
   const len = frame.length;
-  if (len < 21) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+  const cfg: ExhaustionExtConfig = {
+    ...DEFAULT_EXHAUSTION_EXT_CONFIG,
+    ...patch,
+  };
+  if (len < Math.max(cfg.emaPeriod, 14) + 1) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+  }
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
-  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (frame.istMinutes[barIndex] < 0 || frame.istMinutes[barIndex] >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
-  const cfg: ExhaustionExtConfig = {
-    ...DEFAULT_EXHAUSTION_EXT_CONFIG,
-    ...patch,
-  };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const emaVal = ema(sliced.close, cfg.emaPeriod)[barIndex];
   const atrVal = atr(sliced, 14)[barIndex];
@@ -152,7 +155,7 @@ export function evaluateExhaustionExt(
       ? low - atrVal * cfg.slAtrBuffer
       : high + atrVal * cfg.slAtrBuffer;
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, emaVal, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

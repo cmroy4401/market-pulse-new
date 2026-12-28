@@ -43,13 +43,15 @@ import type {
   StructuralOverlayType,
 } from "./FEATURE_BUILDER";
 
-/** Functional strategy sub-grouping across INTRADAY (32) and SWING (23). */
+/** Functional strategy sub-grouping across INTRADAY (47) and SWING (23). */
 export type StrategyGroup =
   | "OVERLAY"
   | "BREAKOUT"
   | "MOMENTUM"
   | "CANDLE"
-  | "PULLBACK";
+  | "PULLBACK"
+  | "REVERSAL"
+  | "VWAP";
 
 /** Canonical timeframe tags supported by registered descriptors. */
 export type StrategyTimeframeTag =
@@ -95,7 +97,13 @@ export interface OverlayStrategyDescriptor extends StrategyDescriptorBase {
 /** Box-eligible signal strategy descriptor (INTRADAY or SWING). */
 export interface SignalStrategyDescriptor extends StrategyDescriptorBase {
   readonly category: "INTRADAY" | "SWING";
-  readonly group: "BREAKOUT" | "MOMENTUM" | "CANDLE" | "PULLBACK";
+  readonly group:
+    | "BREAKOUT"
+    | "MOMENTUM"
+    | "CANDLE"
+    | "PULLBACK"
+    | "REVERSAL"
+    | "VWAP";
   readonly evaluate: SignalEvaluator;
 }
 

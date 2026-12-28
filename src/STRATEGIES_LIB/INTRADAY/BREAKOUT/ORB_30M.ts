@@ -81,9 +81,9 @@ function buildTargets(
   const risk = Math.abs(entry - sl);
   const sign = direction === "LONG" ? 1 : -1;
   return [
-    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
-    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
-    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rr: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rr: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rr: cfg.t3R },
   ];
 }
 
@@ -96,6 +96,7 @@ export function evaluateOrb30m(
   const len = frame.length;
   if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
 
+  if (!Number.isFinite(ctx.evalIndex)) return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
   const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
@@ -106,16 +107,16 @@ export function evaluateOrb30m(
   if (minIst < IST_SESSION_CONSTANTS.ORB_30_END_MIN) {
     return { kind: "NONE", id, asOfMs, reason: "ORB_30_FORMING" };
   }
-  if (minIst > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+  if (minIst < 0 || minIst >= frame.config.eodSquareOffMin) {
     return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
   }
 
   const cfg: Orb30mConfig = { ...DEFAULT_ORB_30M_CONFIG, ...patch };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
-  const or = openingRange(sliced, 30);
+  const or = openingRange(sliced);
   const atrVal = atr(sliced, 14)[barIndex];
-  const orHigh = or.high[barIndex];
-  const orLow = or.low[barIndex];
+  const orHigh = or.or30h[barIndex];
+  const orLow = or.or30l[barIndex];
 
   if (
     !Number.isFinite(orHigh) ||
@@ -158,7 +159,7 @@ export function evaluateOrb30m(
       ? Math.max(orLow, orMid - atrVal * cfg.slBufferAtr)
       : Math.min(orHigh, orMid + atrVal * cfg.slBufferAtr);
 
-  const minRR = ctx.minStructuralRR ?? 1.5;
+  const minRR = ctx.minStructuralRR ?? frame.config.minStructuralRR;
   const targets = buildTargets(direction, entry, protectedSl, cfg);
   if (
     !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)

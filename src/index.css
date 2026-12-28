@@ -1,4 +1,17 @@
 /* src/index.css */
+@layer theme,
+  base,
+  sp-tokens,
+  sp-palette,
+  sp-typography,
+  sp-brand,
+  sp-motion,
+  sp-surface,
+  sp-components,
+  sp-overrides,
+  components,
+  utilities;
+
 @import "tailwindcss";
 @import "./STYLES_LIB/index.css";
 
@@ -14,18 +27,20 @@
   --cursor-y: 25%;
 }
 
-html,
-body,
-#root {
-  height: 100%;
-}
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
 
-body {
-  margin: 0;
-  color: var(--text);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  background-color: var(--bg);
+  body {
+    margin: 0;
+    color: var(--text);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    background-color: var(--bg);
+  }
 }
 
 :root[data-theme="dark"] body {

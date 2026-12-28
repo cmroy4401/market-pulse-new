@@ -59,20 +59,8 @@
   initial-value: 10px;
 }
 
-/* ── 2. Legacy Compatibility Tokens (Light Default + Dark Parity) ────────── */
-:root {
-  --ui-status-surface: var(--capital-spring-wood);
-  --ui-status-text: var(--capital-black);
-  --ui-toast-surface: var(--text);
-  --ui-toast-text: var(--bg);
-  --ui-level-support: var(--success-600);
-  --ui-level-resistance: var(--error-600);
-  --ui-level-maxpain-surface: var(--warm-100);
-  --ui-level-maxpain-text: var(--capital-black);
-  --ui-level-atm-surface: var(--capital-black);
-  --ui-level-atm-text: var(--capital-white);
-}
-
+/* ── 2. Legacy Compatibility Tokens (Dark Default + Light Parity) ────────── */
+:root,
 :root[data-theme="dark"] {
   --ui-status-surface: var(--surface-raised);
   --ui-status-text: var(--text);
@@ -84,6 +72,19 @@
   --ui-level-maxpain-text: var(--warm-300);
   --ui-level-atm-surface: var(--surface-raised);
   --ui-level-atm-text: var(--text);
+}
+
+:root[data-theme="light"] {
+  --ui-status-surface: var(--capital-spring-wood);
+  --ui-status-text: var(--capital-black);
+  --ui-toast-surface: var(--text);
+  --ui-toast-text: var(--bg);
+  --ui-level-support: var(--success-600);
+  --ui-level-resistance: var(--error-600);
+  --ui-level-maxpain-surface: var(--warm-100);
+  --ui-level-maxpain-text: var(--capital-black);
+  --ui-level-atm-surface: var(--capital-black);
+  --ui-level-atm-text: var(--capital-white);
 }
 
 /* ── 3. Overflow-Safe Select Wrapper ─────────────────────────────────────── */

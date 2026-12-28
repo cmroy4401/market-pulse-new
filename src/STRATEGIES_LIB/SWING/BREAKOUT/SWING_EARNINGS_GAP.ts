@@ -1,108 +1,208 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_EARNINGS_GAP.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_EARNINGS_GAP.ts
- * EARNINGS-STYLE GAP & GO BREAKOUT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric earnings/event gap-and-hold swing breakouts requiring
+ *   a multi-ATR and percentage gap, directional close hold, and mandatory
+ *   real volume expansion (`rvol >= minRvol`). Fails closed with
+ *   `VOLUME_UNAVAILABLE` when volume or `vavg` is missing/zero.
  *
- * Single Responsibility: Evaluates Post-Earnings Announcement Drift (PEAD) /
- * Catalyst Gap & Go strategy over vectorized daily/swing FeatureFrame typed
- * buffers. Identifies institutional catalyst gaps (Opening Gap >= 2.5% above
- * prior close) where the session closes green and holds in the upper 55% of its
- * daily range (preventing gap-fade bull traps), supported by massive volume
- * accumulation (>= 2.0x 20-day avg volume), 50 SMA baseline alignment, and a
- * structural stop-loss anchored below the gap bar low with an ATR safety clamp.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingEarningsGapConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Mark Minervini / David Ryan: Post-Earnings Announcement Drift (PEAD) Model.
- *   - QuantConnect Lean: Catalyst Gap & Go Momentum System.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Protected gap-low structural SL with risk distance clamp.
+ * EXPORTS:
+ *   - Types: SwingEarningsGapConfig, SwingEarningsGapConfigPatch
+ *   - Constants: DEFAULT_SWING_EARNINGS_GAP_CONFIG
+ *   - Functions: evaluateSwingEarningsGap, createSwingEarningsGapDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`atr`, `rvol`, `vavg`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  rvol,
+  sliceFeatureFrame,
+  vavg,
+} from "../../CORE";
 
-/**
- * Evaluates Earnings-Style Gap & Go strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingGapGo(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 20) {
-    return { signal, stop };
-  }
-
-  for (let i = 1; i < n; i++) {
-    const gapPct = f.gap[i];
-    const sma50Val = f.sma50[i];
-
-    // 1. Finite Level Guard: Gap percentage and 50-day SMA must be valid and positive
-    if (!Number.isFinite(gapPct) || !Number.isFinite(sma50Val) || sma50Val <= 0) {
-      continue;
-    }
-
-    // 2. Catalyst Opening Gap Threshold:
-    // Requires an opening gap of at least 2.5% above prior close (works symmetrically on mirrored frame)
-    if (gapPct < 2.5) {
-      continue;
-    }
-
-    // 3. Green Candle Confirmation: Daily close must be strictly greater than daily open
-    if (f.c[i] <= f.o[i]) {
-      continue;
-    }
-
-    // 4. Intraday Range Holding Gate:
-    // Price must close in the upper 55% of the daily range (proves buyers absorbed supply and gap is not fading)
-    const barRange = Math.max(f.rng[i], 1e-6);
-    const closeLocation = (f.c[i] - f.l[i]) / barRange;
-    if (closeLocation < 0.55) {
-      continue;
-    }
-
-    // 5. Macro Trend Baseline: Price must be trading above 50-day SMA
-    if (f.c[i] <= sma50Val) {
-      continue;
-    }
-
-    // 6. Massive Institutional Volume Surge: Daily volume must exceed 2.0x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] >= 2.0 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 7. Signal Confirmed
-    signal[i] = 1;
-
-    // 8. Structural Protected Initial SL: Anchored below the gap bar low with 0.35x ATR buffer,
-    // capped at 2.5x ATR to prevent excessive capital risk on wide-range gap days.
-    const gapLow = f.l[i];
-    const structuralSl = gapLow - 0.35 * curAtr;
-    const cappedSl = f.c[i] - 2.5 * curAtr;
-    stop[i] = Math.max(structuralSl, cappedSl);
-  }
-
-  return { signal, stop };
+export interface SwingEarningsGapConfig {
+  readonly minGapPct: number;
+  readonly minGapAtr: number;
+  readonly minRvol: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_EARNINGS_GAP',
-  name: 'Earnings-style gap & go',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingGapGo,
-});
+export interface SwingEarningsGapConfigPatch {
+  readonly minGapPct?: number;
+  readonly minGapAtr?: number;
+  readonly minRvol?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_EARNINGS_GAP_CONFIG: SwingEarningsGapConfig =
+  Object.freeze({
+    minGapPct: 0.025,
+    minGapAtr: 1.5,
+    minRvol: 1.8,
+    slAtrBuffer: 0.35,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingEarningsGapConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingEarningsGap(
+  ctx: StrategyContext,
+  patch?: SwingEarningsGapConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_EARNINGS_GAP";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 21) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const vol = frame.volume[barIndex];
+  if (!Number.isFinite(vol) || vol <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VOLUME_UNAVAILABLE" };
+  }
+
+  const cfg: SwingEarningsGapConfig = {
+    ...DEFAULT_SWING_EARNINGS_GAP_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const avgVol = vavg(sliced, 20)[barIndex];
+  const rv = rvol(sliced, 20)[barIndex];
+  if (!Number.isFinite(avgVol) || avgVol <= 0 || !Number.isFinite(rv) || rv <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VOLUME_UNAVAILABLE" };
+  }
+  if (rv < cfg.minRvol) {
+    return { kind: "NONE", id, asOfMs, reason: "RVOL_BELOW_THRESHOLD" };
+  }
+
+  const atrVal = atr(sliced, 14)[barIndex];
+  const prevClose = sliced.close[barIndex - 1];
+  const open = sliced.open[barIndex];
+  const close = sliced.close[barIndex];
+  if (
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0 ||
+    !Number.isFinite(prevClose) ||
+    prevClose <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
+  }
+
+  const gap = open - prevClose;
+  const gapPct = Math.abs(gap) / prevClose;
+  const gapAtr = Math.abs(gap) / atrVal;
+  if (gapPct < cfg.minGapPct || gapAtr < cfg.minGapAtr) {
+    return { kind: "NONE", id, asOfMs, reason: "GAP_BELOW_THRESHOLD" };
+  }
+
+  const isLong = gap > 0 && close >= open;
+  const isShort = gap < 0 && close <= open;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "GAP_NOT_HELD" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], open) - atrVal * cfg.slAtrBuffer
+      : Math.max(sliced.high[barIndex], open) + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Earnings Gap & Hold",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: Math.min(0.95, 0.72 + (rv - cfg.minRvol) * 0.06),
+    reasons: [isLong ? "GAP_UP_HOLD" : "GAP_DOWN_HOLD", `RVOL_${rv.toFixed(2)}`],
+    metadata: { gap, gapPct, gapAtr, rvol: rv },
+  };
+}
+
+export function createSwingEarningsGapDescriptor(
+  patch?: SwingEarningsGapConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_EARNINGS_GAP",
+    name: "Earnings Gap & Hold",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["1d"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingEarningsGap(ctx, patch),
+  };
+}

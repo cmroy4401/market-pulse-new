@@ -1,100 +1,210 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/ADX_TREND.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/ADX_TREND.ts
- * ADX TREND CONTINUATION INTRADAY MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric ADX trend-surge and Directional Index (`+DI`/`-DI`)
+ *   crossover/spread momentum signals filtered by `ema(20)` slope and anchored
+ *   to ATR structural stops strictly causally up to `ctx.evalIndex`.
  *
- * Single Responsibility: Evaluates ADX Trend Continuation strategy over vectorized 
- * FeatureFrame typed buffers. Triggers when price crosses above the 9 EMA, validating 
- * strong trend momentum (ADX >= 25), directional alignment (+DI > -DI), session window 
- * lock (09:20-14:45 IST), breakout candle body/volume expansion, and protected 
- * 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `AdxTrendConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Directional Movement Index (DMI) trend continuation filter.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (3-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: AdxTrendConfig, AdxTrendConfigPatch
+ *   - Constants: DEFAULT_ADX_TREND_CONFIG
+ *   - Functions: evaluateAdxTrend, createAdxTrendDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`adx`, `ema`, `atr`, `crossUp`, `crossDown`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  adx,
+  atr,
+  crossDown,
   crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates ADX Trend Continuation strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function adxTrend(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  // CrossUp vector detection: Price crossing above 9 EMA
-  const cross = crossUp(f.c, f.ema9);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const adxVal = f.adx[i];
-    const pdiVal = f.pdi[i];
-    const mdiVal = f.mdi[i];
-    const ema9Val = f.ema9[i];
-
-    // 2. Valid Levels Guard: ADX, PDI, MDI, and EMA9 must be finite
-    if (
-      !Number.isFinite(adxVal) ||
-      !Number.isFinite(pdiVal) ||
-      !Number.isFinite(mdiVal) ||
-      !Number.isFinite(ema9Val)
-    ) {
-      continue;
-    }
-
-    // 3. Trend Strength & Direction Guard: 
-    // ADX >= 25 indicates a strong trend. +DI > -DI aligns with the breakout direction.
-    // (Note: DMI calculations inherently mirror with the FeatureFrame, making this logic perfectly symmetric)
-    if (adxVal < 25 || pdiVal <= mdiVal) continue;
-
-    // 4. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    // (Ensures the crossover has conviction rather than just drifting past the EMA)
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: min(Current Low, 3-Bar Low) - (0.15 * ATR)
-    const refSlBase = Math.min(f.l[i], low3Val);
-    stop[i] = refSlBase - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface AdxTrendConfig {
+  readonly adxPeriod: number;
+  readonly minAdx: number;
+  readonly minDiSpread: number;
+  readonly emaPeriod: number;
+  readonly slAtrMult: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'ADX_TREND',
-  name: 'ADX trend',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: adxTrend,
+export interface AdxTrendConfigPatch {
+  readonly adxPeriod?: number;
+  readonly minAdx?: number;
+  readonly minDiSpread?: number;
+  readonly emaPeriod?: number;
+  readonly slAtrMult?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_ADX_TREND_CONFIG: AdxTrendConfig = Object.freeze({
+  adxPeriod: 14,
+  minAdx: 22,
+  minDiSpread: 4,
+  emaPeriod: 20,
+  slAtrMult: 1.1,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: AdxTrendConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateAdxTrend(
+  ctx: StrategyContext,
+  patch?: AdxTrendConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "ADX_TREND";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 22) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: AdxTrendConfig = { ...DEFAULT_ADX_TREND_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const dmi = adx(sliced, cfg.adxPeriod);
+  const emaSeries = ema(sliced.close, cfg.emaPeriod);
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  const adxVal = dmi.adx[barIndex];
+  const plusDi = dmi.plusDi[barIndex];
+  const minusDi = dmi.minusDi[barIndex];
+  const emaCurr = emaSeries[barIndex];
+  const emaPrev = barIndex > 0 ? emaSeries[barIndex - 1] : emaCurr;
+
+  if (
+    !Number.isFinite(adxVal) ||
+    !Number.isFinite(plusDi) ||
+    !Number.isFinite(minusDi) ||
+    !Number.isFinite(emaCurr) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "ADX_INDICATORS_UNAVAILABLE" };
+  }
+  if (adxVal < cfg.minAdx) {
+    return { kind: "NONE", id, asOfMs, reason: "ADX_BELOW_THRESHOLD" };
+  }
+
+  const upCross = crossUp(dmi.plusDi, dmi.minusDi)[barIndex] === 1;
+  const dnCross = crossDown(dmi.plusDi, dmi.minusDi)[barIndex] === 1;
+  const close = sliced.close[barIndex];
+
+  const isLong =
+    (upCross || plusDi - minusDi >= cfg.minDiSpread) &&
+    plusDi > minusDi &&
+    close > emaCurr &&
+    emaCurr >= emaPrev;
+  const isShort =
+    (dnCross || minusDi - plusDi >= cfg.minDiSpread) &&
+    minusDi > plusDi &&
+    close < emaCurr &&
+    emaCurr <= emaPrev;
+
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_ADX_TREND_SETUP" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "ADX Trend Surge",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: Math.min(0.92, 0.65 + (adxVal - cfg.minAdx) * 0.01),
+    reasons: [direction === "LONG" ? "ADX_LONG_TREND" : "ADX_SHORT_TREND"],
+    metadata: { adx: adxVal, plusDi, minusDi, ema: emaCurr },
+  };
+}
+
+export function createAdxTrendDescriptor(
+  patch?: AdxTrendConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "ADX_TREND",
+    name: "ADX Trend Surge",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateAdxTrend(ctx, patch),
+  };
+}

@@ -1,0 +1,298 @@
+/* src/STYLES_LIB/MOTION_TOKENS.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/MOTION_TOKENS.css — STEP 02B (FILE 5/13)
+ * GLOBAL MOTION AUTHORITY, SCROLL PHYSICS, TOUCH HYGIENE & REDUCED-MOTION GATE
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Serve as the sole motion, scroll-physics, and platform-feel authority for
+ *   Stock Pulse inside `@layer sp-motion` (Option 1 Hybrid `@layer` cascade):
+ *     - Registers 5 spec-valid, computationally independent `@property`
+ *       primitives (`--sp-dur-tap`, `--sp-dur-quick`, `--sp-dur-move`,
+ *       `--sp-dur-panel`, `--sp-sheet-travel`).
+ *     - Publishes front-loaded deceleration curves (`--ease-ios-out`,
+ *       `--ease-ios-spring`, `--ease-ios-in-out`, `--ease-ios-exit`) and a
+ *       compact duration ladder (`0ms / 120ms / 140ms / 180ms / 240ms / 320ms`)
+ *       with full legacy `--ease-ui-*` / `--ease-*` alias remaps.
+ *     - Preserves smooth JS-driven chain horizontal dragging by deliberately
+ *       omitting `scroll-behavior: smooth` on scroll containers while locking
+ *       `overscroll-behavior: contain` on bounded scrollers and overlay panels.
+ *     - Adds theme-aware overlay scrollbars (`::-webkit-scrollbar*` for
+ *       Chromium/Safari + `@supports not selector(::-webkit-scrollbar)` guard
+ *       for Firefox standard `scrollbar-width`/`scrollbar-color` so Chromium
+ *       retains pill scrollbars and `GRID_SYSTEM.css` overrides never break).
+ *     - Provides GPU-composited keyframes (`ui-asof-rise`, `ui-fade-in`,
+ *       `ui-scale-in`), iOS tap-highlight suppression, `text-size-adjust: 100%`,
+ *       and safe `touch-action: manipulation` (excluding `canvas` & text inputs).
+ *     - Enforces zero-cost `prefers-reduced-motion: reduce` (`transition: 0s`,
+ *       `animation: 1ms`, `delay: 0ms`), instant `[data-theme-switching]` swap,
+ *       `forced-colors: active` scrollbar safety, and `@media print` freeze.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Master `@layer` order (`THEME_TOKENS.css` 1/13) and `--text`
+ *              semantic ink (`COLOUR_SYSTEM.css` 2/13) for scrollbar thumbs.
+ *   - Exports: 5 typed `--sp-*` motion properties, `--ease-ios-*`,
+ *              `--ease-ui-*`, `--ease-out`, `--ease-spring`, `--ease-in-out`,
+ *              `--dur-instant`, `--dur-tap`, `--dur-exit`, `--dur-quick`,
+ *              `--dur-move`, `--dur-panel`, `@keyframes ui-asof-rise`,
+ *              `@keyframes ui-fade-in`, `@keyframes ui-scale-in`, and
+ *              `[data-scroll-contain]` scroll-containment hook.
+ *   - State:   Pure CSS layer (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 5/12).
+ *   - Paired with: `src/SHARED_LIB/THEME/APPLY_THEME.ts` (`[data-theme-switching]`),
+ *                  `SURFACE_TOKENS.css` (6/13), `GRID_SYSTEM.css` (7/13),
+ *                  `CHROME_UI/*.css`, and `CHART_PAGE/`.
+ * ============================================================================
+ */
+
+/* ── 1. Typed Motion Primitives (Computationally Independent Values) ──────── */
+@property --sp-dur-tap {
+  syntax: "<time>";
+  inherits: true;
+  initial-value: 120ms;
+}
+
+@property --sp-dur-quick {
+  syntax: "<time>";
+  inherits: true;
+  initial-value: 180ms;
+}
+
+@property --sp-dur-move {
+  syntax: "<time>";
+  inherits: true;
+  initial-value: 240ms;
+}
+
+@property --sp-dur-panel {
+  syntax: "<time>";
+  inherits: true;
+  initial-value: 320ms;
+}
+
+@property --sp-sheet-travel {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 18px;
+}
+
+@layer sp-motion {
+  /* ── 2. Motion Curves, Duration Ladder & Legacy Alias Remaps ────────────── */
+  :root {
+    --ease-ios-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-ios-spring: cubic-bezier(0.32, 0.72, 0, 1);
+    --ease-ios-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+    --ease-ios-exit: cubic-bezier(0.4, 0, 1, 1);
+
+    --dur-instant: 0ms;
+    --dur-tap: var(--sp-dur-tap);
+    --dur-exit: 140ms;
+    --dur-quick: var(--sp-dur-quick);
+    --dur-move: var(--sp-dur-move);
+    --dur-panel: var(--sp-dur-panel);
+
+    --ease-ui-standard: var(--ease-ios-out);
+    --ease-ui-emphasized: var(--ease-ios-spring);
+    --ease-out: var(--ease-ios-out);
+    --ease-spring: var(--ease-ios-spring);
+    --ease-in-out: var(--ease-ios-in-out);
+
+    --sp-scrollbar-thumb: color-mix(in srgb, var(--text) 18%, transparent);
+    --sp-scrollbar-thumb-hover: color-mix(in srgb, var(--text) 34%, transparent);
+    --sp-scrollbar-track: transparent;
+  }
+
+  /* ── 3. Scroll Physics & Bounded Overscroll Containment ─────────────────── */
+  /* Deliberately omits `scroll-behavior: smooth` on containers so JS-driven
+     per-frame chain dragging never lags behind touch input. */
+  .chain-table-container,
+  .dashboard-body,
+  .dashboard-shell,
+  [class*="__scroll"],
+  [class*="-scroll"],
+  [class*="scroller"],
+  [data-scroll-contain] {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .chain-table-container,
+  .scp-body,
+  .ui-sp-info-panel,
+  [data-scroll-contain] {
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* ── 4. Theme-Aware Overlay Scrollbars (WebKit + Firefox Fallback Guard) ── */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--sp-scrollbar-track);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background-color: var(--sp-scrollbar-thumb);
+    background-clip: padding-box;
+    border: 3px solid transparent;
+    border-radius: 999px;
+    transition: background-color var(--dur-quick) var(--ease-ios-out);
+  }
+
+  @media (hover: hover) {
+    ::-webkit-scrollbar-thumb:hover {
+      background-color: var(--sp-scrollbar-thumb-hover);
+    }
+  }
+
+  /* Guard keeps Chromium on the padded pill ::-webkit-scrollbar above while
+     giving Firefox clean thin theme-matched scrollbars. */
+  @supports not selector(::-webkit-scrollbar) {
+    :where(*) {
+      scrollbar-width: thin;
+      scrollbar-color: var(--sp-scrollbar-thumb) var(--sp-scrollbar-track);
+    }
+  }
+  /* ── 5. GPU-Composited Overlay & Sheet Keyframes (transform + opacity) ──── */
+  @keyframes ui-asof-rise {
+    from {
+      transform: translateY(var(--sp-sheet-travel));
+      opacity: 0;
+    }
+    to {
+      transform: translateY(0);
+      opacity: 1;
+    }
+  }
+
+  @keyframes ui-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes ui-scale-in {
+    from {
+      transform: scale(0.96);
+      opacity: 0;
+    }
+    to {
+      transform: scale(1);
+      opacity: 1;
+    }
+  }
+
+  /* ── 6. Mobile & Apple Platform Touch Hygiene (zero specificity) ────────── */
+  :where(
+    a,
+    button,
+    input,
+    label,
+    select,
+    summary,
+    textarea,
+    canvas,
+    [role="button"],
+    [role="tab"],
+    [role="option"],
+    [role="radio"],
+    [role="switch"],
+    [role="slider"],
+    [role="gridcell"]
+  ) {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Eliminates double-tap zoom delay on rapid controls while leaving <canvas>
+     pinch-zoom, text input selection, and slider dragging untouched. */
+  :where(
+    a,
+    button,
+    label,
+    select,
+    summary,
+    [role="button"],
+    [role="tab"],
+    [role="option"],
+    [role="radio"],
+    [role="switch"]
+  ) {
+    touch-action: manipulation;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  /* ── 7. Global Reduced-Motion Gate (Zero-Cost 0s Transitions, 1ms Anim) ─── */
+  /* Inside `@layer sp-motion`, `!important` declarations deterministically
+     outrank unlayered `!important` rules per CSS Cascade Level 5. */
+  @media (prefers-reduced-motion: reduce) {
+    :root {
+      --sp-dur-tap: 1ms;
+      --sp-dur-quick: 1ms;
+      --sp-dur-move: 1ms;
+      --sp-dur-panel: 1ms;
+      --sp-sheet-travel: 0px;
+      --dur-exit: 1ms;
+      --dur-tap: 1ms;
+      --dur-quick: 1ms;
+      --dur-move: 1ms;
+      --dur-panel: 1ms;
+    }
+
+    html,
+    body {
+      scroll-behavior: auto !important;
+    }
+
+    *,
+    *::before,
+    *::after {
+      animation-duration: 1ms !important;
+      animation-delay: 0ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0s !important;
+      transition-delay: 0ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  /* ── 8. Instant Theme Swap Guard (Paired with APPLY_THEME.ts) ───────────── */
+  :root[data-theme-switching] *,
+  :root[data-theme-switching] *::before,
+  :root[data-theme-switching] *::after {
+    transition: none !important;
+  }
+
+  /* ── 9. Windows High Contrast (Forced Colors) Scrollbar Safety ──────────── */
+  @media (forced-colors: active) {
+    :where(*) {
+      scrollbar-color: auto;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background-color: ButtonText;
+    }
+  }
+
+  /* ── 10. Clean Institutional Print Freeze ───────────────────────────────── */
+  @media print {
+    *,
+    *::before,
+    *::after {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}

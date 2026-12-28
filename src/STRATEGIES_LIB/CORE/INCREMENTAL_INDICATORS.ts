@@ -39,7 +39,7 @@
  */
 
 import type { FeatureFrame } from "./FEATURE_BUILDER";
-import { IST_SESSION_CONSTANTS } from "./FEATURE_BUILDER";
+import { IST_SESSION_CONSTANTS, toIstDayKey } from "./FEATURE_BUILDER";
 
 export interface BollingerBandsResult {
   readonly upper: Float64Array;
@@ -534,6 +534,7 @@ export function ttmSqueeze(
 
   return { squeezeOn, momentum };
 }
+
 /**
  * Relative Strength Index (Wilder RMA on gains/losses); NaN until warmup.
  */
@@ -1012,6 +1013,7 @@ export function cprPivots(frame: FeatureFrame): CprPivotsResult {
 
   return { pivot, cprTop, cprBot, r1, s1 };
 }
+
 /**
  * Causal confirmed swing highs/lows (stamped only after `rightBars` have closed).
  */
@@ -1334,10 +1336,11 @@ export function updateVwapTick(
     return state;
   }
 
-  const dayKey = Math.floor(
-    (timestampMs + IST_SESSION_CONSTANTS.OFFSET_MS) /
-      IST_SESSION_CONSTANTS.MS_PER_DAY
-  );
+  const dayKey = toIstDayKey(timestampMs, IST_SESSION_CONSTANTS.OFFSET_MS);
+  if (dayKey === 0) {
+    return state;
+  }
+
   const reset = dayKey !== state.dayKey;
   const basePv = reset ? 0 : state.cumPv;
   const baseVol = reset ? 0 : state.cumVol;

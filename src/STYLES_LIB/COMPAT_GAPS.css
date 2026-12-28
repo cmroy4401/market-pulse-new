@@ -1,0 +1,211 @@
+/* src/STYLES_LIB/COMPAT_GAPS.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/COMPAT_GAPS.css — STEP 02B (FILE 11/13)
+ * KNOWN-GAPS COMPATIBILITY AUTHORITY, OVERFLOW-SAFE SELECT & GAP PRIMITIVES
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Resolve legacy library omissions and compatibility tokens without
+ *   altering established density, route geometry, or `CHROME_UI` authority
+ *   (Group B, Option 1 Hybrid `@layer` contract):
+ *     - Registers 3 spec-valid, computationally independent `@property`
+ *       primitives (`--sp-gap-spinner-size`, `--sp-gap-spinner-stroke`,
+ *       `--sp-gap-toast-radius`).
+ *     - Preserves legacy `--ui-status-*`, `--ui-toast-*`, and `--ui-level-*`
+ *       tokens with dark/light parity.
+ *     - Guards `.select` with `min-width: min(100%, 180px)` and
+ *       `max-width: 100%` to prevent horizontal overflow on 360px viewports.
+ *     - Adds opt-in `.ui-pill`, `.ui-toast`, and `.ui-spinner` primitives
+ *       (with `@keyframes sp-gap-spin`) for upcoming modular tabs.
+ *     - Adds `prefers-contrast: more`, `forced-colors: active` system
+ *       keywords, and `@media print` cleanup.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Tokens from `1/13`–`6/13` (`--bg`, `--surface`, `--surface-raised`,
+ *              --surface-high, --text, --text-muted, --line, --line-strong,
+ *              --up, --down, --up-ink, --down-ink, --warm-100, --warm-300,
+ *              --warm-800, --success-500, --success-600, --error-400,
+ *              --error-600, --capital-black, --capital-white,
+ *              --capital-spring-wood, --font-sans, --shadow-3).
+ *   - Exports: 3 typed `--sp-gap-*` primitives, `--ui-status-*`, `--ui-toast-*`,
+ *              `--ui-level-*`, `.select`, `.ui-pill`, `.ui-toast`, and
+ *              `.ui-spinner`.
+ *   - State:   Pure CSS sheet (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 11/12, unlayered).
+ *   - Paired with: `COLOUR_SYSTEM.css` (2/13), `MOTION_TOKENS.css` (5/13),
+ *                  `PIXEL_CLEAN.css` (12/13), and `CHROME_UI/`.
+ * ============================================================================
+ */
+
+/* ── 1. Typed Gap Primitives (Computationally Independent Values) ─────────── */
+@property --sp-gap-spinner-size {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 18px;
+}
+
+@property --sp-gap-spinner-stroke {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 2px;
+}
+
+@property --sp-gap-toast-radius {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 10px;
+}
+
+/* ── 2. Legacy Compatibility Tokens (Light Default + Dark Parity) ────────── */
+:root {
+  --ui-status-surface: var(--capital-spring-wood);
+  --ui-status-text: var(--capital-black);
+  --ui-toast-surface: var(--text);
+  --ui-toast-text: var(--bg);
+  --ui-level-support: var(--success-600);
+  --ui-level-resistance: var(--error-600);
+  --ui-level-maxpain-surface: var(--warm-100);
+  --ui-level-maxpain-text: var(--capital-black);
+  --ui-level-atm-surface: var(--capital-black);
+  --ui-level-atm-text: var(--capital-white);
+}
+
+:root[data-theme="dark"] {
+  --ui-status-surface: var(--surface-raised);
+  --ui-status-text: var(--text);
+  --ui-toast-surface: var(--surface-high);
+  --ui-toast-text: var(--text);
+  --ui-level-support: var(--success-500);
+  --ui-level-resistance: var(--error-400);
+  --ui-level-maxpain-surface: color-mix(in srgb, var(--warm-400) 20%, var(--surface));
+  --ui-level-maxpain-text: var(--warm-300);
+  --ui-level-atm-surface: var(--surface-raised);
+  --ui-level-atm-text: var(--text);
+}
+
+/* ── 3. Overflow-Safe Select Wrapper ─────────────────────────────────────── */
+.select {
+  position: relative;
+  min-width: min(100%, 180px);
+  max-width: 100%;
+}
+
+/* ── 4. Opt-In Semantic Pills, Toast Contract & Spinner ───────────────────── */
+.ui-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--ui-status-surface);
+  color: var(--ui-status-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-meta, 11px);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ui-pill--support {
+  border-color: color-mix(in srgb, var(--ui-level-support) 42%, var(--line));
+  background: color-mix(in srgb, var(--ui-level-support) 14%, transparent);
+  color: var(--up-ink);
+}
+
+.ui-pill--resistance {
+  border-color: color-mix(in srgb, var(--ui-level-resistance) 42%, var(--line));
+  background: color-mix(in srgb, var(--ui-level-resistance) 14%, transparent);
+  color: var(--down-ink);
+}
+
+.ui-pill--maxpain {
+  border-color: color-mix(in srgb, var(--warm-400) 45%, var(--line));
+  background: var(--ui-level-maxpain-surface);
+  color: var(--ui-level-maxpain-text);
+}
+
+.ui-pill--atm {
+  border-color: var(--line-strong);
+  background: var(--ui-level-atm-surface);
+  color: var(--ui-level-atm-text);
+}
+
+.ui-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(100%, 420px);
+  padding: 10px 14px;
+  border-radius: var(--sp-gap-toast-radius);
+  border: 1px solid var(--line-strong);
+  background: var(--ui-toast-surface);
+  color: var(--ui-toast-text);
+  box-shadow: var(--shadow-3);
+  font-family: var(--font-sans);
+  font-size: var(--text-dense, 13px);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes sp-gap-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ui-spinner {
+  display: inline-block;
+  width: var(--sp-gap-spinner-size);
+  height: var(--sp-gap-spinner-size);
+  border-radius: 999px;
+  border: var(--sp-gap-spinner-stroke) solid color-mix(in srgb, var(--text) 20%, transparent);
+  border-top-color: var(--accent);
+  animation: sp-gap-spin 0.8s linear infinite;
+}
+
+/* ── 5. Increased Contrast Preference (WCAG 2.2 AA+) ──────────────────────── */
+@media (prefers-contrast: more) {
+  .ui-pill,
+  .ui-toast {
+    border-color: var(--line-strong);
+  }
+}
+
+/* ── 6. Windows High Contrast (Forced Colors) Safety ──────────────────────── */
+@media (forced-colors: active) {
+  .ui-pill,
+  .ui-toast {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+    box-shadow: none;
+  }
+
+  .ui-spinner {
+    border-color: GrayText;
+    border-top-color: Highlight;
+  }
+}
+
+/* ── 7. Clean Institutional Print Polish ──────────────────────────────────── */
+@media print {
+  .ui-toast {
+    box-shadow: none;
+    border-color: var(--line-strong);
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .ui-pill {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .ui-spinner {
+    display: none;
+  }
+}

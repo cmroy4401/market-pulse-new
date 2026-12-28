@@ -104,7 +104,10 @@ export function evaluateSwingBullFlag(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(needed - 1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < needed - 1 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
@@ -122,6 +125,9 @@ export function evaluateSwingBullFlag(
   let impHigh = -Infinity;
   let impLow = Infinity;
   for (let i = impStart; i < flagStart; i += 1) {
+    if (sliced.validMask[i] !== 1) {
+      return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+    }
     if (sliced.high[i] > impHigh) impHigh = sliced.high[i];
     if (sliced.low[i] < impLow) impLow = sliced.low[i];
   }
@@ -133,6 +139,9 @@ export function evaluateSwingBullFlag(
   let flagHigh = -Infinity;
   let flagLow = Infinity;
   for (let i = flagStart; i < barIndex; i += 1) {
+    if (sliced.validMask[i] !== 1) {
+      return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+    }
     if (sliced.high[i] > flagHigh) flagHigh = sliced.high[i];
     if (sliced.low[i] < flagLow) flagLow = sliced.low[i];
   }
@@ -144,7 +153,7 @@ export function evaluateSwingBullFlag(
     return { kind: "NONE", id, asOfMs, reason: "FLAG_TOO_WIDE" };
   }
 
-  const impDelta = sliced.close[flagStart] - sliced.open[impStart];
+  const impDelta = sliced.close[flagStart - 1] - sliced.open[impStart];
   const close = sliced.close[barIndex];
   const isBull = impDelta > 0 && close > flagHigh;
   const isBear = impDelta < 0 && close < flagLow;

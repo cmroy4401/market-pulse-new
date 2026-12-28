@@ -39,7 +39,6 @@ import {
   atr,
   donchianChannels,
   hasValidStructuralRR,
-  rollingMinDeque,
   rvol,
   shiftArr,
   sliceFeatureFrame,
@@ -103,7 +102,10 @@ export function evaluateSwing52wkHigh(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 0 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
@@ -115,9 +117,8 @@ export function evaluateSwing52wkHigh(
   };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const dc = donchianChannels(sliced, cfg.lookback);
-  const priorHh252 = shiftArr(dc.hh252, 1)[barIndex];
-  const llSeries = rollingMinDeque(sliced.low, cfg.lookback);
-  const priorLl252 = shiftArr(llSeries, 1)[barIndex];
+  const priorHh252 = shiftArr(dc.dch, 1)[barIndex];
+  const priorLl252 = shiftArr(dc.dcl, 1)[barIndex];
 
   const sma50 = sma(sliced.close, 50)[barIndex];
   const sma200 = sma(sliced.close, 200)[barIndex];

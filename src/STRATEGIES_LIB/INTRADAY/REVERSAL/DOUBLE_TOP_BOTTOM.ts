@@ -125,19 +125,34 @@ export function evaluateDoubleTopBottom(
   const swings = swingPoints(sliced, k, k);
   const highs: Array<{ idx: number; price: number }> = [];
   const lows: Array<{ idx: number; price: number }> = [];
-  let prevSwh = NaN;
-  let prevSwl = NaN;
 
-  for (let i = k; i <= barIndex; i += 1) {
+  for (let i = 2 * k; i <= barIndex; i += 1) {
+    const pivotIdx = i - k;
     const sh = swings.swh[i];
-    if (Number.isFinite(sh) && sh !== prevSwh) {
-      highs.push({ idx: Math.max(0, i - k), price: sh });
-      prevSwh = sh;
+    if (Number.isFinite(sh) && sliced.validMask[pivotIdx] === 1 && sliced.high[pivotIdx] === sh) {
+      let isStrictHigh = true;
+      for (let m = pivotIdx - k; m <= i; m += 1) {
+        if (m !== pivotIdx && (sliced.validMask[m] !== 1 || sliced.high[m] >= sh)) {
+          isStrictHigh = false;
+          break;
+        }
+      }
+      if (isStrictHigh && (highs.length === 0 || highs[highs.length - 1].idx !== pivotIdx)) {
+        highs.push({ idx: pivotIdx, price: sh });
+      }
     }
     const sl = swings.swl[i];
-    if (Number.isFinite(sl) && sl !== prevSwl) {
-      lows.push({ idx: Math.max(0, i - k), price: sl });
-      prevSwl = sl;
+    if (Number.isFinite(sl) && sliced.validMask[pivotIdx] === 1 && sliced.low[pivotIdx] === sl) {
+      let isStrictLow = true;
+      for (let m = pivotIdx - k; m <= i; m += 1) {
+        if (m !== pivotIdx && (sliced.validMask[m] !== 1 || sliced.low[m] <= sl)) {
+          isStrictLow = false;
+          break;
+        }
+      }
+      if (isStrictLow && (lows.length === 0 || lows[lows.length - 1].idx !== pivotIdx)) {
+        lows.push({ idx: pivotIdx, price: sl });
+      }
     }
   }
 

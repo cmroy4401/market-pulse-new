@@ -103,9 +103,12 @@ export function evaluateSwingSupertrendFlip(
     };
   }
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 1 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
-  if (frame.validMask[barIndex] !== 1) {
+  if (frame.validMask[barIndex] !== 1 || frame.validMask[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 
@@ -115,7 +118,7 @@ export function evaluateSwingSupertrendFlip(
   };
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const st = supertrend(sliced, cfg.atrPeriod, cfg.multiplier);
-  const atrVal = atr(sliced, 14)[barIndex];
+  const atrVal = atr(sliced, cfg.atrPeriod)[barIndex];
   const line = st.line[barIndex];
   if (!Number.isFinite(line) || line <= 0 || !Number.isFinite(atrVal) || atrVal <= 0) {
     return { kind: "NONE", id, asOfMs, reason: "SUPERTREND_UNAVAILABLE" };

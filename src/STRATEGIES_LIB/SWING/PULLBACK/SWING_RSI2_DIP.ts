@@ -119,9 +119,12 @@ export function evaluateSwingRsi2Dip(
     };
   }
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 1 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
-  if (frame.validMask[barIndex] !== 1) {
+  if (frame.validMask[barIndex] !== 1 || frame.validMask[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 
@@ -129,18 +132,19 @@ export function evaluateSwingRsi2Dip(
   const rsi2 = rsi(sliced.close, cfg.rsiPeriod);
   const sma200 = sma(sliced.close, cfg.trendSmaPeriod)[barIndex];
   const atrVal = atr(sliced, 14)[barIndex];
-  if (!Number.isFinite(rsi2[barIndex]) || !Number.isFinite(sma200) || !Number.isFinite(atrVal) || atrVal <= 0) {
+  if (
+    !Number.isFinite(rsi2[barIndex]) ||
+    !Number.isFinite(rsi2[barIndex - 1]) ||
+    !Number.isFinite(sma200) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
     return { kind: "NONE", id, asOfMs, reason: "RSI2_SMA_UNAVAILABLE" };
   }
 
   const swings = swingPoints(sliced, k, k);
-  const maxConfirmed = barIndex - k;
-  let lastSwl = NaN;
-  let lastSwh = NaN;
-  for (let i = k; i <= maxConfirmed; i += 1) {
-    if (Number.isFinite(swings.swl[i])) lastSwl = swings.swl[i];
-    if (Number.isFinite(swings.swh[i])) lastSwh = swings.swh[i];
-  }
+  const lastSwl = swings.swl[barIndex];
+  const lastSwh = swings.swh[barIndex];
 
   const open = sliced.open[barIndex];
   const close = sliced.close[barIndex];

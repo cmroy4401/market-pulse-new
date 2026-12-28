@@ -104,7 +104,10 @@ export function evaluateSwingEmaCross(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 0 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
@@ -114,6 +117,9 @@ export function evaluateSwingEmaCross(
     ...DEFAULT_SWING_EMA_CROSS_CONFIG,
     ...patch,
   };
+  if (cfg.fastPeriod >= cfg.slowPeriod) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_CONFIG" };
+  }
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const fast = ema(sliced.close, cfg.fastPeriod);
   const slow = ema(sliced.close, cfg.slowPeriod);
@@ -174,7 +180,7 @@ export function evaluateSwingEmaCross(
     targets,
     rr: targets[0].rr,
     confidence: 0.76,
-    reasons: [isLong ? "EMA_GOLDEN_CROSS_20_50" : "EMA_DEATH_CROSS_20_50"],
+    reasons: [isLong ? `EMA_BULL_CROSS_${cfg.fastPeriod}_${cfg.slowPeriod}` : `EMA_BEAR_CROSS_${cfg.fastPeriod}_${cfg.slowPeriod}`],
     metadata: { fast: fast[barIndex], slow: slow[barIndex], adx: adxVal },
   };
 }

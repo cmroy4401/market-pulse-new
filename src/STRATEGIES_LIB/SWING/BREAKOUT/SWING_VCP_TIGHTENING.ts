@@ -101,7 +101,10 @@ export function evaluateSwingVcpTightening(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 0 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
@@ -116,42 +119,73 @@ export function evaluateSwingVcpTightening(
   }
 
   const swings = swingPoints(sliced, k, k);
-  const maxConfirmed = barIndex - k;
-  const highs: number[] = [];
-  const lows: number[] = [];
-  let prevH = NaN;
-  let prevL = NaN;
-  for (let i = k; i <= maxConfirmed; i += 1) {
+  const pivots: Array<{ kind: "H" | "L"; idx: number; price: number }> = [];
+  let prevHIdx = -1;
+  let prevLIdx = -1;
+  let lastHigh = NaN;
+  let lastLow = NaN;
+
+  for (let i = 2 * k; i <= barIndex; i += 1) {
+    const pivotIdx = i - k;
     const h = swings.swh[i];
-    if (Number.isFinite(h) && h !== prevH) {
-      highs.push(h);
-      prevH = h;
+    if (Number.isFinite(h) && sliced.validMask[pivotIdx] === 1 && sliced.high[pivotIdx] === h && pivotIdx !== prevHIdx) {
+      let strictH = true;
+      for (let m = pivotIdx - k; m <= i; m += 1) {
+        if (m !== pivotIdx && (sliced.validMask[m] !== 1 || sliced.high[m] >= h)) {
+          strictH = false;
+          break;
+        }
+      }
+      if (strictH) {
+        prevHIdx = pivotIdx;
+        lastHigh = h;
+        const last = pivots[pivots.length - 1];
+        if (last && last.kind === "H") {
+          if (h > last.price) pivots[pivots.length - 1] = { kind: "H", idx: pivotIdx, price: h };
+        } else {
+          pivots.push({ kind: "H", idx: pivotIdx, price: h });
+        }
+      }
     }
     const l = swings.swl[i];
-    if (Number.isFinite(l) && l !== prevL) {
-      lows.push(l);
-      prevL = l;
+    if (Number.isFinite(l) && sliced.validMask[pivotIdx] === 1 && sliced.low[pivotIdx] === l && pivotIdx !== prevLIdx) {
+      let strictL = true;
+      for (let m = pivotIdx - k; m <= i; m += 1) {
+        if (m !== pivotIdx && (sliced.validMask[m] !== 1 || sliced.low[m] <= l)) {
+          strictL = false;
+          break;
+        }
+      }
+      if (strictL) {
+        prevLIdx = pivotIdx;
+        lastLow = l;
+        const last = pivots[pivots.length - 1];
+        if (last && last.kind === "L") {
+          if (l < last.price) pivots[pivots.length - 1] = { kind: "L", idx: pivotIdx, price: l };
+        } else {
+          pivots.push({ kind: "L", idx: pivotIdx, price: l });
+        }
+      }
     }
   }
 
-  if (highs.length < 3 || lows.length < 3) {
+  if (pivots.length < 4 || !Number.isFinite(lastHigh) || !Number.isFinite(lastLow)) {
     return { kind: "NONE", id, asOfMs, reason: "INSUFFICIENT_VCP_SWINGS" };
   }
 
-  const n = Math.min(highs.length, lows.length);
-  const r0 = highs[n - 3] - lows[n - 3];
-  const r1 = highs[n - 2] - lows[n - 2];
-  const r2 = highs[n - 1] - lows[n - 1];
+  const pLen = pivots.length;
+  const r0 = Math.abs(pivots[pLen - 3].price - pivots[pLen - 4].price);
+  const r1 = Math.abs(pivots[pLen - 2].price - pivots[pLen - 3].price);
+  const r2 = Math.abs(pivots[pLen - 1].price - pivots[pLen - 2].price);
   const contracting = r0 > r1 && r1 > r2 && r2 > 0;
   if (!contracting) {
     return { kind: "NONE", id, asOfMs, reason: "NO_VCP_CONTRACTION" };
   }
 
   const close = sliced.close[barIndex];
-  const lastHigh = highs[n - 1];
-  const lastLow = lows[n - 1];
-  const isLong = close > sma50 && sma50 > sma200 && close > lastHigh;
-  const isShort = close < sma50 && sma50 < sma200 && close < lastLow;
+  const prevClose = barIndex > 0 ? sliced.close[barIndex - 1] : close;
+  const isLong = close > sma50 && sma50 > sma200 && close > lastHigh && prevClose <= lastHigh;
+  const isShort = close < sma50 && sma50 < sma200 && close < lastLow && prevClose >= lastLow;
   if (!isLong && !isShort) {
     return { kind: "NONE", id, asOfMs, reason: "NO_VCP_BREAKOUT" };
   }

@@ -85,11 +85,7 @@ function buildTargets(
   cfg: SwingBbLowReversionConfig
 ): readonly TargetLevel[] {
   const risk = Math.abs(entry - sl);
-  const sign = direction === "LONG" ? 1 : -1;
-  const t1Price =
-    direction === "LONG"
-      ? Math.max(midTarget, entry + risk * cfg.t1Rr)
-      : Math.min(midTarget, entry - risk * cfg.t1Rr);
+  const t1Price = midTarget;
   const t1Rr = Math.abs(t1Price - entry) / risk;
   const t2Price =
     direction === "LONG"
@@ -125,9 +121,12 @@ export function evaluateSwingBbLowReversion(
     };
   }
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 1 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
-  if (frame.validMask[barIndex] !== 1) {
+  if (frame.validMask[barIndex] !== 1 || frame.validMask[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 

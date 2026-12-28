@@ -109,9 +109,12 @@ export function evaluateSwingVolSqueeze(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 1 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
-  if (frame.validMask[barIndex] !== 1) {
+  if (frame.validMask[barIndex] !== 1 || frame.validMask[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 
@@ -122,13 +125,19 @@ export function evaluateSwingVolSqueeze(
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const bb = bollingerBands(sliced.close, cfg.bbPeriod, cfg.bbMult);
   const kc = keltnerChannels(sliced, cfg.kcEmaPeriod, cfg.kcAtrPeriod, cfg.kcMult);
-  const sq = ttmSqueeze(sliced);
+  const sq = ttmSqueeze(sliced, cfg.bbPeriod, cfg.bbMult, cfg.kcEmaPeriod, cfg.kcMult);
   const atrVal = atr(sliced, 14)[barIndex];
 
   const bbMid = bb.mid[barIndex];
   const kcMid = kc.mid[barIndex];
   const bbUpper = bb.upper[barIndex];
   const bbLower = bb.lower[barIndex];
+  const kcUpper = kc.upper[barIndex];
+  const kcLower = kc.lower[barIndex];
+  const prevBbUpper = bb.upper[barIndex - 1];
+  const prevBbLower = bb.lower[barIndex - 1];
+  const prevKcUpper = kc.upper[barIndex - 1];
+  const prevKcLower = kc.lower[barIndex - 1];
   const mom = sq.momentum[barIndex];
 
   if (
@@ -136,6 +145,12 @@ export function evaluateSwingVolSqueeze(
     !Number.isFinite(kcMid) ||
     !Number.isFinite(bbUpper) ||
     !Number.isFinite(bbLower) ||
+    !Number.isFinite(kcUpper) ||
+    !Number.isFinite(kcLower) ||
+    !Number.isFinite(prevBbUpper) ||
+    !Number.isFinite(prevBbLower) ||
+    !Number.isFinite(prevKcUpper) ||
+    !Number.isFinite(prevKcLower) ||
     !Number.isFinite(mom) ||
     !Number.isFinite(atrVal) ||
     atrVal <= 0
@@ -143,7 +158,9 @@ export function evaluateSwingVolSqueeze(
     return { kind: "NONE", id, asOfMs, reason: "SQUEEZE_UNAVAILABLE" };
   }
 
-  const released = sq.squeezeOn[barIndex - 1] === 1 && sq.squeezeOn[barIndex] === 0;
+  const prevSqueezeOn = prevBbUpper < prevKcUpper && prevBbLower > prevKcLower;
+  const currSqueezeOn = bbUpper < kcUpper && bbLower > kcLower;
+  const released = prevSqueezeOn && !currSqueezeOn;
   if (!released) {
     return { kind: "NONE", id, asOfMs, reason: "NO_SQUEEZE_RELEASE" };
   }

@@ -79,12 +79,21 @@ function findCausalBenchmarkIndex(bench: FeatureFrame, targetMs: number): number
   let best = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (bench.timestampsMs[mid] <= targetMs) {
+    const ts = bench.timestampsMs[mid];
+    if (Number.isFinite(ts) && ts <= targetMs) {
       best = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
+  }
+  while (
+    best >= 0 &&
+    (!Number.isFinite(bench.timestampsMs[best]) ||
+      bench.timestampsMs[best] > targetMs ||
+      bench.validMask[best] !== 1)
+  ) {
+    best -= 1;
   }
   return best;
 }
@@ -123,14 +132,17 @@ export function evaluateSwingRsLeader(
     };
   }
 
-  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 0 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 
   const bench = ctx.benchmarkFrame;
-  if (!bench || bench.length === 0) {
+  if (!bench || bench.length === 0 || bench.timeframe !== frame.timeframe) {
     return { kind: "NONE", id, asOfMs, reason: "BENCHMARK_UNAVAILABLE" };
   }
   const benchIdx = findCausalBenchmarkIndex(bench, asOfMs);

@@ -115,7 +115,10 @@ export function evaluateSwingDivergenceRsi(
     };
   }
 
-  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 0 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
@@ -129,33 +132,35 @@ export function evaluateSwingDivergenceRsi(
   }
 
   const swings = swingPoints(sliced, k, k);
-  const maxConfirmed = barIndex - k;
   const lowPivots: Array<{ idx: number; price: number; rsiVal: number }> = [];
   const highPivots: Array<{ idx: number; price: number; rsiVal: number }> = [];
   let prevH = NaN;
   let prevL = NaN;
 
-  for (let i = k; i <= maxConfirmed; i += 1) {
-    const rv = rsiSeries[i];
+  for (let i = 2 * k; i <= barIndex; i += 1) {
+    const pivotIdx = i - k;
+    const rv = rsiSeries[pivotIdx];
     if (!Number.isFinite(rv)) continue;
     const h = swings.swh[i];
     if (Number.isFinite(h) && h !== prevH) {
-      highPivots.push({ idx: i, price: h, rsiVal: rv });
+      highPivots.push({ idx: pivotIdx, price: h, rsiVal: rv });
       prevH = h;
     }
     const l = swings.swl[i];
     if (Number.isFinite(l) && l !== prevL) {
-      lowPivots.push({ idx: i, price: l, rsiVal: rv });
+      lowPivots.push({ idx: pivotIdx, price: l, rsiVal: rv });
       prevL = l;
     }
   }
 
   const close = sliced.close[barIndex];
   const open = sliced.open[barIndex];
+  const low = sliced.low[barIndex];
+  const high = sliced.high[barIndex];
   const tol = atrVal * cfg.priceToleranceAtr;
 
   let isBullDiv = false;
-  let bullSwingLow = Infinity;
+  let bullSwingLow = NaN;
   if (lowPivots.length >= 2) {
     const l2 = lowPivots[lowPivots.length - 1];
     const l1 = lowPivots[lowPivots.length - 2];
@@ -170,8 +175,8 @@ export function evaluateSwingDivergenceRsi(
   }
 
   let isBearDiv = false;
-  let bearSwingHigh = -Infinity;
-  if (!isBullDiv && highPivots.length >= 2) {
+  let bearSwingHigh = NaN;
+  if (highPivots.length >= 2) {
     const h2 = highPivots[highPivots.length - 1];
     const h1 = highPivots[highPivots.length - 2];
     if (
@@ -184,6 +189,9 @@ export function evaluateSwingDivergenceRsi(
     }
   }
 
+  if (isBullDiv && isBearDiv) {
+    return { kind: "NONE", id, asOfMs, reason: "AMBIGUOUS_DUAL_DIVERGENCE" };
+  }
   if (!isBullDiv && !isBearDiv) {
     return { kind: "NONE", id, asOfMs, reason: "NO_SWING_RSI_DIVERGENCE" };
   }
@@ -192,8 +200,8 @@ export function evaluateSwingDivergenceRsi(
   const entry = close;
   const protectedSl =
     direction === "LONG"
-      ? bullSwingLow - atrVal * cfg.slAtrBuffer
-      : bearSwingHigh + atrVal * cfg.slAtrBuffer;
+      ? Math.min(bullSwingLow, low) - atrVal * cfg.slAtrBuffer
+      : Math.max(bearSwingHigh, high) + atrVal * cfg.slAtrBuffer;
 
   const risk = Math.abs(entry - protectedSl);
   if (risk <= 0) {
@@ -222,7 +230,11 @@ export function evaluateSwingDivergenceRsi(
     rr: targets[0].rr,
     confidence: 0.76,
     reasons: [isBullDiv ? "SWING_BULL_RSI_DIV" : "SWING_BEAR_RSI_DIV"],
-    metadata: { bullSwingLow, bearSwingHigh, atr: atrVal },
+    metadata: {
+      bullSwingLow: Number.isFinite(bullSwingLow) ? bullSwingLow : null,
+      bearSwingHigh: Number.isFinite(bearSwingHigh) ? bearSwingHigh : null,
+      atr: atrVal,
+    },
   };
 }
 

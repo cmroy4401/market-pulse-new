@@ -100,7 +100,10 @@ export function evaluateSwingGoldenCross(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 0 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
@@ -110,6 +113,9 @@ export function evaluateSwingGoldenCross(
     ...DEFAULT_SWING_GOLDEN_CROSS_CONFIG,
     ...patch,
   };
+  if (cfg.fastPeriod >= cfg.slowPeriod) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_CONFIG" };
+  }
   const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
   const sma50 = sma(sliced.close, cfg.fastPeriod);
   const sma200 = sma(sliced.close, cfg.slowPeriod);

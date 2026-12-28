@@ -147,15 +147,25 @@ export function evaluateSwingHeikinAshi(
   let windowHigh = -Infinity;
 
   for (let i = barIndex - streak + 1; i <= barIndex; i += 1) {
-    if (i < 0) {
+    if (i < 0 || sliced.validMask[i] !== 1) {
       allBull = false;
       allBear = false;
       break;
     }
-    const o = ha.open[i];
-    const c = ha.close[i];
-    const h = ha.high[i];
-    const l = ha.low[i];
+    const o = ha.haOpen[i];
+    const c = ha.haClose[i];
+    const h = ha.haHigh[i];
+    const l = ha.haLow[i];
+    if (
+      !Number.isFinite(o) ||
+      !Number.isFinite(c) ||
+      !Number.isFinite(h) ||
+      !Number.isFinite(l)
+    ) {
+      allBull = false;
+      allBear = false;
+      break;
+    }
     if (l < windowLow) windowLow = l;
     if (h > windowHigh) windowHigh = h;
     if (!(c > o && Math.abs(o - l) <= wickTol)) allBull = false;

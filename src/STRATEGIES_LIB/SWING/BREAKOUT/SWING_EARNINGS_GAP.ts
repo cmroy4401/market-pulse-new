@@ -103,9 +103,12 @@ export function evaluateSwingEarningsGap(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 1 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
-  if (frame.validMask[barIndex] !== 1) {
+  if (frame.validMask[barIndex] !== 1 || frame.validMask[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 
@@ -148,8 +151,8 @@ export function evaluateSwingEarningsGap(
     return { kind: "NONE", id, asOfMs, reason: "GAP_BELOW_THRESHOLD" };
   }
 
-  const isLong = gap > 0 && close >= open;
-  const isShort = gap < 0 && close <= open;
+  const isLong = gap > 0 && close > open;
+  const isShort = gap < 0 && close < open;
   if (!isLong && !isShort) {
     return { kind: "NONE", id, asOfMs, reason: "GAP_NOT_HELD" };
   }

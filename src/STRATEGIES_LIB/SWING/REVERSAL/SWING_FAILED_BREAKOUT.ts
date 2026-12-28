@@ -38,7 +38,6 @@ import {
   atr,
   donchianChannels,
   hasValidStructuralRR,
-  prevDayLevels,
   shiftArr,
   sliceFeatureFrame,
 } from "../../CORE";
@@ -105,7 +104,10 @@ export function evaluateSwingFailedBreakout(
     };
   }
 
-  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 0 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
   if (frame.validMask[barIndex] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
@@ -119,7 +121,6 @@ export function evaluateSwingFailedBreakout(
   const dc = donchianChannels(sliced, 20);
   const priorDch = shiftArr(dc.dch, 1)[barIndex];
   const priorDcl = shiftArr(dc.dcl, 1)[barIndex];
-  const prev = prevDayLevels(sliced);
   const atrVal = atr(sliced, 14)[barIndex];
   if (!Number.isFinite(atrVal) || atrVal <= 0) {
     return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
@@ -134,21 +135,20 @@ export function evaluateSwingFailedBreakout(
     return { kind: "NONE", id, asOfMs, reason: "WEAK_REJECTION_BODY" };
   }
 
-  const upperRefs = [priorDch, prev.pdh[barIndex]].filter((v) => Number.isFinite(v));
-  const lowerRefs = [priorDcl, prev.pdl[barIndex]].filter((v) => Number.isFinite(v));
-  if (upperRefs.length === 0 || lowerRefs.length === 0) {
+  if (!Number.isFinite(priorDch) || !Number.isFinite(priorDcl)) {
     return { kind: "NONE", id, asOfMs, reason: "LEVELS_UNAVAILABLE" };
   }
 
-  const upperRef = Math.min(...upperRefs);
-  const lowerRef = Math.max(...lowerRefs);
+  const upperRef = priorDch;
+  const lowerRef = priorDcl;
 
-  const lookStart = Math.max(0, barIndex - Math.max(1, cfg.lookbackBars));
+  const lookStart = Math.max(0, barIndex - Math.max(1, Math.trunc(cfg.lookbackBars)));
   let sweepHigh = high;
   let sweepLow = low;
   let sweptUpper = false;
   let sweptLower = false;
   for (let i = lookStart; i <= barIndex; i += 1) {
+    if (sliced.validMask[i] !== 1) continue;
     if (sliced.high[i] > sweepHigh) sweepHigh = sliced.high[i];
     if (sliced.low[i] < sweepLow) sweepLow = sliced.low[i];
     if (sliced.high[i] > upperRef) sweptUpper = true;

@@ -90,9 +90,12 @@ export function evaluateSwingPocketPivot(
     return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
   }
 
-  const barIndex = Math.max(10, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 10 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
-  if (frame.validMask[barIndex] !== 1) {
+  if (frame.validMask[barIndex] !== 1 || frame.validMask[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 
@@ -120,10 +123,11 @@ export function evaluateSwingPocketPivot(
     return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
   }
 
-  const start = Math.max(0, barIndex - Math.max(1, cfg.lookbackDays));
+  const start = Math.max(1, barIndex - Math.max(1, Math.trunc(cfg.lookbackDays)));
   let maxDownVol = 0;
   let maxUpVol = 0;
   for (let i = start; i < barIndex; i += 1) {
+    if (sliced.validMask[i] !== 1 || sliced.validMask[i - 1] !== 1) continue;
     const v = sliced.volume[i];
     if (!Number.isFinite(v) || v <= 0) continue;
     if (sliced.close[i] < sliced.close[i - 1] && v > maxDownVol) maxDownVol = v;
@@ -131,7 +135,7 @@ export function evaluateSwingPocketPivot(
   }
 
   const close = sliced.close[barIndex];
-  const open = sliced.open[barIndex];
+  const prevClose = sliced.close[barIndex - 1];
   const nearSupport =
     sliced.low[barIndex] <= Math.max(ema10, ema20, sma50) &&
     close >= Math.min(ema10, ema20, sma50);
@@ -139,8 +143,8 @@ export function evaluateSwingPocketPivot(
     sliced.high[barIndex] >= Math.min(ema10, ema20, sma50) &&
     close <= Math.max(ema10, ema20, sma50);
 
-  const isLong = close > open && maxDownVol > 0 && vol > maxDownVol && nearSupport;
-  const isShort = close < open && maxUpVol > 0 && vol > maxUpVol && nearResistance;
+  const isLong = close > prevClose && maxDownVol > 0 && vol > maxDownVol && nearSupport;
+  const isShort = close < prevClose && maxUpVol > 0 && vol > maxUpVol && nearResistance;
   if (!isLong && !isShort) {
     return { kind: "NONE", id, asOfMs, reason: "NO_POCKET_PIVOT" };
   }

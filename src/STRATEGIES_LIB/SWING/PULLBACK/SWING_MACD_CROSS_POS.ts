@@ -113,9 +113,12 @@ export function evaluateSwingMacdCrossPos(
     };
   }
 
-  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const barIndex = Math.trunc(ctx.evalIndex);
+  if (barIndex < 1 || barIndex >= len) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
   const asOfMs = frame.timestampsMs[barIndex];
-  if (frame.validMask[barIndex] !== 1) {
+  if (frame.validMask[barIndex] !== 1 || frame.validMask[barIndex - 1] !== 1) {
     return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
   }
 
@@ -145,12 +148,12 @@ export function evaluateSwingMacdCrossPos(
   const close = sliced.close[barIndex];
   const isLong =
     crossUp(m.macdLine, m.signalLine)[barIndex] === 1 &&
-    close > sma200 &&
-    histCurr > 0;
+    macdCurr > 0 &&
+    close > sma200;
   const isShort =
     crossDown(m.macdLine, m.signalLine)[barIndex] === 1 &&
-    close < sma200 &&
-    histCurr < 0;
+    macdCurr < 0 &&
+    close < sma200;
   if (!isLong && !isShort) {
     return { kind: "NONE", id, asOfMs, reason: "NO_MACD_SIGNAL_CROSS" };
   }
@@ -160,7 +163,7 @@ export function evaluateSwingMacdCrossPos(
   const protectedSl =
     direction === "LONG"
       ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
-      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrBufferOrMult(cfg.slAtrMult));
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
 
   const risk = Math.abs(entry - protectedSl);
   if (risk <= 0) {
@@ -188,13 +191,9 @@ export function evaluateSwingMacdCrossPos(
     targets,
     rr: targets[0].rr,
     confidence: 0.76,
-    reasons: [isLong ? "MACD_BULL_CROSS_SMA200" : "MACD_BEAR_CROSS_SMA200"],
+    reasons: [isLong ? "MACD_BULL_CROSS_POS_SMA200" : "MACD_BEAR_CROSS_NEG_SMA200"],
     metadata: { macdLine: macdCurr, signalLine: sigCurr, histogram: histCurr, sma200 },
   };
-}
-
-function slAtrBufferOrMult(v: number): number {
-  return v;
 }
 
 export function createSwingMacdCrossPosDescriptor(

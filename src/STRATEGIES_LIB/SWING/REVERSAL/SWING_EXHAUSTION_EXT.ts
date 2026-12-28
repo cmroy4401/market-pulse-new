@@ -78,11 +78,12 @@ function buildTargets(
   const sign = direction === "LONG" ? 1 : -1;
   const meanDist = Math.abs(emaMean - entry);
   const t1Dist = Math.max(risk * cfg.t1Rr, meanDist);
-  const t1Rr = t1Dist / risk;
+  const t2Dist = Math.max(risk * cfg.t2Rr, t1Dist + 0.5 * risk);
+  const t3Dist = Math.max(risk * cfg.t3Rr, t2Dist + 0.5 * risk);
   return [
-    { label: "T1", price: entry + sign * t1Dist, rr: t1Rr, allocationPct: 45 },
-    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
-    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 20 },
+    { label: "T1", price: entry + sign * t1Dist, rr: t1Dist / risk, allocationPct: 45 },
+    { label: "T2", price: entry + sign * t2Dist, rr: t2Dist / risk, allocationPct: 35 },
+    { label: "T3", price: entry + sign * t3Dist, rr: t3Dist / risk, allocationPct: 20 },
   ];
 }
 

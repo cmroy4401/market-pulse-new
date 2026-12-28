@@ -1,121 +1,229 @@
+// src/STRATEGIES_LIB/SWING/PULLBACK/SWING_BB_LOW_REVERSION.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/SWING_BB_LOW_REVERSION.ts
- * BOLLINGER BANDS LOWER BAND RECLAIM & MEAN REVERSION STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Bollinger Band mean-reversion swing signals using
+ *   `bollingerBands(sliced.close, 20, 2)` (`upper`, `mid`, `lower`) and
+ *   `rsi(sliced.close, 14)` filters, targeting `bb.mid` when structural
+ *   R:R satisfies `minRR`.
  *
- * Single Responsibility: Evaluates John Bollinger's W-Bottom / Lower Band Reclaim
- * Mean-Reversion strategy over vectorized daily/swing FeatureFrame typed buffers.
- * Identifies counter-trend oversold washouts where price in a confirmed macro
- * bull market (Price > 200 SMA / Uptrend) pierced or closed under the Lower
- * Bollinger Band (bbl) on the prior bar, followed by a decisive reclaim session
- * closing back inside and above the Lower Band with a green candle (Close > Open
- * and Close > Lower Band), confirming mean-reversion ignition toward the 20 SMA
- * baseline with a protected stop-loss anchored below the washout dual-bar low.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingBbLowReversionConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - John Bollinger (Bollinger on Bollinger Bands): Lower Band Washout & Reclaim.
- *   - QuantConnect Lean: Bollinger Mean-Reversion Trend Pullback System.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Washout dual-low protected structural SL with ATR clamping.
+ * EXPORTS:
+ *   - Types: SwingBbLowReversionConfig, SwingBbLowReversionConfigPatch
+ *   - Constants: DEFAULT_SWING_BB_LOW_REVERSION_CONFIG
+ *   - Functions: evaluateSwingBbLowReversion, createSwingBbLowReversionDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`bollingerBands`, `rsi`, `atr`,
+ *     `sliceFeatureFrame`, `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  bollingerBands,
+  hasValidStructuralRR,
+  rsi,
+  sliceFeatureFrame,
+} from "../../CORE";
 
-/**
- * Evaluates Bollinger Bands Lower Band Reclaim strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingBbLow(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 25) {
-    return { signal, stop };
-  }
-
-  // Pre-shift prior lower band, prior close, and prior low to avoid lookahead bias
-  const prevBbl = shiftArr(f.bbl, 1);
-  const prevC = shiftArr(f.c, 1);
-  const prevL = shiftArr(f.l, 1);
-
-  for (let i = 20; i < n; i++) {
-    const bblCur = f.bbl[i];
-    const prevBblVal = prevBbl[i];
-    const prevCloseVal = prevC[i];
-    const prevLowVal = prevL[i];
-
-    // 1. Finite Level Guard: Bollinger Lower Band, Close, and Open must be valid numbers
-    if (
-      !Number.isFinite(bblCur) ||
-      !Number.isFinite(f.c[i]) ||
-      !Number.isFinite(f.o[i]) ||
-      bblCur <= 0
-    ) {
-      continue;
-    }
-
-    // 2. Prior Bar Piercing / Washout Gate:
-    // Prior session must have dipped below or closed under the Lower Bollinger Band
-    const wasPiercedUnder =
-      Number.isFinite(prevBblVal) &&
-      prevBblVal > 0 &&
-      ((Number.isFinite(prevLowVal) && prevLowVal <= prevBblVal) ||
-        (Number.isFinite(prevCloseVal) && prevCloseVal < prevBblVal));
-
-    if (!wasPiercedUnder) {
-      continue;
-    }
-
-    // 3. Mean-Reversion Reclaim Gate:
-    // Current bar must reclaim and close strictly above the Lower Band and close green
-    const isReclaimGreen = f.c[i] > bblCur && f.c[i] > f.o[i];
-    if (!isReclaimGreen) {
-      continue;
-    }
-
-    // 4. Macro Bull Market Regime: Price must be trading strictly above 200 SMA
-    const above200 = Number.isFinite(f.sma200[i]) && f.sma200[i] > 0
-      ? f.c[i] > f.sma200[i]
-      : f.uptrend[i] === 1;
-
-    if (!above200) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Confirmed
-    signal[i] = 1;
-
-    // 6. Structural Protected Initial SL: Anchored below the lower of current bar low
-    // and washout prior low with a 0.4x ATR buffer, capped at 2.5x ATR to avoid excessive risk.
-    const validPrevLow = Number.isFinite(prevLowVal) && prevLowVal > 0 ? prevLowVal : f.l[i];
-    const structuralLow = Math.min(f.l[i], validPrevLow);
-    const structuralSl = structuralLow - 0.4 * curAtr;
-    const cappedSl = f.c[i] - 2.5 * curAtr;
-    stop[i] = Math.max(structuralSl, cappedSl);
-  }
-
-  return { signal, stop };
+export interface SwingBbLowReversionConfig {
+  readonly period: number;
+  readonly mult: number;
+  readonly maxLongRsi: number;
+  readonly minShortRsi: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_BB_LOW_REVERSION',
-  name: 'Close under lower Bollinger',
-  category: 'SWING_PULLBACK',
-  enabled: true,
-  fn: swingBbLow,
-});
+export interface SwingBbLowReversionConfigPatch {
+  readonly period?: number;
+  readonly mult?: number;
+  readonly maxLongRsi?: number;
+  readonly minShortRsi?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_BB_LOW_REVERSION_CONFIG: SwingBbLowReversionConfig =
+  Object.freeze({
+    period: 20,
+    mult: 2,
+    maxLongRsi: 38,
+    minShortRsi: 62,
+    slAtrBuffer: 0.25,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  midTarget: number,
+  cfg: SwingBbLowReversionConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  const t1Price =
+    direction === "LONG"
+      ? Math.max(midTarget, entry + risk * cfg.t1Rr)
+      : Math.min(midTarget, entry - risk * cfg.t1Rr);
+  const t1Rr = Math.abs(t1Price - entry) / risk;
+  const t2Price =
+    direction === "LONG"
+      ? Math.max(t1Price + risk * 0.5, entry + risk * cfg.t2Rr)
+      : Math.min(t1Price - risk * 0.5, entry - risk * cfg.t2Rr);
+  const t3Price =
+    direction === "LONG"
+      ? Math.max(t2Price + risk * 0.5, entry + risk * cfg.t3Rr)
+      : Math.min(t2Price - risk * 0.5, entry - risk * cfg.t3Rr);
+  return [
+    { label: "T1", price: t1Price, rr: t1Rr, allocationPct: 45 },
+    { label: "T2", price: t2Price, rr: Math.abs(t2Price - entry) / risk, allocationPct: 35 },
+    { label: "T3", price: t3Price, rr: Math.abs(t3Price - entry) / risk, allocationPct: 20 },
+  ];
+}
+
+export function evaluateSwingBbLowReversion(
+  ctx: StrategyContext,
+  patch?: SwingBbLowReversionConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_BB_LOW_REVERSION";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 22) {
+    return {
+      kind: "NONE",
+      id,
+      asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0,
+      reason: "INSUFFICIENT_BARS",
+    };
+  }
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingBbLowReversionConfig = {
+    ...DEFAULT_SWING_BB_LOW_REVERSION_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const bb = bollingerBands(sliced.close, cfg.period, cfg.mult);
+  const rsiVal = rsi(sliced.close, 14)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  const prevLower = bb.lower[barIndex - 1];
+  const prevUpper = bb.upper[barIndex - 1];
+  const currLower = bb.lower[barIndex];
+  const currUpper = bb.upper[barIndex];
+  const mid = bb.mid[barIndex];
+
+  if (
+    !Number.isFinite(prevLower) ||
+    !Number.isFinite(prevUpper) ||
+    !Number.isFinite(currLower) ||
+    !Number.isFinite(currUpper) ||
+    !Number.isFinite(mid) ||
+    !Number.isFinite(rsiVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "BB_RSI_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const prevClose = sliced.close[barIndex - 1];
+  const isLong =
+    (prevClose <= prevLower || sliced.low[barIndex - 1] <= prevLower) &&
+    close > currLower &&
+    rsiVal <= cfg.maxLongRsi;
+  const isShort =
+    (prevClose >= prevUpper || sliced.high[barIndex - 1] >= prevUpper) &&
+    close < currUpper &&
+    rsiVal >= cfg.minShortRsi;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_BB_REVERSION" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], sliced.low[barIndex - 1]) -
+        atrVal * cfg.slAtrBuffer
+      : Math.max(sliced.high[barIndex], sliced.high[barIndex - 1]) +
+        atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, mid, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Bollinger Band Reversion",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.74,
+    reasons: [isLong ? "BB_LOWER_RECLAIM" : "BB_UPPER_RECLAIM", `RSI_${rsiVal.toFixed(0)}`],
+    metadata: { mid, currLower, currUpper, rsi: rsiVal },
+  };
+}
+
+export function createSwingBbLowReversionDescriptor(
+  patch?: SwingBbLowReversionConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_BB_LOW_REVERSION",
+    name: "Bollinger Band Reversion",
+    category: "SWING",
+    group: "PULLBACK",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingBbLowReversion(ctx, patch),
+  };
+}

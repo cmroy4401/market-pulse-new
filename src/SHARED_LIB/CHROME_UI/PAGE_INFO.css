@@ -31,8 +31,8 @@
  *   - `.ui-page-info-dialog__search-clear::after`  -> Coarse 44px touch halo
  *
  * Connected Modules:
- *   - Consumes global design tokens from `ui-colour-system.css`,
- *     `ui-theme.css`, `ui-typography.css`, and `website-brand.css`
+ *   - Consumes global design tokens from `COLOUR_SYSTEM.css`,
+ *     `THEME_TOKENS.css`, `TYPOGRAPHY.css`, and `WEBSITE_BRAND.css`
  *     (zero hex literals).
  *   - Bridges `.ui-seg` from `CAPSULE_SEGMENTED.css` (File 27/37).
  *   - Imported by `src/SHARED_LIB/CHROME_UI/PAGE_INFO_DIALOG.tsx` (File 35/37).

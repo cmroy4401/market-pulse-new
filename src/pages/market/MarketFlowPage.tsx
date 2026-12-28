@@ -21,7 +21,6 @@ import { useMarketFlow } from '@/features/market-flow/useMarketFlow';
 import { MarketFlowDesktop } from './MarketFlowDesktop';
 import { MarketFlowMobile } from './MarketFlowMobile';
 
-import '@/styles/oi-design-tokens.css';
 import '@/features/market-flow/market-flow.css';
 import '@/features/underlying/pages-finish.css';
 

@@ -18,7 +18,7 @@
  *       separate runtime vs persisted in-memory fallbacks (Node/Termux safe),
  *       and dual cross-tab sync (`BroadcastChannel` + `storage` events).
  *     - Provides a theme-cached, zero-thrash `ThemeCanvasPalette` bridge
- *       reading `src/styles/ui-colour-system.css` tokens in a single
+ *       reading `src/STYLES_LIB/COLOUR_SYSTEM.css` tokens in a single
  *       `getComputedStyle` pass for 60fps HTML5 Canvas charts.
  *     - Exposes `buildThemeBootScript()` for zero-FOUC `<head>` hydration and
  *       deterministic `disposeThemeEngine()` listener teardown.
@@ -132,7 +132,7 @@ export const THEME_PREFERENCES: readonly ThemePreference[] = Object.freeze([
   'system',
 ]);
 
-/** Browser chrome / Android status-bar colors aligned with `ui-colour-system.css`. */
+/** Browser chrome / Android status-bar colors aligned with `COLOUR_SYSTEM.css`. */
 export const THEME_META_COLORS: Readonly<Record<ThemeMode, string>> =
   Object.freeze({
     dark: '#000000',
@@ -140,7 +140,7 @@ export const THEME_META_COLORS: Readonly<Record<ThemeMode, string>> =
   });
 
 /**
- * Exact fallback dark canvas palette matching `src/styles/ui-colour-system.css`
+ * Exact fallback dark canvas palette matching `src/STYLES_LIB/COLOUR_SYSTEM.css`
  * (`:root[data-theme="dark"]`) for SSR, tests, or pre-stylesheet hydration.
  */
 export const DEFAULT_DARK_CANVAS_PALETTE: Readonly<ThemeCanvasPalette> =
@@ -176,7 +176,7 @@ export const DEFAULT_DARK_CANVAS_PALETTE: Readonly<ThemeCanvasPalette> =
   });
 
 /**
- * Exact fallback light canvas palette matching `src/styles/ui-colour-system.css`
+ * Exact fallback light canvas palette matching `src/STYLES_LIB/COLOUR_SYSTEM.css`
  * (`:root[data-theme="light"]`) for SSR, tests, or pre-stylesheet hydration.
  */
 export const DEFAULT_LIGHT_CANVAS_PALETTE: Readonly<ThemeCanvasPalette> =
@@ -820,7 +820,7 @@ export function invalidateThemePaletteCache(): void {
 }
 
 /**
- * Reads all chart & semantic color tokens from `src/styles/ui-colour-system.css`
+ * Reads all chart & semantic color tokens from `src/STYLES_LIB/COLOUR_SYSTEM.css`
  * in one batched `getComputedStyle` call and returns a frozen, theme-cached
  * `ThemeCanvasPalette` for zero-thrash 60fps HTML5 Canvas rendering.
  */

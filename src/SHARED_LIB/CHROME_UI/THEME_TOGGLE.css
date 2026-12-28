@@ -29,8 +29,8 @@
  *   - `.ui-theme::before` -> Invisible hit-target / 44x44px coarse touch halo
  *
  * Connected Modules:
- *   - Consumes global design tokens from `ui-colour-system.css`,
- *     `ui-theme.css`, `ui-typography.css`, and `website-brand.css`
+ *   - Consumes global design tokens from `COLOUR_SYSTEM.css`,
+ *     `THEME_TOKENS.css`, `TYPOGRAPHY.css`, and `WEBSITE_BRAND.css`
  *     (zero hex literals).
  *   - Imported by `src/SHARED_LIB/CHROME_UI/THEME_TOGGLE_UI.tsx` (File 30/37).
  * ============================================================================

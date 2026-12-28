@@ -12,8 +12,8 @@
  *   support, and 1ms reduced-motion transitionend safety.
  *
  * Connected Modules:
- *   - Consumes global tokens from `ui-colour-system.css`, `ui-theme.css`,
- *     `ui-typography.css`, and `website-brand.css` (zero hex literals).
+ *   - Consumes global tokens from `COLOUR_SYSTEM.css`, `THEME_TOKENS.css`,
+ *     `TYPOGRAPHY.css`, and `WEBSITE_BRAND.css` (zero hex literals).
  *   - Imported by `src/SHARED_LIB/CHROME_UI/BUTTON_UI.tsx` (File 26/37).
  * ============================================================================
  */

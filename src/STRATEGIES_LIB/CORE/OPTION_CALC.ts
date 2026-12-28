@@ -1,199 +1,581 @@
 // src/STRATEGIES_LIB/CORE/OPTION_CALC.ts
-
-import { universeStore } from '../../DATA_HUB';
-
 /**
  * ============================================================================
- * REAL OPTION BUYING PLAN CALCULATOR (ZERO FAKE DATA)
+ * FILE: src/STRATEGIES_LIB/CORE/OPTION_CALC.ts — STEP 03 (FILE 05/90)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Pure Black-Scholes-Merton option pricing, Greeks, Newton-Raphson +
+ *   bisection implied-volatility solver, strike selector, and lot/risk sizing
+ *   for Indian equity/F&O setups. Zero UI, zero React, zero fake Greeks.
  *
- * Single Responsibility: Converts spot trade direction + real Option Chain /
- * ATM quote into exact Strike, Lot Size, Capital, Stop Loss, and T1/T2/T3
- * premium targets. Zero guessed premiums, zero delta-estimation fallbacks.
+ * INPUTS:
+ *   - `TradeSide` (from `CORE/FEATURE_BUILDER.ts` #01)
+ *   - Caller-supplied spot, strike, DTE, real option LTP, strike step, lot size
+ *
+ * EXPORTS:
+ *   - Types: OptionRight, OptionStrikeMode, BlackScholesInput,
+ *     BlackScholesResult, ImpliedVolInput, StrikeSelectionInput,
+ *     StrikeSelectionResult, OptionPlanInput, OptionPositionPlan
+ *   - Constants: DEFAULT_OPTION_CALC_CONFIG
+ *   - Functions: normalPdf, normalCdf, calcBlackScholesOption,
+ *     solveImpliedVolatility, selectOptionStrike, buildOptionPositionPlan
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless math module).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `CORE/FEATURE_BUILDER.ts` (#01), `DATA_HUB` / `SHARED_LIB`
+ *   - Downstream: `INTRADAY` (#28–#63), `SWING` (#64–#89),
+ *     `INTRADAY_BOOSTER/OPTION_ENGINE/`
  * ============================================================================
  */
 
-export interface LiveAtmQuote {
-  strike: number;
-  ceLtp: number;
-  peLtp: number;
-  ceDelta?: number | null;
-  peDelta?: number | null;
+import type { TradeSide } from "./FEATURE_BUILDER";
+
+/** Option contract right for NSE/BSE index and stock derivatives. */
+export type OptionRight = "CALL" | "PUT";
+
+/** Strike selection mode aligned with index (1-ITM) vs stock (ATM) rules. */
+export type OptionStrikeMode = "ATM" | "ITM_1" | "OTM_1";
+
+/** Shared numeric defaults for day-count and solver tolerances. */
+export interface OptionCalcConfig {
+  readonly daysPerYear: number;
+  readonly defaultRiskFreeRate: number;
+  readonly ivMin: number;
+  readonly ivMax: number;
+  readonly ivTolerance: number;
+  readonly ivMaxIterations: number;
+  readonly minVegaForNewton: number;
 }
 
-export interface OptionBuyingPlan {
-  symbol: string;
-  side: 'CE' | 'PE'; // Always Option Buying
-  isIndex: boolean;
-  strike: number;
-  contractLabel: string;
-  lotSize: number;
-  entryPremium: number;
-  stopLossPremium: number;
-  target1Premium: number;
-  target2Premium: number;
-  target3Premium: number;
-  capitalPerLot: number;
-  maxRiskPerLot: number;
-  isLivePremium: boolean;
-  unavailableReason: string | null;
+/** Input parameters for European Black-Scholes pricing and Greeks. */
+export interface BlackScholesInput {
+  readonly right: OptionRight;
+  readonly spot: number;
+  readonly strike: number;
+  readonly dteDays: number;
+  readonly volatility: number;
+  readonly riskFreeRate?: number;
+  readonly dividendYield?: number;
 }
 
-const INDEX_SET = new Set([
-  'NIFTY',
-  'BANKNIFTY',
-  'SENSEX',
-  'FINNIFTY',
-  'MIDCPNIFTY',
-  'BANKEX',
-]);
-
-const INDEX_STRIKE_STEP: Record<string, number> = {
-  NIFTY: 50,
-  BANKNIFTY: 100,
-  SENSEX: 100,
-  FINNIFTY: 50,
-  MIDCPNIFTY: 25,
-  BANKEX: 100,
-};
-
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Pricing and Greeks output; `thetaPerDay` is per calendar day. */
+export interface BlackScholesResult {
+  readonly right: OptionRight;
+  readonly price: number;
+  readonly intrinsic: number;
+  readonly timeValue: number;
+  readonly delta: number;
+  readonly gamma: number;
+  readonly thetaPerDay: number;
+  readonly vegaPerVolPoint: number;
+  readonly rhoPerRatePoint: number;
+  readonly d1: number;
+  readonly d2: number;
 }
 
-export function strikeStepFor(symbol: string, spotLtp: number): number {
-  const sym = symbol.toUpperCase().trim();
-  if (INDEX_STRIKE_STEP[sym]) return INDEX_STRIKE_STEP[sym];
-
-  if (spotLtp >= 10000) return 200;
-  if (spotLtp >= 5000) return 100;
-  if (spotLtp >= 2000) return 50;
-  if (spotLtp >= 1000) return 20;
-  if (spotLtp >= 400) return 10;
-  if (spotLtp >= 150) return 5;
-  return 2.5;
+/** Input parameters for implied volatility inversion from real market LTP. */
+export interface ImpliedVolInput {
+  readonly right: OptionRight;
+  readonly marketPrice: number;
+  readonly spot: number;
+  readonly strike: number;
+  readonly dteDays: number;
+  readonly riskFreeRate?: number;
+  readonly dividendYield?: number;
 }
 
-export function calcAtmStrike(symbol: string, spotLtp: number): number {
-  if (!(spotLtp > 0)) return 0;
-  const step = strikeStepFor(symbol, spotLtp);
-  return Math.round(spotLtp / step) * step;
+/** Input parameters for deterministic strike grid selection. */
+export interface StrikeSelectionInput {
+  readonly direction: TradeSide;
+  readonly spot: number;
+  readonly strikeStep: number;
+  readonly mode?: OptionStrikeMode;
+  readonly availableStrikes?: readonly number[];
+}
+
+/** Selected strike output from spot + strike step (or real chain strikes). */
+export interface StrikeSelectionResult {
+  readonly right: OptionRight;
+  readonly mode: OptionStrikeMode;
+  readonly atmStrike: number;
+  readonly selectedStrike: number;
+  readonly moneynessPts: number;
+  readonly matchedChainStrike: boolean;
+}
+
+/** Input parameters for real-LTP option trade planning (zero fake fallback). */
+export interface OptionPlanInput {
+  readonly direction: TradeSide;
+  readonly spot: number;
+  readonly strike: number;
+  readonly strikeStep: number;
+  readonly lotSize: number;
+  readonly optionLtp: number;
+  readonly optionSlLtp: number;
+  readonly optionTargetsLtp: readonly number[];
+  readonly capitalInr: number;
+  readonly riskPerTradePct: number;
+  readonly dteDays?: number;
+  readonly impliedVol?: number;
+}
+
+/** Structured option execution plan derived strictly from real market inputs. */
+export interface OptionPositionPlan {
+  readonly right: OptionRight;
+  readonly strike: number;
+  readonly lots: number;
+  readonly totalQty: number;
+  readonly entryLtp: number;
+  readonly slLtp: number;
+  readonly targetsLtp: readonly number[];
+  readonly riskPerShare: number;
+  readonly riskPerLotInr: number;
+  readonly capitalRequiredInr: number;
+  readonly maxRiskInr: number;
+  readonly rewardRiskRatio: number;
+  readonly greeks: BlackScholesResult | null;
+}
+
+/** Default option pricing & IV solver constants. */
+export const DEFAULT_OPTION_CALC_CONFIG: OptionCalcConfig = Object.freeze({
+  daysPerYear: 365,
+  defaultRiskFreeRate: 0,
+  ivMin: 0.0001,
+  ivMax: 5.0,
+  ivTolerance: 1e-6,
+  ivMaxIterations: 80,
+  minVegaForNewton: 1e-8,
+});
+
+const INV_SQRT_2PI = 0.3989422804014327;
+const SQRT_2 = 1.4142135623730951;
+
+function isPosFinite(value: number): boolean {
+  return Number.isFinite(value) && value > 0;
+}
+
+function isNonNegFinite(value: number): boolean {
+  return Number.isFinite(value) && value >= 0;
+}
+
+/** Standard normal probability density function `phi(x)`. */
+export function normalPdf(x: number): number {
+  if (!Number.isFinite(x)) return NaN;
+  return INV_SQRT_2PI * Math.exp(-0.5 * x * x);
 }
 
 /**
- * Builds option buying plan strictly from live exchange option chain premium values.
+ * Standard normal cumulative distribution function `Phi(x)` using
+ * Abramowitz & Stegun rational `erf` approximation (max error ~1.5e-7).
  */
-export function buildOptionBuyingPlan(params: {
-  symbol: string;
-  side: 'CE' | 'PE';
-  spotLtp: number;
-  spotChangePct: number;
-  spotRiskPts?: number;
-  liveAtm: LiveAtmQuote | null;
-  lockedEntryPremium?: number;
-}): OptionBuyingPlan {
-  const sym = params.symbol.toUpperCase().trim();
-  const isIndex = INDEX_SET.has(sym);
-  const lotSize = universeStore.getLotSize(sym);
-  const strike =
-    params.liveAtm?.strike && params.liveAtm.strike > 0
-      ? params.liveAtm.strike
-      : calcAtmStrike(sym, params.spotLtp);
+export function normalCdf(x: number): number {
+  if (!Number.isFinite(x)) return NaN;
+  if (x <= -38) return 0;
+  if (x >= 38) return 1;
 
-  const contractLabel =
-    strike > 0 ? `${sym} ${strike} ${params.side}` : `${sym} ${params.side}`;
+  const sign = x < 0 ? -1 : 1;
+  const absX = Math.abs(x) / SQRT_2;
 
-  const livePrem =
-    params.side === 'CE'
-      ? (params.liveAtm?.ceLtp ?? 0)
-      : (params.liveAtm?.peLtp ?? 0);
+  const t = 1 / (1 + 0.3275911 * absX);
+  const a1 = 0.254829592;
+  const a2 = -0.284496736;
+  const a3 = 1.421413741;
+  const a4 = -1.453152027;
+  const a5 = 1.061405429;
+  const erfApprox =
+    1 - (((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t) * Math.exp(-absX * absX);
 
-  const hasLockedPrem =
-    typeof params.lockedEntryPremium === 'number' &&
-    Number.isFinite(params.lockedEntryPremium) &&
-    params.lockedEntryPremium > 0.05;
+  return 0.5 * (1 + sign * erfApprox);
+}
 
-  const isLivePremium = Number.isFinite(livePrem) && livePrem > 0.05;
-
-  // Zero synthetic option premiums when exchange LTP is unavailable
-  if (!isLivePremium && !hasLockedPrem) {
-    return {
-      symbol: sym,
-      side: params.side,
-      isIndex,
-      strike,
-      contractLabel,
-      lotSize,
-      entryPremium: 0,
-      stopLossPremium: 0,
-      target1Premium: 0,
-      target2Premium: 0,
-      target3Premium: 0,
-      capitalPerLot: 0,
-      maxRiskPerLot: 0,
-      isLivePremium: false,
-      unavailableReason:
-        'Live premium missing from Exchange. Avoid synthetic estimates.',
-    };
+function calcIntrinsic(
+  right: OptionRight,
+  spot: number,
+  strike: number,
+  discountFactor: number
+): number {
+  if (right === "CALL") {
+    return Math.max(0, spot - strike * discountFactor);
   }
+  return Math.max(0, strike * discountFactor - spot);
+}
 
-  const entryPremium = round2(
-    hasLockedPrem ? (params.lockedEntryPremium as number) : livePrem
-  );
-
-  const rawRealDelta =
-    params.side === 'CE' ? params.liveAtm?.ceDelta : params.liveAtm?.peDelta;
-  const hasRealDelta =
-    typeof rawRealDelta === 'number' &&
-    Number.isFinite(rawRealDelta) &&
-    Math.abs(rawRealDelta) > 0.01;
-
-  // Base static initial stop bounds
-  const defaultSlPct = isIndex ? 0.16 : 0.24;
-  let optionRisk = entryPremium * defaultSlPct;
-
-  // Delta-based risk alignment (used ONLY when real exchange Greek is valid)
+/**
+ * Computes European Black-Scholes-Merton price and Greeks.
+ * Returns `null` whenever spot, strike, DTE, or volatility are invalid/non-positive.
+ */
+export function calcBlackScholesOption(
+  input: BlackScholesInput
+): BlackScholesResult | null {
+  const { right, spot, strike, dteDays, volatility } = input;
   if (
-    hasRealDelta &&
-    typeof params.spotRiskPts === 'number' &&
-    params.spotRiskPts > 0
+    !isPosFinite(spot) ||
+    !isPosFinite(strike) ||
+    !isPosFinite(dteDays) ||
+    !isPosFinite(volatility)
   ) {
-    const absDelta = Math.abs(rawRealDelta as number);
-    const calculatedDeltaRisk = params.spotRiskPts * absDelta;
-    optionRisk = Math.max(
-      entryPremium * 0.1,
-      Math.min(entryPremium * 0.3, calculatedDeltaRisk)
-    );
+    return null;
   }
 
-  optionRisk = Math.max(0.05, optionRisk);
+  const r =
+    input.riskFreeRate !== undefined && Number.isFinite(input.riskFreeRate)
+      ? input.riskFreeRate
+      : DEFAULT_OPTION_CALC_CONFIG.defaultRiskFreeRate;
+  const q =
+    input.dividendYield !== undefined && Number.isFinite(input.dividendYield)
+      ? input.dividendYield
+      : 0;
 
-  const stopLossPremium = round2(Math.max(0.05, entryPremium - optionRisk));
-  const effectiveRisk = Math.max(0.05, entryPremium - stopLossPremium);
+  const tYears = dteDays / DEFAULT_OPTION_CALC_CONFIG.daysPerYear;
+  const sqrtT = Math.sqrt(tYears);
+  const volSqrtT = volatility * sqrtT;
+  if (!isPosFinite(sqrtT) || !isPosFinite(volSqrtT)) {
+    return null;
+  }
 
-  const target1Premium = round2(entryPremium + effectiveRisk * 1.2);
-  const target2Premium = round2(entryPremium + effectiveRisk * 2.2);
-  const target3Premium = round2(entryPremium + effectiveRisk * 3.2);
+  const expQ = Math.exp(-q * tYears);
+  const expR = Math.exp(-r * tYears);
+  const d1 =
+    (Math.log(spot / strike) + (r - q + 0.5 * volatility * volatility) * tYears) /
+    volSqrtT;
+  const d2 = d1 - volSqrtT;
 
-  const capitalPerLot = lotSize > 0 ? Math.round(entryPremium * lotSize) : 0;
-  const maxRiskPerLot = lotSize > 0 ? Math.round(effectiveRisk * lotSize) : 0;
+  const pdfD1 = normalPdf(d1);
+  const nd1 = normalCdf(d1);
+  const nd2 = normalCdf(d2);
+  const nNegD1 = normalCdf(-d1);
+  const nNegD2 = normalCdf(-d2);
+
+  let price: number;
+  let delta: number;
+  let thetaAnnual: number;
+  let rhoAnnual: number;
+
+  if (right === "CALL") {
+    price = spot * expQ * nd1 - strike * expR * nd2;
+    delta = expQ * nd1;
+    thetaAnnual =
+      (-spot * expQ * pdfD1 * volatility) / (2 * sqrtT) -
+      r * strike * expR * nd2 +
+      q * spot * expQ * nd1;
+    rhoAnnual = strike * tYears * expR * nd2;
+  } else {
+    price = strike * expR * nNegD2 - spot * expQ * nNegD1;
+    delta = expQ * (nd1 - 1);
+    thetaAnnual =
+      (-spot * expQ * pdfD1 * volatility) / (2 * sqrtT) +
+      r * strike * expR * nNegD2 -
+      q * spot * expQ * nNegD1;
+    rhoAnnual = -strike * tYears * expR * nNegD2;
+  }
+
+  if (!Number.isFinite(price) || price < 0) {
+    return null;
+  }
+
+  const gamma = (expQ * pdfD1) / (spot * volSqrtT);
+  const vegaPerVolPoint = (spot * expQ * pdfD1 * sqrtT) * 0.01;
+  const thetaPerDay = thetaAnnual / DEFAULT_OPTION_CALC_CONFIG.daysPerYear;
+  const rhoPerRatePoint = rhoAnnual * 0.01;
+
+  const intrinsic = calcIntrinsic(right, spot, strike, expR);
+  const timeValue = Math.max(0, price - intrinsic);
 
   return {
-    symbol: sym,
-    side: params.side,
-    isIndex,
+    right,
+    price,
+    intrinsic,
+    timeValue,
+    delta,
+    gamma,
+    thetaPerDay,
+    vegaPerVolPoint,
+    rhoPerRatePoint,
+    d1,
+    d2,
+  };
+}
+/**
+ * Solves implied volatility from a real observed option market price using
+ * Newton-Raphson with bisection fallback. Returns `null` if inputs are invalid
+ * or if the price violates no-arbitrage bounds.
+ */
+export function solveImpliedVolatility(input: ImpliedVolInput): number | null {
+  const { right, marketPrice, spot, strike, dteDays } = input;
+  if (
+    !isPosFinite(marketPrice) ||
+    !isPosFinite(spot) ||
+    !isPosFinite(strike) ||
+    !isPosFinite(dteDays)
+  ) {
+    return null;
+  }
+
+  const r =
+    input.riskFreeRate !== undefined && Number.isFinite(input.riskFreeRate)
+      ? input.riskFreeRate
+      : DEFAULT_OPTION_CALC_CONFIG.defaultRiskFreeRate;
+  const q =
+    input.dividendYield !== undefined && Number.isFinite(input.dividendYield)
+      ? input.dividendYield
+      : 0;
+
+  const tYears = dteDays / DEFAULT_OPTION_CALC_CONFIG.daysPerYear;
+  const expR = Math.exp(-r * tYears);
+  const intrinsic = calcIntrinsic(right, spot, strike, expR);
+  if (marketPrice < intrinsic - 1e-6) {
+    return null;
+  }
+
+  const cfg = DEFAULT_OPTION_CALC_CONFIG;
+  let low = cfg.ivMin;
+  let high = cfg.ivMax;
+  let vol = 0.2;
+
+  const lowRes = calcBlackScholesOption({
+    right,
+    spot,
     strike,
-    contractLabel,
-    lotSize,
-    entryPremium,
-    stopLossPremium,
-    target1Premium,
-    target2Premium,
-    target3Premium,
-    capitalPerLot,
-    maxRiskPerLot,
-    isLivePremium,
-    unavailableReason: null,
+    dteDays,
+    volatility: low,
+    riskFreeRate: r,
+    dividendYield: q,
+  });
+  const highRes = calcBlackScholesOption({
+    right,
+    spot,
+    strike,
+    dteDays,
+    volatility: high,
+    riskFreeRate: r,
+    dividendYield: q,
+  });
+
+  if (!lowRes || !highRes) {
+    return null;
+  }
+  if (marketPrice <= lowRes.price) {
+    return low;
+  }
+  if (marketPrice >= highRes.price) {
+    return null;
+  }
+
+  for (let iter = 0; iter < cfg.ivMaxIterations; iter += 1) {
+    const res = calcBlackScholesOption({
+      right,
+      spot,
+      strike,
+      dteDays,
+      volatility: vol,
+      riskFreeRate: r,
+      dividendYield: q,
+    });
+    if (!res) {
+      break;
+    }
+
+    const diff = res.price - marketPrice;
+    if (Math.abs(diff) <= cfg.ivTolerance) {
+      return vol;
+    }
+
+    if (diff < 0) {
+      low = vol;
+    } else {
+      high = vol;
+    }
+
+    const vegaRaw = res.vegaPerVolPoint * 100;
+    if (Math.abs(vegaRaw) < cfg.minVegaForNewton) {
+      vol = 0.5 * (low + high);
+      continue;
+    }
+
+    const candidate = vol - diff / vegaRaw;
+    if (candidate > low && candidate < high) {
+      vol = candidate;
+    } else {
+      vol = 0.5 * (low + high);
+    }
+  }
+
+  for (let b = 0; b < cfg.ivMaxIterations; b += 1) {
+    const mid = 0.5 * (low + high);
+    const res = calcBlackScholesOption({
+      right,
+      spot,
+      strike,
+      dteDays,
+      volatility: mid,
+      riskFreeRate: r,
+      dividendYield: q,
+    });
+    if (!res) {
+      return null;
+    }
+    const diff = res.price - marketPrice;
+    if (Math.abs(diff) <= cfg.ivTolerance || high - low <= cfg.ivTolerance) {
+      return mid;
+    }
+    if (diff < 0) {
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+
+  return 0.5 * (low + high);
+}
+
+/**
+ * Selects ATM, 1-ITM, or OTM-1 strike for `LONG` (CALL) or `SHORT` (PUT).
+ * Returns `null` if spot or strikeStep is invalid.
+ */
+export function selectOptionStrike(
+  input: StrikeSelectionInput
+): StrikeSelectionResult | null {
+  if (!isPosFinite(input.spot) || !isPosFinite(input.strikeStep)) {
+    return null;
+  }
+
+  const right: OptionRight = input.direction === "LONG" ? "CALL" : "PUT";
+  const mode: OptionStrikeMode = input.mode ?? "ATM";
+  const step = input.strikeStep;
+  const atmStrike = Math.round(input.spot / step) * step;
+
+  let offsetSteps = 0;
+  if (mode === "ITM_1") {
+    offsetSteps = right === "CALL" ? -1 : 1;
+  } else if (mode === "OTM_1") {
+    offsetSteps = right === "CALL" ? 1 : -1;
+  }
+
+  let selectedStrike = atmStrike + offsetSteps * step;
+  let matchedChainStrike = false;
+
+  if (input.availableStrikes && input.availableStrikes.length > 0) {
+    let bestStrike = NaN;
+    let bestDist = Infinity;
+    for (let i = 0; i < input.availableStrikes.length; i += 1) {
+      const s = input.availableStrikes[i];
+      if (!isPosFinite(s)) continue;
+      const dist = Math.abs(s - selectedStrike);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestStrike = s;
+      }
+    }
+    if (Number.isFinite(bestStrike)) {
+      selectedStrike = bestStrike;
+      matchedChainStrike = true;
+    }
+  }
+
+  if (!isPosFinite(selectedStrike)) {
+    return null;
+  }
+
+  const moneynessPts =
+    right === "CALL" ? input.spot - selectedStrike : selectedStrike - input.spot;
+
+  return {
+    right,
+    mode,
+    atmStrike,
+    selectedStrike,
+    moneynessPts,
+    matchedChainStrike,
+  };
+}
+
+/**
+ * Builds an option lot/risk plan strictly from real observed option LTP and
+ * lot size. Returns `null` whenever real market inputs are missing or invalid.
+ */
+export function buildOptionPositionPlan(
+  input: OptionPlanInput
+): OptionPositionPlan | null {
+  if (
+    !isPosFinite(input.spot) ||
+    !isPosFinite(input.strike) ||
+    !isPosFinite(input.strikeStep) ||
+    !isPosFinite(input.lotSize) ||
+    !isPosFinite(input.optionLtp) ||
+    !isPosFinite(input.optionSlLtp) ||
+    !isPosFinite(input.capitalInr) ||
+    !isPosFinite(input.riskPerTradePct)
+  ) {
+    return null;
+  }
+
+  const lotSize = Math.trunc(input.lotSize);
+  if (lotSize <= 0) {
+    return null;
+  }
+
+  const riskPerShare = input.optionLtp - input.optionSlLtp;
+  if (!isPosFinite(riskPerShare)) {
+    return null;
+  }
+
+  const maxRiskInr = input.capitalInr * (input.riskPerTradePct / 100);
+  const riskPerLotInr = riskPerShare * lotSize;
+  if (!isPosFinite(maxRiskInr) || !isPosFinite(riskPerLotInr)) {
+    return null;
+  }
+
+  const lots = Math.floor(maxRiskInr / riskPerLotInr);
+  if (lots <= 0) {
+    return null;
+  }
+
+  const validTargets: number[] = [];
+  for (let i = 0; i < input.optionTargetsLtp.length; i += 1) {
+    const t = input.optionTargetsLtp[i];
+    if (isPosFinite(t) && t > input.optionLtp) {
+      validTargets.push(t);
+    }
+  }
+
+  const firstTarget = validTargets.length > 0 ? validTargets[0] : NaN;
+  const rewardRiskRatio =
+    Number.isFinite(firstTarget) ? (firstTarget - input.optionLtp) / riskPerShare : 0;
+
+  const right: OptionRight = input.direction === "LONG" ? "CALL" : "PUT";
+  const totalQty = lots * lotSize;
+  const capitalRequiredInr = input.optionLtp * totalQty;
+
+  const greeks =
+    input.dteDays !== undefined &&
+    input.impliedVol !== undefined &&
+    isNonNegFinite(input.dteDays) &&
+    input.dteDays > 0 &&
+    isPosFinite(input.impliedVol)
+      ? calcBlackScholesOption({
+          right,
+          spot: input.spot,
+          strike: input.strike,
+          dteDays: input.dteDays,
+          volatility: input.impliedVol,
+        })
+      : null;
+
+  return {
+    right,
+    strike: input.strike,
+    lots,
+    totalQty,
+    entryLtp: input.optionLtp,
+    slLtp: input.optionSlLtp,
+    targetsLtp: validTargets,
+    riskPerShare,
+    riskPerLotInr,
+    capitalRequiredInr,
+    maxRiskInr,
+    rewardRiskRatio,
+    greeks,
   };
 }

@@ -1,118 +1,199 @@
+// src/STRATEGIES_LIB/SWING/PULLBACK/SWING_3_DOWN_DAYS.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/SWING_3_DOWN_DAYS.ts
- * 3 CONSECUTIVE DOWN DAYS IN UPTREND STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric 3-bar counter-trend pullback and reversal signals
+ *   (`LONG`: 3 consecutive down bars in `close > sma200` uptrend + bullish
+ *   reversal reclaiming prior high; `SHORT`: mirrored 3 consecutive up bars
+ *   in downtrend + bearish reversal), strictly causal with R:R gates.
  *
- * Single Responsibility: Evaluates Larry Connors / Arthur Merrill 3-Day Pullback
- * Mean-Reversion strategy over vectorized daily/swing FeatureFrame typed buffers.
- * Identifies counter-trend pullbacks where the prior 3 consecutive trading sessions
- * recorded sequential lower closes (c1 < c2 and c2 < c3) in a confirmed macro
- * uptrend (Price > 200 SMA / Uptrend), followed by a decisive turnaround session
- * where price closes green and reclaims above the prior day close (Close > Open and
- * Close > Prior Close), eliminating falling-knife traps and protected by a
- * structural stop-loss anchored below the 3-day pullback low with an ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `Swing3DownDaysConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Larry Connors (Short Term Trading Strategies That Work): 3-Day Pullback System.
- *   - QuantConnect Lean: Consecutive Down-Days Turnaround Reversal Model.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: 3-day low protected structural SL with volatility clamping.
+ * EXPORTS:
+ *   - Types: Swing3DownDaysConfig, Swing3DownDaysConfigPatch
+ *   - Constants: DEFAULT_SWING_3_DOWN_DAYS_CONFIG
+ *   - Functions: evaluateSwing3DownDays, createSwing3DownDaysDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sma`, `atr`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import { atr, hasValidStructuralRR, sliceFeatureFrame, sma } from "../../CORE";
 
-/**
- * Evaluates 3 Down Days in Uptrend strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swing3Down(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 25) {
-    return { signal, stop };
-  }
-
-  // Pre-shift prior 3 sessions' close and prior day low to prevent lookahead bias
-  const c1 = shiftArr(f.c, 1);
-  const c2 = shiftArr(f.c, 2);
-  const c3 = shiftArr(f.c, 3);
-  const pl = shiftArr(f.l, 1);
-
-  for (let i = 4; i < n; i++) {
-    const close1 = c1[i];
-    const close2 = c2[i];
-    const close3 = c3[i];
-
-    // 1. Finite Level Guard: Prior 3 closes must be valid and positive numbers
-    if (
-      !Number.isFinite(close1) ||
-      !Number.isFinite(close2) ||
-      !Number.isFinite(close3) ||
-      !Number.isFinite(f.c[i]) ||
-      !Number.isFinite(f.o[i]) ||
-      close1 <= 0 ||
-      close2 <= 0 ||
-      close3 <= 0
-    ) {
-      continue;
-    }
-
-    // 2. 3-Day Pullback Pattern Gate:
-    // Prior 3 sessions must show consecutive lower closes (c1 < c2 < c3)
-    const hadThreeDownDays = close1 < close2 && close2 < close3;
-    if (!hadThreeDownDays) {
-      continue;
-    }
-
-    // 3. Reversal Turnaround Gate:
-    // Eliminates falling knife traps — current day must turn green and close above prior day close
-    const isTurnaroundGreen = f.c[i] > f.o[i] && f.c[i] > close1;
-    if (!isTurnaroundGreen) {
-      continue;
-    }
-
-    // 4. Macro Bull Market Regime: Must be in a confirmed structural uptrend (Price > 200 SMA / Uptrend)
-    if (f.uptrend[i] !== 1) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Confirmed
-    signal[i] = 1;
-
-    // 6. Structural Protected Initial SL: Anchored below the lowest low of the 3-day pullback
-    // with a 0.35x ATR buffer, capped at 2.5x ATR to avoid excessive capital risk.
-    const prevLowVal = Number.isFinite(pl[i]) && pl[i] > 0 ? pl[i] : f.l[i];
-    const low3Val =
-      Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : Math.min(f.l[i], prevLowVal);
-    const structuralLow = Math.min(f.l[i], prevLowVal, low3Val);
-    const structuralSl = structuralLow - 0.35 * curAtr;
-    const cappedSl = f.c[i] - 2.5 * curAtr;
-    stop[i] = Math.max(structuralSl, cappedSl);
-  }
-
-  return { signal, stop };
+export interface Swing3DownDaysConfig {
+  readonly consecutiveBars: number;
+  readonly trendSmaPeriod: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_3_DOWN_DAYS',
-  name: '3 down days in uptrend',
-  category: 'SWING_PULLBACK',
-  enabled: true,
-  fn: swing3Down,
-});
+export interface Swing3DownDaysConfigPatch {
+  readonly consecutiveBars?: number;
+  readonly trendSmaPeriod?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_3_DOWN_DAYS_CONFIG: Swing3DownDaysConfig =
+  Object.freeze({
+    consecutiveBars: 3,
+    trendSmaPeriod: 200,
+    slAtrBuffer: 0.25,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: Swing3DownDaysConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwing3DownDays(
+  ctx: StrategyContext,
+  patch?: Swing3DownDaysConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_3_DOWN_DAYS";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const cfg: Swing3DownDaysConfig = {
+    ...DEFAULT_SWING_3_DOWN_DAYS_CONFIG,
+    ...patch,
+  };
+  const streak = Math.max(2, Math.trunc(cfg.consecutiveBars));
+  const len = frame.length;
+  if (len < Math.max(201, streak + 2)) {
+    return {
+      kind: "NONE",
+      id,
+      asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0,
+      reason: "INSUFFICIENT_BARS",
+    };
+  }
+
+  const barIndex = Math.max(streak, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const sma200 = sma(sliced.close, cfg.trendSmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(sma200) || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
+  }
+
+  let allDown = true;
+  let allUp = true;
+  let pullLow = Infinity;
+  let pullHigh = -Infinity;
+
+  for (let i = barIndex - streak; i < barIndex; i += 1) {
+    const c = sliced.close[i];
+    const o = sliced.open[i];
+    const prevC = i > 0 ? sliced.close[i - 1] : c;
+    if (sliced.low[i] < pullLow) pullLow = sliced.low[i];
+    if (sliced.high[i] > pullHigh) pullHigh = sliced.high[i];
+    if (!(c < o && c < prevC)) allDown = false;
+    if (!(c > o && c > prevC)) allUp = false;
+  }
+
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+  const prevHigh = sliced.high[barIndex - 1];
+  const prevLow = sliced.low[barIndex - 1];
+
+  const isLong =
+    allDown && close > sma200 && close > open && close > prevHigh;
+  const isShort =
+    allUp && close < sma200 && close < open && close < prevLow;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_3_BAR_PULLBACK_REVERSAL" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], pullLow) - atrVal * cfg.slAtrBuffer
+      : Math.max(sliced.high[barIndex], pullHigh) + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "3-Bar Counter-Trend Pullback",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.75,
+    reasons: [isLong ? "3_DOWN_DAYS_RECLAIM" : "3_UP_DAYS_REJECT"],
+    metadata: { sma200, pullLow, pullHigh, atr: atrVal },
+  };
+}
+
+export function createSwing3DownDaysDescriptor(
+  patch?: Swing3DownDaysConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_3_DOWN_DAYS",
+    name: "3-Bar Counter-Trend Pullback",
+    category: "SWING",
+    group: "PULLBACK",
+    timeframes: ["1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwing3DownDays(ctx, patch),
+  };
+}

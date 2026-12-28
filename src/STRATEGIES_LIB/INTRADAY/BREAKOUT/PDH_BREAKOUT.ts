@@ -1,80 +1,181 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/PDH_BREAKOUT.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/PDH_BREAKOUT.ts
- * PREVIOUS DAY HIGH (PDH) INTRADAY BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates Previous Day High (PDH) and Previous Day Low (PDL) breakout
+ *   signals strictly causally up to `ctx.evalIndex`, enforcing an ATR body
+ *   threshold, symmetric LONG/SHORT stop anchors, and structural R:R gates.
  *
- * Single Responsibility: Evaluates Previous Day High (PDH) breakout strategy over
- * vectorized FeatureFrame typed buffers. Validates finite PDH levels, session window
- * lock (09:20-14:45 IST), breakout candle body/volume expansion, and protected
- * 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `PdhBreakoutConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Prior session level breakout validator.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (3-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: PdhBreakoutConfig, PdhBreakoutConfigPatch
+ *   - Constants: DEFAULT_PDH_BREAKOUT_CONFIG
+ *   - Functions: evaluatePdhBreakout, createPdhBreakoutDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`prevDayLevels`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  prevDayLevels,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Previous Day High (PDH) breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function pdhBreak(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  const cross = crossUp(f.c, f.pdh);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Valid PDH Level Guard: PDH must be finite and positive
-    const pdhVal = f.pdh[i];
-    if (!Number.isFinite(pdhVal) || pdhVal <= 0) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    // 3. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 4. Signal Accepted
-    signal[i] = 1;
-
-    // 5. Fixed Protected Initial SL: 3-Bar Low - (0.2 * ATR)
-    stop[i] = low3Val - 0.2 * barAtr;
-  }
-
-  return { signal, stop };
+export interface PdhBreakoutConfig {
+  readonly minBodyAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'PDH_BREAKOUT',
-  name: 'PDH breakout',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: pdhBreak,
+export interface PdhBreakoutConfigPatch {
+  readonly minBodyAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_PDH_BREAKOUT_CONFIG: PdhBreakoutConfig = Object.freeze({
+  minBodyAtr: 0.4,
+  slAtrBuffer: 0.35,
+  t1R: 1.5,
+  t2R: 2.2,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: PdhBreakoutConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluatePdhBreakout(
+  ctx: StrategyContext,
+  patch?: PdhBreakoutConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "PDH_BREAKOUT";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: PdhBreakoutConfig = { ...DEFAULT_PDH_BREAKOUT_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const levels = prevDayLevels(sliced);
+  const atrVal = atr(sliced, 14)[barIndex];
+  const pdh = levels.pdh[barIndex];
+  const pdl = levels.pdl[barIndex];
+  if (
+    !Number.isFinite(pdh) ||
+    !Number.isFinite(pdl) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "PDH_PDL_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+  const body = Math.abs(close - open);
+  if (body < atrVal * cfg.minBodyAtr) {
+    return { kind: "NONE", id, asOfMs, reason: "WEAK_BREAKOUT_BODY" };
+  }
+
+  const isLong = close > pdh;
+  const isShort = close < pdl;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_PDH_PDL_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const anchor = isLong ? pdh : pdl;
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? anchor - atrVal * cfg.slAtrBuffer
+      : anchor + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "PDH / PDL Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.76,
+    reasons: [direction === "LONG" ? "CLOSE_ABOVE_PDH" : "CLOSE_BELOW_PDL"],
+    metadata: { pdh, pdl, atr: atrVal },
+  };
+}
+
+export function createPdhBreakoutDescriptor(
+  patch?: PdhBreakoutConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "PDH_BREAKOUT",
+    name: "PDH / PDL Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluatePdhBreakout(ctx, patch),
+  };
+}

@@ -1,104 +1,186 @@
+// src/STRATEGIES_LIB/SWING/PULLBACK/SWING_SUPERTREND_FLIP.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/SWING_SUPERTREND_FLIP.ts
- * SUPERTREND BULLISH FLIP & REGIME SHIFT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Supertrend flip swing signals via
+ *   `supertrend(sliced, 10, 3.0)` (`dir`, `line`) on fresh `-1 -> +1`
+ *   (LONG) and `+1 -> -1` (SHORT) flips with ATR-buffered SL and R:R gates.
  *
- * Single Responsibility: Evaluates Olivier Seban's Supertrend (10, 3.0) Bullish
- * Flip strategy over vectorized daily/swing FeatureFrame typed buffers. Triggers
- * when the Supertrend direction flips from bearish (-1) to bullish (+1) in an
- * established macro bull regime (Price > 200 SMA / Uptrend), confirmed by a
- * decisive green candle close (Close > Open) and a protected stop-loss anchored
- * to the Supertrend trailing support line with an ATR safety clamp.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingSupertrendFlipConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Olivier Seban: Supertrend Volatility Trailing System.
- *   - QuantConnect Lean: Supertrend Regime Shift & Momentum Model.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Protected trailing line SL with volatility clamping.
+ * EXPORTS:
+ *   - Types: SwingSupertrendFlipConfig, SwingSupertrendFlipConfigPatch
+ *   - Constants: DEFAULT_SWING_SUPERTREND_FLIP_CONFIG
+ *   - Functions: evaluateSwingSupertrendFlip, createSwingSupertrendFlipDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`supertrend`, `atr`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  sliceFeatureFrame,
+  supertrend,
+} from "../../CORE";
 
-/**
- * Evaluates Supertrend Flip strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingSupertrend(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 25) {
-    return { signal, stop };
-  }
-
-  for (let i = 20; i < n; i++) {
-    const stDirCur = f.stDir[i];
-    const stDirPrev = f.stDir[i - 1];
-    const stLineVal = f.stLine[i];
-
-    // 1. Finite Level Guard: Supertrend line, Close, and Open must be valid numbers
-    if (
-      !Number.isFinite(stLineVal) ||
-      !Number.isFinite(f.c[i]) ||
-      !Number.isFinite(f.o[i]) ||
-      stLineVal <= 0
-    ) {
-      continue;
-    }
-
-    // 2. Exact Supertrend Bullish Flip Trigger:
-    // Direction flips from bearish (-1) to bullish (+1)
-    const isFlip = stDirCur > 0 && stDirPrev < 0;
-    if (!isFlip) {
-      continue;
-    }
-
-    // 3. Bullish Reversal Candle Confirmation:
-    // Avoids flipping on single-bar down gaps or whipsaws — bar must close green
-    if (f.c[i] <= f.o[i]) {
-      continue;
-    }
-
-    // 4. Macro Bull Market Regime: Price must be trading strictly above 200 SMA
-    const above200 = Number.isFinite(f.sma200[i]) && f.sma200[i] > 0
-      ? f.c[i] > f.sma200[i]
-      : f.uptrend[i] === 1;
-
-    if (!above200) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Confirmed
-    signal[i] = 1;
-
-    // 6. Structural Protected Initial SL: Anchored to the Supertrend trailing support line,
-    // clamped to ensure it is at least 0.4x ATR below current entry close and capped at 2.8x ATR.
-    const baselineSl = Math.min(stLineVal, f.c[i] - 0.4 * curAtr);
-    const cappedSl = f.c[i] - 2.8 * curAtr;
-    stop[i] = Math.max(baselineSl, cappedSl);
-  }
-
-  return { signal, stop };
+export interface SwingSupertrendFlipConfig {
+  readonly atrPeriod: number;
+  readonly multiplier: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_SUPERTREND_FLIP',
-  name: 'Supertrend flip (Swing)',
-  category: 'SWING_PULLBACK',
-  enabled: true,
-  fn: swingSupertrend,
-});
+export interface SwingSupertrendFlipConfigPatch {
+  readonly atrPeriod?: number;
+  readonly multiplier?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_SUPERTREND_FLIP_CONFIG: SwingSupertrendFlipConfig =
+  Object.freeze({
+    atrPeriod: 10,
+    multiplier: 3.0,
+    slAtrBuffer: 0.15,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingSupertrendFlipConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingSupertrendFlip(
+  ctx: StrategyContext,
+  patch?: SwingSupertrendFlipConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_SUPERTREND_FLIP";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 12) {
+    return {
+      kind: "NONE",
+      id,
+      asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0,
+      reason: "INSUFFICIENT_BARS",
+    };
+  }
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingSupertrendFlipConfig = {
+    ...DEFAULT_SWING_SUPERTREND_FLIP_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const st = supertrend(sliced, cfg.atrPeriod, cfg.multiplier);
+  const atrVal = atr(sliced, 14)[barIndex];
+  const line = st.line[barIndex];
+  if (!Number.isFinite(line) || line <= 0 || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "SUPERTREND_UNAVAILABLE" };
+  }
+
+  const prevDir = st.dir[barIndex - 1];
+  const currDir = st.dir[barIndex];
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+
+  const isLong = prevDir === -1 && currDir === 1 && close > open;
+  const isShort = prevDir === 1 && currDir === -1 && close < open;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_SUPERTREND_FLIP" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? line - atrVal * cfg.slAtrBuffer
+      : line + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Supertrend Swing Flip",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.78,
+    reasons: [isLong ? "ST_FLIP_LONG" : "ST_FLIP_SHORT"],
+    metadata: { stLine: line, prevDir, currDir },
+  };
+}
+
+export function createSwingSupertrendFlipDescriptor(
+  patch?: SwingSupertrendFlipConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_SUPERTREND_FLIP",
+    name: "Supertrend Swing Flip",
+    category: "SWING",
+    group: "PULLBACK",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingSupertrendFlip(ctx, patch),
+  };
+}

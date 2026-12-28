@@ -1,100 +1,203 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/ORB_VWAP_RVOL.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/ORB_VWAP_RVOL.ts
- * ORB 15M + VWAP + RVOL INTRADAY MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates triple-confluence Opening Range + VWAP + real RVOL breakout
+ *   signals strictly causally up to `ctx.evalIndex`. Fails closed with
+ *   `reason: "VOLUME_UNAVAILABLE"` on zero-volume spot indices or NaN RVOL.
  *
- * Single Responsibility: Evaluates a confluence strategy combining 15m Opening 
- * Range Breakout (ORB), VWAP alignment, and Relative Volume (RVOL) surge over 
- * vectorized FeatureFrame typed buffers. 
- * Triggers when price crosses above OR15 High, remains strictly above VWAP, 
- * validates finite levels, session window lock (09:30-14:45 IST), breakout 
- * candle body/volume expansion (RVOL >= 1.25x or body >= 45%), and calculates 
- * a protected ORB Midpoint + ATR stop-loss.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `OrbVwapRvolConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Volume-weighted ORB breakout to prevent fakeouts in flat opens.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (ORB Midpoint - ATR buffer).
+ * EXPORTS:
+ *   - Types: OrbVwapRvolConfig, OrbVwapRvolConfigPatch
+ *   - Constants: DEFAULT_ORB_VWAP_RVOL_CONFIG
+ *   - Functions: evaluateOrbVwapRvol, createOrbVwapRvolDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`openingRange`, `sessionVwap`, `rvol`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  openingRange,
+  rvol,
+  sessionVwap,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates ORB 15m + VWAP + RVOL strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function orbVwapRvol(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  // CrossUp vector detection: Price crossing above 15m Opening Range High
-  const cross = crossUp(f.c, f.or15h);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Session Window Lock: Entry allowed between 09:30 IST (570m) and 14:45 IST (885m)
-    // (15m ORB requires waiting until 09:30 IST to lock the initial balance)
-    if (f.mins[i] < 570 || f.mins[i] > 885) continue;
-
-    const orbH = f.or15h[i];
-    const orbL = f.or15l[i];
-    const vwapVal = f.vwap[i];
-
-    // 2. Valid Levels Guard: ORB and VWAP must be finite and positive
-    if (
-      !Number.isFinite(orbH) ||
-      !Number.isFinite(orbL) ||
-      !Number.isFinite(vwapVal) ||
-      orbH <= orbL ||
-      vwapVal <= 0
-    ) {
-      continue;
-    }
-
-    // 3. VWAP Trend Alignment: Price must be strictly above VWAP during the ORB breakout
-    if (f.c[i] <= vwapVal) continue;
-
-    // 4. Breakout Quality & Volume Filter: Body >= 45% range OR RVOL >= 1.25x
-    // (Prevents low-volume fakeouts pushing above ORB High but getting trapped)
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.45 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.25) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: ORB 15m Midpoint - (0.15 * ATR)
-    const orbMid = (orbH + orbL) / 2;
-    stop[i] = orbMid - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface OrbVwapRvolConfig {
+  readonly orMinutes: number;
+  readonly minRvol: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'ORB_VWAP_RVOL',
-  name: 'ORB+VWAP+RVOL',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: orbVwapRvol,
+export interface OrbVwapRvolConfigPatch {
+  readonly orMinutes?: number;
+  readonly minRvol?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_ORB_VWAP_RVOL_CONFIG: OrbVwapRvolConfig = Object.freeze({
+  orMinutes: 15,
+  minRvol: 1.5,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: OrbVwapRvolConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateOrbVwapRvol(
+  ctx: StrategyContext,
+  patch?: OrbVwapRvolConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "ORB_VWAP_RVOL";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: OrbVwapRvolConfig = { ...DEFAULT_ORB_VWAP_RVOL_CONFIG, ...patch };
+  const minIst = toIstMinuteOfDay(asOfMs);
+  const endMin =
+    cfg.orMinutes >= 30
+      ? IST_SESSION_CONSTANTS.ORB_30_END_MIN
+      : IST_SESSION_CONSTANTS.ORB_15_END_MIN;
+  if (minIst < endMin) return { kind: "NONE", id, asOfMs, reason: "ORB_FORMING" };
+  if (minIst > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const vol = frame.volume[barIndex];
+  if (!Number.isFinite(vol) || vol <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VOLUME_UNAVAILABLE" };
+  }
+
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const rv = rvol(sliced, 20)[barIndex];
+  if (!Number.isFinite(rv) || rv <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VOLUME_UNAVAILABLE" };
+  }
+  if (rv < cfg.minRvol) {
+    return { kind: "NONE", id, asOfMs, reason: "RVOL_BELOW_THRESHOLD" };
+  }
+
+  const or = openingRange(sliced, cfg.orMinutes);
+  const vwapVal = sessionVwap(sliced)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  const orHigh = or.high[barIndex];
+  const orLow = or.low[barIndex];
+
+  if (
+    !Number.isFinite(orHigh) ||
+    !Number.isFinite(orLow) ||
+    !Number.isFinite(vwapVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "ORB_VWAP_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = close > orHigh && close > vwapVal;
+  const isShort = close < orLow && close < vwapVal;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_ORB_VWAP_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(orLow, vwapVal) - atrVal * cfg.slAtrBuffer
+      : Math.max(orHigh, vwapVal) + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "ORB + VWAP + RVOL",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: Math.min(0.95, 0.72 + (rv - cfg.minRvol) * 0.08),
+    reasons: ["ORB_BREAK", "VWAP_ALIGNED", `RVOL_${rv.toFixed(2)}`],
+    metadata: { orHigh, orLow, vwap: vwapVal, rvol: rv },
+  };
+}
+
+export function createOrbVwapRvolDescriptor(
+  patch?: OrbVwapRvolConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "ORB_VWAP_RVOL",
+    name: "ORB + VWAP + RVOL",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateOrbVwapRvol(ctx, patch),
+  };
+}

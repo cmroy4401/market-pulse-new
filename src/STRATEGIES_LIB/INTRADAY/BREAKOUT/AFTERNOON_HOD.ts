@@ -1,80 +1,181 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/AFTERNOON_HOD.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/AFTERNOON_HOD.ts
- * AFTERNOON HIGH OF DAY (HOD) BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates afternoon High-of-Day / Low-of-Day breakout signals after
+ *   `AFTERNOON_START_MIN` (810 = 13:30 IST) up to `EOD_SQUARE_OFF_MIN` (915),
+ *   using 1-bar shifted `sessionExtremes` to prevent lookahead and enforce
+ *   symmetric LONG/SHORT stops and structural R:R validation.
  *
- * Single Responsibility: Evaluates Afternoon High of Day (HOD) breakout strategy
- * over vectorized FeatureFrame typed buffers. Triggers strictly during the late
- * session window (13:30-14:45 IST), validating finite HOD levels, breakout candle
- * quality/volume expansion, and protected 6-bar low + ATR stop-loss.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `AfternoonHodConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Afternoon session high-of-day expansion validator.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (6-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: AfternoonHodConfig, AfternoonHodConfigPatch
+ *   - Constants: DEFAULT_AFTERNOON_HOD_CONFIG
+ *   - Functions: evaluateAfternoonHod, createAfternoonHodDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sessionExtremes`, `shiftArr`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sessionExtremes,
+  shiftArr,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Afternoon High of Day (HOD) breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function afternoonHod(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 7) {
-    return { signal, stop };
-  }
-
-  const cross = crossUp(f.c, f.hodPrev);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Valid HOD Guard: Prior High of Day must be finite and positive
-    const hodVal = f.hodPrev[i];
-    if (!Number.isFinite(hodVal) || hodVal <= 0) continue;
-
-    // 2. Afternoon Window Lock: Entry allowed only between 13:30 IST (810m) and 14:45 IST (885m)
-    if (f.mins[i] < 810 || f.mins[i] > 885) continue;
-
-    // 3. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low6Val = Number.isFinite(f.low6[i]) && f.low6[i] > 0 ? f.low6[i] : f.l[i];
-
-    // 4. Signal Accepted
-    signal[i] = 1;
-
-    // 5. Fixed Protected Initial SL: 6-Bar Low - (0.15 * ATR)
-    stop[i] = low6Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface AfternoonHodConfig {
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'AFTERNOON_HOD',
-  name: 'Afternoon HOD',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: afternoonHod,
+export interface AfternoonHodConfigPatch {
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_AFTERNOON_HOD_CONFIG: AfternoonHodConfig = Object.freeze({
+  slAtrBuffer: 0.35,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: AfternoonHodConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateAfternoonHod(
+  ctx: StrategyContext,
+  patch?: AfternoonHodConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "AFTERNOON_HOD";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 2) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const minIst = toIstMinuteOfDay(asOfMs);
+  if (minIst < IST_SESSION_CONSTANTS.AFTERNOON_START_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "BEFORE_AFTERNOON_WINDOW" };
+  }
+  if (minIst > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: AfternoonHodConfig = { ...DEFAULT_AFTERNOON_HOD_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const extremes = sessionExtremes(sliced);
+  const priorHod = shiftArr(extremes.high, 1)[barIndex];
+  const priorLod = shiftArr(extremes.low, 1)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(priorHod) ||
+    !Number.isFinite(priorLod) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "EXTREMES_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = close > priorHod;
+  const isShort = close < priorLod;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_AFTERNOON_EXTREME_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const anchor = isLong ? priorHod : priorLod;
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? anchor - atrVal * cfg.slAtrBuffer
+      : anchor + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Afternoon HOD / LOD Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.75,
+    reasons: [direction === "LONG" ? "AFTERNOON_HOD_BREAK" : "AFTERNOON_LOD_BREAK"],
+    metadata: { priorHod, priorLod, atr: atrVal },
+  };
+}
+
+export function createAfternoonHodDescriptor(
+  patch?: AfternoonHodConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "AFTERNOON_HOD",
+    name: "Afternoon HOD / LOD Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateAfternoonHod(ctx, patch),
+  };
+}

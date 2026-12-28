@@ -1,80 +1,180 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/DONCHIAN_20.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/DONCHIAN_20.ts
- * DONCHIAN 20-BAR INTRADAY BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates causal 20-bar Donchian Channel breakout and breakdown signals
+ *   shifted by 1 bar via `shiftArr` so the evaluating bar never self-includes
+ *   its own high/low in the channel boundary, with structural R:R gates.
  *
- * Single Responsibility: Evaluates 20-bar Donchian Channel breakout strategy over
- * vectorized FeatureFrame typed buffers. Validates finite DCH levels, session window
- * lock (09:20-14:45 IST), breakout candle body/volume expansion, and protected
- * 6-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `Donchian20ConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Donchian 20-bar channel breakout validator.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (6-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: Donchian20Config, Donchian20ConfigPatch
+ *   - Constants: DEFAULT_DONCHIAN_20_CONFIG
+ *   - Functions: evaluateDonchian20, createDonchian20Descriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`donchianChannels`, `shiftArr`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  donchianChannels,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  shiftArr,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates 20-bar Donchian Channel breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function donchian20(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 6) {
-    return { signal, stop };
-  }
-
-  const cross = crossUp(f.c, f.dch);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Valid Donchian Level Guard: DCH upper channel must be finite and positive
-    const dchVal = f.dch[i];
-    if (!Number.isFinite(dchVal) || dchVal <= 0) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    // 3. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low6Val = Number.isFinite(f.low6[i]) && f.low6[i] > 0 ? f.low6[i] : f.l[i];
-
-    // 4. Signal Accepted
-    signal[i] = 1;
-
-    // 5. Fixed Protected Initial SL: 6-Bar Low - (0.15 * ATR)
-    stop[i] = low6Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface Donchian20Config {
+  readonly lookback: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'DONCHIAN_20',
-  name: 'Donchian 20',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: donchian20,
+export interface Donchian20ConfigPatch {
+  readonly lookback?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_DONCHIAN_20_CONFIG: Donchian20Config = Object.freeze({
+  lookback: 20,
+  slAtrBuffer: 0.3,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: Donchian20Config
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateDonchian20(
+  ctx: StrategyContext,
+  patch?: Donchian20ConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "DONCHIAN_20";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 21) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: Donchian20Config = { ...DEFAULT_DONCHIAN_20_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const ch = donchianChannels(sliced, cfg.lookback);
+  const priorUpper = shiftArr(ch.upper, 1)[barIndex];
+  const priorLower = shiftArr(ch.lower, 1)[barIndex];
+  const priorMid = shiftArr(ch.middle, 1)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(priorUpper) ||
+    !Number.isFinite(priorLower) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "DONCHIAN_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = close > priorUpper;
+  const isShort = close < priorLower;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_DONCHIAN_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.max(priorMid, priorUpper - atrVal * cfg.slAtrBuffer * 2)
+      : Math.min(priorMid, priorLower + atrVal * cfg.slAtrBuffer * 2);
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Donchian 20 Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.77,
+    reasons: [
+      direction === "LONG" ? "DONCHIAN_20_HIGH_BREAK" : "DONCHIAN_20_LOW_BREAK",
+    ],
+    metadata: { priorUpper, priorLower, priorMid },
+  };
+}
+
+export function createDonchian20Descriptor(
+  patch?: Donchian20ConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "DONCHIAN_20",
+    name: "Donchian 20 Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateDonchian20(ctx, patch),
+  };
+}

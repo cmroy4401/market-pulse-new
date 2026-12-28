@@ -1,0 +1,593 @@
+/* src/STYLES_LIB/COLOUR_SYSTEM.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/COLOUR_SYSTEM.css — STEP 02B (FILE 2/13)
+ * GLOBAL DARK / LIGHT COLOUR AUTHORITY & DATA-VIZ PALETTE
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Serve as the sole product colour authority for Stock Pulse across dark
+ *   and light themes:
+ *     - Tier 1 hex palette ramps (`--capital-*`, `--brand-*`, `--warm-*`,
+ *       `--error-*`, `--success-*`, `--neutral-*`) isolated strictly at `:root`.
+ *     - Tier 2 semantic roles (`--bg*`, `--surface*`, `--text*`, `--line*`,
+ *       `--hairline*`, `--accent*`, `--cta-*`, `--selection-*`, `--up*`,
+ *       `--down*`, `--candle-*`, `--vol-*`, `--series-*`, `--warning-*`,
+ *       `--shadow-0..5`, `--scrim-*`) with consolidated `:root, [data-theme="dark"]`
+ *       defaults and matching `[data-theme="light"]` parity.
+ *     - Eliminates the duplicate ~40-line dark-theme block, duplicate
+ *       `--text-primary`, and unnecessary `!important` locks on `#root > .app`
+ *       and `:focus-visible`.
+ *     - Dedicated chart & OI palette (`--chart-*`, `--oi-chart-*`).
+ *     - One-way legacy compatibility aliases (`--bg1..3`, `--text1..4`,
+ *       `--ui-*`, `--toast-*`, `--chip-*`, `--oc-approved-*`) with zero
+ *       circular self-references.
+ *     - Windows High Contrast (`forced-colors: active`) system-color safety.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  None (Tier 1 root colour authority).
+ *   - Exports: Complete `--*` colour token set consumed by `APPLY_THEME.ts`,
+ *              `THEME_TOKENS.css` (1/13), `CHROME_UI/*.css`, `CHART_PAGE/`,
+ *              `src/pages/market/`, and `src/features/market-flow/`.
+ *   - State:   Pure CSS layer (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 2/12).
+ *   - Read by:     `src/SHARED_LIB/THEME/APPLY_THEME.ts` and all UI modules.
+ * ============================================================================
+ */
+
+/* ── 1. Tier 1: Core & Approved 11-Step Palette Ramps ─────────────────────── */
+:root {
+  --capital-purple: #66033c;
+  --capital-black: #0f0f0f;
+  --capital-white: #ffffff;
+  --capital-spring-wood: #f9f6f1;
+
+  --switch-on-fill: var(--brand-700);
+  --switch-on-thumb: var(--capital-white);
+  --status-badge-fill: var(--capital-purple);
+  --status-badge-text: var(--capital-white);
+
+  /* Brand */
+  --brand-50: #fef1fa;
+  --brand-100: #fde6f7;
+  --brand-200: #feccf1;
+  --brand-300: #fea3e5;
+  --brand-400: #fc6ad0;
+  --brand-500: #e61c9a;
+  --brand-600: #c80e7d;
+  --brand-700: #a50f66;
+  --brand-800: #8a1157;
+  --brand-900: #66033c;
+  --brand-950: #3d0920;
+  --brand-1000: #15020b;
+
+  /* Warm */
+  --warm-50: #f9f6f1;
+  --warm-100: #ede5d8;
+  --warm-200: #d9c9ae;
+  --warm-300: #c5aa84;
+  --warm-400: #b89367;
+  --warm-500: #ac7c54;
+  --warm-600: #976448;
+  --warm-700: #835241;
+  --warm-800: #694137;
+  --warm-900: #573730;
+  --warm-950: #301c18;
+
+  /* Error / bearish */
+  --error-50: #fdf3f3;
+  --error-100: #fce5e4;
+  --error-200: #fad0ce;
+  --error-300: #f6aeab;
+  --error-400: #ee807b;
+  --error-500: #e35650;
+  --error-600: #c4342e;
+  --error-700: #ae2c27;
+  --error-800: #902824;
+  --error-900: #782724;
+  --error-950: #41100e;
+
+  /* Success / bullish */
+  --success-50: #eefdf5;
+  --success-100: #dafeec;
+  --success-200: #b5f5d6;
+  --success-300: #7dedb7;
+  --success-400: #40e897;
+  --success-500: #1fbf74;
+  --success-600: #08955a;
+  --success-650: #0e854d;
+  --success-700: #116a40;
+  --success-800: #0d5634;
+  --success-900: #0a3f27;
+  --success-950: #02311d;
+
+  /* Neutral */
+  --neutral-50: #fafafa;
+  --neutral-100: #f5f5f5;
+  --neutral-200: #e6e6e6;
+  --neutral-225: #e2e2e2;
+  --neutral-300: #d3d3d3;
+  --neutral-400: #a3a3a3;
+  --neutral-450: #8c8c8c;
+  --neutral-500: #727272;
+  --neutral-525: #6e6e6e;
+  --neutral-550: #5f5f5f;
+  --neutral-600: #535353;
+  --neutral-700: #404040;
+  --neutral-740: #383838;
+  --neutral-760: #333333;
+  --neutral-800: #272727;
+  --neutral-825: #242424;
+  --neutral-850: #1f1f1f;
+  --neutral-900: #1a1a1a;
+  --neutral-910: #171717;
+  --neutral-950: #0f0f0f;
+  --neutral-975: #0a0a0a;
+  --neutral-1000: #000000;
+}
+
+/* ── 2. Tier 2: Dark Semantic Authority (First-Paint Default) ─────────────── */
+:root,
+:root[data-theme="dark"] {
+  --bg: var(--neutral-1000);
+  --bg-subtle: var(--neutral-900);
+  --bg-sunken: var(--neutral-1000);
+  --surface: var(--neutral-910);
+  --surface-raised: var(--neutral-825);
+  --surface-high: var(--neutral-800);
+  --table-head-surface: var(--neutral-825);
+  --table-body-surface: var(--surface);
+  --table-hover-surface: color-mix(in srgb, var(--neutral-50) 5%, var(--surface));
+
+  --text: var(--neutral-50);
+  --text-muted: var(--neutral-400);
+  --text-subtle: var(--neutral-450);
+  --text-inverse: var(--capital-black);
+
+  --line: var(--neutral-760);
+  --line-strong: var(--neutral-600);
+  --hairline: var(--neutral-760);
+  --hairline-hover: color-mix(in srgb, var(--line-strong) 62%, var(--text));
+
+  --accent: var(--brand-600);
+  --accent-hover: var(--brand-500);
+  --accent-text: var(--brand-300);
+  --accent-ring: var(--accent-hover);
+  --accent-wash: color-mix(in srgb, var(--capital-purple) 22%, transparent);
+
+  --cta-fill: var(--capital-white);
+  --cta-text: var(--capital-black);
+  --hover-wash: color-mix(in srgb, var(--neutral-50) 7%, transparent);
+  --press-wash: color-mix(in srgb, var(--neutral-50) 12%, transparent);
+
+  --selection-fill: var(--capital-white);
+  --selection-text: var(--capital-black);
+  --selection-track: var(--surface);
+  --selection-ink: var(--text);
+  --selection-wash: color-mix(in srgb, var(--text) 10%, var(--surface));
+  --selection-line: color-mix(in srgb, var(--text) 45%, var(--line));
+
+  --buy-fill: var(--success-650);
+  --sell-fill: var(--error-600);
+  --up: var(--success-400);
+  --down: var(--error-400);
+  --up-ink: var(--up);
+  --down-ink: var(--down);
+  --candle-up: var(--success-500);
+  --candle-down: var(--error-500);
+  --vol-up: var(--success-800);
+  --vol-down: var(--error-800);
+
+  --series-1: var(--neutral-50);
+  --series-2: var(--brand-500);
+  --series-3: var(--neutral-500);
+
+  --attentive: var(--warm-300);
+  --warning-surface: color-mix(in srgb, var(--warm-900) 28%, transparent);
+  --warning-border: var(--warm-900);
+  --warning-text: var(--warm-300);
+
+  --nav-active-fill: var(--capital-white);
+  --nav-active-text: var(--capital-black);
+
+  --shadow-0: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.4);
+  --shadow-3: 0 8px 24px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.45);
+  --shadow-4: 0 12px 32px rgba(0, 0, 0, 0.65), 0 4px 8px rgba(0, 0, 0, 0.45);
+  --shadow-5: 0 24px 64px rgba(0, 0, 0, 0.72), 0 8px 16px rgba(0, 0, 0, 0.5);
+
+  color-scheme: dark;
+}
+
+/* ── 3. Tier 2: Light Semantic Authority ──────────────────────────────────── */
+:root[data-theme="light"] {
+  --bg: var(--capital-white);
+  --bg-subtle: var(--neutral-100);
+  --bg-sunken: var(--neutral-100);
+  --surface: var(--capital-white);
+  --surface-raised: var(--capital-white);
+  --surface-high: var(--capital-white);
+  --table-head-surface: var(--neutral-100);
+  --table-body-surface: var(--capital-white);
+  --table-hover-surface: color-mix(in srgb, var(--capital-black) 5%, var(--capital-white));
+
+  --text: var(--capital-black);
+  --text-muted: var(--neutral-600);
+  --text-subtle: var(--neutral-525);
+  --text-inverse: var(--capital-white);
+
+  --line: var(--neutral-225);
+  --line-strong: var(--neutral-300);
+  --hairline: var(--neutral-200);
+  --hairline-hover: color-mix(in srgb, var(--line-strong) 55%, var(--text));
+
+  --accent: var(--capital-purple);
+  --accent-hover: var(--brand-800);
+  --accent-text: var(--capital-purple);
+  --accent-ring: var(--accent);
+  --accent-wash: var(--brand-50);
+
+  --cta-fill: var(--capital-black);
+  --cta-text: var(--capital-white);
+  --hover-wash: color-mix(in srgb, var(--capital-black) 5%, transparent);
+  --press-wash: color-mix(in srgb, var(--capital-black) 9%, transparent);
+
+  --selection-fill: var(--capital-black);
+  --selection-text: var(--capital-white);
+  --selection-track: var(--neutral-100);
+
+  --buy-fill: var(--success-700);
+  --sell-fill: var(--error-600);
+  --switch-on-fill: var(--capital-purple);
+  --up: var(--success-600);
+  --down: var(--error-600);
+  --up-ink: var(--success-700);
+  --down-ink: var(--error-700);
+  --candle-up: var(--success-500);
+  --candle-down: var(--error-600);
+  --vol-up: var(--success-200);
+  --vol-down: var(--error-200);
+
+  --series-1: var(--capital-black);
+  --series-2: var(--capital-purple);
+  --series-3: var(--neutral-500);
+
+  --attentive: var(--warm-600);
+  --warning-surface: var(--warm-100);
+  --warning-border: var(--warm-200);
+  --warning-text: var(--warm-800);
+
+  --nav-active-fill: var(--capital-black);
+  --nav-active-text: var(--capital-white);
+
+  --shadow-0: 0 1px 2px rgba(15, 15, 15, 0.04);
+  --shadow-1: 0 1px 3px rgba(15, 15, 15, 0.06), 0 1px 2px rgba(15, 15, 15, 0.04);
+  --shadow-2: 0 4px 12px rgba(15, 15, 15, 0.07), 0 1px 3px rgba(15, 15, 15, 0.04);
+  --shadow-3: 0 8px 24px rgba(15, 15, 15, 0.09), 0 2px 6px rgba(15, 15, 15, 0.04);
+  --shadow-4: 0 12px 32px rgba(15, 15, 15, 0.11), 0 4px 8px rgba(15, 15, 15, 0.05);
+  --shadow-5: 0 24px 64px rgba(15, 15, 15, 0.17), 0 8px 16px rgba(15, 15, 15, 0.06);
+
+  color-scheme: light;
+}
+/* ── 4. One-Way Legacy Compatibility Bridge (zero self-loops) ─────────────── */
+:root {
+  --bg-base: var(--bg);
+  --bg-surface: var(--surface);
+  --bg-glass: color-mix(in srgb, var(--surface) 82%, transparent);
+  --text-primary: var(--text);
+  --text-secondary: var(--text-muted);
+  --accent-primary: var(--accent);
+  --accent-bullish: var(--up);
+  --accent-bearish: var(--down);
+  --border-color: var(--line);
+
+  /* Positional neutral ATM token (never colored green/red/amber). */
+  --atm-hue: var(--text-muted);
+
+  --bg1: var(--bg);
+  --bg2: var(--bg-subtle);
+  --bg3: var(--bg-sunken);
+  --bg-card: var(--surface-raised);
+  --bg-panel: var(--surface);
+  --bg-input: var(--surface);
+  --panel: var(--surface);
+  --panel-2: var(--surface-raised);
+  --surface2: var(--surface-raised);
+  --surface3: var(--surface-high);
+  --surface-hover: var(--hover-wash);
+  --popbg: var(--surface-high);
+  --terminal-panel: var(--surface);
+  --terminal-panel-strong: var(--surface-high);
+  --terminal-panel-soft: var(--bg-subtle);
+  --terminal-divider: var(--line);
+
+  --border: var(--line);
+  --border2: var(--line-strong);
+  --border-hover: var(--line-strong);
+  --line2: var(--line-strong);
+  --line-2: var(--line-strong);
+
+  --text1: var(--text);
+  --text2: var(--text-muted);
+  --text3: var(--text-subtle);
+  --text4: var(--text-subtle);
+  --text-heading: var(--text);
+  --ink: var(--text);
+  --ink-2: var(--text-muted);
+  --muted: var(--text-muted);
+  --sub: var(--text-muted);
+  --faint: var(--text-subtle);
+
+  --ui-bg-0: var(--bg);
+  --ui-bg-1: var(--bg-subtle);
+  --ui-bg-2: var(--bg-sunken);
+  --ui-surface-1: var(--surface);
+  --ui-surface-2: var(--surface-raised);
+  --ui-surface-3: var(--surface-high);
+  --ui-border-soft: var(--line);
+  --ui-border-strong: var(--line-strong);
+  --ui-text-1: var(--text);
+  --ui-text-2: var(--text-muted);
+  --ui-text-3: var(--text-subtle);
+  --ui-accent: var(--accent);
+  --ui-accent-2: var(--accent-hover);
+  --ui-positive: var(--up);
+  --ui-positive-strong: var(--up);
+  --ui-negative: var(--down);
+  --ui-negative-strong: var(--down);
+  --ui-attentive: var(--attentive);
+  --ui-oi-call: var(--down);
+  --ui-oi-call-ink: var(--down-ink);
+  --ui-oi-put: var(--up);
+  --ui-oi-put-ink: var(--up-ink);
+  --ui-purple: var(--accent-text);
+
+  --ui-prototype-purple: var(--accent);
+  --ui-prototype-lavender: var(--series-3);
+  --ui-prototype-green: var(--up);
+  --ui-prototype-red: var(--down);
+  --ui-prototype-amber: var(--attentive);
+  --ui-prototype-cyan: var(--up);
+  --ui-prototype-white: var(--capital-white);
+  --ui-prototype-panel: var(--bg-subtle);
+  --ui-prototype-panel-2: var(--bg-sunken);
+  --ui-prototype-line: var(--line);
+  --ui-prototype-line-2: var(--line-strong);
+  --ui-prototype-ink: var(--text);
+  --ui-prototype-ink-2: var(--text-muted);
+  --ui-prototype-muted: var(--text-subtle);
+
+  --positive: var(--up);
+  --negative: var(--down);
+  --green: var(--up);
+  --red: var(--down);
+  --yellow: var(--attentive);
+  --blue: var(--accent-text);
+  --cyan: var(--accent-text);
+  --teal: var(--up);
+  --purple: var(--accent-text);
+  --pink: var(--accent-text);
+  --orange: var(--attentive);
+  --brand: var(--accent);
+  --brand2: var(--accent-hover);
+  --brand-purple: var(--accent-text);
+  --brand-coral: var(--attentive);
+
+  --upbg: color-mix(in srgb, var(--up) 12%, transparent);
+  --dnbg: color-mix(in srgb, var(--down) 12%, transparent);
+  --green-bg: color-mix(in srgb, var(--up) 12%, transparent);
+  --red-bg: color-mix(in srgb, var(--down) 12%, transparent);
+  --yellow-bg: color-mix(in srgb, var(--attentive) 14%, transparent);
+  --blue-bg: var(--accent-wash);
+  --purple-bg: var(--accent-wash);
+  --surface-transparent-positive-primary: color-mix(in srgb, var(--up) 12%, transparent);
+  --surface-transparent-negative-primary: color-mix(in srgb, var(--down) 12%, transparent);
+
+  /* Theme-independent overlay scrims anchored to neutral-950. */
+  --scrim-popover: color-mix(in srgb, var(--neutral-950) 32%, transparent);
+  --scrim-modal: color-mix(in srgb, var(--neutral-950) 72%, transparent);
+
+  --surface-solid-brand-primary-L1: var(--surface);
+  --surface-solid-brand-primary-L2: var(--surface-raised);
+  --surface-solid-brand-primary-L3: var(--surface-high);
+  --surface-solid-brand-l2: var(--surface-raised);
+  --surface-solid-brand-l3: var(--surface-high);
+
+  --shadow-l1: var(--shadow-1);
+  --shadow-l2: var(--shadow-2);
+  --shadow-l3: var(--shadow-3);
+  --shadow-l4: var(--shadow-4);
+  --shadow-L1: var(--shadow-1);
+  --shadow-L2: var(--shadow-2);
+  --shadow-L3: var(--shadow-3);
+  --shadow-L4: var(--shadow-4);
+  --shadow-smooth-l1: var(--shadow-1);
+  --shadow-smooth-l2: var(--shadow-2);
+  --shadow-smooth-l3: var(--shadow-3);
+  --shadow-smooth-l4: var(--shadow-4);
+  --shadow-smooth-l5: var(--shadow-5);
+  --shadow-smooth-L1: var(--shadow-1);
+  --shadow-smooth-L2: var(--shadow-2);
+  --shadow-smooth-L3: var(--shadow-3);
+  --shadow-smooth-L4: var(--shadow-4);
+  --shadow-smooth-L5: var(--shadow-5);
+  --inner-shadow: inset 0 1px 0 var(--hover-wash);
+  --focus-ring: 0 0 0 3px var(--accent-ring);
+
+  /* ── 5. Data-Viz & Chart Palette (read by APPLY_THEME.ts & CHART_PAGE) ──── */
+  --chart-bg: var(--surface);
+  --chart-panel: var(--surface-raised);
+  --chart-grid: color-mix(in srgb, var(--text) 10%, transparent);
+  --chart-axis: var(--text-muted);
+  --chart-text: var(--text-muted);
+  --chart-line-primary: var(--series-1);
+  --chart-line-secondary: var(--series-2);
+  --chart-line-tertiary: var(--series-3);
+  --chart-line-positive: var(--up);
+  --chart-line-negative: var(--down);
+  --chart-line-attentive: var(--attentive);
+  --chart-bar-primary: var(--series-1);
+  --chart-bar-secondary: var(--series-2);
+  --chart-bar-positive: var(--vol-up);
+  --chart-bar-negative: var(--vol-down);
+  --chart-fill-primary: color-mix(in srgb, var(--series-2) 14%, transparent);
+  --chart-fill-positive: color-mix(in srgb, var(--up) 14%, transparent);
+  --chart-fill-negative: color-mix(in srgb, var(--down) 14%, transparent);
+  --chart-tooltip-bg: var(--surface-high);
+  --chart-tooltip-border: var(--line-strong);
+  --oi-chart-surface: var(--surface);
+  --oi-chart-border: var(--line);
+  --oi-chart-muted: var(--text-muted);
+}
+/* ── 6. Scoped App Navigation, Control & Overlay Token Bridges ────────────── */
+#root > .app {
+  --main-nav-header-bg: var(--bg);
+  --main-nav-left-bg: var(--bg);
+  --main-nav-right-bg: var(--bg);
+  --main-nav-surface: var(--surface);
+  --main-nav-surface-hover: var(--hover-wash);
+  --main-nav-surface-active: var(--accent-wash);
+  --main-nav-divider: var(--line);
+  --main-nav-border: var(--line);
+  --main-nav-text: var(--text);
+  --main-nav-muted: var(--text-muted);
+  --main-nav-faint: var(--text-muted);
+  --main-nav-icon-muted: var(--text-muted);
+  --main-nav-icon-active: var(--text);
+  --main-nav-accent: var(--accent);
+  --main-nav-accent-soft: var(--accent-wash);
+  --main-nav-focus: var(--accent);
+  --main-nav-popover: var(--surface-high);
+  --main-nav-shadow: var(--shadow-4);
+
+  --context-header-bg: var(--bg);
+  --context-header-surface: var(--surface);
+  --context-header-surface-hover: var(--hover-wash);
+  --context-header-surface-active: var(--accent-wash);
+  --context-header-border: var(--line);
+  --context-header-divider: var(--line);
+  --context-header-text: var(--text);
+  --context-header-muted: var(--text-muted);
+  --context-header-faint: var(--text-muted);
+  --context-header-accent: var(--accent);
+  --context-header-accent-soft: var(--accent-wash);
+  --context-header-accent-border: var(--accent);
+  --context-header-positive: var(--up);
+  --context-header-negative: var(--down);
+  --context-header-warning: var(--attentive);
+  --context-header-shadow: var(--shadow-1);
+
+  --command-bg: var(--bg);
+  --command-bg-active: var(--nav-active-fill);
+  --command-line: var(--line);
+  --command-text: var(--text-muted);
+  --command-muted: var(--text-subtle);
+  --command-accent: var(--accent);
+  --command-focus: var(--accent-ring);
+
+  --ui-left-nav-bg: var(--bg);
+  --ui-left-nav-bg-2: var(--surface);
+  --ui-left-nav-line: var(--line);
+  --ui-left-nav-text: var(--text);
+  --ui-left-nav-soft: var(--text-muted);
+  --ui-left-nav-active: var(--nav-active-fill);
+  --ui-left-nav-active-2: var(--nav-active-text);
+
+  --ui-control-panel: var(--surface);
+  --ui-control-panel-strong: var(--surface-raised);
+  --ui-control-border: var(--line);
+  --ui-control-border-active: var(--accent);
+  --ui-control-accent: var(--accent);
+  --ui-control-shadow: var(--shadow-2);
+  --ui-chrome-panel: var(--surface);
+  --ui-chrome-line: var(--line);
+  --ui-chrome-text: var(--text);
+  --ui-chrome-muted: var(--text-muted);
+  --ui-chrome-accent: var(--accent);
+  --ui-selection-surface: var(--surface);
+  --ui-selection-surface-hover: var(--hover-wash);
+  --ui-selection-border: var(--accent);
+  --ui-selection-text: var(--text);
+  --ui-selection-focus: var(--accent-ring);
+
+  --ui-overlay-surface: var(--surface-high);
+  --ui-overlay-surface-subtle: var(--surface-raised);
+  --ui-overlay-hover: var(--hover-wash);
+  --ui-overlay-line: var(--line-strong);
+  --ui-overlay-text: var(--text);
+  --ui-overlay-muted: var(--text-muted);
+  --ui-overlay-faint: var(--text-muted);
+  --ui-overlay-accent: var(--accent);
+  --ui-overlay-accent-soft: var(--accent-wash);
+  --ui-overlay-shadow: var(--shadow-4);
+
+  --ui-utility-surface: var(--surface);
+  --ui-utility-surface-hover: var(--hover-wash);
+  --ui-utility-surface-active: var(--press-wash);
+  --ui-utility-border: var(--line);
+  --ui-utility-border-hover: var(--line-strong);
+  --ui-utility-text: var(--text-muted);
+  --ui-utility-text-strong: var(--text);
+  --ui-utility-icon: var(--text-muted);
+  --ui-utility-focus: var(--accent);
+}
+
+/* ── 7. Option Chain Tab Scoped Bridge ────────────────────────────────────── */
+#root > .app.app[data-active-tab="chain"] {
+  --oc-approved-bg: var(--bg);
+  --oc-approved-panel: var(--surface);
+  --oc-approved-panel-2: var(--surface-raised);
+  --oc-approved-line: var(--line);
+  --oc-approved-line-2: var(--line-strong);
+  --oc-approved-ink: var(--text);
+  --oc-approved-ink-2: var(--text-muted);
+  --oc-approved-muted: var(--text-muted);
+  --oc-approved-green: var(--up);
+  --oc-approved-green-soft: color-mix(in srgb, var(--up) 10%, transparent);
+  --oc-approved-red: var(--down);
+  --oc-approved-red-soft: color-mix(in srgb, var(--down) 10%, transparent);
+  --oc-approved-accent: var(--accent);
+  --oc-approved-accent-soft: var(--accent-wash);
+  --oc-approved-accent-line: var(--accent);
+  --oc-approved-amber: var(--attentive);
+  --oc-approved-chip: var(--surface);
+  --oc-strike-bg: var(--oc-grid-strike, var(--surface));
+  --oc-itm-bg: var(--chain-itm-fill, var(--success-200));
+  --oc-cell-border: var(--oc-grid-line, var(--line));
+  --oc-box-border: var(--oc-grid-line-strong, var(--line-strong));
+}
+
+/* ── 8. Root Shell & Placeholder Defaults (zero !important) ───────────────── */
+#root > .app {
+  background: var(--bg);
+  color: var(--text);
+}
+
+#root > .app :is(input, textarea, select, [contenteditable="true"])::placeholder {
+  color: var(--text-subtle);
+  opacity: 1;
+}
+
+#root > .app :where(button, input, textarea, select, a):focus-visible {
+  outline-color: var(--accent);
+}
+
+/* ── 9. Windows High Contrast (Forced Colors) Safety ──────────────────────── */
+@media (forced-colors: active) {
+  #root > .app {
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  #root > .app :is(input, textarea, select, [contenteditable="true"])::placeholder {
+    color: GrayText;
+  }
+
+  #root > .app :where(button, input, textarea, select, a):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

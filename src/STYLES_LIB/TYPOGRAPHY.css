@@ -2,182 +2,284 @@
 /**
  * ============================================================================
  * FILE: src/STYLES_LIB/TYPOGRAPHY.css — STEP 02B (FILE 3/13)
- * GLOBAL TYPOGRAPHY AUTHORITY, SCALE LADDER & SYSTEMATIC TABULAR NUMERALS
+ * GLOBAL TYPOGRAPHY AUTHORITY, TYPED METRICS & SYSTEMATIC TABULAR NUMERALS
  * ============================================================================
  *
  * Single Responsibility:
- *   Own the application-wide font stacks, canonical type-size/weight/leading/
- *   tracking scales, crisp glyph rendering guards, balanced heading wrapping,
- *   and systematic tabular-lining numeral alignment across HTML, form controls,
- *   and SVG chart text:
- *     - Unified Manrope stack (`"Manrope", "Manrope Variable", ...`) so static
- *       WOFF2 weights, variable font, and system `₹` glyph fallback resolve
- *       identically across platforms without conflicting with `WEBSITE_BRAND`.
- *     - Zero `!important` on form controls (`button`, `input`, `select`,
+ *   Own the application-wide font stacks, canonical size/weight/leading/
+ *   tracking scales, crisp glyph guards, balanced heading/prose wrapping,
+ *   systematic tabular-lining numerals, and contrast/print typography rules
+ *   inside `@layer sp-typography` (Hybrid `@layer` cascade):
+ *     - Registers 5 spec-compliant, computationally independent typed
+ *       `@property` primitives for scale, leading, caps tracking, and weights.
+ *     - Unifies `"Manrope", "Manrope Variable", system-ui, ...` across display
+ *       and UI roles so static WOFF2, variable font, and system `₹` glyphs
+ *       resolve identically without conflicting with `WEBSITE_BRAND.css`.
+ *     - Strips `!important` from form controls (`button`, `input`, `select`,
  *       `textarea`, `table`) so opt-in monospace formula/code editors
- *       (`[data-ui-type="code"]`) work cleanly via normal cascade.
+ *       (`[data-ui-type="code"]` with `slashed-zero`) work via normal cascade.
  *     - Preserves all 7 legacy aliases (`--font-ui`, `--font-mono`, `--mono`,
  *       `--oi-mono`, `--font-num`, `--ui-proto-font`, `--oc-approved-font`)
- *       pointing to `var(--font-sans)` so tables and Market Tab remain intact.
- *     - Enforces `font-synthesis: none` and `font-optical-sizing: auto` across
- *       Manrope's 4 real weights (400/500/600/700) while deliberately leaving
- *       native subpixel smoothing untouched for 10–12px contrast legibility.
+ *       bound to `var(--font-sans)` so tables and Market Tab remain intact.
+ *     - Applies `font-synthesis: none` & `font-optical-sizing: auto` across
+ *       Manrope's 4 real weights (400–700) while deliberately keeping native
+ *       subpixel smoothing untouched for 10–12px contrast legibility.
  *     - Locks `--font-size-micro` at 10px across all breakpoints; only display
  *       headings (`h1..h4`, `body-lg`) step down at 768px and 480px.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  None (self-contained typography authority).
- *   - Exports: `--font-display`, `--font-sans`, `--font-figures`,
- *              `--font-code`, `--font-size-*`, `--font-weight-*`,
+ *   - Inputs:  Master `@layer` order declared in `THEME_TOKENS.css` (1/13).
+ *   - Exports: 5 typed `--sp-*` typography properties, `--font-display`,
+ *              `--font-sans`, `--font-figures`, `--font-code`,
+ *              `--font-size-micro..h1`, `--font-weight-regular..bold`,
  *              `--leading-*`, `--tracking-*`, and 7 legacy `--font-*` aliases.
  *   - State:   Pure CSS layer (zero runtime JS state).
  *
  * Connected Modules:
  *   - Imported by: `src/STYLES_LIB/index.css` (position 3/12).
  *   - Siblings:    `THEME_TOKENS.css` (`--ui-type-*`), `WEBSITE_BRAND.css`
- *                  (`--font-accent`), `MOTION_TOKENS.css` (`text-size-adjust`),
- *                  `SURFACE_TOKENS.css` (`--fluid-text-*`), `PIXEL_CLEAN.css`
- *                  (`b, strong` weight cap).
+ *                  (`--font-accent`, `--ui-type-min`), `MOTION_TOKENS.css`
+ *                  (`text-size-adjust`), `SURFACE_TOKENS.css` (`--fluid-text-*`),
+ *                  `PIXEL_CLEAN.css` (`b, strong` weight cap).
  * ============================================================================
  */
 
-:root {
-  /* ── 1. Font Stacks (static Manrope + Variable + system ₹ fallback) ─────── */
-  --font-display: "Manrope", "Manrope Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-sans: "Manrope", "Manrope Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-figures: var(--font-sans);
-  --font-code: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
-
-  /* ── 2. Canonical Font-Size Scale (hard 10px micro floor) ───────────────── */
-  --font-size-micro: 10px;
-  --font-size-caption: 12px;
-  --font-size-small: 14px;
-  --font-size-body: 16px;
-  --font-size-body-lg: 18px;
-  --font-size-h4: 20px;
-  --font-size-h3: 24px;
-  --font-size-h2: 32px;
-  --font-size-h1: 44px;
-
-  /* ── 3. Weight, Line-Height & Tracking Tokens (Manrope 400–700 only) ────── */
-  --font-weight-regular: 400;
-  --font-weight-medium: 500;
-  --font-weight-semibold: 600;
-  --font-weight-bold: 700;
-
-  --leading-tight: 1.15;
-  --leading-snug: 1.25;
-  --leading-normal: 1.45;
-  --leading-relaxed: 1.6;
-
-  --tracking-tight: -0.015em;
-  --tracking-normal: 0;
-  --tracking-caps: 0.06em;
-
-  /* ── 4. Legacy Compatibility Aliases (100% Manrope tabular-nums) ────────── */
-  --font-ui: var(--font-sans);
-  --font-mono: var(--font-sans);
-  --mono: var(--font-sans);
-  --oi-mono: var(--font-sans);
-  --font-num: var(--font-figures);
-  --ui-proto-font: var(--font-sans);
-  --oc-approved-font: var(--font-sans);
+/* ── 1. Typed Typography Primitives (Computationally Independent Values) ──── */
+@property --sp-type-scale {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
 }
 
-/* ── 5. Root & Form Control Inheritance (zero !important) ─────────────────── */
-html,
-body,
-#root,
-.app {
-  font-family: var(--font-sans);
-  font-optical-sizing: auto;
-  font-synthesis: none;
-  font-kerning: normal;
+@property --sp-leading-base {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1.45;
 }
 
-button,
-input,
-select,
-textarea,
-table {
-  font-family: var(--font-sans);
+@property --sp-tracking-caps {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0.06;
 }
 
-/* ── 6. Display Headings & Balanced Multi-Line Wrapping ───────────────────── */
-h1,
-h2,
-[data-ui-type="display"] {
-  font-family: var(--font-display);
+@property --sp-font-weight-body {
+  syntax: "<integer>";
+  inherits: true;
+  initial-value: 400;
 }
 
-h1,
-h2,
-h3,
-h4,
-[data-ui-type="display"] {
-  text-wrap: balance;
+@property --sp-font-weight-strong {
+  syntax: "<integer>";
+  inherits: true;
+  initial-value: 700;
 }
 
-/* ── 7. Numeric & Opt-In Code Surfaces ────────────────────────────────────── */
-code,
-pre,
-kbd,
-samp,
-[data-numeric] {
-  font-family: var(--font-sans);
-  font-variant-numeric: tabular-nums lining-nums;
-  font-feature-settings: "tnum" 1, "lnum" 1;
-}
-
-[data-ui-type="code"] {
-  font-family: var(--font-code);
-  font-variant-numeric: tabular-nums lining-nums;
-  font-feature-settings: "tnum" 1, "lnum" 1;
-}
-
-svg text {
-  font-family: var(--font-sans);
-}
-
-/* ── 8. Systematic Tabular + Lining Numerals (Zero Tick Jitter) ───────────── */
-table,
-thead,
-tbody,
-tr,
-th,
-td,
-span,
-output,
-data,
-time,
-input,
-select,
-option,
-.mono,
-.tabular,
-[data-numeric],
-svg text {
-  font-variant-numeric: tabular-nums lining-nums;
-  font-feature-settings: "tnum" 1, "lnum" 1;
-}
-
-/* ── 9. Responsive Display Scale (10px micro floor never lowered) ─────────── */
-@media (max-width: 768px) {
+@layer sp-typography {
   :root {
-    --font-size-h1: 32px;
-    --font-size-h2: 26px;
-    --font-size-h3: 22px;
-    --font-size-h4: 18px;
-    --font-size-body-lg: 17px;
+    /* ── 2. Font Stacks (static Manrope + Variable + system ₹ fallback) ───── */
+    --font-display: "Manrope", "Manrope Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-sans: "Manrope", "Manrope Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-figures: var(--font-sans);
+    --font-code: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+
+    /* ── 3. Canonical Font-Size Scale (hard 10px micro floor) ─────────────── */
+    --font-size-micro: 10px;
+    --font-size-caption: 12px;
+    --font-size-small: 14px;
+    --font-size-body: 16px;
+    --font-size-body-lg: 18px;
+    --font-size-h4: 20px;
+    --font-size-h3: 24px;
+    --font-size-h2: 32px;
+    --font-size-h1: 44px;
+
+    /* ── 4. Weight, Line-Height & Tracking Scales (Manrope 400–700 only) ──── */
+    --font-weight-regular: var(--sp-font-weight-body);
+    --font-weight-medium: 500;
+    --font-weight-semibold: 600;
+    --font-weight-bold: var(--sp-font-weight-strong);
+
+    --leading-tight: 1.15;
+    --leading-snug: 1.25;
+    --leading-normal: var(--sp-leading-base);
+    --leading-relaxed: 1.6;
+
+    --tracking-tight: -0.015em;
+    --tracking-normal: 0;
+    --tracking-caps: calc(var(--sp-tracking-caps) * 1em);
+
+    /* ── 5. Legacy Compatibility Aliases (100% Manrope tabular-nums) ──────── */
+    --font-ui: var(--font-sans);
+    --font-mono: var(--font-sans);
+    --mono: var(--font-sans);
+    --oi-mono: var(--font-sans);
+    --font-num: var(--font-figures);
+    --ui-proto-font: var(--font-sans);
+    --oc-approved-font: var(--font-sans);
   }
-}
 
-@media (max-width: 480px) {
-  :root {
-    --font-size-h1: 28px;
-    --font-size-h2: 24px;
-    --font-size-h3: 20px;
-    --font-size-h4: 18px;
-    --font-size-body-lg: 16px;
+  /* ── 6. Root & Form Control Inheritance (zero !important) ───────────────── */
+  html,
+  body,
+  #root,
+  .app {
+    font-family: var(--font-sans);
+    font-optical-sizing: auto;
+    font-synthesis: none;
+    font-kerning: normal;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  table {
+    font-family: var(--font-sans);
+  }
+  /* ── 7. Display Headings & Balanced Multi-Line / Prose Wrapping ─────────── */
+  h1,
+  h2,
+  [data-ui-type="display"] {
+    font-family: var(--font-display);
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  [data-ui-type="display"] {
+    text-wrap: balance;
+  }
+
+  p,
+  [data-ui-type="prose"] {
+    text-wrap: pretty;
+  }
+
+  /* ── 8. Numeric & Opt-In Monospace Code / Formula Surfaces ──────────────── */
+  code,
+  pre,
+  kbd,
+  samp,
+  [data-numeric] {
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
+  }
+
+  [data-ui-type="code"] {
+    font-family: var(--font-code);
+    font-variant-numeric: tabular-nums lining-nums slashed-zero;
+    font-feature-settings: "tnum" 1, "lnum" 1, "zero" 1;
+  }
+
+  svg text {
+    font-family: var(--font-sans);
+  }
+
+  /* ── 9. Systematic Tabular + Lining Numerals (Zero Live-Tick Jitter) ────── */
+  table,
+  thead,
+  tbody,
+  tfoot,
+  caption,
+  tr,
+  th,
+  td,
+  span,
+  output,
+  data,
+  time,
+  input,
+  select,
+  option,
+  .mono,
+  .tabular,
+  [data-numeric],
+  svg text {
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
+  }
+
+  /* ── 10. Responsive Display Scale (10px micro floor never lowered) ──────── */
+  @media (max-width: 768px) {
+    :root {
+      --font-size-h1: 32px;
+      --font-size-h2: 26px;
+      --font-size-h3: 22px;
+      --font-size-h4: 18px;
+      --font-size-body-lg: 17px;
+    }
+  }
+
+  @media (max-width: 480px) {
+    :root {
+      --font-size-h1: 28px;
+      --font-size-h2: 24px;
+      --font-size-h3: 20px;
+      --font-size-h4: 18px;
+      --font-size-body-lg: 16px;
+    }
+  }
+
+  /* ── 11. Increased Contrast Preference (WCAG 2.2 AA+) ───────────────────── */
+  @media (prefers-contrast: more) {
+    :root {
+      --sp-tracking-caps: 0.07;
+      --sp-leading-base: 1.5;
+    }
+
+    html,
+    body,
+    #root,
+    .app {
+      text-rendering: optimizeLegibility;
+    }
+  }
+
+  /* ── 12. Windows High Contrast (Forced Colors) Safety ───────────────────── */
+  @media (forced-colors: active) {
+    :where(h1, h2, h3, h4, p, td, th, button, label) {
+      text-shadow: none;
+    }
+  }
+
+  /* ── 13. Institutional Print Pagination (Research Notes & Tables) ───────── */
+  @media print {
+    :root {
+      --sp-leading-base: 1.4;
+      --font-size-h1: 26px;
+      --font-size-h2: 20px;
+      --font-size-h3: 17px;
+      --font-size-h4: 15px;
+    }
+
+    h1,
+    h2,
+    h3,
+    h4,
+    [data-ui-type="display"] {
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    p,
+    [data-ui-type="prose"] {
+      orphans: 3;
+      widows: 3;
+    }
+
+    table,
+    thead,
+    tbody,
+    tfoot,
+    tr,
+    th,
+    td,
+    [data-numeric] {
+      font-variant-numeric: tabular-nums lining-nums;
+      font-feature-settings: "tnum" 1, "lnum" 1;
+    }
   }
 }

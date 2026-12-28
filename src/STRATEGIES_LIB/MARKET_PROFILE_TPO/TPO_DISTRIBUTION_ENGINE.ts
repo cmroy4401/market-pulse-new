@@ -1,232 +1,510 @@
 // src/STRATEGIES_LIB/MARKET_PROFILE_TPO/TPO_DISTRIBUTION_ENGINE.ts
-
-import type { LabCandle } from '../CORE/FEATURE_BUILDER';
-import { MARKET_OPEN_MINUTE, marketParts } from '../../SHARED_LIB/SESSION';
-import { universeStore } from '../../DATA_HUB';
-
 /**
  * ============================================================================
- * TPO (TIME PRICE OPPORTUNITY) DISTRIBUTION ENGINE
+ * FILE: src/STRATEGIES_LIB/MARKET_PROFILE_TPO/TPO_DISTRIBUTION_ENGINE.ts
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Builds the session TPO period matrix and typed-array bucket counts
+ *   (`Float64Array` / `Uint16Array`) anchored to `09:15 IST` (`555` min) in
+ *   30-minute letters (`A`, `B`, `C`, ...), computes TPO `poc`, `tpoVah`,
+ *   `tpoVal` (70% Value Area), `singlePrints`, `poorHigh`, `poorLow`, and
+ *   selector-aligned `balance`. Zero trade boxes, zero UI, zero fake prints.
  *
- * Single Responsibility: Calculates Market Profile TPO distribution across
- * 30-min bracket time slots (A-M), Initial Balance (IB High/Low), TPO POC,
- * and Single Print Tails without drawing trade boxes.
+ * INPUTS:
+ *   - `FeatureFrame`, `IST_SESSION_CONSTANTS`, `toIstDayKey`,
+ *     `StructuralOverlayPayload`, `OverlayDataRecord` (from `../CORE`)
+ *   - `TpoDistributionConfigPatch` (`rowCount`, `periodMinutes`, `valueAreaPct`)
+ *
+ * EXPORTS:
+ *   - Types: TpoBalanceState, TpoPeriodSlice, TpoPriceRow,
+ *     TpoDistributionConfig, TpoDistributionConfigPatch,
+ *     TpoDistributionResult
+ *   - Constants: DEFAULT_TPO_DISTRIBUTION_CONFIG
+ *   - Functions: istMinuteOfDayFromMs, tpoPeriodLetter,
+ *     computeTpoDistribution, toTpoDistributionOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE` (`FeatureFrame`, `IST_SESSION_CONSTANTS`,
+ *     `toIstDayKey`, `StructuralOverlayPayload`, `OverlayDataRecord`)
+ *   - Downstream: `INITIAL_BALANCE_EXT.ts` (#22), `P_SHAPE_BULLISH.ts` (#23),
+ *     `B_SHAPE_BEARISH.ts` (#24), `D_SHAPE_BALANCE.ts` (#25),
+ *     `THIN_PROFILE_TREND.ts` (#26), `index.ts` (#27)
  * ============================================================================
  */
 
-export interface TpoBin {
-  price: number;
-  tpoCount: number;
-  brackets: string[];
-  isPoc: boolean;
-  isSinglePrint: boolean;
+import type {
+  FeatureFrame,
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import { IST_SESSION_CONSTANTS, toIstDayKey } from "../CORE";
+
+/** Selector-aligned TPO balance state (`data["balance"]`). */
+export type TpoBalanceState =
+  | "ABOVE_VALUE"
+  | "BELOW_VALUE"
+  | "INSIDE_VALUE"
+  | "UNAVAILABLE";
+
+/** Summary of a single 30-minute IST TPO period inside the session. */
+export interface TpoPeriodSlice {
+  readonly periodIndex: number;
+  readonly letter: string;
+  readonly startMinuteIst: number;
+  readonly endMinuteIst: number;
+  readonly barCount: number;
+  readonly high: number;
+  readonly low: number;
 }
 
-export interface TpoReport {
-  symbol: string;
-  dateKey: string;
-  ibHigh: number | null;
-  ibLow: number | null;
-  tpoPocPrice: number;
-  tpoPocCount: number;
-  totalTpos: number;
-  topTailPrice: number | null; // Single-print selling tail at top
-  botTailPrice: number | null; // Single-print buying tail at bottom
-  step: number;
-  bins: TpoBin[];
+/** Per-price-row TPO distribution metrics. */
+export interface TpoPriceRow {
+  readonly rowIndex: number;
+  readonly lowPrice: number;
+  readonly highPrice: number;
+  readonly midPrice: number;
+  readonly tpoCount: number;
+  readonly periodMask: number;
+  readonly isSinglePrint: boolean;
 }
 
-const BRACKET_LETTERS = [
-  'A',
-  'B',
-  'C',
-  'D',
-  'E',
-  'F',
-  'G',
-  'H',
-  'I',
-  'J',
-  'K',
-  'L',
-  'M',
-] as const;
-
-const MAX_BINS_PER_BAR = 400;
-
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Configuration for TPO ladder quantization and Value Area calculation. */
+export interface TpoDistributionConfig {
+  readonly rowCount: number;
+  readonly minRowCount: number;
+  readonly maxRowCount: number;
+  readonly periodMinutes: number;
+  readonly valueAreaPct: number;
+  readonly sessionOpenMinuteIst: number;
+  readonly sessionCloseMinuteIst: number;
 }
 
-function calculateDynamicTpoStep(symbol: string, currentPrice: number): number {
-  const sym = symbol.toUpperCase().trim();
-  const inst = universeStore.getInstrument(sym);
-
-  if (inst?.isIndex) {
-    if (sym === 'MIDCPNIFTY') return 5;
-    if (sym === 'NIFTY' || sym === 'FINNIFTY') return 10;
-    if (sym === 'BANKNIFTY' || sym === 'SENSEX' || sym === 'BANKEX') return 20;
-  }
-
-  if (currentPrice >= 1000) return 2;
-  if (currentPrice >= 300) return 1;
-  return 0.5;
+/** Optional partial overrides for `TpoDistributionConfig`. */
+export interface TpoDistributionConfigPatch {
+  readonly rowCount?: number;
+  readonly periodMinutes?: number;
+  readonly valueAreaPct?: number;
 }
 
-function resolveLatestSessionDateKey(candles: LabCandle[]): string | null {
-  for (let i = candles.length - 1; i >= 0; i--) {
-    const c = candles[i];
-    if (!Number.isFinite(c.time) || !(c.close > 0)) continue;
-    const ms = c.time > 1e12 ? c.time : c.time * 1000;
-    return marketParts(ms).dateKey;
-  }
-  return null;
+/** Full TPO distribution output (no entry/SL/target/RR fields). */
+export interface TpoDistributionResult {
+  readonly available: boolean;
+  readonly dayKey: number;
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly validBarCount: number;
+  readonly periodCount: number;
+  readonly rowCount: number;
+  readonly tickSize: number;
+  readonly minPrice: number;
+  readonly maxPrice: number;
+  readonly lastValidClose: number;
+  readonly totalTpos: number;
+  readonly pocIndex: number;
+  readonly pocPrice: number;
+  readonly tpoVahIndex: number;
+  readonly tpoValIndex: number;
+  readonly tpoVah: number;
+  readonly tpoVal: number;
+  readonly balance: TpoBalanceState;
+  readonly singlePrintCount: number;
+  readonly singlePrintRows: readonly number[];
+  readonly poorHigh: boolean;
+  readonly poorLow: boolean;
+  readonly bucketCounts: Uint16Array;
+  readonly bucketWeights: Float64Array;
+  readonly periods: readonly TpoPeriodSlice[];
+  readonly rows: readonly TpoPriceRow[];
+}
+
+const IST_OFFSET_MS = 330 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const TPO_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/** Default IST TPO configuration anchored to `09:15 IST` (`555` min). */
+export const DEFAULT_TPO_DISTRIBUTION_CONFIG: TpoDistributionConfig =
+  Object.freeze({
+    rowCount: 64,
+    minRowCount: 8,
+    maxRowCount: 256,
+    periodMinutes: 30,
+    valueAreaPct: 0.7,
+    sessionOpenMinuteIst: IST_SESSION_CONSTANTS.OPEN_MINUTE_IST,
+    sessionCloseMinuteIst: IST_SESSION_CONSTANTS.CLOSE_MINUTE_IST,
+  });
+
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
+}
+
+/** Computes minutes since midnight in IST (`0..1439`) from epoch ms. */
+export function istMinuteOfDayFromMs(timestampMs: number): number {
+  if (!Number.isFinite(timestampMs)) return -1;
+  const istMs = timestampMs + IST_OFFSET_MS;
+  const mod = ((istMs % DAY_MS) + DAY_MS) % DAY_MS;
+  return Math.floor(mod / 60000);
+}
+
+/** Maps a zero-based TPO period index to a deterministic period letter. */
+export function tpoPeriodLetter(periodIndex: number): string {
+  if (!Number.isFinite(periodIndex) || periodIndex < 0) return "?";
+  const idx = Math.trunc(periodIndex);
+  if (idx < TPO_LETTERS.length) return TPO_LETTERS[idx];
+  return `P${idx + 1}`;
+}
+
+function clampRowCount(
+  raw: number | undefined,
+  cfg: TpoDistributionConfig
+): number {
+  if (raw === undefined || !Number.isFinite(raw)) return cfg.rowCount;
+  const n = Math.trunc(raw);
+  if (n < cfg.minRowCount) return cfg.minRowCount;
+  if (n > cfg.maxRowCount) return cfg.maxRowCount;
+  return n;
+}
+
+function createEmptyTpoResult(
+  dayKey: number,
+  startIndex: number,
+  endIndex: number,
+  rowCount: number
+): TpoDistributionResult {
+  return {
+    available: false,
+    dayKey,
+    startIndex,
+    endIndex,
+    validBarCount: 0,
+    periodCount: 0,
+    rowCount,
+    tickSize: 0,
+    minPrice: 0,
+    maxPrice: 0,
+    lastValidClose: 0,
+    totalTpos: 0,
+    pocIndex: -1,
+    pocPrice: 0,
+    tpoVahIndex: -1,
+    tpoValIndex: -1,
+    tpoVah: 0,
+    tpoVal: 0,
+    balance: "UNAVAILABLE",
+    singlePrintCount: 0,
+    singlePrintRows: [],
+    poorHigh: false,
+    poorLow: false,
+    bucketCounts: new Uint16Array(0),
+    bucketWeights: new Float64Array(0),
+    periods: [],
+    rows: [],
+  };
+}
+function classifyTpoBalance(
+  close: number,
+  vah: number,
+  val: number
+): TpoBalanceState {
+  if (!Number.isFinite(close) || close <= 0) return "UNAVAILABLE";
+  if (close > vah) return "ABOVE_VALUE";
+  if (close < val) return "BELOW_VALUE";
+  return "INSIDE_VALUE";
 }
 
 /**
- * Calculates Market Profile TPO Distribution and Initial Balance (IB) for the
- * latest active IST trading session present in candles.
+ * Builds the TPO distribution for the latest (or specified) valid IST session
+ * (`dayKey > 0`). Returns `available: false` on partial/empty sessions.
  */
-export function calculateTpoDistribution(
-  symbol: string,
-  candles: LabCandle[]
-): TpoReport | null {
-  if (!candles || candles.length === 0) return null;
+export function computeTpoDistribution(
+  frame: FeatureFrame,
+  configPatch?: TpoDistributionConfigPatch,
+  targetDayKey?: number
+): TpoDistributionResult {
+  const cfg = DEFAULT_TPO_DISTRIBUTION_CONFIG;
+  const rowsCount = clampRowCount(configPatch?.rowCount, cfg);
+  const periodMin =
+    configPatch?.periodMinutes !== undefined &&
+    Number.isFinite(configPatch.periodMinutes) &&
+    configPatch.periodMinutes > 0
+      ? Math.trunc(configPatch.periodMinutes)
+      : cfg.periodMinutes;
+  const vaPct =
+    configPatch?.valueAreaPct !== undefined &&
+    Number.isFinite(configPatch.valueAreaPct) &&
+    configPatch.valueAreaPct > 0 &&
+    configPatch.valueAreaPct <= 1
+      ? configPatch.valueAreaPct
+      : cfg.valueAreaPct;
 
-  const cleanSym = symbol.toUpperCase().trim();
-  const sessionDateKey = resolveLatestSessionDateKey(candles);
-  if (!sessionDateKey) return null;
+  const n = frame.length;
+  if (n === 0) {
+    return createEmptyTpoResult(0, 0, 0, rowsCount);
+  }
 
-  const sessionCandles: Array<{ c: LabCandle; minOfDay: number }> = [];
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    if (
-      !Number.isFinite(c.time) ||
-      !(c.high > 0) ||
-      !(c.low > 0) ||
-      !(c.close > 0) ||
-      c.high < c.low
-    ) {
+  let resolvedDayKey = targetDayKey ?? 0;
+  if (!resolvedDayKey || resolvedDayKey <= 0) {
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const dk =
+        frame.istDayKeys && frame.istDayKeys.length === n && frame.istDayKeys[i] > 0
+          ? frame.istDayKeys[i]
+          : toIstDayKey(frame.timestampsMs[i]);
+      if (dk > 0) {
+        resolvedDayKey = dk;
+        break;
+      }
+    }
+  }
+
+  if (resolvedDayKey <= 0) {
+    return createEmptyTpoResult(0, 0, n, rowsCount);
+  }
+
+  let startIdx = -1;
+  let endIdx = -1;
+  let minPrice = Infinity;
+  let maxPrice = -Infinity;
+  let lastClose = NaN;
+  let validBars = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const dk =
+      frame.istDayKeys && frame.istDayKeys.length === n && frame.istDayKeys[i] > 0
+        ? frame.istDayKeys[i]
+        : toIstDayKey(frame.timestampsMs[i]);
+    if (dk !== resolvedDayKey) continue;
+    if (frame.validMask[i] !== 1) continue;
+
+    const hi = frame.high[i];
+    const lo = frame.low[i];
+    const cl = frame.close[i];
+    if (!isPosFinite(hi) || !isPosFinite(lo) || !isPosFinite(cl) || hi < lo) {
       continue;
     }
-    const rawMs = c.time > 1e12 ? c.time : c.time * 1000;
-    const parts = marketParts(rawMs);
-    if (parts.dateKey === sessionDateKey) {
-      sessionCandles.push({ c, minOfDay: parts.minuteOfDay });
-    }
+
+    if (startIdx === -1) startIdx = i;
+    endIdx = i + 1;
+    validBars += 1;
+    if (lo < minPrice) minPrice = lo;
+    if (hi > maxPrice) maxPrice = hi;
+    lastClose = cl;
   }
 
-  if (sessionCandles.length === 0) return null;
-
-  const currentPrice = sessionCandles[sessionCandles.length - 1].c.close;
-  const step = calculateDynamicTpoStep(cleanSym, currentPrice);
-
-  // 1. Initial Balance (strictly 09:15–09:45 IST; null if morning bars missing)
-  let rawIbHigh = -Infinity;
-  let rawIbLow = Infinity;
-  let hasIb = false;
-
-  for (let i = 0; i < sessionCandles.length; i++) {
-    const { c, minOfDay } = sessionCandles[i];
-    if (minOfDay >= MARKET_OPEN_MINUTE && minOfDay < MARKET_OPEN_MINUTE + 30) {
-      if (c.high > rawIbHigh) rawIbHigh = c.high;
-      if (c.low < rawIbLow) rawIbLow = c.low;
-      hasIb = true;
-    }
+  if (
+    validBars < 2 ||
+    startIdx === -1 ||
+    !Number.isFinite(minPrice) ||
+    !Number.isFinite(maxPrice) ||
+    maxPrice <= minPrice
+  ) {
+    return createEmptyTpoResult(resolvedDayKey, Math.max(0, startIdx), Math.max(0, endIdx), rowsCount);
   }
 
-  const ibHigh = hasIb && Number.isFinite(rawIbHigh) ? round2(rawIbHigh) : null;
-  const ibLow = hasIb && Number.isFinite(rawIbLow) ? round2(rawIbLow) : null;
+  const span = maxPrice - minPrice;
+  const tickSize = span / rowsCount;
+  const bucketCounts = new Uint16Array(rowsCount);
+  const bucketWeights = new Float64Array(rowsCount);
+  const periodMasks = new Int32Array(rowsCount);
 
-  // 2. Bracket Allocation (30-min slots: A=09:15, B=09:45, C=10:15...)
-  const bracketMap = new Map<number, Set<string>>();
+  const periodHighs = new Map<number, number>();
+  const periodLows = new Map<number, number>();
+  const periodCounts = new Map<number, number>();
 
-  for (let i = 0; i < sessionCandles.length; i++) {
-    const { c, minOfDay } = sessionCandles[i];
-    const minDiff = Math.max(0, minOfDay - MARKET_OPEN_MINUTE);
-    const bracketIdx = Math.min(
-      BRACKET_LETTERS.length - 1,
-      Math.floor(minDiff / 30)
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const dk =
+      frame.istDayKeys && frame.istDayKeys.length === n && frame.istDayKeys[i] > 0
+        ? frame.istDayKeys[i]
+        : toIstDayKey(frame.timestampsMs[i]);
+    if (dk !== resolvedDayKey || frame.validMask[i] !== 1) continue;
+
+    const hi = frame.high[i];
+    const lo = frame.low[i];
+    if (!isPosFinite(hi) || !isPosFinite(lo) || hi < lo) continue;
+
+    const minIst = istMinuteOfDayFromMs(frame.timestampsMs[i]);
+    if (minIst < cfg.sessionOpenMinuteIst || minIst > cfg.sessionCloseMinuteIst) {
+      continue;
+    }
+
+    const periodIdx = Math.max(
+      0,
+      Math.floor((minIst - cfg.sessionOpenMinuteIst) / periodMin)
     );
-    const letter = BRACKET_LETTERS[bracketIdx];
+    const bit = periodIdx < 30 ? 1 << periodIdx : 0;
 
-    const startIdx = Math.floor(c.low / step);
-    const endIdx = Math.floor(c.high / step);
-    const span = Math.min(MAX_BINS_PER_BAR, Math.max(0, endIdx - startIdx));
+    periodHighs.set(periodIdx, Math.max(periodHighs.get(periodIdx) ?? -Infinity, hi));
+    periodLows.set(periodIdx, Math.min(periodLows.get(periodIdx) ?? Infinity, lo));
+    periodCounts.set(periodIdx, (periodCounts.get(periodIdx) ?? 0) + 1);
 
-    for (let s = 0; s <= span; s++) {
-      const binPrice = round2((startIdx + s) * step);
-      let set = bracketMap.get(binPrice);
-      if (!set) {
-        set = new Set<string>();
-        bracketMap.set(binPrice, set);
+    const bStart = Math.max(0, Math.min(rowsCount - 1, Math.floor((lo - minPrice) / tickSize)));
+    const bEnd = Math.max(bStart, Math.min(rowsCount - 1, Math.floor((hi - minPrice) / tickSize)));
+
+    for (let b = bStart; b <= bEnd; b += 1) {
+      if (bit !== 0 && (periodMasks[b] & bit) === 0) {
+        periodMasks[b] |= bit;
+        bucketCounts[b] += 1;
+      } else if (bit === 0) {
+        bucketCounts[b] += 1;
       }
-      set.add(letter);
+      bucketWeights[b] += 1;
     }
   }
 
-  const sortedPrices = Array.from(bracketMap.keys()).sort((a, b) => a - b);
-  if (sortedPrices.length === 0) return null;
-
-  let maxTpoCount = -1;
-  let tpoPocPrice = round2(Math.floor(currentPrice / step) * step);
   let totalTpos = 0;
-
-  for (let i = 0; i < sortedPrices.length; i++) {
-    const px = sortedPrices[i];
-    const count = bracketMap.get(px)?.size ?? 0;
-    totalTpos += count;
-    if (count > maxTpoCount) {
-      maxTpoCount = count;
-      tpoPocPrice = px;
+  let pocIndex = 0;
+  let pocCount = bucketCounts[0];
+  for (let b = 0; b < rowsCount; b += 1) {
+    totalTpos += bucketCounts[b];
+    if (bucketCounts[b] > pocCount) {
+      pocCount = bucketCounts[b];
+      pocIndex = b;
     }
   }
 
-  // 3. Single-Print Tail Detection (TPO Count === 1 at extreme ends)
-  let topTailPrice: number | null = null;
-  let botTailPrice: number | null = null;
-
-  if (sortedPrices.length >= 5) {
-    const topPx = sortedPrices[sortedPrices.length - 1];
-    const topCount = bracketMap.get(topPx)?.size ?? 0;
-    if (topCount === 1) topTailPrice = topPx;
-
-    const botPx = sortedPrices[0];
-    const botCount = bracketMap.get(botPx)?.size ?? 0;
-    if (botCount === 1) botTailPrice = botPx;
+  if (totalTpos === 0) {
+    return createEmptyTpoResult(resolvedDayKey, startIdx, endIdx, rowsCount);
   }
 
-  const bins: TpoBin[] = new Array(sortedPrices.length);
-  for (let i = 0; i < sortedPrices.length; i++) {
-    const price = sortedPrices[i];
-    const set = bracketMap.get(price) ?? new Set<string>();
-    const count = set.size;
-    const isPoc = price === tpoPocPrice;
-    const isSinglePrint =
-      count === 1 && (i <= 1 || i >= sortedPrices.length - 2);
+  const targetTpos = totalTpos * vaPct;
+  let lowIdx = pocIndex;
+  let highIdx = pocIndex;
+  let acc = bucketCounts[pocIndex];
 
-    bins[i] = {
-      price,
-      tpoCount: count,
-      brackets: Array.from(set).sort(),
-      isPoc,
-      isSinglePrint,
-    };
+  while (acc < targetTpos && (lowIdx > 0 || highIdx < rowsCount - 1)) {
+    const canLow = lowIdx > 0;
+    const canHigh = highIdx < rowsCount - 1;
+    if (canLow && canHigh) {
+      const cLow = bucketCounts[lowIdx - 1];
+      const cHigh = bucketCounts[highIdx + 1];
+      if (cHigh >= cLow) {
+        highIdx += 1;
+        acc += bucketCounts[highIdx];
+        if (acc < targetTpos && lowIdx > 0) {
+          lowIdx -= 1;
+          acc += bucketCounts[lowIdx];
+        }
+      } else {
+        lowIdx -= 1;
+        acc += bucketCounts[lowIdx];
+        if (acc < targetTpos && highIdx < rowsCount - 1) {
+          highIdx += 1;
+          acc += bucketCounts[highIdx];
+        }
+      }
+    } else if (canHigh) {
+      highIdx += 1;
+      acc += bucketCounts[highIdx];
+    } else {
+      lowIdx -= 1;
+      acc += bucketCounts[lowIdx];
+    }
   }
+
+  const rows: TpoPriceRow[] = [];
+  const singlePrintRows: number[] = [];
+  for (let b = 0; b < rowsCount; b += 1) {
+    const lowPrice = minPrice + b * tickSize;
+    const highPrice = b === rowsCount - 1 ? maxPrice : lowPrice + tickSize;
+    const midPrice = 0.5 * (lowPrice + highPrice);
+    const cnt = bucketCounts[b];
+    const isSingle = cnt === 1 && b > 0 && b < rowsCount - 1;
+    if (isSingle) singlePrintRows.push(b);
+    rows.push({
+      rowIndex: b,
+      lowPrice,
+      highPrice,
+      midPrice,
+      tpoCount: cnt,
+      periodMask: periodMasks[b],
+      isSinglePrint: isSingle,
+    });
+  }
+
+  const periods: TpoPeriodSlice[] = Array.from(periodCounts.keys())
+    .sort((a, b) => a - b)
+    .map((pIdx) => ({
+      periodIndex: pIdx,
+      letter: tpoPeriodLetter(pIdx),
+      startMinuteIst: cfg.sessionOpenMinuteIst + pIdx * periodMin,
+      endMinuteIst: cfg.sessionOpenMinuteIst + (pIdx + 1) * periodMin,
+      barCount: periodCounts.get(pIdx) ?? 0,
+      high: periodHighs.get(pIdx) ?? maxPrice,
+      low: periodLows.get(pIdx) ?? minPrice,
+    }));
+
+  const topCount = bucketCounts[rowsCount - 1];
+  const botCount = bucketCounts[0];
+  const poorHigh = topCount >= 2 && topCount >= pocCount * 0.6;
+  const poorLow = botCount >= 2 && botCount >= pocCount * 0.6;
+
+  const tpoVah = rows[highIdx].highPrice;
+  const tpoVal = rows[lowIdx].lowPrice;
+  const pocPrice = rows[pocIndex].midPrice;
+  const balance = classifyTpoBalance(lastClose, tpoVah, tpoVal);
 
   return {
-    symbol: cleanSym,
-    dateKey: sessionDateKey,
-    ibHigh,
-    ibLow,
-    tpoPocPrice,
-    tpoPocCount: Math.max(0, maxTpoCount),
+    available: true,
+    dayKey: resolvedDayKey,
+    startIndex: startIdx,
+    endIndex: endIdx,
+    validBarCount: validBars,
+    periodCount: periods.length,
+    rowCount: rowsCount,
+    tickSize,
+    minPrice,
+    maxPrice,
+    lastValidClose: lastClose,
     totalTpos,
-    topTailPrice,
-    botTailPrice,
-    step,
-    bins,
+    pocIndex,
+    pocPrice,
+    tpoVahIndex: highIdx,
+    tpoValIndex: lowIdx,
+    tpoVah,
+    tpoVal,
+    balance,
+    singlePrintCount: singlePrintRows.length,
+    singlePrintRows,
+    poorHigh,
+    poorLow,
+    bucketCounts,
+    bucketWeights,
+    periods,
+    rows,
+  };
+}
+
+/** Converts `TpoDistributionResult` into a flat `StructuralOverlayPayload`. */
+export function toTpoDistributionOverlayPayload(
+  frame: FeatureFrame,
+  result: TpoDistributionResult,
+  id: string = "TPO_DISTRIBUTION_ENGINE",
+  name: string = "TPO Distribution Engine"
+): StructuralOverlayPayload {
+  const data: OverlayDataRecord = {
+    balance: result.balance,
+    available: result.available,
+    dayKey: result.dayKey,
+    poc: result.available ? result.pocPrice : null,
+    vah: result.available ? result.tpoVah : null,
+    val: result.available ? result.tpoVal : null,
+    periodCount: result.periodCount,
+    totalTpos: result.totalTpos,
+    singlePrintCount: result.singlePrintCount,
+    poorHigh: result.poorHigh,
+    poorLow: result.poorLow,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "MARKET_PROFILE_TPO",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    data,
   };
 }

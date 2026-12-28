@@ -1,0 +1,44 @@
+/* src/STYLES_LIB/index.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/index.css — STEP 02B (FILE 13/13)
+ * MASTER `@layer` CASCADE ORDER & `1/13` -> `12/13` STYLESHEET MANIFEST
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Declare the canonical Option 1 Hybrid `@layer` priority ladder and import
+ *   all 12 Stock Pulse style modules in exact dependency-first cascade order:
+ *     - Layered foundation (`1/13`–`6/13`): `sp-tokens`, `sp-palette`,
+ *       `sp-typography`, `sp-brand`, `sp-motion`, `sp-surface`.
+ *     - Unlayered polish tail (`7/13`–`12/13`): `GRID_SYSTEM.css`,
+ *       `INSIGHT_CARDS.css`, `MARKET_LEVELS.css`, `DATA_SURFACE_FINISH.css`,
+ *       `COMPAT_GAPS.css`, `PIXEL_CLEAN.css`.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  `./THEME_TOKENS.css` through `./PIXEL_CLEAN.css`.
+ *   - Exports: Complete Stock Pulse CSS token & surface cascade.
+ *   - State:   Pure CSS import manifest (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: Root `src/index.css` via `@import "./STYLES_LIB/index.css";`
+ *                  (replacing all 12 legacy `./styles/*.css` imports).
+ * ============================================================================
+ */
+
+@layer sp-tokens, sp-palette, sp-typography, sp-brand, sp-motion, sp-surface;
+
+/* ── Group A: Layered Foundation (1/13 -> 6/13) ──────────────────────────── */
+@import "./THEME_TOKENS.css";
+@import "./COLOUR_SYSTEM.css";
+@import "./TYPOGRAPHY.css";
+@import "./WEBSITE_BRAND.css";
+@import "./MOTION_TOKENS.css";
+@import "./SURFACE_TOKENS.css";
+
+/* ── Group B: Unlayered Market & Data Polish Tail (7/13 -> 12/13) ────────── */
+@import "./GRID_SYSTEM.css";
+@import "./INSIGHT_CARDS.css";
+@import "./MARKET_LEVELS.css";
+@import "./DATA_SURFACE_FINISH.css";
+@import "./COMPAT_GAPS.css";
+@import "./PIXEL_CLEAN.css";

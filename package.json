@@ -1,7 +1,9 @@
 {
   "name": "stock-pulse",
   "private": true,
-  "sideEffects": ["*.css"],
+  "sideEffects": [
+    "*.css"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -17,20 +19,20 @@
     "check": "npm run server:check && npm run typecheck"
   },
   "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
+    "@tailwindcss/vite": "^4.2.1",
+    "clsx": "^2.1.1",
+    "lightweight-charts": "^4.2.3",
+    "lucide-react": "^0.575.0",
+    "motion": "^12.41.0",
+    "protobufjs": "^7.4.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "react-router-dom": "^6.22.3",
-    "tailwindcss": "^4.2.1",
-    "@tailwindcss/vite": "^4.2.1",
-    "zustand": "^5.0.15",
-    "lucide-react": "^0.575.0",
-    "lightweight-charts": "^4.2.3",
-    "recharts": "^2.15.4",
-    "clsx": "^2.1.1",
+    "react-router-dom": "^7.18.8",
+    "recharts": "^3.11.3",
     "tailwind-merge": "^3.5.0",
-    "protobufjs": "^7.4.0",
-    "motion": "^12.41.0",
-    "@phosphor-icons/react": "^2.1.10"
+    "tailwindcss": "^4.2.1",
+    "zustand": "^5.0.15"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",
@@ -38,6 +40,9 @@
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.2.0",
     "typescript": "^5.8.3",
-    "vite": "8.1.5"
+    "vite": "^8.4.6"
+  },
+  "allowScripts": {
+    "protobufjs": false
   }
 }

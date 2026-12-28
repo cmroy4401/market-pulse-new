@@ -1,128 +1,352 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VALUE_MIGRATION.ts
-
-import type { ValueAreaBounds } from './VAH_VAL_BOUNDS';
-
 /**
  * ============================================================================
- * VALUE AREA MIGRATION ENGINE
+ * FILE: src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VALUE_MIGRATION.ts — (#18)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Compares the current session's Volume Profile Value Area (`vah`, `poc`,
+ *   `val`) against the immediately preceding completed session strictly on
+ *   `frame.istDayKeys[i] > 0` (never resetting on `dayKey === 0`), classifies
+ *   migration, and builds flat `StructuralOverlayPayload` output. Zero trade
+ *   boxes, zero UI, zero fabricated volume.
  *
- * Single Responsibility: Compares current session's Value Area (VAH/VAL)
- * against the previous session's Value Area to classify institutional
- * acceptance or rejection of price levels.
+ * INPUTS:
+ *   - `FeatureFrame` (from `../CORE`)
+ *   - `ValueMigrationConfigPatch` (`histogram`, `valueArea`, `overlapTolerance`)
+ *
+ * EXPORTS:
+ *   - Types: ValueMigrationKind, SessionValueAreaSnapshot,
+ *     ValueMigrationConfig, ValueMigrationConfigPatch, ValueMigrationResult
+ *   - Constants: DEFAULT_VALUE_MIGRATION_CONFIG
+ *   - Functions: computeValueMigration, toValueMigrationOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE` (`FeatureFrame`, `IST_SESSION_CONSTANTS`,
+ *     `StructuralOverlayPayload`, `OverlayDataRecord`),
+ *     `VPVR_HISTOGRAM_ENGINE.ts` (#15), `VAH_VAL_BOUNDS.ts` (#16)
+ *   - Downstream: `FRESHNESS_TRACKER.ts` (#19), `index.ts` (#20)
  * ============================================================================
  */
 
-export type ValueMigrationState =
-  | 'STRICTLY_HIGHER_VALUE'
-  | 'OVERLAPPING_HIGHER'
-  | 'INSIDE_VALUE'
-  | 'OUTSIDE_EXPANSION'
-  | 'OVERLAPPING_LOWER'
-  | 'STRICTLY_LOWER_VALUE'
-  | 'UNAVAILABLE';
+import type {
+  FeatureFrame,
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import type {
+  ValueAreaConfigPatch,
+  ValueAreaResult,
+} from "./VAH_VAL_BOUNDS";
+import { computeValueAreaBounds } from "./VAH_VAL_BOUNDS";
+import type {
+  VolumeProfileBias,
+  VpvrHistogramConfigPatch,
+  VpvrHistogramResult,
+} from "./VPVR_HISTOGRAM_ENGINE";
+import { computeVpvrHistogram } from "./VPVR_HISTOGRAM_ENGINE";
 
-export type ValueMigrationBias =
-  | 'BULLISH'
-  | 'BEARISH'
-  | 'BALANCED'
-  | 'VOLATILE'
-  | 'NEUTRAL';
+/** Auction-market migration states between prior and current sessions. */
+export type ValueMigrationKind =
+  | "HIGHER_VALUE"
+  | "LOWER_VALUE"
+  | "OVERLAPPING_HIGHER"
+  | "OVERLAPPING_LOWER"
+  | "INSIDE_PREVIOUS"
+  | "OUTSIDE_PREVIOUS"
+  | "UNAVAILABLE";
 
-export interface ValueMigrationReport {
-  readonly state: ValueMigrationState;
-  readonly bias: ValueMigrationBias;
-  readonly todayBounds: ValueAreaBounds | null;
-  readonly previousBounds: ValueAreaBounds | null;
-  readonly pocShiftPts: number | null;
-  readonly overlapPct: number | null;
-  readonly description: string;
+/** Session-level Value Area summary for a single IST day key. */
+export interface SessionValueAreaSnapshot {
+  readonly dayKey: number;
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly totalVolume: number;
+  readonly poc: number;
+  readonly vah: number;
+  readonly val: number;
+  readonly valueArea: ValueAreaResult;
 }
 
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Configuration for session Value Area migration analysis. */
+export interface ValueMigrationConfig {
+  readonly overlapTolerancePct: number;
+  readonly histogram: VpvrHistogramConfigPatch;
+  readonly valueArea: ValueAreaConfigPatch;
 }
 
-function calculateValueOverlapPct(
-  today: ValueAreaBounds,
-  prev: ValueAreaBounds
-): number {
-  const overlapHigh = Math.min(today.vahPrice, prev.vahPrice);
-  const overlapLow = Math.max(today.valPrice, prev.valPrice);
-
-  if (overlapHigh <= overlapLow) return 0;
-
-  const overlapWidth = overlapHigh - overlapLow;
-  const prevWidth = Math.max(prev.vahPrice - prev.valPrice, 1e-6);
-
-  return round2(Math.min(100, (overlapWidth / prevWidth) * 100));
+/** Optional partial overrides for `ValueMigrationConfig`. */
+export interface ValueMigrationConfigPatch {
+  readonly overlapTolerancePct?: number;
+  readonly histogram?: VpvrHistogramConfigPatch;
+  readonly valueArea?: ValueAreaConfigPatch;
 }
 
-/**
- * Pure comparator evaluating Value Area Migration between current and previous session bounds.
- */
-export function analyzeValueAreaMigration(
-  todayBounds: ValueAreaBounds | null,
-  prevBounds: ValueAreaBounds | null
-): ValueMigrationReport {
-  if (!todayBounds || !prevBounds) {
-    return {
-      state: 'UNAVAILABLE',
-      bias: 'NEUTRAL',
-      todayBounds,
-      previousBounds: prevBounds,
-      pocShiftPts: null,
-      overlapPct: null,
-      description: 'Previous or current session Value Area unavailable',
-    };
+/** Session Value Area migration result (no entry/SL/target/RR fields). */
+export interface ValueMigrationResult {
+  readonly available: boolean;
+  readonly migration: ValueMigrationKind;
+  readonly bias: VolumeProfileBias;
+  readonly previousSession: SessionValueAreaSnapshot | null;
+  readonly currentSession: SessionValueAreaSnapshot | null;
+  readonly pocDelta: number;
+  readonly vahDelta: number;
+  readonly valDelta: number;
+  readonly overlapRatio: number;
+}
+
+/** Default migration configuration. */
+export const DEFAULT_VALUE_MIGRATION_CONFIG: ValueMigrationConfig =
+  Object.freeze({
+    overlapTolerancePct: 0.15,
+    histogram: Object.freeze({ binCount: 64 }),
+    valueArea: Object.freeze({ valueAreaPct: 0.7 }),
+  });
+
+interface DayRange {
+  readonly dayKey: number;
+  readonly startIndex: number;
+  readonly endIndex: number;
+}
+
+function collectValidIstSessions(frame: FeatureFrame): DayRange[] {
+  const n = frame.length;
+  const dayKeys = frame.istDayKeys;
+  if (n === 0 || !dayKeys || dayKeys.length < n) {
+    return [];
   }
 
-  const pocShiftPts = round2(todayBounds.pocPrice - prevBounds.pocPrice);
-  const overlapPct = calculateValueOverlapPct(todayBounds, prevBounds);
+  const ranges: DayRange[] = [];
+  let activeDay = 0;
+  let activeStart = -1;
 
-  const curVah = todayBounds.vahPrice;
-  const curVal = todayBounds.valPrice;
-  const prevVah = prevBounds.vahPrice;
-  const prevVal = prevBounds.valPrice;
+  for (let i = 0; i < n; i += 1) {
+    const dk = dayKeys[i];
+    // Strictly skip missing/zero IST day keys; never treat 0 as a session reset.
+    if (!Number.isFinite(dk) || dk <= 0) {
+      continue;
+    }
 
-  let state: ValueMigrationState;
-  let bias: ValueMigrationBias;
-  let description: string;
+    if (activeStart === -1) {
+      activeDay = dk;
+      activeStart = i;
+    } else if (dk !== activeDay) {
+      ranges.push({
+        dayKey: activeDay,
+        startIndex: activeStart,
+        endIndex: i,
+      });
+      activeDay = dk;
+      activeStart = i;
+    }
+  }
 
-  if (curVal > prevVah) {
-    state = 'STRICTLY_HIGHER_VALUE';
-    bias = 'BULLISH';
-    description = `Value Accepted Strictly Above Yesterday VAH (${prevVah}) · Strong Bullish Migration`;
-  } else if (curVah < prevVal) {
-    state = 'STRICTLY_LOWER_VALUE';
-    bias = 'BEARISH';
-    description = `Value Accepted Strictly Below Yesterday VAL (${prevVal}) · Strong Bearish Migration`;
-  } else if (curVah <= prevVah && curVal >= prevVal) {
-    state = 'INSIDE_VALUE';
-    bias = 'BALANCED';
-    description = `Inside Yesterday Value [${prevVal}–${prevVah}] (${overlapPct}% overlap) · Breakout Watch`;
-  } else if (curVah > prevVah && curVal < prevVal) {
-    state = 'OUTSIDE_EXPANSION';
-    bias = 'VOLATILE';
-    description = `Value Area Expanded Outside [${prevVal}–${prevVah}] · High Volatility Session`;
-  } else if (curVah > prevVah && curVal >= prevVal) {
-    state = 'OVERLAPPING_HIGHER';
-    bias = 'BULLISH';
-    description = `Value Migrating Higher above ${prevVah} (POC ${pocShiftPts >= 0 ? '+' : ''}${pocShiftPts})`;
-  } else {
-    state = 'OVERLAPPING_LOWER';
-    bias = 'BEARISH';
-    description = `Value Migrating Lower below ${prevVal} (POC ${pocShiftPts >= 0 ? '+' : ''}${pocShiftPts})`;
+  if (activeStart !== -1) {
+    ranges.push({
+      dayKey: activeDay,
+      startIndex: activeStart,
+      endIndex: n,
+    });
+  }
+
+  return ranges;
+}
+
+function buildSessionSnapshot(
+  frame: FeatureFrame,
+  range: DayRange,
+  cfg: ValueMigrationConfig
+): SessionValueAreaSnapshot | null {
+  const hist: VpvrHistogramResult = computeVpvrHistogram(
+    frame,
+    cfg.histogram,
+    range.startIndex,
+    range.endIndex
+  );
+  if (!hist.available || hist.totalVolume <= 0) {
+    return null;
+  }
+
+  const va = computeValueAreaBounds(hist, cfg.valueArea);
+  if (!va.available) {
+    return null;
   }
 
   return {
-    state,
+    dayKey: range.dayKey,
+    startIndex: range.startIndex,
+    endIndex: range.endIndex,
+    totalVolume: hist.totalVolume,
+    poc: va.pocPrice,
+    vah: va.vahPrice,
+    val: va.valPrice,
+    valueArea: va,
+  };
+}
+function classifyMigration(
+  prev: SessionValueAreaSnapshot,
+  curr: SessionValueAreaSnapshot,
+  overlapTolerancePct: number
+): { migration: ValueMigrationKind; overlapRatio: number } {
+  const currSpan = Math.max(curr.vah - curr.val, 0);
+  const prevSpan = Math.max(prev.vah - prev.val, 0);
+  const minSpan = Math.max(Math.min(currSpan, prevSpan), 1e-9);
+
+  const overlapHigh = Math.min(prev.vah, curr.vah);
+  const overlapLow = Math.max(prev.val, curr.val);
+  const overlapWidth = Math.max(0, overlapHigh - overlapLow);
+  const overlapRatio = overlapWidth / minSpan;
+
+  if (curr.val >= prev.vah) {
+    return { migration: "HIGHER_VALUE", overlapRatio };
+  }
+  if (curr.vah <= prev.val) {
+    return { migration: "LOWER_VALUE", overlapRatio };
+  }
+
+  if (curr.vah > prev.vah && curr.val < prev.val) {
+    return { migration: "OUTSIDE_PREVIOUS", overlapRatio };
+  }
+  if (curr.vah <= prev.vah && curr.val >= prev.val) {
+    return { migration: "INSIDE_PREVIOUS", overlapRatio };
+  }
+
+  if (overlapRatio <= overlapTolerancePct) {
+    return curr.poc >= prev.poc
+      ? { migration: "HIGHER_VALUE", overlapRatio }
+      : { migration: "LOWER_VALUE", overlapRatio };
+  }
+
+  return curr.poc >= prev.poc
+    ? { migration: "OVERLAPPING_HIGHER", overlapRatio }
+    : { migration: "OVERLAPPING_LOWER", overlapRatio };
+}
+
+function mapMigrationToBias(migration: ValueMigrationKind): VolumeProfileBias {
+  if (migration === "HIGHER_VALUE" || migration === "OVERLAPPING_HIGHER") {
+    return "BULLISH";
+  }
+  if (migration === "LOWER_VALUE" || migration === "OVERLAPPING_LOWER") {
+    return "BEARISH";
+  }
+  if (migration === "UNAVAILABLE") {
+    return "UNAVAILABLE";
+  }
+  return "NEUTRAL";
+}
+
+/**
+ * Computes session-to-session Value Area migration using strictly valid
+ * IST sessions (`istDayKeys[i] > 0`) and positive-volume bars.
+ */
+export function computeValueMigration(
+  frame: FeatureFrame,
+  configPatch?: ValueMigrationConfigPatch
+): ValueMigrationResult {
+  const tol =
+    configPatch?.overlapTolerancePct !== undefined &&
+    Number.isFinite(configPatch.overlapTolerancePct) &&
+    configPatch.overlapTolerancePct >= 0 &&
+    configPatch.overlapTolerancePct <= 1
+      ? configPatch.overlapTolerancePct
+      : DEFAULT_VALUE_MIGRATION_CONFIG.overlapTolerancePct;
+
+  const cfg: ValueMigrationConfig = {
+    overlapTolerancePct: tol,
+    histogram: configPatch?.histogram ?? DEFAULT_VALUE_MIGRATION_CONFIG.histogram,
+    valueArea: configPatch?.valueArea ?? DEFAULT_VALUE_MIGRATION_CONFIG.valueArea,
+  };
+
+  const sessions = collectValidIstSessions(frame);
+  if (sessions.length < 2) {
+    return {
+      available: false,
+      migration: "UNAVAILABLE",
+      bias: "UNAVAILABLE",
+      previousSession: null,
+      currentSession: null,
+      pocDelta: 0,
+      vahDelta: 0,
+      valDelta: 0,
+      overlapRatio: 0,
+    };
+  }
+
+  const prevSnap = buildSessionSnapshot(
+    frame,
+    sessions[sessions.length - 2],
+    cfg
+  );
+  const currSnap = buildSessionSnapshot(
+    frame,
+    sessions[sessions.length - 1],
+    cfg
+  );
+
+  if (!prevSnap || !currSnap) {
+    return {
+      available: false,
+      migration: "UNAVAILABLE",
+      bias: "UNAVAILABLE",
+      previousSession: prevSnap,
+      currentSession: currSnap,
+      pocDelta: 0,
+      vahDelta: 0,
+      valDelta: 0,
+      overlapRatio: 0,
+    };
+  }
+
+  const classified = classifyMigration(prevSnap, currSnap, cfg.overlapTolerancePct);
+  const bias = mapMigrationToBias(classified.migration);
+
+  return {
+    available: true,
+    migration: classified.migration,
     bias,
-    todayBounds,
-    previousBounds: prevBounds,
-    pocShiftPts,
-    overlapPct,
-    description,
+    previousSession: prevSnap,
+    currentSession: currSnap,
+    pocDelta: currSnap.poc - prevSnap.poc,
+    vahDelta: currSnap.vah - prevSnap.vah,
+    valDelta: currSnap.val - prevSnap.val,
+    overlapRatio: classified.overlapRatio,
+  };
+}
+
+/** Converts `ValueMigrationResult` into a flat `StructuralOverlayPayload`. */
+export function toValueMigrationOverlayPayload(
+  frame: FeatureFrame,
+  result: ValueMigrationResult,
+  id: string = "VALUE_MIGRATION",
+  name: string = "Value Area Migration"
+): StructuralOverlayPayload {
+  const curr = result.currentSession;
+  const prev = result.previousSession;
+
+  const data: OverlayDataRecord = {
+    bias: result.bias,
+    available: result.available,
+    migration: result.migration,
+    currentDayKey: curr ? curr.dayKey : null,
+    previousDayKey: prev ? prev.dayKey : null,
+    poc: curr ? curr.poc : null,
+    vah: curr ? curr.vah : null,
+    val: curr ? curr.val : null,
+    pocDelta: result.available ? result.pocDelta : null,
+    overlapRatio: result.available ? result.overlapRatio : null,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "VOLUME_PROFILE_ENGINE",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    data,
   };
 }

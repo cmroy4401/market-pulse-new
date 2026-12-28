@@ -1,120 +1,217 @@
+// src/STRATEGIES_LIB/SWING/PULLBACK/SWING_RSI2_DIP.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/SWING_RSI2_DIP.ts
- * CONNORS RSI(2) OVERSOLD DIP-BUY STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Connors RSI(2) extreme dip/pop swing pullbacks
+ *   (`rsi2 <= 10` in `close > sma200` LONG; `rsi2 >= 90` in `close < sma200`
+ *   SHORT) using causally confirmed `swingPoints(sliced, k, k)` stops and
+ *   structural R:R validation.
  *
- * Single Responsibility: Evaluates Larry Connors' 2-period RSI Mean-Reversion
- * Dip-Buying strategy over vectorized daily/swing FeatureFrame typed buffers.
- * Identifies extreme short-term washouts where the 2-period RSI drops into deep
- * oversold territory (prior bar RSI-2 < 12 or current bar < 15) in a confirmed
- * macro bull market (Price > 200 SMA / Uptrend), followed by a decisive turnaround
- * green candle closing above its open and prior close, confirmed by a structural
- * dual-anchor stop-loss placed below the washout low with an ATR safety clamp.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingRsi2DipConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Larry Connors (Short Term Trading Strategies That Work): RSI(2) Mean Reversion.
- *   - QuantConnect Lean: 2-Period RSI Trend Pullback Algorithm.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Protected washout low structural SL with volatility clamping.
+ * EXPORTS:
+ *   - Types: SwingRsi2DipConfig, SwingRsi2DipConfigPatch
+ *   - Constants: DEFAULT_SWING_RSI2_DIP_CONFIG
+ *   - Functions: evaluateSwingRsi2Dip, createSwingRsi2DipDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`rsi`, `sma`, `atr`, `swingPoints`,
+ *     `sliceFeatureFrame`, `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  rsi,
+  sliceFeatureFrame,
+  sma,
+  swingPoints,
+} from "../../CORE";
 
-/**
- * Evaluates Connors RSI(2) Dip strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingRsi2(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 25) {
-    return { signal, stop };
-  }
-
-  // Pre-shift prior close, prior RSI-2, and prior low to avoid lookahead bias
-  const pc = shiftArr(f.c, 1);
-  const prevRsi2 = shiftArr(f.rsi2, 1);
-  const pl = shiftArr(f.l, 1);
-
-  for (let i = 20; i < n; i++) {
-    const rsi2Cur = f.rsi2[i];
-    const rsi2Prev = prevRsi2[i];
-    const prevCloseVal = pc[i];
-
-    // 1. Finite Level Guard: RSI values, Close, and Open must be valid numbers
-    if (
-      !Number.isFinite(rsi2Cur) ||
-      !Number.isFinite(f.c[i]) ||
-      !Number.isFinite(f.o[i])
-    ) {
-      continue;
-    }
-
-    // 2. Extreme RSI-2 Washout Gate:
-    // Prior bar must have plunged below 12 or current bar below 15
-    const isWashedOut =
-      (Number.isFinite(rsi2Prev) && rsi2Prev < 12) || rsi2Cur < 15;
-
-    if (!isWashedOut) {
-      continue;
-    }
-
-    // 3. Turnaround Confirmation Gate:
-    // Avoids catching falling knives — candle must close green and above prior close
-    const isReversalTurn =
-      f.c[i] > f.o[i] &&
-      (Number.isFinite(prevCloseVal) && prevCloseVal > 0
-        ? f.c[i] > prevCloseVal
-        : true);
-
-    if (!isReversalTurn) {
-      continue;
-    }
-
-    // 4. Macro Bull Market Regime: Price must be trading strictly above 200 SMA
-    const above200 = Number.isFinite(f.sma200[i]) && f.sma200[i] > 0
-      ? f.c[i] > f.sma200[i]
-      : f.uptrend[i] === 1;
-
-    if (!above200) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Confirmed
-    signal[i] = 1;
-
-    // 6. Structural Protected Initial SL: Anchored below the lower of current pullback low
-    // and washout prior low with a 0.4x ATR buffer, capped at 2.5x ATR to prevent excessive risk.
-    const prevLowVal = Number.isFinite(pl[i]) && pl[i] > 0 ? pl[i] : f.l[i];
-    const structuralLow = Math.min(f.l[i], prevLowVal);
-    const structuralSl = structuralLow - 0.4 * curAtr;
-    const cappedSl = f.c[i] - 2.5 * curAtr;
-    stop[i] = Math.max(structuralSl, cappedSl);
-  }
-
-  return { signal, stop };
+export interface SwingRsi2DipConfig {
+  readonly rsiPeriod: number;
+  readonly oversold: number;
+  readonly overbought: number;
+  readonly trendSmaPeriod: number;
+  readonly pivotK: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_RSI2_DIP',
-  name: 'RSI(2) dip',
-  category: 'SWING_PULLBACK',
-  enabled: true,
-  fn: swingRsi2,
+export interface SwingRsi2DipConfigPatch {
+  readonly rsiPeriod?: number;
+  readonly oversold?: number;
+  readonly overbought?: number;
+  readonly trendSmaPeriod?: number;
+  readonly pivotK?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_RSI2_DIP_CONFIG: SwingRsi2DipConfig = Object.freeze({
+  rsiPeriod: 2,
+  oversold: 10,
+  overbought: 90,
+  trendSmaPeriod: 200,
+  pivotK: 3,
+  slAtrBuffer: 0.25,
+  t1Rr: 1.5,
+  t2Rr: 2.25,
+  t3Rr: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingRsi2DipConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingRsi2Dip(
+  ctx: StrategyContext,
+  patch?: SwingRsi2DipConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_RSI2_DIP";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const cfg: SwingRsi2DipConfig = {
+    ...DEFAULT_SWING_RSI2_DIP_CONFIG,
+    ...patch,
+  };
+  const k = Math.max(1, Math.trunc(cfg.pivotK));
+  const len = frame.length;
+  if (len < Math.max(202, k * 2 + 2)) {
+    return {
+      kind: "NONE",
+      id,
+      asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0,
+      reason: "INSUFFICIENT_BARS",
+    };
+  }
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const rsi2 = rsi(sliced.close, cfg.rsiPeriod);
+  const sma200 = sma(sliced.close, cfg.trendSmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(rsi2[barIndex]) || !Number.isFinite(sma200) || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "RSI2_SMA_UNAVAILABLE" };
+  }
+
+  const swings = swingPoints(sliced, k, k);
+  const maxConfirmed = barIndex - k;
+  let lastSwl = NaN;
+  let lastSwh = NaN;
+  for (let i = k; i <= maxConfirmed; i += 1) {
+    if (Number.isFinite(swings.swl[i])) lastSwl = swings.swl[i];
+    if (Number.isFinite(swings.swh[i])) lastSwh = swings.swh[i];
+  }
+
+  const open = sliced.open[barIndex];
+  const close = sliced.close[barIndex];
+  const isLong =
+    close > sma200 &&
+    rsi2[barIndex - 1] <= cfg.oversold &&
+    close > open;
+  const isShort =
+    close < sma200 &&
+    rsi2[barIndex - 1] >= cfg.overbought &&
+    close < open;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_RSI2_PULLBACK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const swingAnchor = isLong
+    ? Number.isFinite(lastSwl)
+      ? Math.min(sliced.low[barIndex], lastSwl)
+      : sliced.low[barIndex]
+    : Number.isFinite(lastSwh)
+      ? Math.max(sliced.high[barIndex], lastSwh)
+      : sliced.high[barIndex];
+  const protectedSl =
+    direction === "LONG"
+      ? swingAnchor - atrVal * cfg.slAtrBuffer
+      : swingAnchor + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "RSI(2) Swing Dip",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.76,
+    reasons: [isLong ? "RSI2_OVERSOLD_LONG" : "RSI2_OVERBOUGHT_SHORT"],
+    metadata: { rsi2Prev: rsi2[barIndex - 1], sma200, swingAnchor },
+  };
+}
+
+export function createSwingRsi2DipDescriptor(
+  patch?: SwingRsi2DipConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_RSI2_DIP",
+    name: "RSI(2) Swing Dip",
+    category: "SWING",
+    group: "PULLBACK",
+    timeframes: ["1d"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingRsi2Dip(ctx, patch),
+  };
+}

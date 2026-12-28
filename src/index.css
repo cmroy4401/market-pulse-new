@@ -7,8 +7,6 @@
   sp-brand,
   sp-motion,
   sp-surface,
-  sp-components,
-  sp-overrides,
   components,
   utilities;
 
@@ -134,8 +132,58 @@
   bottom: -4px;
   width: 100%;
   height: 2px;
-  background: linear-gradient(90deg, #10b981, transparent);
+  background: linear-gradient(90deg, var(--up, var(--color-primary)), transparent);
   border-radius: 2px;
+}
+
+:root[data-theme="light"] .sp-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--line-strong) 80%, transparent);
+}
+
+:root[data-theme="light"] .sp-card-bull {
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--up) 12%, var(--surface)) 0%,
+    var(--surface) 55%,
+    var(--surface) 100%
+  );
+  border-color: color-mix(in srgb, var(--up) 36%, var(--line));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--up) 8%, transparent),
+    0 8px 24px -14px color-mix(in srgb, var(--up) 28%, transparent);
+}
+
+:root[data-theme="light"] .sp-card-bear {
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--down) 11%, var(--surface)) 0%,
+    var(--surface) 55%,
+    var(--surface) 100%
+  );
+  border-color: color-mix(in srgb, var(--down) 36%, var(--line));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--down) 8%, transparent),
+    0 8px 24px -14px color-mix(in srgb, var(--down) 25%, transparent);
+}
+
+:root[data-theme="light"] .sp-row {
+  background: color-mix(in srgb, var(--surface) 96%, var(--bg-subtle));
+  border-color: var(--line);
+}
+
+:root[data-theme="light"] .sp-row:hover {
+  border-color: color-mix(in srgb, var(--up) 52%, var(--line));
+  box-shadow: 0 8px 20px -10px color-mix(in srgb, var(--up) 28%, transparent);
+}
+
+:root[data-theme="light"] .sp-row-bear:hover {
+  border-color: color-mix(in srgb, var(--down) 52%, var(--line));
+  box-shadow: 0 8px 20px -10px color-mix(in srgb, var(--down) 25%, transparent);
+}
+
+:root[data-theme="light"] .sp-row-active {
+  border-color: color-mix(in srgb, var(--up) 65%, var(--line));
+  box-shadow: 0 8px 24px -10px color-mix(in srgb, var(--up) 32%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {

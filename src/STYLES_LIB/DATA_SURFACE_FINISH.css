@@ -311,7 +311,6 @@
   border-radius: 10px !important;
   box-shadow: var(--edge-highlight) !important;
   transition:
-    --bu-focus-boost var(--dsf-motion),
     border-color var(--dsf-motion),
     box-shadow var(--dsf-motion) !important;
 }
@@ -448,7 +447,8 @@
     .chain-side-nav-label,
     .oc-return-to-atm-btn
   ) {
-    transition: none !important;
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
     transform: none !important;
   }
 }
@@ -578,7 +578,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   :root[data-theme] body #root .app .ui-hm-page .ui-hm-cell {
-    transition: none !important;
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
   }
 }
 

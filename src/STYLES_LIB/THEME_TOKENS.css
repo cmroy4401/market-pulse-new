@@ -51,9 +51,7 @@
   sp-typography,
   sp-brand,
   sp-motion,
-  sp-surface,
-  sp-components,
-  sp-overrides;
+  sp-surface;
 
 /* ── 2. Typed Custom Properties (Validated Syntax & Safe Initial Values) ──── */
 @property --sp-surface-alpha {

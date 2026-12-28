@@ -229,7 +229,7 @@ function validateDescriptors(
       );
     }
     if (isSignalDescriptor(d)) {
-      if (d.group === "OVERLAY") {
+      if ((d.group as string) === "OVERLAY") {
         throw new Error(
           `Signal descriptor "${id}" cannot use group "OVERLAY".`
         );

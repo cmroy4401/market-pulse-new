@@ -159,7 +159,9 @@ export interface SseStreamError {
     | 'CONNECT_TIMEOUT'
     | 'NETWORK_ERROR'
     | 'EVENTSOURCE_ERROR'
-    | 'UNSUPPORTED_RUNTIME';
+    | 'UNSUPPORTED_RUNTIME'
+    | 'URI_TOO_LONG'
+    | 'STREAM_URL_ERROR';
   readonly message: string;
   readonly status: number | null;
   readonly serverCode: string | null;

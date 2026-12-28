@@ -728,7 +728,7 @@ export function supertrend(
           ? basicLower
           : prevLower;
 
-      let nextDir = prevDir;
+      let nextDir: -1 | 1 = prevDir;
       if (prevDir === -1 && currClose > prevUpper) {
         nextDir = 1;
       } else if (prevDir === 1 && currClose < prevLower) {

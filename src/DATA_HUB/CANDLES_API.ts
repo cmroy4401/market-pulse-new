@@ -1699,6 +1699,7 @@ export async function fetchCandlesBatch(
       `Unsupported ${kind} batch candle interval "${String(options.interval ?? '').slice(0, 24)}".`
     );
   }
+  const resolvedInterval: CanonicalCandleInterval = interval;
 
   const uniqueSymbols = [
     ...new Set(
@@ -1758,7 +1759,7 @@ export async function fetchCandlesBatch(
         const res =
           kind === 'history'
             ? await fetchHistoricalCandles(sym, {
-                interval,
+                interval: resolvedInterval,
                 from: options.from,
                 to: options.to,
                 limit: options.limit,
@@ -1769,7 +1770,7 @@ export async function fetchCandlesBatch(
                 signal: options.signal,
               })
             : await fetchIntradayCandles(sym, {
-                interval,
+                interval: resolvedInterval,
                 limit: options.limit,
                 forceRefresh: options.forceRefresh,
                 ttlMs: options.ttlMs,

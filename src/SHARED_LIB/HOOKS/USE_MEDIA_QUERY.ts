@@ -121,7 +121,8 @@ export interface MediaQueryCacheStats {
   readonly maxCachedQueries: number;
 }
 
-interface LegacyMediaQueryList extends MediaQueryList {
+interface LegacyMediaQueryList
+  extends Omit<MediaQueryList, 'addListener' | 'removeListener'> {
   addListener?: (listener: (event: MediaQueryListEvent) => void) => void;
   removeListener?: (listener: (event: MediaQueryListEvent) => void) => void;
 }

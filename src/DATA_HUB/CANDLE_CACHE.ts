@@ -826,13 +826,13 @@ const PRIORITY_RANK: Readonly<Record<CandleWarmupPriority, number>> =
 const FINER_SOURCE_ORDER: Readonly<
   Record<IntradayCandleInterval | '1d', readonly IntradayCandleInterval[]>
 > = Object.freeze({
-  '1m': Object.freeze([]),
-  '3m': Object.freeze(['1m']),
-  '5m': Object.freeze(['1m']),
-  '15m': Object.freeze(['5m', '3m', '1m']),
-  '30m': Object.freeze(['15m', '5m', '3m', '1m']),
-  '1h': Object.freeze(['30m', '15m', '5m', '3m', '1m']),
-  '1d': Object.freeze(['1h', '30m', '15m', '5m', '1m']),
+  '1m': Object.freeze([] as readonly IntradayCandleInterval[]),
+  '3m': Object.freeze(['1m'] as const),
+  '5m': Object.freeze(['1m'] as const),
+  '15m': Object.freeze(['5m', '3m', '1m'] as const),
+  '30m': Object.freeze(['15m', '5m', '3m', '1m'] as const),
+  '1h': Object.freeze(['30m', '15m', '5m', '3m', '1m'] as const),
+  '1d': Object.freeze(['1h', '30m', '15m', '5m', '1m'] as const),
 });
 
 const INTRADAY_INTERVAL_LIST: readonly IntradayCandleInterval[] = Object.freeze([
@@ -1768,7 +1768,7 @@ export function createCandleCache(
                 ok: false,
                 count: 0,
                 error: {
-                  state: 'error',
+                  state: 'error' as const,
                   retryable: false,
                   retryAfterMs: null,
                   status: null,
@@ -1804,7 +1804,7 @@ export function createCandleCache(
                   ok: false,
                   count: 0,
                   error: {
-                    state: 'error',
+                    state: 'error' as const,
                     retryable: false,
                     retryAfterMs: null,
                     status: null,
@@ -1925,7 +1925,7 @@ export function createCandleCache(
             ok: false,
             count: 0,
             error: {
-              state: 'error',
+              state: 'error' as const,
               retryable: false,
               retryAfterMs: null,
               status: null,

@@ -116,7 +116,7 @@ export function evaluateThreeSoldiers(
   const emaVal = ema(sliced.close, cfg.emaPeriod)[barIndex];
   const vwapVal = sessionVwap(sliced)[barIndex];
   const atrVal = atr(sliced, 14)[barIndex];
-  const adxVal = adx(sliced, 14)[barIndex];
+  const adxVal = adx(sliced, 14).adx[barIndex];
 
   if (
     !Number.isFinite(emaVal) ||

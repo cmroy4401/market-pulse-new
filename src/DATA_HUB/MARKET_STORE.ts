@@ -936,7 +936,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
 
       setServerStatus(serverStatus) {
         const prev = get();
-        const nextPatch: Partial<MarketStoreState> = { serverStatus };
+        const nextPatch: { -readonly [K in keyof MarketStoreState]?: MarketStoreState[K] } = { serverStatus };
         if (serverStatus) {
           if (serverStatus.marketOpen !== null) {
             nextPatch.marketOpen = serverStatus.marketOpen;
@@ -1046,7 +1046,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
           return 0;
         }
 
-        const nextPatch: Partial<MarketStoreState> = {
+        const nextPatch: { -readonly [K in keyof MarketStoreState]?: MarketStoreState[K] } = {
           sessionDate: incomingDate,
           lastSnapshotAt: ts,
           isFeedStale: false,
@@ -1186,7 +1186,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
         }
 
         const finalQuotes = nextQuotes ?? baseQuotes;
-        const nextPatch: Partial<MarketStoreState> = {
+        const nextPatch: { -readonly [K in keyof MarketStoreState]?: MarketStoreState[K] } = {
           sessionDate: tickDate,
           quotes: finalQuotes,
           quotesCount: Object.keys(finalQuotes).length,
@@ -1362,7 +1362,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
 
       applySseStatus(status) {
         const prev = get();
-        const patch: Partial<MarketStoreState> = {};
+        const patch: { -readonly [K in keyof MarketStoreState]?: MarketStoreState[K] } = {};
 
         if (typeof status.marketOpen === 'boolean') {
           patch.marketOpen = status.marketOpen;
@@ -1446,7 +1446,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
           }
         }
 
-        const patch: Partial<MarketStoreState> = {};
+        const patch: { -readonly [K in keyof MarketStoreState]?: MarketStoreState[K] } = {};
         if (typeof universeRevision === 'number' && Number.isFinite(universeRevision)) {
           patch.universeRevision = Math.floor(universeRevision);
         }
@@ -1533,7 +1533,7 @@ function buildMarketStoreInternal(options?: CreateMarketStoreOptions) {
           allowed.add(sym);
         }
       }
-      store.getState().pruneToUniverse(allowed, evt.revision);
+      store.getState().pruneToUniverse(allowed, evt.nextRevision);
     });
   }
 

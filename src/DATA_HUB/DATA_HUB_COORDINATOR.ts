@@ -184,6 +184,7 @@ interface ResolvedStreamHandle {
   connect: () => void;
   disconnect: () => void;
   reconnect?: (opts?: { readonly resetCursor?: boolean }) => void;
+  getState?: () => SseConnectionState;
   subscribe: (handlers: {
     readonly onSnapshot?: (s: NormalizedSseSnapshot) => void;
     readonly onTicks?: (t: NormalizedSseTicks) => void;

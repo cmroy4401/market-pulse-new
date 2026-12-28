@@ -1,120 +1,199 @@
+// src/STRATEGIES_LIB/SWING/PULLBACK/SWING_PULLBACK_50.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/SWING_PULLBACK_50.ts
- * 50 SMA INSTITUTIONAL PULLBACK & SUPPORT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric institutional pullback-and-reclaim swing signals to
+ *   `sma(sliced.close, 50)` inside a `sma50` vs `sma200` primary trend,
+ *   strictly causal with ATR-buffered stops and structural R:R validation.
  *
- * Single Responsibility: Evaluates Stan Weinstein / QuantConnect 50-day Simple
- * Moving Average Institutional Pullback strategy over vectorized daily/swing
- * FeatureFrame typed buffers. Identifies high-probability swing dip-buying
- * opportunities where price in a confirmed Stage 2 uptrend (50 SMA > 200 SMA
- * and Price > 200 SMA) pulls back to test within 1% of the rising 50 SMA
- * (Low <= 50 SMA * 1.01) and rebounds to close above the 50 SMA with a green
- * closing candle, confirmed by institutional volume accumulation (> 1.15x
- * 20-day avg volume), finite level checks, and a structural baseline stop-loss
- * anchored below the lower of 50 SMA and pullback low with an ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingPullback50ConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Stan Weinstein (Stage Analysis): Institutional 50 SMA Baseline Defense.
- *   - QuantConnect Lean: 50-Day SMA Pullback and Mean-Reversion System.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Protected baseline structural SL with ATR clamping.
+ * EXPORTS:
+ *   - Types: SwingPullback50Config, SwingPullback50ConfigPatch
+ *   - Constants: DEFAULT_SWING_PULLBACK_50_CONFIG
+ *   - Functions: evaluateSwingPullback50, createSwingPullback50Descriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sma`, `atr`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import { atr, hasValidStructuralRR, sliceFeatureFrame, sma } from "../../CORE";
 
-/**
- * Evaluates 50 SMA Pullback strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingPullback50(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 55) {
-    return { signal, stop };
-  }
-
-  // Pre-shift prior day low to avoid lookahead bias
-  const pl = shiftArr(f.l, 1);
-
-  for (let i = 50; i < n; i++) {
-    const sma50Val = f.sma50[i];
-    const sma200Val = f.sma200[i];
-
-    // 1. Finite Level Guard: 50 SMA, 200 SMA, and Close must be valid and positive
-    if (
-      !Number.isFinite(sma50Val) ||
-      !Number.isFinite(sma200Val) ||
-      !Number.isFinite(f.c[i]) ||
-      sma50Val <= 0 ||
-      sma200Val <= 0
-    ) {
-      continue;
-    }
-
-    // 2. 50 SMA Touch Gate:
-    // Low dips down to test within 1% of the rising 50 SMA (symmetric on mirrored frame)
-    const tested50 =
-      f.sign > 0
-        ? f.l[i] <= sma50Val * 1.01
-        : f.l[i] <= sma50Val * 0.99;
-
-    if (!tested50) {
-      continue;
-    }
-
-    // 3. Rebound & Close Above 50 SMA Gate:
-    // Price must close strictly above 50 SMA and close green
-    if (f.c[i] <= sma50Val || f.c[i] <= f.o[i]) {
-      continue;
-    }
-
-    // 4. Stage 2 Institutional Trend Alignment:
-    // 50 SMA must be above 200 SMA, and Price must be above 200 SMA macro baseline
-    if (sma50Val <= sma200Val || f.c[i] <= sma200Val) {
-      continue;
-    }
-
-    // 5. Volume Accumulation Guard: Rebound volume must exceed 1.15x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.15 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Confirmed
-    signal[i] = 1;
-
-    // 7. Structural Protected Initial SL: Anchored below the lower of 50 SMA baseline
-    // and pullback low with a 0.4x ATR buffer, capped at 2.5x ATR to prevent excessive risk.
-    const prevLowVal = Number.isFinite(pl[i]) && pl[i] > 0 ? pl[i] : f.l[i];
-    const structuralLow = Math.min(f.l[i], prevLowVal, sma50Val);
-    const structuralSl = structuralLow - 0.4 * curAtr;
-    const cappedSl = f.c[i] - 2.5 * curAtr;
-    stop[i] = Math.max(structuralSl, cappedSl);
-  }
-
-  return { signal, stop };
+export interface SwingPullback50Config {
+  readonly midSmaPeriod: number;
+  readonly slowSmaPeriod: number;
+  readonly touchTolAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_PULLBACK_50',
-  name: 'Pullback to 50 SMA',
-  category: 'SWING_PULLBACK',
-  enabled: true,
-  fn: swingPullback50,
-});
+export interface SwingPullback50ConfigPatch {
+  readonly midSmaPeriod?: number;
+  readonly slowSmaPeriod?: number;
+  readonly touchTolAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_PULLBACK_50_CONFIG: SwingPullback50Config =
+  Object.freeze({
+    midSmaPeriod: 50,
+    slowSmaPeriod: 200,
+    touchTolAtr: 0.4,
+    slAtrBuffer: 0.3,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingPullback50Config
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingPullback50(
+  ctx: StrategyContext,
+  patch?: SwingPullback50ConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_PULLBACK_50";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 202) {
+    return {
+      kind: "NONE",
+      id,
+      asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0,
+      reason: "INSUFFICIENT_BARS",
+    };
+  }
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingPullback50Config = {
+    ...DEFAULT_SWING_PULLBACK_50_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const sma50 = sma(sliced.close, cfg.midSmaPeriod)[barIndex];
+  const sma200 = sma(sliced.close, cfg.slowSmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(sma50) ||
+    !Number.isFinite(sma200) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "SMA_ATR_UNAVAILABLE" };
+  }
+
+  const tol = atrVal * cfg.touchTolAtr;
+  const open = sliced.open[barIndex];
+  const close = sliced.close[barIndex];
+  const low = sliced.low[barIndex];
+  const high = sliced.high[barIndex];
+
+  const isLong =
+    sma50 > sma200 &&
+    low <= sma50 + tol &&
+    close > sma50 &&
+    close > open;
+  const isShort =
+    sma50 < sma200 &&
+    high >= sma50 - tol &&
+    close < sma50 &&
+    close < open;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_SMA50_PULLBACK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(low, sma50) - atrVal * cfg.slAtrBuffer
+      : Math.max(high, sma50) + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "SMA50 Swing Pullback",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.78,
+    reasons: [isLong ? "SMA50_PULLBACK_LONG" : "SMA50_PULLBACK_SHORT"],
+    metadata: { sma50, sma200, atr: atrVal },
+  };
+}
+
+export function createSwingPullback50Descriptor(
+  patch?: SwingPullback50ConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_PULLBACK_50",
+    name: "SMA50 Swing Pullback",
+    category: "SWING",
+    group: "PULLBACK",
+    timeframes: ["1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingPullback50(ctx, patch),
+  };
+}

@@ -1,100 +1,199 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/VWAP_EMA_RSI_COMBO.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/VWAP_EMA_RSI_COMBO.ts
- * VWAP + EMA + RSI MULTI-FACTOR MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates multi-factor intraday momentum confluence (`sessionVwap` side +
+ *   `ema(9)`/`ema(21)` alignment + `rsi(14)` momentum band) strictly causally
+ *   up to `ctx.evalIndex`, with ATR structural stops and R:R validation.
  *
- * Single Responsibility: Evaluates a multi-factor momentum strategy combining 
- * VWAP, EMA, and RSI over vectorized FeatureFrame typed buffers. Triggers when 
- * RSI crosses above 50, price is strictly above VWAP, and EMA9 > EMA21.
- * Validates finite data levels, session window lock (09:20-14:45 IST), 
- * breakout candle body/volume expansion (RVOL >= 1.25x or body >= 40%), 
- * and protected 6-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `VwapEmaRsiComboConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Multi-factor momentum confluence engine with volume filters to avoid fakeouts.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (6-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: VwapEmaRsiComboConfig, VwapEmaRsiComboConfigPatch
+ *   - Constants: DEFAULT_VWAP_EMA_RSI_COMBO_CONFIG
+ *   - Functions: evaluateVwapEmaRsiCombo, createVwapEmaRsiComboDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sessionVwap`, `ema`, `rsi`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  rsi,
+  sessionVwap,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates VWAP + EMA + RSI Combo strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function momentumCombo(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 7) {
-    return { signal, stop };
-  }
-
-  // CrossUp vector detection: RSI crossing above 50 mid-line
-  const cross = crossUp(f.rsi, 50);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const vwapVal = f.vwap[i];
-    const ema9Val = f.ema9[i];
-    const ema21Val = f.ema21[i];
-    const rsiVal = f.rsi[i];
-
-    // 2. Valid Levels Guard: VWAP, EMAs, and RSI must be finite
-    if (
-      !Number.isFinite(vwapVal) ||
-      !Number.isFinite(ema9Val) ||
-      !Number.isFinite(ema21Val) ||
-      !Number.isFinite(rsiVal) ||
-      vwapVal <= 0
-    ) {
-      continue;
-    }
-
-    // 3. Multi-Factor Confluence: Price > VWAP and EMA9 > EMA21
-    // (Ensures the RSI 50 cross happens in an established trend, not a counter-trend chop)
-    if (f.c[i] <= vwapVal || ema9Val <= ema21Val) continue;
-
-    // 4. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.25x
-    // (High-confluence setups require volume confirmation to avoid flat-market whipsaws)
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.25) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low6Val = Number.isFinite(f.low6[i]) && f.low6[i] > 0 ? f.low6[i] : f.l[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: 6-Bar Low - (0.15 * ATR)
-    stop[i] = low6Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface VwapEmaRsiComboConfig {
+  readonly fastEmaPeriod: number;
+  readonly slowEmaPeriod: number;
+  readonly rsiPeriod: number;
+  readonly minLongRsi: number;
+  readonly maxShortRsi: number;
+  readonly slAtrMult: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'VWAP_EMA_RSI_COMBO',
-  name: 'VWAP+EMA+RSI',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: momentumCombo,
-});
+export interface VwapEmaRsiComboConfigPatch {
+  readonly fastEmaPeriod?: number;
+  readonly slowEmaPeriod?: number;
+  readonly rsiPeriod?: number;
+  readonly minLongRsi?: number;
+  readonly maxShortRsi?: number;
+  readonly slAtrMult?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_VWAP_EMA_RSI_COMBO_CONFIG: VwapEmaRsiComboConfig =
+  Object.freeze({
+    fastEmaPeriod: 9,
+    slowEmaPeriod: 21,
+    rsiPeriod: 14,
+    minLongRsi: 55,
+    maxShortRsi: 45,
+    slAtrMult: 1.0,
+    t1R: 1.5,
+    t2R: 2.25,
+    t3R: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: VwapEmaRsiComboConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateVwapEmaRsiCombo(
+  ctx: StrategyContext,
+  patch?: VwapEmaRsiComboConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "VWAP_EMA_RSI_COMBO";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 22) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: VwapEmaRsiComboConfig = {
+    ...DEFAULT_VWAP_EMA_RSI_COMBO_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const vwapVal = sessionVwap(sliced)[barIndex];
+  const emaFast = ema(sliced.close, cfg.fastEmaPeriod)[barIndex];
+  const emaSlow = ema(sliced.close, cfg.slowEmaPeriod)[barIndex];
+  const rsiVal = rsi(sliced.close, cfg.rsiPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(vwapVal) ||
+    !Number.isFinite(emaFast) ||
+    !Number.isFinite(emaSlow) ||
+    !Number.isFinite(rsiVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "COMBO_INDICATORS_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong =
+    close > vwapVal && emaFast > emaSlow && rsiVal >= cfg.minLongRsi;
+  const isShort =
+    close < vwapVal && emaFast < emaSlow && rsiVal <= cfg.maxShortRsi;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_COMBO_CONFLUENCE" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], emaSlow) - atrVal * cfg.slAtrMult * 0.25
+      : Math.max(sliced.high[barIndex], emaSlow) + atrVal * cfg.slAtrMult * 0.25;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "VWAP + EMA + RSI Combo",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.81,
+    reasons: [direction === "LONG" ? "COMBO_BULL_CONFLUENCE" : "COMBO_BEAR_CONFLUENCE"],
+    metadata: { vwap: vwapVal, emaFast, emaSlow, rsi: rsiVal },
+  };
+}
+
+export function createVwapEmaRsiComboDescriptor(
+  patch?: VwapEmaRsiComboConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "VWAP_EMA_RSI_COMBO",
+    name: "VWAP + EMA + RSI Combo",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateVwapEmaRsiCombo(ctx, patch),
+  };
+}

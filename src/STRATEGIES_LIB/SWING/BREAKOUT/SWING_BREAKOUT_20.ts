@@ -1,93 +1,196 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_BREAKOUT_20.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_BREAKOUT_20.ts
- * 20-DAY DONCHIAN CHANNEL BREAKOUT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric 20-bar Donchian Channel (`dch`/`dcl`) breakout and
+ *   breakdown swing signals gated by `adx(sliced, 14).adx[barIndex]`,
+ *   strictly causal 1-bar shift, and structural R:R validation.
  *
- * Single Responsibility: Evaluates 20-Day Donchian Breakout strategy over
- * vectorized daily/swing FeatureFrame typed buffers. Triggers when price
- * closes above the prior 20-day high (hh20), validating macro uptrend alignment (200 SMA),
- * volume participation (> 1.2x 20-day avg volume), finite price checks,
- * and structural stop-loss anchored to the 10-day low + ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingBreakout20ConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Richard Donchian 20-Day Turtle Breakout System (System 1).
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC overhead.
- *   - LMAX Disruptor: Structural multi-day swing low protected SL.
+ * EXPORTS:
+ *   - Types: SwingBreakout20Config, SwingBreakout20ConfigPatch
+ *   - Constants: DEFAULT_SWING_BREAKOUT_20_CONFIG
+ *   - Functions: evaluateSwingBreakout20, createSwingBreakout20Descriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`donchianChannels`, `adx`, `atr`, `shiftArr`,
+ *     `sliceFeatureFrame`, `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  adx,
+  atr,
+  donchianChannels,
+  hasValidStructuralRR,
+  shiftArr,
+  sliceFeatureFrame,
+} from "../../CORE";
 
-/**
- * Evaluates 20-Day Breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingBreakout20(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 21) {
-    return { signal, stop };
-  }
-
-  for (let i = 20; i < n; i++) {
-    const hh20Val = f.hh20[i];
-
-    // 1. Finite Level Guard: Prior 20-day high must be valid and positive
-    if (!Number.isFinite(hh20Val) || hh20Val <= 0) {
-      continue;
-    }
-
-    // 2. Breakout Condition: Daily close must break above the prior 20-day high
-    if (f.c[i] <= hh20Val) {
-      continue;
-    }
-
-    // 3. Macro Trend Alignment: Must be in structural uptrend (Price > SMA200, SMA50 >= SMA200)
-    if (f.uptrend[i] !== 1) {
-      continue;
-    }
-
-    // 4. Volume Participation Guard: Daily volume must exceed 1.2x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.2 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Confirmed
-    signal[i] = 1;
-
-    // 6. Structural Protected Initial SL: Anchored to 10-day low with ATR buffer or 2.2x ATR cap
-    const ll10Val = f.ll10[i];
-    if (Number.isFinite(ll10Val) && ll10Val > 0 && ll10Val < f.c[i]) {
-      const structuralSl = ll10Val - 0.3 * curAtr;
-      const cappedSl = f.c[i] - 2.2 * curAtr;
-      stop[i] = Math.max(structuralSl, cappedSl);
-    } else {
-      stop[i] = f.c[i] - 2.0 * curAtr;
-    }
-  }
-
-  return { signal, stop };
+export interface SwingBreakout20Config {
+  readonly period: number;
+  readonly minAdx: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_BREAKOUT_20',
-  name: '20-day breakout',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingBreakout20,
-});
+export interface SwingBreakout20ConfigPatch {
+  readonly period?: number;
+  readonly minAdx?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_BREAKOUT_20_CONFIG: SwingBreakout20Config =
+  Object.freeze({
+    period: 20,
+    minAdx: 20,
+    slAtrBuffer: 0.25,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingBreakout20Config
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingBreakout20(
+  ctx: StrategyContext,
+  patch?: SwingBreakout20ConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_BREAKOUT_20";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 22) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingBreakout20Config = {
+    ...DEFAULT_SWING_BREAKOUT_20_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const dc = donchianChannels(sliced, cfg.period);
+  const priorDch = shiftArr(dc.dch, 1)[barIndex];
+  const priorDcl = shiftArr(dc.dcl, 1)[barIndex];
+  const priorMid = Number.isFinite(priorDch) && Number.isFinite(priorDcl)
+    ? 0.5 * (priorDch + priorDcl)
+    : NaN;
+
+  const adxVal = adx(sliced, 14).adx[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (
+    !Number.isFinite(priorDch) ||
+    !Number.isFinite(priorDcl) ||
+    !Number.isFinite(priorMid) ||
+    !Number.isFinite(adxVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
+  }
+  if (adxVal < cfg.minAdx) {
+    return { kind: "NONE", id, asOfMs, reason: "ADX_BELOW_THRESHOLD" };
+  }
+
+  const close = sliced.close[barIndex];
+  const prevClose = barIndex > 0 ? sliced.close[barIndex - 1] : close;
+  const isLong = close > priorDch && prevClose <= priorDch;
+  const isShort = close < priorDcl && prevClose >= priorDcl;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_DONCHIAN_20_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], priorMid) - atrVal * cfg.slAtrBuffer
+      : Math.max(sliced.high[barIndex], priorMid) + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "20-Bar Donchian Breakout",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: Math.min(0.92, 0.68 + (adxVal - cfg.minAdx) * 0.01),
+    reasons: [isLong ? "DCH_20_BREAK_LONG" : "DCL_20_BREAK_SHORT", `ADX_${adxVal.toFixed(0)}`],
+    metadata: { priorDch, priorDcl, priorMid, adx: adxVal },
+  };
+}
+
+export function createSwingBreakout20Descriptor(
+  patch?: SwingBreakout20ConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_BREAKOUT_20",
+    name: "20-Bar Donchian Breakout",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingBreakout20(ctx, patch),
+  };
+}

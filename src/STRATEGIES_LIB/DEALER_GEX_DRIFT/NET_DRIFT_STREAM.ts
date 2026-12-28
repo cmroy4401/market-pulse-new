@@ -1,148 +1,332 @@
 // src/STRATEGIES_LIB/DEALER_GEX_DRIFT/NET_DRIFT_STREAM.ts
-
-import type { ParsedContractSeries } from '../../DATA_HUB';
-import { marketParts } from '../../SHARED_LIB/SESSION';
-
 /**
  * ============================================================================
- * NET DRIFT & PREMIUM MONEY FLOW STREAM
- * Single Responsibility: Tracks cumulative Call vs Put premium money flow
- * strictly from real option chain volumes and prices.
+ * FILE: src/STRATEGIES_LIB/DEALER_GEX_DRIFT/NET_DRIFT_STREAM.ts — STEP 03 (#13)
+ * ============================================================================
+ * SINGLE RESPONSIBILITY:
+ *   Combines real outputs from `GEX_WALLS_ENGINE` (#10), `VANNA_VOL_EFFECT`
+ *   (#11), and `CHARM_WIND_DECAY` (#12) into a deterministic dealer drift
+ *   snapshot, flat `StructuralOverlayPayload` (`DEALER_GEX_DRIFT`), and
+ *   ready-to-register `OverlayStrategyDescriptor`. Zero trade boxes, zero UI.
  *
- * Logic Upgrade: Robust session reset and flow accumulation.
- * Safety: Returns empty history if no active quotes. No dummy points.
+ * INPUTS:
+ *   - `NetDriftStreamInput` (`symbol`, `timeframe`, `asOfMs`, `spot`,
+ *     `dteDays`, `lotSize`, real strike rows, optional `ivShockPts`,
+ *     `hoursToExpiry`, `riskFreeRate`, `dividendYield`, `dealerSign`)
+ *   - Contracts from `../CORE` and engines #10–#12
  *
- * Pure Math. Zero UI. Zero Fake Data.
+ * EXPORTS:
+ *   - Types: NetDriftStreamInput, NetDriftSnapshot, DealerGexContext
+ *   - Functions: computeNetDriftStream, toDealerGexOverlayPayload,
+ *     createDealerGexOverlayDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless aggregator).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE`, `GEX_WALLS_ENGINE.ts` (#10),
+ *     `VANNA_VOL_EFFECT.ts` (#11), `CHARM_WIND_DECAY.ts` (#12)
+ *   - Downstream: `index.ts` (#14), `CORE/STRATEGY_REGISTRY.ts` (#07),
+ *     `CORE/STRATEGY_SELECTOR.ts` (#08)
  * ============================================================================
  */
 
-export interface NetDriftPoint {
-  time: number;
-  callMoneyFlow: number; // Lakhs
-  putMoneyFlow: number;  // Lakhs
-  netDrift: number;
+import type {
+  OverlayDataRecord,
+  OverlayStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  StructuralOverlayPayload,
+} from "../CORE";
+import type { CharmExpiryRisk, GexChainInput, GexRegime } from "./GEX_WALLS_ENGINE";
+import { computeGexWalls } from "./GEX_WALLS_ENGINE";
+import type { VannaChainInput } from "./VANNA_VOL_EFFECT";
+import { computeVannaEffect } from "./VANNA_VOL_EFFECT";
+import type { CharmChainInput } from "./CHARM_WIND_DECAY";
+import { computeCharmDecay } from "./CHARM_WIND_DECAY";
+
+/** Combined strike row accepted by all three GEX drift engines. */
+export interface NetDriftStrikeRow {
+  readonly strike: number;
+  readonly callOi: number;
+  readonly putOi: number;
+  readonly callIv: number;
+  readonly putIv: number;
+  readonly callVolume?: number;
+  readonly putVolume?: number;
 }
 
-export interface NetDriftReport {
-  symbol: string;
-  dateKey: string;
-  hasRealFlow: boolean;
-  currentCallFlow: number;
-  currentPutFlow: number;
-  netDrift: number;
-  driftBias:
-    | 'CALLS_BUYING_UP'
-    | 'PUTS_BUYING_UP'
-    | 'FLAT_NO_CONVICTION'
-    | 'UNAVAILABLE';
-  seriesHistory: NetDriftPoint[];
+/** Input envelope for `computeNetDriftStream`. */
+export interface NetDriftStreamInput {
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly asOfMs: number;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly lotSize: number;
+  readonly rows: readonly NetDriftStrikeRow[];
+  readonly ivShockPts?: number;
+  readonly hoursToExpiry?: number;
+  readonly riskFreeRate?: number;
+  readonly dividendYield?: number;
+  readonly dealerSign?: number;
+  readonly calmNetGexThreshold?: number;
 }
 
-class NetDriftStreamTracker {
-  private history = new Map<string, NetDriftPoint[]>();
-  private lastDate = new Map<string, string>();
+/** Deterministic dealer drift snapshot combining Gamma, Vanna, and Charm. */
+export interface NetDriftSnapshot {
+  readonly available: boolean;
+  readonly regime: GexRegime;
+  readonly expiryRisk: CharmExpiryRisk;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly lotSize: number;
+  readonly validStrikeCount: number;
+  readonly netGex: number;
+  readonly callWall: number | null;
+  readonly putWall: number | null;
+  readonly zeroGamma: number | null;
+  readonly spotToFlipPct: number | null;
+  readonly netVanna: number;
+  readonly projectedVannaShares: number;
+  readonly netCharm: number;
+  readonly projectedCharmShares: number;
+  readonly biasScore: number;
+}
 
-  public calculateSnapshot(
-    series: ParsedContractSeries,
-    nowMs = Date.now()
-  ): NetDriftReport {
-    const sym = series.symbol.toUpperCase();
-    const today = marketParts(nowMs).dateKey;
+/** Optional metadata bag carried on `StrategyContext` for overlay evaluation. */
+export interface DealerGexContext extends StrategyContext {
+  readonly optionChain?: {
+    readonly spot: number;
+    readonly dteDays: number;
+    readonly lotSize: number;
+    readonly rows: readonly NetDriftStrikeRow[];
+    readonly ivShockPts?: number;
+    readonly hoursToExpiry?: number;
+    readonly riskFreeRate?: number;
+    readonly dividendYield?: number;
+    readonly dealerSign?: number;
+  };
+}
 
-    // Session Reset
-    if (this.lastDate.get(sym) !== today) {
-      this.lastDate.set(sym, today);
-      this.history.set(sym, []);
-    }
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
+}
 
-    // A missing/invalid lot size must not be replaced with an invented lot.
-    const lot = Number.isSafeInteger(series.lot) && series.lot > 0
-      ? series.lot
-      : null;
+function clamp(v: number, min: number, max: number): number {
+  if (v < min) return min;
+  if (v > max) return max;
+  return v;
+}
+/**
+ * Computes a unified dealer drift snapshot from `GEX_WALLS_ENGINE`,
+ * `VANNA_VOL_EFFECT`, and `CHARM_WIND_DECAY` using strictly real inputs.
+ */
+export function computeNetDriftStream(
+  input: NetDriftStreamInput
+): NetDriftSnapshot {
+  const gexInput: GexChainInput = {
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    asOfMs: input.asOfMs,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    rows: input.rows,
+    riskFreeRate: input.riskFreeRate,
+    dividendYield: input.dividendYield,
+    dealerGammaSign: input.dealerSign,
+    calmNetGexThreshold: input.calmNetGexThreshold,
+  };
+  const gex = computeGexWalls(gexInput);
 
-    let cFlow = 0;
-    let pFlow = 0;
-    let active = 0;
-
-    for (const q of series.quotes) {
-      // All inputs must be present and valid. A missing previous close is
-      // not replaced with LTP, which would create a false zero price change.
-      if (
-        lot === null ||
-        q.volume === null || !Number.isFinite(q.volume) || q.volume <= 0 ||
-        q.ltp === null || !Number.isFinite(q.ltp) || q.ltp <= 0 ||
-        q.prevClose === null || !Number.isFinite(q.prevClose) || q.prevClose <= 0
-      ) continue;
-
-      active++;
-
-      const base = q.prevClose;
-      const delta = q.ltp - base;
-      const rupees = delta * q.volume * lot;
-
-      if (q.side === 'CE') cFlow += rupees;
-      else pFlow += rupees;
-    }
-
-    const hist = this.history.get(sym) || [];
-
-    if (active === 0) {
-      return {
-        symbol: sym,
-        dateKey: today,
-        hasRealFlow: false,
-        currentCallFlow: 0,
-        currentPutFlow: 0,
-        netDrift: 0,
-        driftBias: 'UNAVAILABLE',
-        seriesHistory: [...hist]
-      };
-    }
-
-    const cL = round2(cFlow / 100000);
-    const pL = round2(pFlow / 100000);
-    const net = round2(cL - pL);
-
-    // Bucket to minute
-    const bucket = Math.floor(nowMs / 60000) * 60;
-    const pt: NetDriftPoint = {
-      time: bucket,
-      callMoneyFlow: cL,
-      putMoneyFlow: pL,
-      netDrift: net
-    };
-
-    const last = hist[hist.length - 1];
-
-    if (last && last.time === bucket) {
-      hist[hist.length - 1] = pt;
-    } else {
-      hist.push(pt);
-      if (hist.length > 375) hist.shift(); // Max 1 day of 1-min bars
-    }
-
-    this.history.set(sym, hist);
-
-    // These labels describe this heuristic, not verified trade-side buying.
-    let bias: NetDriftReport['driftBias'] = 'FLAT_NO_CONVICTION';
-    if (net >= 1.5) bias = 'CALLS_BUYING_UP';
-    else if (net <= -1.5) bias = 'PUTS_BUYING_UP';
-
+  if (!gex.available) {
     return {
-      symbol: sym,
-      dateKey: today,
-      hasRealFlow: true,
-      currentCallFlow: cL,
-      currentPutFlow: pL,
-      netDrift: net,
-      driftBias: bias,
-      seriesHistory: [...hist]
+      available: false,
+      regime: "UNAVAILABLE",
+      expiryRisk: "UNAVAILABLE",
+      spot: input.spot,
+      dteDays: input.dteDays,
+      lotSize: input.lotSize,
+      validStrikeCount: 0,
+      netGex: 0,
+      callWall: null,
+      putWall: null,
+      zeroGamma: null,
+      spotToFlipPct: null,
+      netVanna: 0,
+      projectedVannaShares: 0,
+      netCharm: 0,
+      projectedCharmShares: 0,
+      biasScore: 0,
     };
   }
+
+  const hasShock =
+    input.ivShockPts !== undefined && Number.isFinite(input.ivShockPts);
+  const vannaInput: VannaChainInput = {
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    asOfMs: input.asOfMs,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    ivShockPts: hasShock ? (input.ivShockPts as number) : 0,
+    rows: input.rows,
+    riskFreeRate: input.riskFreeRate,
+    dividendYield: input.dividendYield,
+    dealerPositionSign: input.dealerSign,
+  };
+  const vanna = hasShock ? computeVannaEffect(vannaInput) : null;
+
+  const charmInput: CharmChainInput = {
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    asOfMs: input.asOfMs,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    rows: input.rows,
+    hoursToExpiry: input.hoursToExpiry,
+    riskFreeRate: input.riskFreeRate,
+    dividendYield: input.dividendYield,
+    dealerPositionSign: input.dealerSign,
+  };
+  const charm = computeCharmDecay(charmInput);
+
+  const spotToFlipPct =
+    gex.zeroGamma !== null && isPosFinite(input.spot)
+      ? ((input.spot - gex.zeroGamma) / input.spot) * 100
+      : null;
+
+  const gexScale =
+    Math.abs(gex.totalCallGex) + Math.abs(gex.totalPutGex) > 0
+      ? gex.netGex / (Math.abs(gex.totalCallGex) + Math.abs(gex.totalPutGex))
+      : 0;
+
+  const vannaShares = vanna && vanna.available ? vanna.projectedHedgeShares : 0;
+  const charmShares = charm.available ? charm.projectedDecayShares : 0;
+  const flowScale =
+    Math.abs(vannaShares) + Math.abs(charmShares) > 0
+      ? (vannaShares + charmShares) /
+        (Math.abs(vannaShares) + Math.abs(charmShares))
+      : 0;
+
+  const biasScore = clamp(0.65 * gexScale + 0.35 * flowScale, -1, 1);
+
+  return {
+    available: true,
+    regime: gex.regime,
+    expiryRisk: charm.available ? charm.expiryRisk : "UNAVAILABLE",
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    validStrikeCount: gex.validStrikeCount,
+    netGex: gex.netGex,
+    callWall: gex.callWall,
+    putWall: gex.putWall,
+    zeroGamma: gex.zeroGamma,
+    spotToFlipPct,
+    netVanna: vanna && vanna.available ? vanna.netVanna : 0,
+    projectedVannaShares: vannaShares,
+    netCharm: charm.available ? charm.netCharm : 0,
+    projectedCharmShares: charmShares,
+    biasScore,
+  };
 }
 
-function round2(v: number): number {
-  return Math.round(v * 100) / 100;
+/** Converts `NetDriftSnapshot` into a flat `DEALER_GEX_DRIFT` overlay payload. */
+export function toDealerGexOverlayPayload(
+  input: NetDriftStreamInput,
+  snapshot: NetDriftSnapshot,
+  id: string = "DEALER_GEX_DRIFT",
+  name: string = "Dealer GEX Drift"
+): StructuralOverlayPayload {
+  const data: OverlayDataRecord = {
+    regime: snapshot.regime,
+    available: snapshot.available,
+    expiryRisk: snapshot.expiryRisk,
+    netGex: snapshot.available ? snapshot.netGex : null,
+    callWall: snapshot.callWall,
+    putWall: snapshot.putWall,
+    zeroGamma: snapshot.zeroGamma,
+    spotToFlipPct: snapshot.spotToFlipPct,
+    netVanna: snapshot.available ? snapshot.netVanna : null,
+    netCharm: snapshot.available ? snapshot.netCharm : null,
+    biasScore: snapshot.available ? snapshot.biasScore : null,
+    validStrikeCount: snapshot.validStrikeCount,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "DEALER_GEX_DRIFT",
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    asOfMs: input.asOfMs,
+    data,
+  };
 }
 
-export const netDriftStream = new NetDriftStreamTracker();
+/** Creates an `OverlayStrategyDescriptor` ready for `CORE/STRATEGY_REGISTRY`. */
+export function createDealerGexOverlayDescriptor(
+  id: string = "DEALER_GEX_DRIFT",
+  name: string = "Dealer GEX Drift",
+  defaultEnabled: boolean = true
+): OverlayStrategyDescriptor {
+  return {
+    id,
+    name,
+    category: "OVERLAY",
+    group: "OVERLAY",
+    overlayType: "DEALER_GEX_DRIFT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m", "1h", "1d"],
+    minStructuralRR: 0,
+    defaultEnabled,
+    evaluate: (
+      ctx: StrategyContext
+    ): StructuralOverlayPayload | StrategyNeutralResult => {
+      const ext = ctx as DealerGexContext;
+      const chain = ext.optionChain;
+      if (!chain) {
+        return {
+          kind: "NONE",
+          id,
+          symbol: ctx.symbol,
+          timeframe: ctx.timeframe,
+          asOfMs: ctx.asOfMs,
+          reason: "OPTION_CHAIN_UNAVAILABLE",
+        };
+      }
+
+      const streamInput: NetDriftStreamInput = {
+        symbol: ctx.symbol,
+        timeframe: ctx.timeframe,
+        asOfMs: ctx.asOfMs,
+        spot: chain.spot,
+        dteDays: chain.dteDays,
+        lotSize: chain.lotSize,
+        rows: chain.rows,
+        ivShockPts: chain.ivShockPts,
+        hoursToExpiry: chain.hoursToExpiry,
+        riskFreeRate: chain.riskFreeRate,
+        dividendYield: chain.dividendYield,
+        dealerSign: chain.dealerSign,
+      };
+      const snap = computeNetDriftStream(streamInput);
+      if (!snap.available) {
+        return {
+          kind: "NONE",
+          id,
+          symbol: ctx.symbol,
+          timeframe: ctx.timeframe,
+          asOfMs: ctx.asOfMs,
+          reason: "GEX_DRIFT_UNAVAILABLE",
+        };
+      }
+      return toDealerGexOverlayPayload(streamInput, snap, id, name);
+    },
+  };
+}

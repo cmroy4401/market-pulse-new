@@ -1,25 +1,77 @@
 // src/STRATEGIES_LIB/CORE/FEATURE_BUILDER.ts
 /**
  * ============================================================================
- * FILE: src/STRATEGIES_LIB/CORE/FEATURE_BUILDER.ts — STEP 03 (FILE 01/90)
- * VECTORIZED FEATURE FRAME, SYMMETRIC MIRROR & OVERLAY VS SIGNAL CONTRACTS
+ * FILE: src/STRATEGIES_LIB/CORE/FEATURE_BUILDER.ts
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Foundation columnar TypedArray FeatureFrame builder, IST (+05:30) session
+ *   segmentation, zero-copy Walk-Forward slicing, positive-anchor candle
+ *   mirroring, structural R:R gate, and compile-time Overlay vs Signal locks.
+ *   Contains ZERO indicators and ZERO candlestick pattern logic.
  *
- * Single Responsibility: Establish the locked shared contracts and vectorized
- * `Float64Array` `FeatureFrame` builder for `src/STRATEGIES_LIB/`, enforcing
- * compile-time separation between permanent structural overlays (no boxes) and
- * box-eligible trade signals (`rr >= 1.5`).
+ * INPUTS:
+ *   - Raw OhlcCandle series (from DATA_HUB candle caches / APIs)
+ *   - Optional FeatureFrameConfigPatch overrides
  *
- * Zero-Copy Performance: Uses `Float64Array` / `Uint8Array` buffers and
- * zero-copy `subarray` slicing for walk-forward windows.
+ * EXPORTS:
+ *   - Types: TradeSide, MarketRegime, StrategyCategory, StructuralOverlayType,
+ *     OverlayDataValue, OverlayDataRecord, SignalMetaRecord, OhlcCandle,
+ *     TargetLevel, StructuralOverlayPayload, BoxEligibleSignal,
+ *     StrategyNeutralResult, StrategyEvaluationResult, FeatureFrameConfig,
+ *     FeatureFrameConfigPatch, FeatureFrameInput, FeatureFrame, StrategyContext,
+ *     IstSessionConstants
+ *   - Constants: DEFAULT_FEATURE_CONFIG, IST_SESSION_CONSTANTS
+ *   - Pure Functions: toIstDayKey, toIstMinuteOfDay, buildFeatureFrame,
+ *     sliceFeatureFrame, mirrorCandles, hasValidStructuralRR
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, side-effect-free module).
+ *
+ * CONNECTED MODULES:
+ *   - Downstream consumers: CORE/INCREMENTAL_INDICATORS.ts (#02),
+ *     CORE/CANDLE_PATTERNS.ts (#03), CORE/BACKTESTER.ts (#04),
+ *     CORE/RESEARCH_NOTE.ts (#06), CORE/STRATEGY_REGISTRY.ts (#07),
+ *     CORE/STRATEGY_SELECTOR.ts (#08), DEALER_GEX_DRIFT (#10–#14),
+ *     VOLUME_PROFILE_ENGINE (#15–#20), MARKET_PROFILE_TPO (#21–#27),
+ *     INTRADAY (#28–#63), SWING (#64–#89).
  * ============================================================================
  */
 
-export type TradeSide = 'LONG' | 'SHORT';
-export type MarketRegime = 'TREND' | 'RANGE' | 'SQUEEZE' | 'VOLATILE' | 'UNKNOWN';
-export type StrategyCategory = 'OVERLAY' | 'INTRADAY' | 'SWING';
+/** Directional side for box-eligible trade setups (symmetric CE/PE support). */
+export type TradeSide = "LONG" | "SHORT";
 
+/** Canonical market regime classification consumed by strategy selectors. */
+export type MarketRegime =
+  | "TRENDING_UP"
+  | "TRENDING_DOWN"
+  | "RANGING"
+  | "VOLATILE_EXPANSION"
+  | "VOLATILE_COMPRESSION"
+  | "UNKNOWN";
+
+/** High-level module category across STRATEGIES_LIB. */
+export type StrategyCategory = "OVERLAY" | "INTRADAY" | "SWING";
+
+/** Permanent left-side / sub-pane structural overlay families (zero boxes ever). */
+export type StructuralOverlayType =
+  | "DEALER_GEX_DRIFT"
+  | "VOLUME_PROFILE_ENGINE"
+  | "MARKET_PROFILE_TPO";
+
+/** Primitive scalar value allowed in flat overlay/signal metadata records. */
+export type OverlayDataValue = number | string | boolean | null | undefined;
+
+/** Flat key-value map for structural overlay payload metrics (mobile-safe alias). */
+export interface OverlayDataRecord {
+  readonly [key: string]: OverlayDataValue;
+}
+
+/** Flat key-value map for optional box-eligible signal diagnostics. */
+export interface SignalMetaRecord {
+  readonly [key: string]: OverlayDataValue;
+}
+
+/** Raw spot OHLCV bar input compatible with DATA_HUB candle buffers. */
 export interface OhlcCandle {
   readonly timestampMs: number;
   readonly open: number;
@@ -29,74 +81,126 @@ export interface OhlcCandle {
   readonly volume: number;
 }
 
+/** Single structured take-profit milestone on a box-eligible trade setup. */
 export interface TargetLevel {
-  readonly label: 'T1' | 'T2' | 'T3';
+  readonly label: "T1" | "T2" | "T3";
   readonly price: number;
   readonly rr: number;
+  readonly allocationPct?: number;
 }
 
 /**
- * Permanent structural overlay payload (Files #10–#26).
- * Omits `entry`, `sl`, `target`, and `rr` — zero boxes ever.
+ * Permanent structural overlay output contract.
+ * Compile-time `never` guards make it impossible to attach R:R box fields
+ * (entry, sl, protectedSl, target, targets, rr) to GEX, VP, or TPO engines.
  */
 export interface StructuralOverlayPayload {
-  readonly kind: 'OVERLAY';
-  readonly engineId: string;
+  readonly kind: "OVERLAY";
+  readonly id: string;
+  readonly name: string;
+  readonly overlayType: StructuralOverlayType;
   readonly symbol: string;
+  readonly timeframe: string;
   readonly asOfMs: number;
-  readonly levels: ReadonlyArray<number>;
-  readonly regime: MarketRegime;
-  readonly metrics: Readonly<Record<string, number>>;
+  readonly data: OverlayDataRecord;
+  readonly entry?: never;
+  readonly sl?: never;
+  readonly protectedSl?: never;
+  readonly target?: never;
+  readonly targets?: never;
+  readonly rr?: never;
 }
 
 /**
- * Box-eligible signal payload (Files #28–#87).
+ * Box-eligible signal contract returned exclusively by INTRADAY (32) and
+ * SWING (23) strategies after passing causal close and structural rr >= 1.5.
  */
 export interface BoxEligibleSignal {
-  readonly kind: 'SIGNAL';
-  readonly strategyId: string;
-  readonly category: 'INTRADAY' | 'SWING';
+  readonly kind: "SIGNAL";
+  readonly id: string;
+  readonly name: string;
+  readonly category: "INTRADAY" | "SWING";
   readonly symbol: string;
+  readonly timeframe: string;
   readonly asOfMs: number;
+  readonly barIndex: number;
   readonly direction: TradeSide;
   readonly entry: number;
   readonly protectedSl: number;
-  readonly targets: ReadonlyArray<TargetLevel>;
+  readonly targets: readonly TargetLevel[];
   readonly rr: number;
   readonly confidence: number;
-  readonly reasons: ReadonlyArray<string>;
+  readonly reasons: readonly string[];
+  readonly metadata?: SignalMetaRecord;
 }
 
+/** Explicit non-signal evaluation outcome when conditions or real data are absent. */
 export interface StrategyNeutralResult {
-  readonly kind: 'NONE';
+  readonly kind: "NONE";
   readonly id: string;
   readonly asOfMs: number;
   readonly reason: string;
 }
 
+/** Exhaustive discriminated union for all strategy and overlay evaluations. */
 export type StrategyEvaluationResult =
   | StructuralOverlayPayload
   | BoxEligibleSignal
   | StrategyNeutralResult;
 
+/** Immutable IST session timing constants (Indian equity & F&O spot hours). */
+export interface IstSessionConstants {
+  readonly OFFSET_MS: number;
+  readonly MS_PER_MINUTE: number;
+  readonly MS_PER_DAY: number;
+  readonly MINUTES_PER_DAY: number;
+  readonly MARKET_OPEN_MIN: number;
+  readonly ORB_15_END_MIN: number;
+  readonly ORB_30_END_MIN: number;
+  readonly AFTERNOON_START_MIN: number;
+  readonly EOD_SQUARE_OFF_MIN: number;
+  readonly MARKET_CLOSE_MIN: number;
+}
+
+/** Configuration parameters governing FeatureFrame construction and R:R gates. */
 export interface FeatureFrameConfig {
   readonly minStructuralRR: number;
-  readonly sessionGapMultiplier: number;
-  readonly fallbackAtr: number;
+  readonly istOffsetMs: number;
+  readonly sessionOpenMin: number;
+  readonly sessionCloseMin: number;
+  readonly eodSquareOffMin: number;
+  readonly mirrorHeadroomRatio: number;
 }
 
+/** Optional partial overrides accepted by buildFeatureFrame. */
+export interface FeatureFrameConfigPatch {
+  readonly minStructuralRR?: number;
+  readonly istOffsetMs?: number;
+  readonly sessionOpenMin?: number;
+  readonly sessionCloseMin?: number;
+  readonly eodSquareOffMin?: number;
+  readonly mirrorHeadroomRatio?: number;
+}
+
+/** Input envelope for constructing a vectorized columnar FeatureFrame. */
 export interface FeatureFrameInput {
   readonly symbol: string;
-  readonly timeframeSec: number;
-  readonly candles: ReadonlyArray<OhlcCandle>;
-  readonly config?: Partial<FeatureFrameConfig>;
+  readonly timeframe: string;
+  readonly candles: readonly OhlcCandle[];
+  readonly config?: FeatureFrameConfigPatch;
 }
 
+/**
+ * Columnar Structure-of-Arrays (SoA) TypedArray container shared across all
+ * indicators, patterns, backtester windows, and 55 strategy evaluators.
+ * Invalid bars are preserved as NaN with `validMask[i] === 0` (zero fake data).
+ */
 export interface FeatureFrame {
   readonly symbol: string;
-  readonly timeframeSec: number;
+  readonly timeframe: string;
   readonly length: number;
-  readonly istDayKeys: ReadonlyArray<string>;
+  readonly validCandleCount: number;
+  readonly config: FeatureFrameConfig;
   readonly timestampsMs: Float64Array;
   readonly open: Float64Array;
   readonly high: Float64Array;
@@ -107,72 +211,210 @@ export interface FeatureFrame {
   readonly tr: Float64Array;
   readonly logRet: Float64Array;
   readonly sessionBreakMask: Uint8Array;
-  readonly validCandleCount: number;
-  readonly config: FeatureFrameConfig;
+  readonly istDayKeys: Int32Array;
+  readonly istMinutes: Int32Array;
+  readonly barInDay: Int32Array;
+  readonly isFirstBar: Uint8Array;
+  readonly isLastBar: Uint8Array;
+  readonly validMask: Uint8Array;
 }
 
+/** Unified read-only evaluation context passed into strategy and selector modules. */
 export interface StrategyContext {
-  readonly symbol: string;
-  readonly spotPrice: number;
   readonly frame: FeatureFrame;
-  readonly overlays?: ReadonlyArray<StructuralOverlayPayload>;
+  readonly evalIndex: number;
+  readonly regime: MarketRegime;
+  readonly overlays?: readonly StructuralOverlayPayload[];
+  readonly minStructuralRR?: number;
+  readonly spotPrice?: number;
+  readonly benchmarkFrame?: FeatureFrame;
 }
 
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-export const DEFAULT_FEATURE_CONFIG: FeatureFrameConfig = Object.freeze({
-  minStructuralRR: 1.5,
-  sessionGapMultiplier: 4,
-  fallbackAtr: 0,
+/** Canonical NSE/BSE IST (+05:30) timing constants (555 = 09:15 IST). */
+export const IST_SESSION_CONSTANTS: IstSessionConstants = Object.freeze({
+  OFFSET_MS: 19_800_000,
+  MS_PER_MINUTE: 60_000,
+  MS_PER_DAY: 86_400_000,
+  MINUTES_PER_DAY: 1_440,
+  MARKET_OPEN_MIN: 555,
+  ORB_15_END_MIN: 570,
+  ORB_30_END_MIN: 585,
+  AFTERNOON_START_MIN: 810,
+  EOD_SQUARE_OFF_MIN: 915,
+  MARKET_CLOSE_MIN: 930,
 });
 
-export function toIstDayKey(timestampMs: number): string {
-  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return 'INVALID';
-  const istDate = new Date(timestampMs + IST_OFFSET_MS);
-  const year = istDate.getUTCFullYear();
-  const month = String(istDate.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(istDate.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+/** Default FeatureFrame configuration enforcing structural R:R >= 1.5. */
+export const DEFAULT_FEATURE_CONFIG: FeatureFrameConfig = Object.freeze({
+  minStructuralRR: 1.5,
+  istOffsetMs: IST_SESSION_CONSTANTS.OFFSET_MS,
+  sessionOpenMin: IST_SESSION_CONSTANTS.MARKET_OPEN_MIN,
+  sessionCloseMin: IST_SESSION_CONSTANTS.MARKET_CLOSE_MIN,
+  eodSquareOffMin: IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN,
+  mirrorHeadroomRatio: 1.1,
+});
+
+/**
+ * Converts a UTC epoch millisecond timestamp into an IST (+05:30) integer
+ * calendar key in `YYYYMMDD` format using O(1) allocation-free civil arithmetic.
+ * Returns `0` when `timestampMs` is not finite.
+ */
+export function toIstDayKey(
+  timestampMs: number,
+  istOffsetMs: number = IST_SESSION_CONSTANTS.OFFSET_MS
+): number {
+  if (!Number.isFinite(timestampMs) || !Number.isFinite(istOffsetMs)) {
+    return 0;
+  }
+
+  const shiftedMs = timestampMs + istOffsetMs;
+  const daysSinceEpoch = Math.floor(shiftedMs / IST_SESSION_CONSTANTS.MS_PER_DAY);
+  const z = daysSinceEpoch + 719_468;
+  const era = Math.floor((z >= 0 ? z : z - 146_096) / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.floor(
+    (doe -
+      Math.floor(doe / 1_460) +
+      Math.floor(doe / 36_524) -
+      Math.floor(doe / 146_096)) /
+      365
+  );
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  const year = y + (month <= 2 ? 1 : 0);
+
+  return year * 10_000 + month * 100 + day;
 }
 
-function sanitizePrice(value: number, fallback: number): number {
-  return Number.isFinite(value) && value > 0 ? value : fallback;
-}
+/**
+ * Converts a UTC epoch millisecond timestamp into IST minute-of-day `[0..1439]`,
+ * where `555 = 09:15 IST`, `915 = 15:15 IST`, and `930 = 15:30 IST`.
+ * Returns `-1` when `timestampMs` is not finite.
+ */
+export function toIstMinuteOfDay(
+  timestampMs: number,
+  istOffsetMs: number = IST_SESSION_CONSTANTS.OFFSET_MS
+): number {
+  if (!Number.isFinite(timestampMs) || !Number.isFinite(istOffsetMs)) {
+    return -1;
+  }
 
-function sanitizeVolume(value: number): number {
-  return Number.isFinite(value) && value >= 0 ? value : 0;
+  const msPerDay = IST_SESSION_CONSTANTS.MS_PER_DAY;
+  const shiftedMs = timestampMs + istOffsetMs;
+  const dayMs = ((shiftedMs % msPerDay) + msPerDay) % msPerDay;
+  return Math.floor(dayMs / IST_SESSION_CONSTANTS.MS_PER_MINUTE);
 }
-export function buildFeatureFrame(input: FeatureFrameInput): FeatureFrame {
+/**
+ * Merges optional FeatureFrameConfigPatch values onto DEFAULT_FEATURE_CONFIG
+ * with strict finite numeric validation.
+ */
+function resolveFeatureConfig(
+  patch?: FeatureFrameConfigPatch
+): FeatureFrameConfig {
+  if (!patch) {
+    return DEFAULT_FEATURE_CONFIG;
+  }
+
   const minStructuralRR =
-    input.config?.minStructuralRR !== undefined &&
-    Number.isFinite(input.config.minStructuralRR) &&
-    input.config.minStructuralRR > 0
-      ? input.config.minStructuralRR
+    patch.minStructuralRR !== undefined &&
+    Number.isFinite(patch.minStructuralRR) &&
+    patch.minStructuralRR > 0
+      ? patch.minStructuralRR
       : DEFAULT_FEATURE_CONFIG.minStructuralRR;
 
-  const sessionGapMultiplier =
-    input.config?.sessionGapMultiplier !== undefined &&
-    Number.isFinite(input.config.sessionGapMultiplier) &&
-    input.config.sessionGapMultiplier > 0
-      ? input.config.sessionGapMultiplier
-      : DEFAULT_FEATURE_CONFIG.sessionGapMultiplier;
+  const istOffsetMs =
+    patch.istOffsetMs !== undefined && Number.isFinite(patch.istOffsetMs)
+      ? patch.istOffsetMs
+      : DEFAULT_FEATURE_CONFIG.istOffsetMs;
 
-  const fallbackAtr =
-    input.config?.fallbackAtr !== undefined &&
-    Number.isFinite(input.config.fallbackAtr) &&
-    input.config.fallbackAtr >= 0
-      ? input.config.fallbackAtr
-      : DEFAULT_FEATURE_CONFIG.fallbackAtr;
+  const sessionOpenMin =
+    patch.sessionOpenMin !== undefined &&
+    Number.isFinite(patch.sessionOpenMin) &&
+    patch.sessionOpenMin >= 0 &&
+    patch.sessionOpenMin < IST_SESSION_CONSTANTS.MINUTES_PER_DAY
+      ? Math.trunc(patch.sessionOpenMin)
+      : DEFAULT_FEATURE_CONFIG.sessionOpenMin;
 
-  const config: FeatureFrameConfig = Object.freeze({
+  const sessionCloseMin =
+    patch.sessionCloseMin !== undefined &&
+    Number.isFinite(patch.sessionCloseMin) &&
+    patch.sessionCloseMin >= 0 &&
+    patch.sessionCloseMin < IST_SESSION_CONSTANTS.MINUTES_PER_DAY
+      ? Math.trunc(patch.sessionCloseMin)
+      : DEFAULT_FEATURE_CONFIG.sessionCloseMin;
+
+  const eodSquareOffMin =
+    patch.eodSquareOffMin !== undefined &&
+    Number.isFinite(patch.eodSquareOffMin) &&
+    patch.eodSquareOffMin >= 0 &&
+    patch.eodSquareOffMin < IST_SESSION_CONSTANTS.MINUTES_PER_DAY
+      ? Math.trunc(patch.eodSquareOffMin)
+      : DEFAULT_FEATURE_CONFIG.eodSquareOffMin;
+
+  const mirrorHeadroomRatio =
+    patch.mirrorHeadroomRatio !== undefined &&
+    Number.isFinite(patch.mirrorHeadroomRatio) &&
+    patch.mirrorHeadroomRatio > 1.0
+      ? patch.mirrorHeadroomRatio
+      : DEFAULT_FEATURE_CONFIG.mirrorHeadroomRatio;
+
+  return Object.freeze({
     minStructuralRR,
-    sessionGapMultiplier,
-    fallbackAtr,
+    istOffsetMs,
+    sessionOpenMin,
+    sessionCloseMin,
+    eodSquareOffMin,
+    mirrorHeadroomRatio,
   });
+}
 
+/**
+ * Validates strict OHLCV structural integrity for a single spot candle.
+ * Zero volume (`volume === 0`) is permitted for spot indices; negative volume
+ * or non-positive/inverted OHLC bounds are rejected without fabricating data.
+ */
+function isValidOhlcCandle(c: OhlcCandle): boolean {
+  if (
+    !Number.isFinite(c.timestampMs) ||
+    !Number.isFinite(c.open) ||
+    !Number.isFinite(c.high) ||
+    !Number.isFinite(c.low) ||
+    !Number.isFinite(c.close) ||
+    !Number.isFinite(c.volume)
+  ) {
+    return false;
+  }
+
+  if (c.open <= 0 || c.high <= 0 || c.low <= 0 || c.close <= 0 || c.volume < 0) {
+    return false;
+  }
+
+  if (c.high < c.low || c.high < c.open || c.high < c.close) {
+    return false;
+  }
+
+  if (c.low > c.open || c.low > c.close) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Builds an immutable columnar TypedArray FeatureFrame in a single O(n) pass.
+ * Computes foundational price geometry (`typicalPrice`, `tr`, `logRet`) and
+ * IST (+05:30) session boundary masks (`sessionBreakMask`, `istDayKeys`,
+ * `istMinutes`, `barInDay`, `isFirstBar`, `isLastBar`).
+ * Invalid bars are left as `NaN` with `validMask[i] = 0` (zero fake injection).
+ */
+export function buildFeatureFrame(input: FeatureFrameInput): FeatureFrame {
   const candles = input.candles;
   const n = candles.length;
+  const config = resolveFeatureConfig(input.config);
+  const istOffsetMs = config.istOffsetMs;
 
   const timestampsMs = new Float64Array(n);
   const open = new Float64Array(n);
@@ -183,81 +425,110 @@ export function buildFeatureFrame(input: FeatureFrameInput): FeatureFrame {
   const typicalPrice = new Float64Array(n);
   const tr = new Float64Array(n);
   const logRet = new Float64Array(n);
+
+  const istDayKeys = new Int32Array(n);
+  const istMinutes = new Int32Array(n);
+  const barInDay = new Int32Array(n);
+
   const sessionBreakMask = new Uint8Array(n);
-  const istDayKeys: string[] = new Array<string>(n);
+  const isFirstBar = new Uint8Array(n);
+  const isLastBar = new Uint8Array(n);
+  const validMask = new Uint8Array(n);
 
-  const expectedGapMs = Math.max(1000, input.timeframeSec * 1000);
-  const gapThresholdMs = expectedGapMs * config.sessionGapMultiplier;
-
-  let prevClose = 0;
-  let prevDayKey = '';
-  let prevTs = 0;
   let validCandleCount = 0;
+  let prevValidClose = NaN;
+  let hasPrevValidClose = false;
+  let prevDayKey = 0;
+  let currentBarInDay = -1;
+  let lastValidDayIndex = -1;
 
   for (let i = 0; i < n; i += 1) {
     const c = candles[i];
-    const ts = Number.isFinite(c.timestampMs) && c.timestampMs > 0 ? c.timestampMs : 0;
-    const anchor = prevClose > 0 ? prevClose : 1;
+    const ts = c.timestampMs;
 
-    const rawClose = sanitizePrice(c.close, anchor);
-    const rawOpen = sanitizePrice(c.open, rawClose);
-    const rawHigh = Math.max(sanitizePrice(c.high, rawClose), rawOpen, rawClose);
-    const rawLow = Math.min(sanitizePrice(c.low, rawClose), rawOpen, rawClose);
-    const vol = sanitizeVolume(c.volume);
+    if (Number.isFinite(ts)) {
+      timestampsMs[i] = ts;
+      const dayKey = toIstDayKey(ts, istOffsetMs);
+      istDayKeys[i] = dayKey;
+      istMinutes[i] = toIstMinuteOfDay(ts, istOffsetMs);
 
-    const dayKey = ts > 0 ? toIstDayKey(ts) : prevDayKey || 'UNKNOWN';
-    const isDayChange = i > 0 && prevDayKey !== '' && dayKey !== prevDayKey;
-    const isGap = i > 0 && prevTs > 0 && ts > 0 && ts - prevTs > gapThresholdMs;
-
-    timestampsMs[i] = ts;
-    open[i] = rawOpen;
-    high[i] = rawHigh;
-    low[i] = rawLow;
-    close[i] = rawClose;
-    volume[i] = vol;
-    typicalPrice[i] = (rawHigh + rawLow + rawClose) / 3;
-    istDayKeys[i] = dayKey;
-    sessionBreakMask[i] = isDayChange || isGap ? 1 : 0;
-
-    if (i === 0 || prevClose <= 0) {
-      const rangeTr = Math.max(0, rawHigh - rawLow);
-      tr[i] = rangeTr > 0 ? rangeTr : config.fallbackAtr;
-      logRet[i] = 0;
+      if (dayKey > 0) {
+        if (prevDayKey === 0 || dayKey !== prevDayKey) {
+          sessionBreakMask[i] = 1;
+          isFirstBar[i] = 1;
+          if (lastValidDayIndex >= 0) {
+            isLastBar[lastValidDayIndex] = 1;
+          }
+          currentBarInDay = 0;
+          prevDayKey = dayKey;
+        } else {
+          currentBarInDay += 1;
+        }
+        barInDay[i] = currentBarInDay;
+        lastValidDayIndex = i;
+      } else {
+        barInDay[i] = -1;
+      }
     } else {
-      const hl = rawHigh - rawLow;
-      const hc = Math.abs(rawHigh - prevClose);
-      const lc = Math.abs(rawLow - prevClose);
-      const computedTr = Math.max(hl, hc, lc);
-      tr[i] = computedTr > 0 ? computedTr : config.fallbackAtr;
-      logRet[i] = rawClose > 0 && prevClose > 0 ? Math.log(rawClose / prevClose) : 0;
+      timestampsMs[i] = NaN;
+      istDayKeys[i] = 0;
+      istMinutes[i] = -1;
+      barInDay[i] = -1;
     }
 
-    if (
-      Number.isFinite(c.timestampMs) &&
-      c.timestampMs > 0 &&
-      Number.isFinite(c.open) &&
-      c.open > 0 &&
-      Number.isFinite(c.high) &&
-      c.high > 0 &&
-      Number.isFinite(c.low) &&
-      c.low > 0 &&
-      Number.isFinite(c.close) &&
-      c.close > 0 &&
-      c.high >= c.low
-    ) {
-      validCandleCount += 1;
+    if (!isValidOhlcCandle(c)) {
+      open[i] = NaN;
+      high[i] = NaN;
+      low[i] = NaN;
+      close[i] = NaN;
+      volume[i] = NaN;
+      typicalPrice[i] = NaN;
+      tr[i] = NaN;
+      logRet[i] = NaN;
+      validMask[i] = 0;
+      continue;
     }
 
-    prevClose = rawClose;
-    prevDayKey = dayKey;
-    prevTs = ts;
+    const o = c.open;
+    const h = c.high;
+    const l = c.low;
+    const cl = c.close;
+    const v = c.volume;
+
+    open[i] = o;
+    high[i] = h;
+    low[i] = l;
+    close[i] = cl;
+    volume[i] = v;
+    typicalPrice[i] = (h + l + cl) / 3;
+    validMask[i] = 1;
+    validCandleCount += 1;
+
+    if (hasPrevValidClose) {
+      const hl = h - l;
+      const hc = Math.abs(h - prevValidClose);
+      const lc = Math.abs(l - prevValidClose);
+      tr[i] = hl >= hc ? (hl >= lc ? hl : lc) : hc >= lc ? hc : lc;
+      logRet[i] = Math.log(cl / prevValidClose);
+    } else {
+      tr[i] = h - l;
+      logRet[i] = NaN;
+    }
+
+    prevValidClose = cl;
+    hasPrevValidClose = true;
   }
 
-  return {
+  if (lastValidDayIndex >= 0) {
+    isLastBar[lastValidDayIndex] = 1;
+  }
+
+  return Object.freeze({
     symbol: input.symbol,
-    timeframeSec: input.timeframeSec,
+    timeframe: input.timeframe,
     length: n,
-    istDayKeys,
+    validCandleCount,
+    config,
     timestampsMs,
     open,
     high,
@@ -268,110 +539,162 @@ export function buildFeatureFrame(input: FeatureFrameInput): FeatureFrame {
     tr,
     logRet,
     sessionBreakMask,
-    validCandleCount,
-    config,
-  };
+    istDayKeys,
+    istMinutes,
+    barInDay,
+    isFirstBar,
+    isLastBar,
+    validMask,
+  });
 }
 
-export function mirrorCandles(
-  candles: ReadonlyArray<OhlcCandle>,
-  anchorPrice?: number
-): OhlcCandle[] {
-  if (candles.length === 0) return [];
-  const anchor =
-    anchorPrice !== undefined && Number.isFinite(anchorPrice) && anchorPrice > 0
-      ? anchorPrice
-      : sanitizePrice(candles[0].close, 1);
-  const doubleAnchor = anchor * 2;
-
-  const mirrored: OhlcCandle[] = new Array<OhlcCandle>(candles.length);
-  for (let i = 0; i < candles.length; i += 1) {
-    const c = candles[i];
-    const mOpen = Math.max(0.01, doubleAnchor - c.open);
-    const mClose = Math.max(0.01, doubleAnchor - c.close);
-    const mHigh = Math.max(0.01, doubleAnchor - c.low);
-    const mLow = Math.max(0.01, doubleAnchor - c.high);
-
-    mirrored[i] = {
-      timestampMs: c.timestampMs,
-      open: mOpen,
-      high: Math.max(mHigh, mOpen, mClose),
-      low: Math.min(mLow, mOpen, mClose),
-      close: mClose,
-      volume: sanitizeVolume(c.volume),
-    };
-  }
-  return mirrored;
-}
-
+/**
+ * Returns a zero-copy `.subarray()` window over an existing FeatureFrame for
+ * leak-free Walk-Forward slicing. Never mutates or copies parent TypedArrays.
+ * Indices are clamped to `[0, frame.length]` with `end >= start`.
+ */
 export function sliceFeatureFrame(
   frame: FeatureFrame,
   startIdx: number,
   endIdx: number
 ): FeatureFrame {
-  const safeStart = Math.max(0, Math.min(frame.length, Math.floor(startIdx)));
-  const safeEnd = Math.max(safeStart, Math.min(frame.length, Math.floor(endIdx)));
-  const len = safeEnd - safeStart;
+  const len = frame.length;
+  const rawStart = Number.isFinite(startIdx) ? Math.trunc(startIdx) : 0;
+  const rawEnd = Number.isFinite(endIdx) ? Math.trunc(endIdx) : len;
 
+  const start = rawStart < 0 ? 0 : rawStart > len ? len : rawStart;
+  const end = rawEnd < start ? start : rawEnd > len ? len : rawEnd;
+
+  const slicedValidMask = frame.validMask.subarray(start, end);
   let validCandleCount = 0;
-  for (let i = safeStart; i < safeEnd; i += 1) {
-    if (
-      Number.isFinite(frame.timestampsMs[i]) &&
-      frame.timestampsMs[i] > 0 &&
-      Number.isFinite(frame.open[i]) &&
-      frame.open[i] > 0 &&
-      Number.isFinite(frame.close[i]) &&
-      frame.close[i] > 0 &&
-      frame.high[i] >= frame.low[i]
-    ) {
-      validCandleCount += 1;
+  for (let i = 0; i < slicedValidMask.length; i += 1) {
+    validCandleCount += slicedValidMask[i];
+  }
+
+  return Object.freeze({
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    length: end - start,
+    validCandleCount,
+    config: frame.config,
+    timestampsMs: frame.timestampsMs.subarray(start, end),
+    open: frame.open.subarray(start, end),
+    high: frame.high.subarray(start, end),
+    low: frame.low.subarray(start, end),
+    close: frame.close.subarray(start, end),
+    volume: frame.volume.subarray(start, end),
+    typicalPrice: frame.typicalPrice.subarray(start, end),
+    tr: frame.tr.subarray(start, end),
+    logRet: frame.logRet.subarray(start, end),
+    sessionBreakMask: frame.sessionBreakMask.subarray(start, end),
+    istDayKeys: frame.istDayKeys.subarray(start, end),
+    istMinutes: frame.istMinutes.subarray(start, end),
+    barInDay: frame.barInDay.subarray(start, end),
+    isFirstBar: frame.isFirstBar.subarray(start, end),
+    isLastBar: frame.isLastBar.subarray(start, end),
+    validMask: slicedValidMask,
+  });
+}
+
+/**
+ * Safely mirrors OHLC candles around a strictly positive reflection anchor
+ * above `maxHigh` (defaults to `maxHigh * 1.1`, never `-c.open` and never
+ * `candles[0].close`). Preserves positive prices and OHLC envelope integrity:
+ *   mirrored.high = anchor - original.low
+ *   mirrored.low  = anchor - original.high
+ * Invalid bars remain NaN (never fabricates `anchor = 1` or clamped prices).
+ */
+export function mirrorCandles(
+  candles: readonly OhlcCandle[],
+  anchorPrice?: number
+): readonly OhlcCandle[] {
+  const n = candles.length;
+  if (n === 0) {
+    return [];
+  }
+
+  let maxHigh = 0;
+  for (let i = 0; i < n; i += 1) {
+    const c = candles[i];
+    if (isValidOhlcCandle(c) && c.high > maxHigh) {
+      maxHigh = c.high;
     }
   }
 
-  return {
-    symbol: frame.symbol,
-    timeframeSec: frame.timeframeSec,
-    length: len,
-    istDayKeys: frame.istDayKeys.slice(safeStart, safeEnd),
-    timestampsMs: frame.timestampsMs.subarray(safeStart, safeEnd),
-    open: frame.open.subarray(safeStart, safeEnd),
-    high: frame.high.subarray(safeStart, safeEnd),
-    low: frame.low.subarray(safeStart, safeEnd),
-    close: frame.close.subarray(safeStart, safeEnd),
-    volume: frame.volume.subarray(safeStart, safeEnd),
-    typicalPrice: frame.typicalPrice.subarray(safeStart, safeEnd),
-    tr: frame.tr.subarray(safeStart, safeEnd),
-    logRet: frame.logRet.subarray(safeStart, safeEnd),
-    sessionBreakMask: frame.sessionBreakMask.subarray(safeStart, safeEnd),
-    validCandleCount,
-    config: frame.config,
-  };
+  const hasValidRange = maxHigh > 0 && Number.isFinite(maxHigh);
+  const safeDefaultAnchor = hasValidRange
+    ? maxHigh * DEFAULT_FEATURE_CONFIG.mirrorHeadroomRatio
+    : NaN;
+
+  const anchor =
+    hasValidRange &&
+    anchorPrice !== undefined &&
+    Number.isFinite(anchorPrice) &&
+    anchorPrice > maxHigh
+      ? anchorPrice
+      : safeDefaultAnchor;
+
+  const mirrored: OhlcCandle[] = new Array(n);
+
+  for (let i = 0; i < n; i += 1) {
+    const c = candles[i];
+    if (!hasValidRange || !isValidOhlcCandle(c)) {
+      mirrored[i] = Object.freeze({
+        timestampMs: c.timestampMs,
+        open: NaN,
+        high: NaN,
+        low: NaN,
+        close: NaN,
+        volume: Number.isFinite(c.volume) && c.volume >= 0 ? c.volume : NaN,
+      });
+      continue;
+    }
+
+    mirrored[i] = Object.freeze({
+      timestampMs: c.timestampMs,
+      open: anchor - c.open,
+      high: anchor - c.low,
+      low: anchor - c.high,
+      close: anchor - c.close,
+      volume: c.volume,
+    });
+  }
+
+  return mirrored;
 }
 
+/**
+ * Symmetric structural Risk:Reward validator for both LONG (CE) and SHORT (PE)
+ * setups. Enforces finite positive spot levels, positive risk distance, and
+ * reward-to-risk ratio `>= minRR` (default `1.5`).
+ */
 export function hasValidStructuralRR(
   direction: TradeSide,
   entry: number,
   protectedSl: number,
   firstTarget: number,
-  minRR = DEFAULT_FEATURE_CONFIG.minStructuralRR
+  minRR: number = DEFAULT_FEATURE_CONFIG.minStructuralRR
 ): boolean {
   if (
     !Number.isFinite(entry) ||
     !Number.isFinite(protectedSl) ||
     !Number.isFinite(firstTarget) ||
-    !Number.isFinite(minRR) ||
-    minRR <= 0
+    !Number.isFinite(minRR)
   ) {
     return false;
   }
-  const risk = direction === 'LONG' ? entry - protectedSl : protectedSl - entry;
-  if (risk <= 0) return false;
-  const reward = direction === 'LONG' ? firstTarget - entry : entry - firstTarget;
-  if (reward <= 0) return false;
-  return reward / risk >= minRR;
-}
 
-export const IST_SESSION_CONSTANTS = Object.freeze({
-  istOffsetMs: IST_OFFSET_MS,
-  msPerDay: MS_PER_DAY,
-});
+  if (entry <= 0 || protectedSl <= 0 || firstTarget <= 0 || minRR <= 0) {
+    return false;
+  }
+
+  if (direction === "LONG") {
+    const risk = entry - protectedSl;
+    const reward = firstTarget - entry;
+    return risk > 0 && reward > 0 && reward / risk >= minRR;
+  }
+
+  const risk = protectedSl - entry;
+  const reward = entry - firstTarget;
+  return risk > 0 && reward > 0 && reward / risk >= minRR;
+}

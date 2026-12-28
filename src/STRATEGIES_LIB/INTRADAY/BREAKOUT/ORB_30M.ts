@@ -1,84 +1,209 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/ORB_30M.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/ORB_30M.ts
- * 30-MINUTE OPENING RANGE BREAKOUT (ORB 30M) STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates 30-minute Opening Range (IST 09:15-09:45, `ORB_30_END_MIN = 585`)
+ *   breakout and breakdown signals strictly causally up to `ctx.evalIndex`,
+ *   using symmetric LONG/SHORT geometry, optional ATR body & RVOL gates
+ *   (only when positive volume exists), and structural R:R validation.
  *
- * Single Responsibility: Evaluates 30-Minute Opening Range Breakout (09:15-09:45 IST)
- * over vectorized FeatureFrame typed buffers with strict 09:45-14:45 IST session window lock,
- * RVOL / Candle-body fakeout filtering, and protected ORB 30m Low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `Orb30mConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Session-anchored immutable 30-minute Opening Range lock (09:15-09:45 IST).
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (ORB 30m Low - ATR buffer) with 1.5R+ boundary.
+ * EXPORTS:
+ *   - Types: Orb30mConfig, Orb30mConfigPatch
+ *   - Constants: DEFAULT_ORB_30M_CONFIG
+ *   - Functions: evaluateOrb30m, createOrb30mDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`openingRange`, `atr`, `rvol`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  openingRange,
+  rvol,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates 30-Minute Opening Range Breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function orb30(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 6) {
-    return { signal, stop };
-  }
-
-  // CrossUp vector detection: close breaking above 30m ORB High
-  const cross = crossUp(f.c, f.or30h);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    const minOfDay = f.mins[i];
-    // 1. Session Window Lock: Entry allowed only between 09:45 IST (585m) and 14:45 IST (885m)
-    if (minOfDay < 585 || minOfDay > 885) continue;
-
-    const orbH = f.or30h[i];
-    const orbL = f.or30l[i];
-    if (!Number.isFinite(orbH) || !Number.isFinite(orbL) || orbH <= orbL) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-
-    // 2. Fakeout & Quality Filter: Require solid candle body (>= 45% of range) OR RVOL surge (>= 1.25x)
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.45 * f.rng[i] : true;
-    const volSurge = rvolVal >= 1.25;
-
-    if (!bodyQuality && !volSurge) continue;
-
-    // 3. Signal Accepted
-    signal[i] = 1;
-
-    // 4. Fixed Protected Initial SL: ORB 30m Low - (0.2 * ATR), clamped safely to ORB Midpoint
-    const protectedSl = orbL - 0.2 * barAtr;
-    const orbMid = (orbH + orbL) / 2;
-    stop[i] = Math.max(protectedSl, orbMid - 0.15 * barAtr);
-  }
-
-  return { signal, stop };
+export interface Orb30mConfig {
+  readonly minAtrMultipleForBody: number;
+  readonly minRvolWhenPresent: number;
+  readonly slBufferAtr: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'ORB_30M',
-  name: 'ORB 30m',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: orb30,
+export interface Orb30mConfigPatch {
+  readonly minAtrMultipleForBody?: number;
+  readonly minRvolWhenPresent?: number;
+  readonly slBufferAtr?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_ORB_30M_CONFIG: Orb30mConfig = Object.freeze({
+  minAtrMultipleForBody: 0.35,
+  minRvolWhenPresent: 1.2,
+  slBufferAtr: 0.15,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: Orb30mConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateOrb30m(
+  ctx: StrategyContext,
+  patch?: Orb30mConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "ORB_30M";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const minIst = toIstMinuteOfDay(asOfMs);
+  if (minIst < IST_SESSION_CONSTANTS.ORB_30_END_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "ORB_30_FORMING" };
+  }
+  if (minIst > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: Orb30mConfig = { ...DEFAULT_ORB_30M_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const or = openingRange(sliced, 30);
+  const atrVal = atr(sliced, 14)[barIndex];
+  const orHigh = or.high[barIndex];
+  const orLow = or.low[barIndex];
+
+  if (
+    !Number.isFinite(orHigh) ||
+    !Number.isFinite(orLow) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0 ||
+    orHigh <= orLow
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "ORB_OR_ATR_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+  const body = Math.abs(close - open);
+  if (body < atrVal * cfg.minAtrMultipleForBody) {
+    return { kind: "NONE", id, asOfMs, reason: "INSUFFICIENT_BODY" };
+  }
+
+  const isLong = close > orHigh && close > open;
+  const isShort = close < orLow && close < open;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_ORB_30M_BREAKOUT" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const reasons: string[] = ["ORB_30M_BREAKOUT"];
+
+  if (sliced.volume[barIndex] > 0) {
+    const rv = rvol(sliced, 20)[barIndex];
+    if (Number.isFinite(rv) && rv < cfg.minRvolWhenPresent) {
+      return { kind: "NONE", id, asOfMs, reason: "LOW_RVOL" };
+    }
+    if (Number.isFinite(rv)) reasons.push(`RVOL_${rv.toFixed(2)}`);
+  }
+
+  const orMid = 0.5 * (orHigh + orLow);
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.max(orLow, orMid - atrVal * cfg.slBufferAtr)
+      : Math.min(orHigh, orMid + atrVal * cfg.slBufferAtr);
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  const rr = Math.abs(targets[0].price - entry) / risk;
+  const confidence = Math.min(
+    0.95,
+    Math.max(0.55, 0.68 + (body / atrVal) * 0.14)
+  );
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "ORB 30m Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr,
+    confidence,
+    reasons,
+    metadata: { orHigh, orLow, atr: atrVal },
+  };
+}
+
+export function createOrb30mDescriptor(
+  patch?: Orb30mConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "ORB_30M",
+    name: "ORB 30m Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateOrb30m(ctx, patch),
+  };
+}

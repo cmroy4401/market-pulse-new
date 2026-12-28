@@ -316,11 +316,11 @@ export const StockLogoBadge: React.FC<StockLogoBadgeProps> = React.memo(
       (img: HTMLImageElement | null) => {
         if (!img || !logoUrl || !img.complete) return;
 
-        if (hasValidDecodedDimensions(img, svgAsset)) {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           markLogoUrlLoaded(logoUrl);
           setLoadedUrl((prev) => (prev === logoUrl ? prev : logoUrl));
-        } else {
-          handleImageFailure(logoUrl);
+        } else if (!svgAsset) {
+          queueMicrotask(() => handleImageFailure(logoUrl));
         }
       },
       [logoUrl, svgAsset, handleImageFailure]

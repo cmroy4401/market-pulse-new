@@ -434,7 +434,7 @@ export function formatRetryAfterHint(
   ) {
     return null;
   }
-  const duration = formatDurationMs(retryAfterMs, {
+  const duration = formatDurationMs(Math.max(1_000, Math.ceil(retryAfterMs / 1_000) * 1_000), {
     style: 'labeled',
     includeSeconds: true,
   });
@@ -760,11 +760,16 @@ function resolveErrorFingerprint(input: unknown): string | null {
 export function createErrorDeduplicator(
   options?: ErrorDeduplicatorOptions
 ): ErrorDeduplicator {
-  const windowMs = Math.max(
-    1_000,
-    Math.floor(options?.windowMs ?? DEFAULT_ERROR_DEDUPE_WINDOW_MS)
-  );
-  const maxEntries = Math.max(10, Math.floor(options?.maxEntries ?? 100));
+  const rawWindowMs = options?.windowMs;
+  const windowMs =
+    typeof rawWindowMs === 'number' && Number.isFinite(rawWindowMs)
+      ? Math.max(1_000, Math.floor(rawWindowMs))
+      : DEFAULT_ERROR_DEDUPE_WINDOW_MS;
+  const rawMaxEntries = options?.maxEntries;
+  const maxEntries =
+    typeof rawMaxEntries === 'number' && Number.isFinite(rawMaxEntries)
+      ? Math.max(10, Math.floor(rawMaxEntries))
+      : 100;
   const records = new Map<string, DedupeRecord>();
 
   function touch(fingerprint: string, record: DedupeRecord): void {

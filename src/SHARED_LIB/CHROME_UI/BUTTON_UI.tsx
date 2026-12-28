@@ -599,20 +599,27 @@ export const Button: NamedExoticComponent<ButtonProps> = memo(function Button({
     <span className="ui-btn-spinner" aria-hidden="true" />
   );
 
+  const resolvedIconOnlyContent =
+    leadingIcon !== undefined && leadingIcon !== null
+      ? leadingIcon
+      : iconOnly
+        ? children
+        : null;
+
   const leadingSlot = isLoading
     ? iconOnly || spinnerPlacement === 'start'
       ? spinnerElement
-      : leadingIcon !== undefined && leadingIcon !== null
+      : resolvedIconOnlyContent !== null && resolvedIconOnlyContent !== undefined
         ? (
           <span className="ui-btn-icon-leading" aria-hidden="true">
-            {leadingIcon}
+            {resolvedIconOnlyContent}
           </span>
         )
         : null
-    : leadingIcon !== undefined && leadingIcon !== null
+    : resolvedIconOnlyContent !== null && resolvedIconOnlyContent !== undefined && resolvedIconOnlyContent !== false
       ? (
         <span className="ui-btn-icon-leading" aria-hidden="true">
-          {leadingIcon}
+          {resolvedIconOnlyContent}
         </span>
       )
       : null;

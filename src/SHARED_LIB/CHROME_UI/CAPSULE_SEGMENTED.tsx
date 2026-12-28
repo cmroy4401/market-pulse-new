@@ -665,7 +665,7 @@ export function CapsuleSegmented<T extends string = string>({
   ]);
 
   const trackRef = useRef<HTMLDivElement | null>(null);
-  const itemNodesRef = useRef>(new Map());
+  const itemNodesRef = useRef<Map<number, HTMLButtonElement>>(new Map());
   const measureRafRef = useRef<number | null>(null);
   const readyRafRef = useRef<number | null>(null);
   const overflowRafRef = useRef<number | null>(null);
@@ -1082,6 +1082,7 @@ export function CapsuleSegmented<T extends string = string>({
   const hitTestOptionIndex = useCallback(
     (clientX: number, clientY: number): number => {
       const map = itemNodesRef.current;
+      let firstEnabled = -1;
       let bestIndex = -1;
 
       for (let i = 0; i < options.length; i += 1) {
@@ -1090,6 +1091,13 @@ export function CapsuleSegmented<T extends string = string>({
         const node = map.get(i);
         if (!node) continue;
         const rect = node.getBoundingClientRect();
+
+        if (firstEnabled === -1) {
+          firstEnabled = i;
+          if (orientation === 'horizontal' ? clientX < rect.left : clientY < rect.top) {
+            return i;
+          }
+        }
 
         if (orientation === 'horizontal') {
           if (clientX >= rect.left && clientX <= rect.right) {
@@ -1101,7 +1109,7 @@ export function CapsuleSegmented<T extends string = string>({
         bestIndex = i;
       }
 
-      return bestIndex;
+      return bestIndex !== -1 ? bestIndex : firstEnabled;
     },
     [options, orientation]
   );
@@ -1253,7 +1261,7 @@ export function CapsuleSegmented<T extends string = string>({
       aria-label={resolvedAriaLabel}
       aria-labelledby={resolvedAriaLabelledBy}
       aria-describedby={ariaDescribedByAttr}
-      aria-orientation={orientation}
+      aria-orientation={role === 'group' ? undefined : orientation}
       aria-disabled={disabled ? true : undefined}
       aria-readonly={
         readOnly && role === 'radiogroup' ? true : undefined

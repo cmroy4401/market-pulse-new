@@ -480,13 +480,28 @@
 /* Scrollable action rail overflow edge-fade masks */
 .ui-pagebar__actions[data-overflow-start='true']:not([data-overflow-end='true']) {
   -webkit-mask-image: linear-gradient(
-    to inline-end,
+    to right,
     transparent 0%,
     black 18px,
     black 100%
   );
   mask-image: linear-gradient(
-    to inline-end,
+    to right,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+}
+
+.ui-pagebar__actions[data-overflow-start='true']:not([data-overflow-end='true']):dir(rtl) {
+  -webkit-mask-image: linear-gradient(
+    to left,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+  mask-image: linear-gradient(
+    to left,
     transparent 0%,
     black 18px,
     black 100%
@@ -495,13 +510,28 @@
 
 .ui-pagebar__actions[data-overflow-end='true']:not([data-overflow-start='true']) {
   -webkit-mask-image: linear-gradient(
-    to inline-end,
+    to right,
     black 0%,
     black calc(100% - 18px),
     transparent 100%
   );
   mask-image: linear-gradient(
-    to inline-end,
+    to right,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+}
+
+.ui-pagebar__actions[data-overflow-end='true']:not([data-overflow-start='true']):dir(rtl) {
+  -webkit-mask-image: linear-gradient(
+    to left,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to left,
     black 0%,
     black calc(100% - 18px),
     transparent 100%
@@ -510,14 +540,14 @@
 
 .ui-pagebar__actions[data-overflow-start='true'][data-overflow-end='true'] {
   -webkit-mask-image: linear-gradient(
-    to inline-end,
+    to right,
     transparent 0%,
     black 18px,
     black calc(100% - 18px),
     transparent 100%
   );
   mask-image: linear-gradient(
-    to inline-end,
+    to right,
     transparent 0%,
     black 18px,
     black calc(100% - 18px),

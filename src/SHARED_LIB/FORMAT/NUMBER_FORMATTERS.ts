@@ -233,12 +233,18 @@ export function roundToDecimals(value: number, decimals = 2): number {
   }
   const d = clampDecimals(decimals, 2);
   if (d === 0) {
-    return normalizeZero(Math.round(value));
+    const abs = Math.abs(value);
+    const nudged = abs + abs * Number.EPSILON;
+    return normalizeZero(Math.sign(value) * Math.floor(nudged + 0.5));
   }
   const factor = 10 ** d;
   const scaled = value * factor;
-  const nudged = scaled + Math.sign(scaled) * Math.abs(scaled) * Number.EPSILON;
-  return normalizeZero(Math.round(nudged) / factor);
+  if (!Number.isFinite(scaled)) {
+    return value;
+  }
+  const absScaled = Math.abs(scaled);
+  const nudged = absScaled + absScaled * Number.EPSILON;
+  return normalizeZero((Math.sign(scaled) * Math.floor(nudged + 0.5)) / factor);
 }
 
 function inferDecimalPlaces(step: number): number {

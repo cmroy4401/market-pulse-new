@@ -378,10 +378,10 @@ export function formatLatency(
   if (ms < 1) {
     return `<1${sep}ms`;
   }
-  if (ms < SECOND_MS) {
+  if (ms < 999.5) {
     return `${Math.round(ms)}${sep}ms`;
   }
-  if (ms < MINUTE_MS) {
+  if (ms < 59_950) {
     const decimals =
       typeof options?.secondsDecimals === 'number' &&
       Number.isFinite(options.secondsDecimals)
@@ -389,7 +389,10 @@ export function formatLatency(
         : ms >= 10_000
           ? 1
           : 2;
-    return `${(ms / SECOND_MS).toFixed(decimals)}${sep}s`;
+    const roundedSec = Number((ms / SECOND_MS).toFixed(decimals));
+    if (roundedSec < 60) {
+      return `${roundedSec.toFixed(decimals)}${sep}s`;
+    }
   }
 
   return formatDurationMs(ms, { style: 'labeled', includeSeconds: true, fallback });
@@ -419,12 +422,20 @@ export function formatRelativeTime(
       ? options.nowMs
       : Date.now();
   const compact = options?.compact !== false;
-  const justNowMs = Math.max(0, options?.justNowThresholdMs ?? 3_000);
-  const skewMs = Math.max(0, options?.clockSkewToleranceMs ?? 2_000);
+  const rawJustNow = options?.justNowThresholdMs;
+  const justNowMs =
+    typeof rawJustNow === 'number' && Number.isFinite(rawJustNow)
+      ? Math.max(0, rawJustNow)
+      : 3_000;
+  const rawSkew = options?.clockSkewToleranceMs;
+  const skewMs =
+    typeof rawSkew === 'number' && Number.isFinite(rawSkew)
+      ? Math.max(0, rawSkew)
+      : 2_000;
 
   const deltaMs = nowMs - tsMs;
 
-  if (deltaMs >= -skewMs && deltaMs < justNowMs) {
+  if (deltaMs === 0 || (deltaMs >= -skewMs && deltaMs < justNowMs)) {
     return 'Just now';
   }
 

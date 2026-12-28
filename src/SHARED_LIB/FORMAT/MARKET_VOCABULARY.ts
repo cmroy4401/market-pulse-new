@@ -1138,7 +1138,7 @@ export function describeIvSkewRegime(skewVolPts: NumericInput): RegimeDescriptor
     });
   }
 
-  const skewText = fmtPct(skewVolPts, { decimals: 2 });
+  const skewText = `${skewVolPts >= 0 ? '+' : ''}${skewVolPts.toFixed(2)} %pt`;
 
   if (skewVolPts >= 3.0) {
     return Object.freeze({

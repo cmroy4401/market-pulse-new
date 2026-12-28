@@ -620,7 +620,9 @@ function projectMasterInstrument(master: Readonly<MasterInstrument>): Underlying
         : null,
     kind,
     category: master.category,
-    exch: master.exchange,
+    exch:
+      master.exchange ??
+      (master.instrumentKey.toUpperCase().startsWith('BSE_') ? 'BSE' : 'NSE'),
     hasOptions,
     ...(sector ? { sector } : {}),
     ...(sectorSlug ? { sectorSlug } : {}),

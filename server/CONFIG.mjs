@@ -368,6 +368,7 @@ const UPSTOX_CONFIG = {
     HISTORICAL_CANDLE_V3: '/v3/historical-candle',
     INTRADAY_CANDLE_V3: '/v3/historical-candle/intraday',
     WS_AUTHORIZE_V3: '/v3/feed/market-data-feed/authorize',
+    MARKET_HOLIDAYS: '/v2/market/holidays',
   },
 
   INSTRUMENTS_URLS: [
@@ -470,7 +471,7 @@ export const CONFIG = deepFreeze({
 
   TIMERS: {
     SNAPSHOT_UPDATE_MS: 60_000,
-    ATM_OPTIONS_REFRESH_MS: 20_000,
+    ATM_OPTIONS_REFRESH_MS: 12_000,
     MARKET_CHAIN_REFRESH_MS: 60_000,
     DISK_PERSIST_MS: 30_000,
     INSTRUMENT_MASTER_TTL_MS: 6 * 60 * 60_000,
@@ -563,8 +564,11 @@ export function buildSecurityHeaders(req, extraHeaders) {
     'Cache-Control': 'no-store, no-cache, must-revalidate',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+    'Access-Control-Allow-Headers':
+      'Content-Type, Accept, Authorization, If-None-Match, Last-Event-ID, X-Sync-Key',
+    'Access-Control-Expose-Headers':
+      'ETag, Retry-After, X-Refresh-Throttled, Content-Encoding',
   };
 
   if (allowedOrigin) {
@@ -639,10 +643,29 @@ export function getIstMinutesOfDay(ms = Date.now()) {
   return ist.getUTCHours() * 60 + ist.getUTCMinutes();
 }
 
+const BUILTIN_HOLIDAY_DATE_SET = new Set([
+  // 2026 NSE Equity & F&O weekday trading holidays
+  '2026-01-26', '2026-03-03', '2026-03-26', '2026-03-31', '2026-04-03',
+  '2026-04-14', '2026-05-01', '2026-05-28', '2026-06-26', '2026-09-14',
+  '2026-10-02', '2026-10-20', '2026-11-10', '2026-11-24', '2026-12-25',
+  // 2027 NSE Equity & F&O weekday trading holidays (NSE/FAOP/78112)
+  '2027-01-26', '2027-03-10', '2027-03-22', '2027-03-26', '2027-04-14',
+  '2027-04-15', '2027-04-19', '2027-05-17', '2027-06-16', '2027-10-29',
+]);
+
+/** @type {Readonly<Record<string, { openMin: number | null, closeMin: number | null }>>} */
+const BUILTIN_SPECIAL_SESSION_WINDOWS = Object.freeze({
+  '2026-02-01': Object.freeze({ openMin: 555, closeMin: 930 }),
+  '2026-11-08': Object.freeze({ openMin: 1095, closeMin: 1155 }),
+  // Diwali Laxmi Pujan Muhurat timings notified separately by NSE closer to Diwali.
+  '2027-10-29': Object.freeze({ openMin: null, closeMin: null }),
+});
+
 /**
  * Checks if the supplied epoch timestamp falls inside Indian domestic market hours
- * (09:15–15:30 IST), respecting HOLIDAY_DATES and SPECIAL_MARKET_DATES
- * (such as Budget Day or Diwali Muhurat weekend sessions).
+ * (09:15 <= t < 15:30 IST), respecting built-in 2026-2027 NSE holidays,
+ * special-session precedence (Budget Day & Diwali Muhurat evening hours),
+ * and env overrides (`MARKET_HOLIDAY_DATES`, `SPECIAL_MARKET_DATES`).
  *
  * @param {number} [ms]
  * @returns {boolean}
@@ -651,23 +674,38 @@ export function isIstMarketSession(ms = Date.now()) {
   const safeMs = Number.isFinite(ms) ? ms : Date.now();
   const dateKey = getIstDateKey(safeMs);
 
-  if (HOLIDAY_DATE_SET.has(dateKey)) {
-    return false;
-  }
-
   const ist = new Date(safeMs + IST_OFFSET_MS);
-  const weekday = ist.getUTCDay();
-  const isSpecialWeekend = SPECIAL_DATE_SET.has(dateKey);
-  const isTradingWeekday = weekday >= 1 && weekday <= 5;
+  const minutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
 
-  if (!isTradingWeekday && !isSpecialWeekend) {
+  // Special sessions take precedence over holiday exclusions (e.g. 2027-10-29 Diwali Muhurat).
+  if (Object.hasOwn(BUILTIN_SPECIAL_SESSION_WINDOWS, dateKey)) {
+    const win = BUILTIN_SPECIAL_SESSION_WINDOWS[dateKey];
+    if (win.openMin === null || win.closeMin === null) {
+      return false;
+    }
+    return minutes >= win.openMin && minutes < win.closeMin;
+  }
+
+  if (SPECIAL_DATE_SET.has(dateKey)) {
+    return (
+      minutes >= CONFIG.MARKET_SESSION.OPEN_MIN &&
+      minutes < CONFIG.MARKET_SESSION.CLOSE_MIN
+    );
+  }
+
+  if (HOLIDAY_DATE_SET.has(dateKey) || BUILTIN_HOLIDAY_DATE_SET.has(dateKey)) {
     return false;
   }
 
-  const minutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const weekday = ist.getUTCDay();
+  const isTradingWeekday = weekday >= 1 && weekday <= 5;
+  if (!isTradingWeekday) {
+    return false;
+  }
+
   return (
     minutes >= CONFIG.MARKET_SESSION.OPEN_MIN &&
-    minutes <= CONFIG.MARKET_SESSION.CLOSE_MIN
+    minutes < CONFIG.MARKET_SESSION.CLOSE_MIN
   );
 }
 

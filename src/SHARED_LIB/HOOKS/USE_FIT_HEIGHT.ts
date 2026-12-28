@@ -244,6 +244,9 @@ export function useFitScrollerHeight(
         lastAppliedPx = fit;
         node.style.setProperty(cssVar, `${fit}px`);
         onHeightChangeRef.current?.(fit);
+      } else if (fit <= 0 && lastAppliedPx !== 0) {
+        lastAppliedPx = 0;
+        node.style.removeProperty(cssVar);
       }
     };
 

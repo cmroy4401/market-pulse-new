@@ -77,6 +77,7 @@ import { createMarketRoute } from './ROUTES/MARKET.mjs';
 import { createCandlesRoute } from './ROUTES/CANDLES.mjs';
 import { createInstrumentsRoute } from './ROUTES/INSTRUMENTS.mjs';
 import { createNewsRoute } from './ROUTES/NEWS.mjs';
+import { createCalendarRoute } from './ROUTES/CALENDAR.mjs';
 
 const MAX_URL_LENGTH = 2_048;
 const KEEP_ALIVE_TIMEOUT_MS = 65_000;
@@ -105,25 +106,35 @@ const CORS_EXPOSE_HEADERS =
 
 const API_MANIFEST_ROUTES = Object.freeze([
   '/health',
+  '/healthz',
+  '/api/health',
   '/api/status',
+  '/api/calendar/holidays',
   '/api/quotes',
   '/api/quotes/:symbol',
   '/api/stream',
   '/api/options/atm',
+  '/api/options/atm/:symbol',
   '/api/options/expiries/:symbol',
   '/api/options/chain/:symbol',
   '/api/market',
   '/api/market/analytics',
+  '/api/market/analytics/:symbol',
   '/api/market/ladders',
+  '/api/market/ladders/:symbol',
   '/api/market/minutes',
   '/api/market/:symbol',
   '/api/candles/history',
+  '/api/candles/history/:symbol',
   '/api/candles/intraday',
+  '/api/candles/intraday/:symbol',
   '/api/instruments',
   '/api/instruments/search',
   '/api/instruments/sectors',
+  '/api/instruments/sectors/:sector',
   '/api/instruments/status',
   '/api/instruments/sync',
+  '/api/instruments/:symbol',
   '/api/news',
   '/api/news/sources',
   '/api/news/:symbol',
@@ -389,6 +400,10 @@ export function createAppServer(overrides = {}) {
   });
 
   const newsRoute = createNewsRoute({
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const calendarRoute = createCalendarRoute({
     isShuttingDown: () => shuttingDown,
   });
 
@@ -677,6 +692,11 @@ export function createAppServer(overrides = {}) {
         return;
       }
 
+      if (pathname === '/api/calendar/holidays' || pathname.startsWith('/api/calendar/')) {
+        await calendarRoute.handleCalendar(req, res, url);
+        return;
+      }
+
       writeJson(req, res, 404, {
         ok: false,
         code: 'NOT_FOUND',
@@ -876,6 +896,7 @@ export function createAppServer(overrides = {}) {
     }
 
     clearNewsCache();
+    calendarRoute.destroy();
     serverCacheRegistry.clearAll?.();
 
     if (hasMethod(marketCache, 'destroy')) {
@@ -903,6 +924,7 @@ export function createAppServer(overrides = {}) {
       candlesRoute,
       instrumentsRoute,
       newsRoute,
+      calendarRoute,
     },
     subsystems: {
       marketCache,

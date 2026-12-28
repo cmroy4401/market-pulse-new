@@ -53,12 +53,14 @@
  *              auto-synced overrides, singleflight sync promise, and listeners.
  *
  * Connected Modules:
- *   - Imports: None (leaf foundation).
+ *   - Imports: `../../DATA_HUB` (`API_ENDPOINTS`, `buildApiUrl`).
  *   - Used by: `SESSION/MARKET_SESSION.ts`, `FORMAT/TIME_FORMATTERS.ts`,
  *              `STRATEGIES_LIB/`, `CHART_PAGE/`, `INTRADAY_BOOSTER/`,
  *              `HEADER_SHELL/`, and `DATA_HUB` consumers via `@/SHARED_LIB`.
  * ============================================================================
  */
+
+import { API_ENDPOINTS, buildApiUrl } from '../../DATA_HUB';
 
 export type IstDateKey = `${number}-${string}-${string}`;
 
@@ -506,7 +508,6 @@ function applyPatchInternal(patch: CalendarOverridePatch): void {
       const yr = Number(h.date.slice(0, 4));
       if (Number.isInteger(yr) && yr >= 2026) {
         syncedYearsSet.add(yr);
-        coveredYearsSet.add(yr);
       }
     }
   }
@@ -547,7 +548,6 @@ function applyPatchInternal(patch: CalendarOverridePatch): void {
       const yr = Number(s.date.slice(0, 4));
       if (Number.isInteger(yr) && yr >= 2026) {
         syncedYearsSet.add(yr);
-        coveredYearsSet.add(yr);
       }
     }
   }
@@ -940,7 +940,9 @@ export function getUpcomingHolidays(
   limit = 5
 ): readonly ExchangeHolidayEntry[] {
   parseValidatedDateParts(fromDateKey);
-  const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+  const safeLimit = Number.isFinite(limit)
+    ? Math.max(1, Math.min(30, Math.floor(limit)))
+    : 5;
   const out: ExchangeHolidayEntry[] = [];
 
   let idx = bisectDateLeft(sortedHolidayDates, fromDateKey);
@@ -1005,6 +1007,8 @@ export function registerCalendarOverrides(patch: CalendarOverridePatch): void {
 
 /** Resets runtime overrides (and clears persisted `localStorage` cache) back to built-in 2026–2027. */
 export function resetCalendarOverrides(): void {
+  calendarResetGeneration += 1;
+  inFlightCalendarSync = null;
   clearPersistedBlob();
   loadBuiltinEntries();
   rebuildSortedIndexes();
@@ -1328,8 +1332,8 @@ export function parseExternalHolidayPayload(
  *   - Current IST year is missing from verified/synced coverage, OR
  *   - It is December (`month === 12`) and next year (`currentYear + 1`) is not
  *     yet covered (NSE issues next year's circular in December), OR
- *   - More than 7 days have passed since the last successful sync when a year
- *     beyond built-in coverage is active.
+ *   - More than 7 days have passed since the last successful sync (picks up
+ *     mid-year NSE circular updates such as Diwali Muhurat timings).
  */
 export function needsCalendarSync(nowMs: number = Date.now()): boolean {
   const today = toIstDateKey(nowMs);
@@ -1349,6 +1353,7 @@ export function needsCalendarSync(nowMs: number = Date.now()): boolean {
 }
 
 let inFlightCalendarSync: Promise<CalendarSyncResult> | null = null;
+let calendarResetGeneration = 0;
 
 /**
  * Fetches latest NSE/BSE holidays from the configured backend/proxy endpoint,
@@ -1377,6 +1382,7 @@ export async function syncMarketCalendar(
     return inFlightCalendarSync;
   }
 
+  const startGeneration = calendarResetGeneration;
   const run = (async (): Promise<CalendarSyncResult> => {
     if (typeof globalThis.fetch !== 'function') {
       return Object.freeze({
@@ -1397,15 +1403,22 @@ export async function syncMarketCalendar(
     const targetYear =
       options?.year ?? (currentMonth === 12 ? currentYear + 1 : currentYear);
 
-    const baseEndpoint =
-      options?.endpoint?.trim() || DEFAULT_CALENDAR_SYNC_ENDPOINT;
-    const separator = baseEndpoint.includes('?') ? '&' : '?';
-    const url = `${baseEndpoint}${separator}year=${encodeURIComponent(String(targetYear))}`;
+    const customEndpoint = options?.endpoint?.trim();
+    let url: string;
+    if (customEndpoint && /^https?:\/\//i.test(customEndpoint)) {
+      const separator = customEndpoint.includes('?') ? '&' : '?';
+      url = `${customEndpoint}${separator}year=${encodeURIComponent(String(targetYear))}`;
+    } else {
+      url = buildApiUrl(customEndpoint || API_ENDPOINTS.CALENDAR_HOLIDAYS, {
+        year: targetYear,
+      });
+    }
 
-    const timeoutMs = Math.max(
-      1_500,
-      Math.floor(options?.timeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS)
-    );
+    const rawTimeout = options?.timeoutMs;
+    const timeoutMs =
+      typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+        ? Math.max(1_500, Math.floor(rawTimeout))
+        : DEFAULT_SYNC_TIMEOUT_MS;
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
@@ -1463,6 +1476,19 @@ export async function syncMarketCalendar(
       }
 
       const syncedAt = Date.now();
+      if (startGeneration !== calendarResetGeneration) {
+        return Object.freeze({
+          ok: false,
+          skipped: true,
+          source: null,
+          holidaysApplied: 0,
+          specialSessionsApplied: 0,
+          coveredYears: Object.freeze([...coveredYearsSet].sort((a, b) => a - b)),
+          syncedAt,
+          error: 'Calendar reset occurred during sync; stale payload discarded.',
+        });
+      }
+
       registerCalendarOverrides({
         holidays: parsed.holidays,
         specialSessions: parsed.specialSessions,
@@ -1508,13 +1534,14 @@ export async function syncMarketCalendar(
     }
   })();
 
-  inFlightCalendarSync = run.finally(() => {
-    if (inFlightCalendarSync === run) {
+  const syncPromise = run.finally(() => {
+    if (inFlightCalendarSync === syncPromise) {
       inFlightCalendarSync = null;
     }
   });
+  inFlightCalendarSync = syncPromise;
 
-  return inFlightCalendarSync;
+  return syncPromise;
 }
 
 /**

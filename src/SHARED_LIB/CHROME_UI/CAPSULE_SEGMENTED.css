@@ -60,7 +60,7 @@
 .ui-seg {
   --seg-h: var(--seg-h-m, 36px);
   --seg-inner-radius: max(2px, calc(var(--seg-radius) - var(--seg-pad)));
-  --seg-bg: var(--surface1);
+  --seg-bg: var(--surface-sunken, var(--surface2));
   --seg-border: var(--border);
   --seg-ink: var(--text2);
   --seg-ink-hover: var(--text);
@@ -165,13 +165,28 @@
 
 .ui-seg.is-scrollable[data-overflow-start='true']:not([data-overflow-end='true']) {
   -webkit-mask-image: linear-gradient(
-    to inline-end,
+    to right,
     transparent 0%,
     black 18px,
     black 100%
   );
   mask-image: linear-gradient(
-    to inline-end,
+    to right,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+}
+
+.ui-seg.is-scrollable[data-overflow-start='true']:not([data-overflow-end='true']):dir(rtl) {
+  -webkit-mask-image: linear-gradient(
+    to left,
+    transparent 0%,
+    black 18px,
+    black 100%
+  );
+  mask-image: linear-gradient(
+    to left,
     transparent 0%,
     black 18px,
     black 100%
@@ -180,13 +195,28 @@
 
 .ui-seg.is-scrollable[data-overflow-end='true']:not([data-overflow-start='true']) {
   -webkit-mask-image: linear-gradient(
-    to inline-end,
+    to right,
     black 0%,
     black calc(100% - 18px),
     transparent 100%
   );
   mask-image: linear-gradient(
-    to inline-end,
+    to right,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+}
+
+.ui-seg.is-scrollable[data-overflow-end='true']:not([data-overflow-start='true']):dir(rtl) {
+  -webkit-mask-image: linear-gradient(
+    to left,
+    black 0%,
+    black calc(100% - 18px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to left,
     black 0%,
     black calc(100% - 18px),
     transparent 100%
@@ -195,14 +225,14 @@
 
 .ui-seg.is-scrollable[data-overflow-start='true'][data-overflow-end='true'] {
   -webkit-mask-image: linear-gradient(
-    to inline-end,
+    to right,
     transparent 0%,
     black 18px,
     black calc(100% - 18px),
     transparent 100%
   );
   mask-image: linear-gradient(
-    to inline-end,
+    to right,
     transparent 0%,
     black 18px,
     black calc(100% - 18px),

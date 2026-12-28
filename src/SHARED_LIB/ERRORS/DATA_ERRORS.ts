@@ -154,6 +154,7 @@ export interface SerializedDataError {
 /** Structural Fetch `Response` contract safe across browser, Worker, and Node runtimes. */
 export interface HttpResponseLike {
   readonly status: number;
+  readonly ok?: boolean;
   readonly statusText?: string;
   readonly url?: string;
   readonly headers?: {
@@ -308,7 +309,7 @@ const MAX_CONTEXT_KEYS = 30;
 const MAX_CONTEXT_ARRAY = 20;
 
 const SENSITIVE_KEY_RE =
-  /(?:^|[_-])(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|apikey|secret|client[_-]?secret|password|passwd|pwd|auth|authorization|cookie|set[_-]?cookie|bearer|credential|private[_-]?key|session[_-]?id|x[_-]?api[_-]?key)(?:$|[_-])/i;
+  /(?:^|[_-])(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|token|api[_-]?key|apikey|secret|client[_-]?secret|password|passwd|pwd|auth|authorization|cookie|set[_-]?cookie|bearer|credential|private[_-]?key|session[_-]?id|x[_-]?api[_-]?key)(?:$|[_-])|(?:accessToken|refreshToken|idToken|authToken|bearerToken|apiKey|clientSecret|privateKey|sessionId|userPassword|mySecret|secretKey)$/i;
 
 const SENSITIVE_QUERY_KEYS = new Set([
   'access_token',
@@ -333,9 +334,9 @@ const BEARER_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g;
 const URL_CREDS_RE = /(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi;
 const QUERY_SECRET_RE =
-  /([?&](?:access_token|refresh_token|token|api[_-]?key|apikey|secret|password|passwd|auth|authorization|session[_-]?id|cookie|x-api-key)=)([^&#\s]+)/gi;
+  /([?&](?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|apikey|secret|password|passwd|auth|authorization|session[_-]?id|cookie|x[_-]?api[_-]?key)=)([^&#\s]+)/gi;
 const KV_SECRET_RE =
-  /((?:"|')?(?:access_token|refresh_token|id_token|api[_-]?key|apikey|authorization|client_secret|secret|password|passwd|cookie|set-cookie|upstox_access_token)(?:"|')?\s*[:=]\s*(?:"|')?)([^"'\s,;}\]]+)/gi;
+  /((?:"|')?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|api[_-]?key|apikey|authorization|client[_-]?secret|secret|password|passwd|cookie|set[_-]?cookie|upstox[_-]?access[_-]?token)(?:"|')?\s*[:=]\s*(?:"|')?)([^"'\s,;}\]]+)/gi;
 const UNIX_SERVER_PATH_RE =
   /(?:\/(?:opt|home|Users|var|srv|etc|root|data\/data)\/[^\s"'<>|]+)/g;
 const WIN_SERVER_PATH_RE = /(?:[A-Za-z]:\\(?:Users|Windows|Program Files|inetpub)\\[^\s"'<>|]+)/gi;
@@ -387,7 +388,7 @@ export function redactEndpointUrl(url: unknown): string | null {
 
   try {
     const isAbsolute = /^https?:\/\//i.test(trimmed);
-    const parsed = new URL(trimmed, 'http://local.stockpulse');
+    const parsed = new URL(trimmed, 'https://local.stockpulse');
     const safeParams = new URLSearchParams();
 
     parsed.searchParams.forEach((value, key) => {
@@ -398,8 +399,9 @@ export function redactEndpointUrl(url: unknown): string | null {
       }
     });
 
+    const safePathname = redactSensitiveText(parsed.pathname, 240);
     const queryStr = safeParams.toString();
-    const pathAndQuery = queryStr ? `${parsed.pathname}?${queryStr}` : parsed.pathname;
+    const pathAndQuery = queryStr ? `${safePathname}?${queryStr}` : safePathname;
 
     if (!isAbsolute) {
       return pathAndQuery;
@@ -449,35 +451,38 @@ function sanitizeContextValue(
   }
 
   seen.add(value);
-
-  if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    const limit = Math.min(value.length, MAX_CONTEXT_ARRAY);
-    for (let i = 0; i < limit; i += 1) {
-      out.push(sanitizeContextValue(value[i], depth + 1, seen));
+  try {
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      const limit = Math.min(value.length, MAX_CONTEXT_ARRAY);
+      for (let i = 0; i < limit; i += 1) {
+        out.push(sanitizeContextValue(value[i], depth + 1, seen));
+      }
+      if (value.length > limit) {
+        out.push(`…+${value.length - limit} more`);
+      }
+      return Object.freeze(out);
     }
-    if (value.length > limit) {
-      out.push(`…+${value.length - limit} more`);
+
+    const out: Record<string, unknown> = {};
+    const entries = Object.entries(value as Record<string, unknown>);
+    const limit = Math.min(entries.length, MAX_CONTEXT_KEYS);
+    for (let i = 0; i < limit; i += 1) {
+      const pair = entries[i];
+      if (!pair) {
+        continue;
+      }
+      const [key, val] = pair;
+      if (SENSITIVE_KEY_RE.test(key)) {
+        out[key] = REDACTED;
+      } else {
+        out[key] = sanitizeContextValue(val, depth + 1, seen);
+      }
     }
     return Object.freeze(out);
+  } finally {
+    seen.delete(value);
   }
-
-  const out: Record<string, unknown> = {};
-  const entries = Object.entries(value as Record<string, unknown>);
-  const limit = Math.min(entries.length, MAX_CONTEXT_KEYS);
-  for (let i = 0; i < limit; i += 1) {
-    const pair = entries[i];
-    if (!pair) {
-      continue;
-    }
-    const [key, val] = pair;
-    if (SENSITIVE_KEY_RE.test(key)) {
-      out[key] = REDACTED;
-    } else {
-      out[key] = sanitizeContextValue(val, depth + 1, seen);
-    }
-  }
-  return Object.freeze(out);
 }
 
 /**
@@ -511,6 +516,68 @@ const UPSTOX_CODE_MAP: Readonly<Record<string, DataErrorCode>> = Object.freeze({
   UDAPI100016: DataErrorCode.BAD_REQUEST,
   UDAPI100500: DataErrorCode.UPSTREAM_UNAVAILABLE,
   UDAPI100503: DataErrorCode.UPSTREAM_UNAVAILABLE,
+});
+
+const SERVER_AND_HUB_CODE_MAP: Readonly<Record<string, DataErrorCode>> = Object.freeze({
+  // Server auth / provider / status codes
+  NO_UPSTOX_TOKEN: DataErrorCode.AUTH_REQUIRED,
+  TOKEN_EXPIRED: DataErrorCode.AUTH_EXPIRED,
+  QUOTES_WARMING: DataErrorCode.NO_DATA_AVAILABLE,
+  UNKNOWN_SYMBOL: DataErrorCode.SYMBOL_NOT_FOUND,
+  NO_VALID_SYMBOLS: DataErrorCode.BAD_REQUEST,
+  NON_SPOT_INSTRUMENT: DataErrorCode.BAD_REQUEST,
+  URI_TOO_LONG: DataErrorCode.BAD_REQUEST,
+  CORS_FORBIDDEN: DataErrorCode.FORBIDDEN,
+  METHOD_NOT_ALLOWED: DataErrorCode.BAD_REQUEST,
+  SERVER_SHUTTING_DOWN: DataErrorCode.UPSTREAM_UNAVAILABLE,
+  STREAM_CAPACITY_REACHED: DataErrorCode.RATE_LIMITED,
+  TOO_MANY_STREAMS: DataErrorCode.RATE_LIMITED,
+  CANDLES_UNAVAILABLE: DataErrorCode.UPSTREAM_UNAVAILABLE,
+  EXPIRIES_UNAVAILABLE: DataErrorCode.UPSTREAM_UNAVAILABLE,
+  OPTION_CHAIN_UNAVAILABLE: DataErrorCode.UPSTREAM_UNAVAILABLE,
+  NEWS_UNAVAILABLE: DataErrorCode.UPSTREAM_UNAVAILABLE,
+  SERIES_NOT_FOUND: DataErrorCode.SYMBOL_NOT_FOUND,
+  ANALYTICS_NOT_FOUND: DataErrorCode.NO_DATA_AVAILABLE,
+  LADDERS_NOT_FOUND: DataErrorCode.NO_DATA_AVAILABLE,
+  MARKET_INVALID_SNAPSHOT: DataErrorCode.SCHEMA_MISMATCH,
+  SYNC_COOLDOWN: DataErrorCode.RATE_LIMITED,
+  SYNC_IN_PROGRESS: DataErrorCode.RATE_LIMITED,
+  SYNC_FAILED: DataErrorCode.UPSTREAM_UNAVAILABLE,
+  SYNC_NOT_CONFIGURED: DataErrorCode.PROVIDER_UNAVAILABLE,
+  INVALID_EXPIRY: DataErrorCode.BAD_REQUEST,
+  EXPIRED_DATE: DataErrorCode.BAD_REQUEST,
+  INVALID_INTERVAL: DataErrorCode.BAD_REQUEST,
+  INVALID_CATEGORY: DataErrorCode.BAD_REQUEST,
+  INVALID_SYMBOL: DataErrorCode.BAD_REQUEST,
+  INVALID_YEAR: DataErrorCode.BAD_REQUEST,
+  INVALID_DATE_RANGE: DataErrorCode.BAD_REQUEST,
+  INVALID_FROM_DATE: DataErrorCode.BAD_REQUEST,
+  INVALID_TO_DATE: DataErrorCode.BAD_REQUEST,
+  INVALID_FORMAT: DataErrorCode.BAD_REQUEST,
+  INVALID_LIMIT: DataErrorCode.BAD_REQUEST,
+  INVALID_SINCE_HOURS: DataErrorCode.BAD_REQUEST,
+  INVALID_STRIKES: DataErrorCode.BAD_REQUEST,
+  SYMBOL_REQUIRED: DataErrorCode.BAD_REQUEST,
+  QUERY_REQUIRED: DataErrorCode.BAD_REQUEST,
+  SECTOR_NOT_FOUND: DataErrorCode.NOT_FOUND,
+  QUOTES_INTERNAL_ERROR: DataErrorCode.SERVER_ERROR,
+  OPTIONS_INTERNAL_ERROR: DataErrorCode.SERVER_ERROR,
+  INSTRUMENTS_INTERNAL_ERROR: DataErrorCode.SERVER_ERROR,
+  NEWS_INTERNAL_ERROR: DataErrorCode.SERVER_ERROR,
+  STATUS_INTERNAL_ERROR: DataErrorCode.SERVER_ERROR,
+  INTERNAL_SERVER_ERROR: DataErrorCode.SERVER_ERROR,
+  // DATA_HUB client error codes
+  BROWSER_OFFLINE: DataErrorCode.NETWORK_OFFLINE,
+  DATA_HUB_ERROR: DataErrorCode.SERVER_ERROR,
+  HTTP_ERROR: DataErrorCode.SERVER_ERROR,
+  INVALID_JSON_RESPONSE: DataErrorCode.INVALID_JSON,
+  SPA_HTML_FALLBACK: DataErrorCode.SCHEMA_MISMATCH,
+  NOT_MODIFIED_WITHOUT_CACHE: DataErrorCode.NO_DATA_AVAILABLE,
+  STALE_TIMEOUT: DataErrorCode.STREAM_STALE,
+  CONNECT_TIMEOUT: DataErrorCode.TIMEOUT,
+  STREAM_URL_ERROR: DataErrorCode.BAD_REQUEST,
+  UNSUPPORTED_RUNTIME: DataErrorCode.UNKNOWN,
+  EVENTSOURCE_ERROR: DataErrorCode.STREAM_DISCONNECTED,
 });
 
 /**
@@ -568,7 +635,7 @@ export function mapHttpStatusToErrorCode(
     if (VALID_CODES.has(upper)) {
       return upper as DataErrorCode;
     }
-    const mapped = UPSTOX_CODE_MAP[upper];
+    const mapped = UPSTOX_CODE_MAP[upper] ?? SERVER_AND_HUB_CODE_MAP[upper];
     if (mapped) {
       return mapped;
     }
@@ -579,7 +646,7 @@ export function mapHttpStatusToErrorCode(
   }
 
   const code = Math.trunc(status);
-  if (code === 400 || code === 422) {
+  if (code === 400 || code === 405 || code === 414 || code === 422) {
     return DataErrorCode.BAD_REQUEST;
   }
   if (code === 401) {
@@ -594,7 +661,7 @@ export function mapHttpStatusToErrorCode(
   if (code === 408 || code === 504) {
     return DataErrorCode.TIMEOUT;
   }
-  if (code === 429) {
+  if (code === 409 || code === 429) {
     return DataErrorCode.RATE_LIMITED;
   }
   if (code === 502 || code === 503) {
@@ -903,13 +970,18 @@ function extractBodyErrorHints(body: unknown): {
     }
   }
 
-  const retryAfterMs = parseRetryAfterMs(
-    (body.retryAfterMs ?? body.retryAfter ?? body.retry_after) as
-      | string
-      | number
-      | null
-      | undefined
-  );
+  let retryAfterMs: number | null = null;
+  if (typeof body.retryAfterMs === 'number' && Number.isFinite(body.retryAfterMs) && body.retryAfterMs >= 0) {
+    retryAfterMs = Math.min(MAX_RETRY_AFTER_MS, Math.round(body.retryAfterMs));
+  } else {
+    retryAfterMs = parseRetryAfterMs(
+      (body.retryAfterMs ?? body.retryAfter ?? body.retry_after) as
+        | string
+        | number
+        | null
+        | undefined
+    );
+  }
 
   return { message, providerCode, retryAfterMs };
 }

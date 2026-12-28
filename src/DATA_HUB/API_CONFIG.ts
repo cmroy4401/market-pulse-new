@@ -305,6 +305,7 @@ export const API_ENDPOINTS = Object.freeze({
   HEALTHZ: '/healthz',
   API_HEALTH: '/api/health',
   STATUS: '/api/status',
+  CALENDAR_HOLIDAYS: '/api/calendar/holidays',
 
   QUOTES: '/api/quotes',
   quoteBySymbol: (symbol: string): string =>
@@ -324,13 +325,21 @@ export const API_ENDPOINTS = Object.freeze({
 
   MARKET: '/api/market',
   MARKET_ANALYTICS: '/api/market/analytics',
+  marketAnalyticsBySymbol: (symbol: string): string =>
+    `/api/market/analytics/${encodePathSegment(symbol, 'symbol')}`,
   MARKET_LADDERS: '/api/market/ladders',
+  marketLaddersBySymbol: (symbol: string): string =>
+    `/api/market/ladders/${encodePathSegment(symbol, 'symbol')}`,
   MARKET_MINUTES: '/api/market/minutes',
   marketBySymbol: (symbol: string): string =>
     `/api/market/${encodePathSegment(symbol, 'symbol')}`,
 
   CANDLES_HISTORY: '/api/candles/history',
+  candlesHistoryBySymbol: (symbol: string): string =>
+    `/api/candles/history/${encodePathSegment(symbol, 'symbol')}`,
   CANDLES_INTRADAY: '/api/candles/intraday',
+  candlesIntradayBySymbol: (symbol: string): string =>
+    `/api/candles/intraday/${encodePathSegment(symbol, 'symbol')}`,
 
   INSTRUMENTS: '/api/instruments',
   INSTRUMENTS_SEARCH: '/api/instruments/search',

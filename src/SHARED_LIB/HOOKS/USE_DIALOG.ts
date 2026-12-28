@@ -153,6 +153,19 @@ export function getFocusableItems(container: HTMLElement): HTMLElement[] {
   const candidates =
     container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
 
+  const formIds = new WeakMap<HTMLFormElement, number>();
+  let nextFormId = 1;
+  const getFormKey = (el: HTMLInputElement): string => {
+    if (!el.form) return '__root__';
+    let id = formIds.get(el.form);
+    if (id === undefined) {
+      id = nextFormId;
+      nextFormId += 1;
+      formIds.set(el.form, id);
+    }
+    return `__form_${id}__`;
+  };
+
   const checkedRadioByGroup = new Map<string, HTMLInputElement>();
   const firstRadioByGroup = new Map<string, HTMLInputElement>();
   const visible: HTMLElement[] = [];
@@ -162,8 +175,7 @@ export function getFocusableItems(container: HTMLElement): HTMLElement[] {
     if (!el || !isFocusableElement(el)) continue;
 
     if (el instanceof HTMLInputElement && el.type === 'radio' && el.name) {
-      const formKey = el.form ? el.form.id || '__form__' : '__root__';
-      const groupKey = `${formKey}\u0000${el.name}`;
+      const groupKey = `${getFormKey(el)}\u0000${el.name}`;
       if (!firstRadioByGroup.has(groupKey)) {
         firstRadioByGroup.set(groupKey, el);
       }
@@ -186,8 +198,7 @@ export function getFocusableItems(container: HTMLElement): HTMLElement[] {
     if (!el) continue;
 
     if (el instanceof HTMLInputElement && el.type === 'radio' && el.name) {
-      const formKey = el.form ? el.form.id || '__form__' : '__root__';
-      const groupKey = `${formKey}\u0000${el.name}`;
+      const groupKey = `${getFormKey(el)}\u0000${el.name}`;
       const chosen =
         checkedRadioByGroup.get(groupKey) ?? firstRadioByGroup.get(groupKey);
       if (chosen !== el) continue;
@@ -627,10 +638,31 @@ export function useDialog(
       }
 
       if (restoreFocus) {
+        const canRestore = (target: HTMLElement): boolean => {
+          if (isFocusableElement(target)) return true;
+          if (
+            !target.isConnected ||
+            target.closest('[hidden], [inert]') ||
+            (typeof target.matches === 'function' && target.matches(':disabled'))
+          ) {
+            return false;
+          }
+          if (target.getAttribute('tabindex') === null) return false;
+          if (
+            target.offsetWidth === 0 &&
+            target.offsetHeight === 0 &&
+            target.getClientRects().length === 0
+          ) {
+            return false;
+          }
+          if (typeof window === 'undefined') return true;
+          const style = window.getComputedStyle(target);
+          return style.visibility !== 'hidden' && style.display !== 'none';
+        };
         const explicitReturn = returnFocusRef?.current;
-        if (explicitReturn && isFocusableElement(explicitReturn)) {
+        if (explicitReturn && canRestore(explicitReturn)) {
           safeFocus(explicitReturn);
-        } else if (previousFocused && isFocusableElement(previousFocused)) {
+        } else if (previousFocused && canRestore(previousFocused)) {
           safeFocus(previousFocused);
         }
       }

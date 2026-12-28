@@ -602,7 +602,7 @@ function PageBarInner({
         scrollRafRef.current = null;
       }
     };
-  }, [stickyElevation, safeThreshold, scrollContainerRef]);
+  }, [stickyElevation, safeThreshold, scrollContainerRef, scrollContainerRef?.current]);
 
   // Zero-re-render action-rail horizontal overflow detector (reuses CAPSULE_SEGMENTED math).
   useEffect(() => {

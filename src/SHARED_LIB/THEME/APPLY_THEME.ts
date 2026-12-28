@@ -919,7 +919,7 @@ export function buildThemeBootScript(defaultTheme: ThemeMode = 'dark'): string {
  * listeners, cancels pending rAF/timers, and clears subscribers/caches.
  */
 export function disposeThemeEngine(): void {
-  cancelPendingRelease();
+  releaseTransitionFreeze();
 
   if (typeof window !== 'undefined' && storageHandlerRef) {
     window.removeEventListener('storage', storageHandlerRef);

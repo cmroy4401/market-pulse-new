@@ -619,7 +619,7 @@ export function createStatusRoute(deps = {}) {
         req,
         res,
         405,
-        { ok: false, error: 'Method not allowed' },
+        { ok: false, code: 'METHOD_NOT_ALLOWED', error: 'Method not allowed' },
         { Allow: 'GET, HEAD' }
       );
       return;
@@ -651,7 +651,7 @@ export function createStatusRoute(deps = {}) {
         req,
         res,
         405,
-        { ok: false, error: 'Method not allowed' },
+        { ok: false, code: 'METHOD_NOT_ALLOWED', error: 'Method not allowed' },
         { Allow: 'GET, HEAD' }
       );
       return;
@@ -675,6 +675,7 @@ export function createStatusRoute(deps = {}) {
       );
       writeJson(req, res, 500, {
         ok: false,
+        code: 'STATUS_INTERNAL_ERROR',
         status: 'unhealthy',
         error: 'Status diagnostics temporarily unavailable.',
         at: Date.now(),

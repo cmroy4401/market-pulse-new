@@ -65,8 +65,7 @@ import React, {
   type NamedExoticComponent,
   type Ref,
 } from 'react';
-import { applyTheme } from '../THEME/APPLY_THEME';
-import { useTheme, type ThemeMode } from '../THEME/USE_THEME';
+import { applyTheme, useTheme, type ThemeMode } from '../THEME';
 import { MoonIcon, SunIcon } from './ICONS_PROVIDER';
 import { composeButtonRefs, composeEventHandlers } from './BUTTON_UI';
 import './THEME_TOGGLE.css';

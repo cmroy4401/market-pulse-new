@@ -897,12 +897,13 @@ export function getNextSessionTransition(
     }
 
     if (phase === 'pre-open-order-entry') {
-      const targetMs = bounds.isMuhurat
-        ? bounds.openMs
-        : istMinuteToEpochMs(today, MARKET_SESSION_BOUNDS.PRE_OPEN_ORDER_END_MIN);
+      const targetMs =
+        bounds.isMuhurat && bounds.openMs !== null
+          ? bounds.openMs - 7 * 60_000
+          : istMinuteToEpochMs(today, MARKET_SESSION_BOUNDS.PRE_OPEN_ORDER_END_MIN);
       return Object.freeze({
         fromPhase: phase,
-        toPhase: bounds.isMuhurat ? 'muhurat-live' : 'pre-open-matching',
+        toPhase: 'pre-open-matching',
         targetDate: today,
         atMs: targetMs,
         msUntil: Math.max(0, targetMs - nowMs),

@@ -77,7 +77,7 @@ import React, {
   type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useDialog } from '../HOOKS/USE_DIALOG';
+import { useDialog } from '../HOOKS';
 import {
   AlertTriangleIcon,
   CloseIcon,
@@ -813,13 +813,27 @@ export const PageInfoDialog: DialogComponent = memo(function PageInfoDialog({
           </div>
         ) : null}
 
+        {sections.length > 1
+          ? sections.map((s, idx) =>
+              s.value !== activeSection ? (
+                <div
+                  key={s.value}
+                  id={s.controlsId}
+                  role="tabpanel"
+                  aria-labelledby={`${sectionsId}-opt-${idx}`}
+                  hidden
+                />
+              ) : null
+            )
+          : null}
+
         <div
           ref={bodyRef}
-          id={activePanelId}
+          id={sections.length > 1 ? activePanelId : undefined}
           className="ui-page-info-dialog__body"
           tabIndex={bodyScrolls ? 0 : undefined}
-          role="tabpanel"
-          aria-labelledby={sections.length > 1 ? activeTabId : titleId}
+          role={sections.length > 1 ? 'tabpanel' : undefined}
+          aria-labelledby={sections.length > 1 ? activeTabId : undefined}
         >
           {help.legend && help.legend.length > 0 ? (
             <ul

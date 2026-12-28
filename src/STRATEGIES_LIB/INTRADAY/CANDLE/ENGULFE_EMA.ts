@@ -1,104 +1,203 @@
+// src/STRATEGIES_LIB/INTRADAY/CANDLE/ENGULFE_EMA.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/CANDLE/ENGULFE_EMA.ts
- * BULLISH / BEARISH ENGULFING @ EMA & VWAP STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric bullish/bearish engulfing reversal/continuation
+ *   signals (`bullEngulf` / `bearEngulf` from `../../CORE`) at dynamic EMA
+ *   pullback zones strictly causally up to `ctx.evalIndex`, enforcing ATR
+ *   zone proximity, IST session cutoff, and structural R:R validation.
  *
- * Single Responsibility: Evaluates Candlestick Engulfing pattern at key dynamic
- * support levels (20 EMA and VWAP) over vectorized FeatureFrame typed buffers.
- * Validates finite EMA/VWAP levels, dynamic support proximity (<= 0.2% buffer),
- * volume expansion or solid candle body, session window lock (09:20-14:45 IST),
- * and protected pattern low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `EngulfeEmaConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Candlestick pattern recognition filtered by dynamic trend baseline.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (min(Current Low, Prior Low) - ATR buffer).
+ * EXPORTS:
+ *   - Types: EngulfeEmaConfig, EngulfeEmaConfigPatch
+ *   - Constants: DEFAULT_ENGULFE_EMA_CONFIG
+ *   - Functions: evaluateEngulfeEma, createEngulfeEmaDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`bullEngulf`, `bearEngulf`, `ema`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  shiftArr,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  bearEngulf,
+  bullEngulf,
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Engulfing @EMA/VWAP strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function engulfEma(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  const pl = shiftArr(f.l, 1);
-
-  for (let i = 1; i < n; i++) {
-    // 1. Candlestick Pattern Guard: Current bar must form an engulfing pattern
-    // (Note: `f.bullEngulf` evaluates bullish engulfing on standard frame,
-    // and bearish engulfing automatically on the mirrored fBear frame)
-    if (f.bullEngulf[i] !== 1) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const ema20Val = f.ema20[i];
-    const vwapVal = f.vwap[i];
-
-    // 3. Valid Levels Guard: EMA20 and VWAP must be finite and positive
-    if (
-      !Number.isFinite(ema20Val) ||
-      !Number.isFinite(vwapVal) ||
-      ema20Val <= 0 ||
-      vwapVal <= 0
-    ) {
-      continue;
-    }
-
-    // 4. Dynamic Level Proximity: Pattern low must test near or below the dynamic baseline
-    const ref = Math.max(ema20Val, vwapVal);
-    const near =
-      f.sign > 0
-        ? f.l[i] <= ref * 1.002
-        : f.l[i] <= ref * 0.998;
-
-    if (!near) continue;
-
-    // 5. Volume / Body Confluence Filter: Body >= 45% of range OR RVOL >= 1.0x
-    // (Filters out weak, low-liquidity engulfing false-breakout candles)
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.45 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.0) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const priorL = Number.isFinite(pl[i]) ? pl[i] : f.l[i];
-
-    // 6. Signal Accepted
-    signal[i] = 1;
-
-    // 7. Fixed Protected Initial SL: min(Current Low, Prior Low) - (0.15 * ATR)
-    const refSlBase = Math.min(f.l[i], priorL);
-    stop[i] = refSlBase - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface EngulfeEmaConfig {
+  readonly fastEmaPeriod: number;
+  readonly slowEmaPeriod: number;
+  readonly pullbackAtrBand: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'ENGULFE_EMA',
-  name: 'Engulfing @EMA',
-  category: 'CANDLE',
-  enabled: true,
-  fn: engulfEma,
+export interface EngulfeEmaConfigPatch {
+  readonly fastEmaPeriod?: number;
+  readonly slowEmaPeriod?: number;
+  readonly pullbackAtrBand?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_ENGULFE_EMA_CONFIG: EngulfeEmaConfig = Object.freeze({
+  fastEmaPeriod: 9,
+  slowEmaPeriod: 21,
+  pullbackAtrBand: 0.75,
+  slAtrBuffer: 0.2,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: EngulfeEmaConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateEngulfeEma(
+  ctx: StrategyContext,
+  patch?: EngulfeEmaConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "ENGULFE_EMA";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 22) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: EngulfeEmaConfig = { ...DEFAULT_ENGULFE_EMA_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const fastEma = ema(sliced.close, cfg.fastEmaPeriod)[barIndex];
+  const slowEma = ema(sliced.close, cfg.slowEmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(fastEma) ||
+    !Number.isFinite(slowEma) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "EMA_ATR_UNAVAILABLE" };
+  }
+
+  const bullFlags = bullEngulf(sliced);
+  const bearFlags = bearEngulf(sliced);
+  const close = sliced.close[barIndex];
+  const low = sliced.low[barIndex];
+  const high = sliced.high[barIndex];
+  const band = atrVal * cfg.pullbackAtrBand;
+
+  const isLong =
+    bullFlags[barIndex] === 1 &&
+    fastEma >= slowEma &&
+    close > fastEma &&
+    low <= fastEma + band;
+  const isShort =
+    bearFlags[barIndex] === 1 &&
+    fastEma <= slowEma &&
+    close < fastEma &&
+    high >= fastEma - band;
+
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_ENGULF_EMA_SETUP" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const prevLow = barIndex > 0 ? sliced.low[barIndex - 1] : low;
+  const prevHigh = barIndex > 0 ? sliced.high[barIndex - 1] : high;
+  const structLow = Math.min(low, prevLow);
+  const structHigh = Math.max(high, prevHigh);
+  const protectedSl =
+    direction === "LONG"
+      ? structLow - atrVal * cfg.slAtrBuffer
+      : structHigh + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Engulfing EMA Pullback",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.76,
+    reasons: [direction === "LONG" ? "BULL_ENGULF_EMA" : "BEAR_ENGULF_EMA"],
+    metadata: { fastEma, slowEma, atr: atrVal },
+  };
+}
+
+export function createEngulfeEmaDescriptor(
+  patch?: EngulfeEmaConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "ENGULFE_EMA",
+    name: "Engulfing EMA Pullback",
+    category: "INTRADAY",
+    group: "CANDLE",
+    timeframes: ["3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateEngulfeEma(ctx, patch),
+  };
+}

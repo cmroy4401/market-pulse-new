@@ -1,191 +1,297 @@
 // src/STRATEGIES_LIB/DEALER_GEX_DRIFT/VANNA_VOL_EFFECT.ts
-
-import type { ParsedContractSeries } from '../../DATA_HUB';
-import { marketCloseMinuteFor } from '../../SHARED_LIB/SESSION';
-
 /**
  * ============================================================================
- * ANALYTICAL VANNA (dDelta/dIV) & VOL EFFECT ENGINE
+ * FILE: src/STRATEGIES_LIB/DEALER_GEX_DRIFT/VANNA_VOL_EFFECT.ts — STEP 03 (#11)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Computes per-strike and aggregate Vanna (dDelta/dVol) and projected
+ *   dealer delta-hedge drift for an explicit `ivShockPts` over real
+ *   option-chain rows. Zero trade boxes, zero UI, zero fake OI/IV/shocks.
  *
- * Single Responsibility: Computes analytical Black-Scholes Vanna exposure
- * strictly from real exchange IV and Option OI to gauge dealer hedging flow
- * during IV crush/expansion regimes.
+ * INPUTS:
+ *   - `VannaChainInput` (`spot`, `dteDays`, `lotSize`, `ivShockPts`, real
+ *     strike rows, optional `riskFreeRate` = 0, `dividendYield` = 0)
+ *   - `calcBlackScholesOption` and overlay contracts from `../CORE`
  *
- * Transparency Rule:
- *   - Analytical BS Vanna modelled from exchange IV (`isAnalyticalModel: true`,
- *     `greekSource: 'modelled_from_exchange_iv'`), never claimed as exchange Vanna.
- *   - Returns `vannaRegime: 'UNAVAILABLE'` when IV, spot, OI, or DTE is missing.
+ * EXPORTS:
+ *   - Types: VannaStrikeInput, VannaChainInput, VannaStrikeOutput,
+ *     VannaEffectResult
+ *   - Functions: computeVannaEffect, toVannaOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE` (`calcBlackScholesOption`, `StructuralOverlayPayload`)
+ *   - Downstream: `NET_DRIFT_STREAM.ts` (#13), `index.ts` (#14)
  * ============================================================================
  */
 
-export interface VannaPoint {
-  strike: number;
-  callVanna: number;
-  putVanna: number;
-  netVanna: number;
+import type {
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import { calcBlackScholesOption } from "../CORE";
+
+/** Single real option-chain strike row for Vanna computation. */
+export interface VannaStrikeInput {
+  readonly strike: number;
+  readonly callOi: number;
+  readonly putOi: number;
+  readonly callIv: number;
+  readonly putIv: number;
 }
 
-export interface VannaReport {
-  symbol: string;
-  expiry: string;
-  spot: number;
-  hasRealVanna: boolean;
-  isAnalyticalModel: boolean;
-  greekSource: 'modelled_from_exchange_iv' | 'unavailable';
-  totalNetVanna: number;
-  vannaRegime:
-    | 'VANNA_BUYING_TAILWIND'
-    | 'VANNA_SELLING_HEADWIND'
-    | 'NEUTRAL'
-    | 'UNAVAILABLE';
-  description: string;
-  vannaProfile: VannaPoint[];
+/** Input envelope for `computeVannaEffect` (explicit `ivShockPts`, no fake default). */
+export interface VannaChainInput {
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly asOfMs: number;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly lotSize: number;
+  readonly ivShockPts: number;
+  readonly rows: readonly VannaStrikeInput[];
+  readonly riskFreeRate?: number;
+  readonly dividendYield?: number;
+  readonly dealerPositionSign?: number;
 }
 
-const SQRT_2PI = Math.sqrt(2 * Math.PI);
-const RISK_FREE_RATE = 0.065;
-
-function round2(v: number): number {
-  return Math.round(v * 100) / 100;
+/** Per-strike Vanna sensitivity and projected delta-hedge share drift. */
+export interface VannaStrikeOutput {
+  readonly strike: number;
+  readonly callVanna: number;
+  readonly putVanna: number;
+  readonly netVanna: number;
+  readonly hedgeShareDrift: number;
 }
 
-function normalPdf(x: number): number {
-  return Math.exp(-0.5 * x * x) / SQRT_2PI;
+/** Aggregate Vanna effect summary (no entry/SL/target/RR fields). */
+export interface VannaEffectResult {
+  readonly available: boolean;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly lotSize: number;
+  readonly ivShockPts: number;
+  readonly validStrikeCount: number;
+  readonly netVanna: number;
+  readonly projectedHedgeShares: number;
+  readonly projectedHedgeNotionalInr: number;
+  readonly strikes: readonly VannaStrikeOutput[];
 }
 
-function getDteDays(expiry: string, isIndex: boolean): number | null {
-  const midnightMs = Date.parse(`${expiry}T00:00:00+05:30`);
-  if (!Number.isFinite(midnightMs)) return null;
-  const closeMin = marketCloseMinuteFor(midnightMs, { isIndex });
-  const expMs = midnightMs + closeMin * 60_000;
-  const diff = (expMs - Date.now()) / 86_400_000;
-  return diff > 0 ? diff : null;
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
 }
 
-/**
- * Analytical Black-Scholes Vanna (dDelta/dSigma).
- */
-function calcBsVanna(
+function isNonNegFinite(v: number): boolean {
+  return Number.isFinite(v) && v >= 0;
+}
+
+function resolveDealerSign(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw) || raw === 0) {
+    return -1;
+  }
+  return raw > 0 ? 1 : -1;
+}
+
+function calcVannaFromBs(
+  right: "CALL" | "PUT",
   spot: number,
   strike: number,
-  tYears: number,
-  iv: number
-): number {
-  if (spot <= 0 || strike <= 0 || tYears <= 0 || iv <= 0) return 0;
-
-  const sigma = iv / 100;
-  const sqrtT = Math.sqrt(tYears);
-  const d1 =
-    (Math.log(spot / strike) +
-      (RISK_FREE_RATE + 0.5 * sigma * sigma) * tYears) /
-    (sigma * sqrtT);
-  const d2 = d1 - sigma * sqrtT;
-
-  const pdf = normalPdf(d1);
-  if (pdf <= 0) return 0;
-
-  return -pdf * (d2 / sigma);
-}
-
-export function analyzeVannaEffect(
-  series: ParsedContractSeries,
-  spot: number
-): VannaReport {
-  const effectiveSpot = spot > 0 ? spot : series.spot;
-  const isIndex = series.kind === 'index';
-  const dte = getDteDays(series.expiry, isIndex);
-
-  if (!dte || !(effectiveSpot > 0)) {
-    return {
-      symbol: series.symbol,
-      expiry: series.expiry,
-      spot: effectiveSpot,
-      hasRealVanna: false,
-      isAnalyticalModel: true,
-      greekSource: 'unavailable',
-      totalNetVanna: 0,
-      vannaRegime: 'UNAVAILABLE',
-      description: 'Analytical Vanna unavailable (missing IV, spot, or DTE)',
-      vannaProfile: [],
-    };
+  dteDays: number,
+  iv: number,
+  r: number,
+  q: number
+): number | null {
+  const bs = calcBlackScholesOption({
+    right,
+    spot,
+    strike,
+    dteDays,
+    volatility: iv,
+    riskFreeRate: r,
+    dividendYield: q,
+  });
+  if (!bs || !Number.isFinite(bs.d1) || !Number.isFinite(bs.d2)) {
+    return null;
   }
 
-  const tYears = dte / 365;
-  const lot = series.lot || 1;
-  const profile: VannaPoint[] = [];
-  let netTotal = 0;
-  let hasData = false;
+  const tYears = dteDays / 365;
+  const expQ = Math.exp(-q * tYears);
+  const pdfD1 = Math.exp(-0.5 * bs.d1 * bs.d1) / Math.sqrt(2 * Math.PI);
+  const vanna = -expQ * pdfD1 * (bs.d2 / iv);
+  return Number.isFinite(vanna) ? vanna : null;
+}
+/**
+ * Computes per-strike and aggregate Vanna (dDelta/dVol) plus projected
+ * hedge-share drift for an explicit `ivShockPts` (e.g. `+2` for +2 vol pts).
+ * Returns `available: false` when spot, DTE, lotSize, ivShockPts, or rows
+ * are invalid/missing.
+ */
+export function computeVannaEffect(input: VannaChainInput): VannaEffectResult {
+  const empty: VannaEffectResult = {
+    available: false,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    ivShockPts: input.ivShockPts,
+    validStrikeCount: 0,
+    netVanna: 0,
+    projectedHedgeShares: 0,
+    projectedHedgeNotionalInr: 0,
+    strikes: [],
+  };
 
-  for (let i = 0; i < series.strikes.length; i++) {
-    const k = series.strikes[i];
-    const pair = series.strikeMap.get(k);
-    if (!pair) continue;
+  if (
+    !isPosFinite(input.spot) ||
+    !isPosFinite(input.dteDays) ||
+    !isPosFinite(input.lotSize) ||
+    !Number.isFinite(input.ivShockPts) ||
+    !Array.isArray(input.rows) ||
+    input.rows.length === 0
+  ) {
+    return empty;
+  }
 
-    const ceIv = pair.ce?.iv;
-    const peIv = pair.pe?.iv;
-    const ceOi = pair.ce?.oi ?? 0;
-    const peOi = pair.pe?.oi ?? 0;
-
-    const validCe =
-      typeof ceIv === 'number' && Number.isFinite(ceIv) && ceIv > 0 && ceOi > 0;
-    const validPe =
-      typeof peIv === 'number' && Number.isFinite(peIv) && peIv > 0 && peOi > 0;
-
-    if (!validCe && !validPe) continue;
-
-    hasData = true;
-
-    const cVan = validCe
-      ? calcBsVanna(effectiveSpot, k, tYears, ceIv as number) *
-        ceOi *
-        lot *
-        0.01
+  const r =
+    input.riskFreeRate !== undefined && Number.isFinite(input.riskFreeRate)
+      ? input.riskFreeRate
       : 0;
-
-    const pVan = validPe
-      ? calcBsVanna(effectiveSpot, k, tYears, peIv as number) *
-        peOi *
-        lot *
-        0.01
+  const q =
+    input.dividendYield !== undefined && Number.isFinite(input.dividendYield)
+      ? input.dividendYield
       : 0;
+  const dealerSign = resolveDealerSign(input.dealerPositionSign);
+  const shockVol = input.ivShockPts * 0.01;
 
-    const net = round2(cVan - pVan);
-    netTotal += net;
-    profile.push({
-      strike: k,
-      callVanna: round2(cVan),
-      putVanna: round2(pVan),
-      netVanna: net,
+  const sortedRows = input.rows
+    .filter((row) => isPosFinite(row.strike))
+    .slice()
+    .sort((a, b) => a.strike - b.strike);
+
+  const strikes: VannaStrikeOutput[] = [];
+  let netVanna = 0;
+  let projectedHedgeShares = 0;
+
+  for (let i = 0; i < sortedRows.length; i += 1) {
+    const row = sortedRows[i];
+    const hasCall =
+      isNonNegFinite(row.callOi) &&
+      row.callOi > 0 &&
+      isPosFinite(row.callIv);
+    const hasPut =
+      isNonNegFinite(row.putOi) &&
+      row.putOi > 0 &&
+      isPosFinite(row.putIv);
+
+    if (!hasCall && !hasPut) continue;
+
+    let callVanna = 0;
+    let putVanna = 0;
+    let callDrift = 0;
+    let putDrift = 0;
+
+    if (hasCall) {
+      const v = calcVannaFromBs(
+        "CALL",
+        input.spot,
+        row.strike,
+        input.dteDays,
+        row.callIv,
+        r,
+        q
+      );
+      if (v !== null) {
+        callVanna = v * row.callOi * input.lotSize * dealerSign;
+        callDrift = callVanna * shockVol;
+      }
+    }
+
+    if (hasPut) {
+      const v = calcVannaFromBs(
+        "PUT",
+        input.spot,
+        row.strike,
+        input.dteDays,
+        row.putIv,
+        r,
+        q
+      );
+      if (v !== null) {
+        putVanna = v * row.putOi * input.lotSize * dealerSign;
+        putDrift = putVanna * shockVol;
+      }
+    }
+
+    const rowNetVanna = callVanna + putVanna;
+    const rowDrift = callDrift + putDrift;
+    if (rowNetVanna === 0 && rowDrift === 0) continue;
+
+    netVanna += rowNetVanna;
+    projectedHedgeShares += rowDrift;
+
+    strikes.push({
+      strike: row.strike,
+      callVanna,
+      putVanna,
+      netVanna: rowNetVanna,
+      hedgeShareDrift: rowDrift,
     });
   }
 
-  netTotal = round2(netTotal);
-  let regime: VannaReport['vannaRegime'] = 'NEUTRAL';
-  let desc = 'Analytical Vanna neutral';
-
-  if (!hasData) {
-    regime = 'UNAVAILABLE';
-    desc = 'Insufficient real exchange IV / OI data';
-  } else if (netTotal >= 1.5) {
-    regime = 'VANNA_BUYING_TAILWIND';
-    desc = 'IV crush projects dealer buying tailwind (modelled from exchange IV)';
-  } else if (netTotal <= -1.5) {
-    regime = 'VANNA_SELLING_HEADWIND';
-    desc = 'IV spike projects dealer selling headwind (modelled from exchange IV)';
+  if (strikes.length === 0) {
+    return empty;
   }
 
   return {
-    symbol: series.symbol,
-    expiry: series.expiry,
-    spot: effectiveSpot,
-    hasRealVanna: hasData,
-    isAnalyticalModel: true,
-    greekSource: hasData ? 'modelled_from_exchange_iv' : 'unavailable',
-    totalNetVanna: netTotal,
-    vannaRegime: regime,
-    description: desc,
-    vannaProfile: profile,
+    available: true,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    ivShockPts: input.ivShockPts,
+    validStrikeCount: strikes.length,
+    netVanna,
+    projectedHedgeShares,
+    projectedHedgeNotionalInr: projectedHedgeShares * input.spot,
+    strikes,
+  };
+}
+
+/** Converts `VannaEffectResult` into a flat `StructuralOverlayPayload`. */
+export function toVannaOverlayPayload(
+  input: VannaChainInput,
+  result: VannaEffectResult,
+  id: string = "VANNA_VOL_EFFECT",
+  name: string = "Vanna Vol Effect"
+): StructuralOverlayPayload {
+  const regime = !result.available
+    ? "UNAVAILABLE"
+    : result.projectedHedgeShares >= 0
+      ? "POSITIVE_GAMMA_CALM"
+      : "NEGATIVE_GAMMA_VOLATILE";
+
+  const data: OverlayDataRecord = {
+    regime,
+    available: result.available,
+    ivShockPts: result.ivShockPts,
+    netVanna: result.available ? result.netVanna : null,
+    projectedHedgeShares: result.available ? result.projectedHedgeShares : null,
+    projectedHedgeNotionalInr: result.available
+      ? result.projectedHedgeNotionalInr
+      : null,
+    validStrikeCount: result.validStrikeCount,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "DEALER_GEX_DRIFT",
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    asOfMs: input.asOfMs,
+    data,
   };
 }

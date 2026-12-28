@@ -40,7 +40,7 @@
  * ============================================================================
  */
 
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AddCircleIcon,
   AlertTriangleIcon,
@@ -133,10 +133,6 @@ function makeDateKey(year: number, monthZeroIdx: number, day: number): string {
   return `${year}-${pad2(monthZeroIdx + 1)}-${pad2(day)}`;
 }
 
-function parseDateKeyToIstNoon(dateKey: string): Date {
-  return new Date(`${dateKey}T12:00:00+05:30`);
-}
-
 function parseYearMonthFromKey(dateKey: string): {
   readonly year: number;
   readonly month: number;
@@ -147,8 +143,11 @@ function parseYearMonthFromKey(dateKey: string): {
   if (Number.isInteger(y) && Number.isInteger(m) && m >= 0 && m <= 11) {
     return { year: y, month: m };
   }
-  const now = new Date();
-  return { year: now.getFullYear(), month: now.getMonth() };
+  const istToday = String(toIstDateKey(new Date())).split("-");
+  return {
+    year: Number(istToday[0]) || 2026,
+    month: Math.max(0, (Number(istToday[1]) || 1) - 1),
+  };
 }
 
 function formatCompactCellInr(value: number): string {
@@ -221,8 +220,12 @@ export const PNL_CALENDAR = memo(function PNL_CALENDAR({
   const todayKey = useMemo(() => String(toIstDateKey(new Date())), []);
   const initialYm = useMemo(() => parseYearMonthFromKey(todayKey), [todayKey]);
 
-  const [viewYear, setViewYear] = useState<number>(initialYm.year);
-  const [viewMonth, setViewMonth] = useState<number>(initialYm.month);
+  const [viewYm, setViewYm] = useState<{
+    readonly year: number;
+    readonly month: number;
+  }>(initialYm);
+  const viewYear = viewYm.year;
+  const viewMonth = viewYm.month;
   const [selectedDateKey, setSelectedDateKey] = useState<string | null>(
     todayKey,
   );
@@ -231,14 +234,16 @@ export const PNL_CALENDAR = memo(function PNL_CALENDAR({
   );
   const [isLoadingNote, setIsLoadingNote] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const dailyNotesRef = useRef(dailyNotesByDate);
+  dailyNotesRef.current = dailyNotesByDate;
 
-  // Sync draft when user picks another IST date; probe IndexedDB for freshness
+  // Sync draft only when user switches IST date (never wipe feedback or drafts on save)
   useEffect(() => {
     if (!selectedDateKey) return;
     let cancelled = false;
     setSaveFeedback(null);
 
-    const cached = dailyNotesByDate[selectedDateKey];
+    const cached = dailyNotesRef.current[selectedDateKey];
     setNoteDraft(noteToDraft(cached));
 
     setIsLoadingNote(true);
@@ -256,7 +261,7 @@ export const PNL_CALENDAR = memo(function PNL_CALENDAR({
     return () => {
       cancelled = true;
     };
-  }, [selectedDateKey, dailyNotesByDate]);
+  }, [selectedDateKey]);
 
   const monthPrefix = useMemo(
     () => `${viewYear}-${pad2(viewMonth + 1)}-`,
@@ -306,7 +311,7 @@ export const PNL_CALENDAR = memo(function PNL_CALENDAR({
       const dateKey = makeDateKey(y, m, d);
       const inCurrentMonth = y === viewYear && m === viewMonth;
       const bucket = dailyMap[dateKey] ?? null;
-      const tradingDay = isTradingDay(parseDateKeyToIstNoon(dateKey));
+      const tradingDay = isTradingDay(dateKey);
       const hasSavedNote = hasNonEmptyNoteContent(dailyNotesByDate[dateKey]);
       const intensityLevel =
         inCurrentMonth && bucket
@@ -361,45 +366,45 @@ export const PNL_CALENDAR = memo(function PNL_CALENDAR({
   }, [selectedDateKey, trades, dailyMap, settings]);
 
   const goPrevMonth = useCallback(() => {
-    setViewMonth((prev) => {
-      if (prev === 0) {
-        setViewYear((y) => y - 1);
-        return 11;
-      }
-      return prev - 1;
-    });
+    setViewYm((prev) =>
+      prev.month === 0
+        ? { year: prev.year - 1, month: 11 }
+        : { year: prev.year, month: prev.month - 1 },
+    );
   }, []);
 
   const goNextMonth = useCallback(() => {
-    setViewMonth((prev) => {
-      if (prev === 11) {
-        setViewYear((y) => y + 1);
-        return 0;
-      }
-      return prev + 1;
-    });
+    setViewYm((prev) =>
+      prev.month === 11
+        ? { year: prev.year + 1, month: 0 }
+        : { year: prev.year, month: prev.month + 1 },
+    );
   }, []);
 
   const goToday = useCallback(() => {
-    const ym = parseYearMonthFromKey(todayKey);
-    setViewYear(ym.year);
-    setViewMonth(ym.month);
+    setViewYm(parseYearMonthFromKey(todayKey));
     setSelectedDateKey(todayKey);
   }, [todayKey]);
 
   const handleSaveNote = useCallback(async () => {
     if (!selectedDateKey) return;
     setSaveFeedback(null);
-    const saved = await upsertDailyNote({
-      dateKey: selectedDateKey,
-      preMarketBias: noteDraft.preMarketBias,
-      moodRating: noteDraft.moodRating,
-      marketSummary: noteDraft.marketSummary.trim(),
-      endOfDayLesson: noteDraft.endOfDayLesson.trim(),
-      updatedAtMs: Date.now(),
-    });
-    onDailyNoteSaved?.(saved);
-    setSaveFeedback("Note saved locally");
+    try {
+      const saved = await upsertDailyNote({
+        dateKey: selectedDateKey,
+        preMarketBias: noteDraft.preMarketBias,
+        moodRating: noteDraft.moodRating,
+        marketSummary: noteDraft.marketSummary.trim(),
+        endOfDayLesson: noteDraft.endOfDayLesson.trim(),
+        updatedAtMs: Date.now(),
+      });
+      onDailyNoteSaved?.(saved);
+      setSaveFeedback("Note saved locally");
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : "Failed to save note locally.";
+      setSaveFeedback(`Error: ${msg}`);
+    }
   }, [selectedDateKey, noteDraft, onDailyNoteSaved]);
 
   const selectedBucket = selectedDateKey ? dailyMap[selectedDateKey] : undefined;
@@ -459,93 +464,102 @@ export const PNL_CALENDAR = memo(function PNL_CALENDAR({
           </div>
         </header>
 
-        <div className="sp-profile-cal-weekdays" role="row">
-          {WEEKDAY_HEADERS.map((day) => (
-            <div key={day} className="sp-profile-cal-weekday" role="columnheader">
-              {day}
-            </div>
-          ))}
-        </div>
+        <div className="sp-profile-cal-grid-wrap" role="grid" aria-label="Monthly trading calendar">
+          <div className="sp-profile-cal-weekdays" role="row">
+            {WEEKDAY_HEADERS.map((day) => (
+              <div key={day} className="sp-profile-cal-weekday" role="columnheader">
+                {day}
+              </div>
+            ))}
+          </div>
 
-        <div className="sp-profile-cal-grid" role="grid">
-          {calendarCells.map((cell) => {
-            const isSelected = cell.dateKey === selectedDateKey;
-            const tone =
-              cell.bucket && cell.bucket.netPnl > 0
-                ? "pos"
-                : cell.bucket && cell.bucket.netPnl < 0
-                  ? "neg"
-                  : "flat";
+          {Array.from(
+            { length: Math.ceil(calendarCells.length / 7) },
+            (_, weekIdx) => {
+              const weekCells = calendarCells.slice(weekIdx * 7, weekIdx * 7 + 7);
+              return (
+                <div key={`week-${weekIdx}`} className="sp-profile-cal-grid" role="row">
+                  {weekCells.map((cell) => {
+                    const isSelected = cell.dateKey === selectedDateKey;
+                    const tone =
+                      cell.bucket && cell.bucket.netPnl > 0
+                        ? "pos"
+                        : cell.bucket && cell.bucket.netPnl < 0
+                          ? "neg"
+                          : "flat";
 
-            const cellClasses = [
-              "sp-profile-cal-cell",
-              cell.inCurrentMonth ? "" : "is-outside",
-              cell.tradingDay ? "" : "is-non-trading",
-              cell.isToday ? "is-today" : "",
-              isSelected ? "is-selected" : "",
-              cell.intensityLevel > 0 ? `is-${tone}-${cell.intensityLevel}` : "",
-            ]
-              .filter(Boolean)
-              .join(" ");
+                    const cellClasses = [
+                      "sp-profile-cal-cell",
+                      cell.inCurrentMonth ? "" : "is-outside",
+                      cell.tradingDay ? "" : "is-non-trading",
+                      cell.isToday ? "is-today" : "",
+                      isSelected ? "is-selected" : "",
+                      cell.intensityLevel > 0 ? `is-${tone}-${cell.intensityLevel}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
 
-            return (
-              <button
-                key={cell.dateKey}
-                type="button"
-                className={cellClasses}
-                aria-pressed={isSelected}
-                aria-label={`${cell.dateKey}${
-                  cell.bucket
-                    ? `, Net ${fmtInr(cell.bucket.netPnl)}, ${cell.bucket.trades} trades`
-                    : ", no closed trades"
-                }${cell.hasSavedNote ? ", has daily note" : ""}`}
-                onClick={() => {
-                  setSelectedDateKey(cell.dateKey);
-                  if (!cell.inCurrentMonth) {
-                    const ym = parseYearMonthFromKey(cell.dateKey);
-                    setViewYear(ym.year);
-                    setViewMonth(ym.month);
-                  }
-                }}
-              >
-                <span className="sp-profile-cal-day-row">
-                  <span className="sp-profile-cal-day-num sp-profile-num">
-                    {cell.dayNumber}
-                  </span>
-                  {cell.hasSavedNote ? (
-                    <span
-                      className="sp-profile-cal-note-dot"
-                      title="Daily review note saved"
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                </span>
+                    return (
+                      <div key={cell.dateKey} role="gridcell">
+                        <button
+                          type="button"
+                          className={cellClasses}
+                          aria-pressed={isSelected}
+                          aria-label={`${cell.dateKey}${
+                            cell.bucket
+                              ? `, Net ${fmtInr(cell.bucket.netPnl)}, ${cell.bucket.trades} trades`
+                              : ", no closed trades"
+                          }${cell.hasSavedNote ? ", has daily note" : ""}`}
+                          onClick={() => {
+                            setSelectedDateKey(cell.dateKey);
+                            if (!cell.inCurrentMonth) {
+                              setViewYm(parseYearMonthFromKey(cell.dateKey));
+                            }
+                          }}
+                        >
+                          <span className="sp-profile-cal-day-row">
+                            <span className="sp-profile-cal-day-num sp-profile-num">
+                              {cell.dayNumber}
+                            </span>
+                            {cell.hasSavedNote ? (
+                              <span
+                                className="sp-profile-cal-note-dot"
+                                title="Daily review note saved"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                          </span>
 
-                {cell.bucket ? (
-                  <span className="sp-profile-cal-metrics">
-                    <span
-                      className={`sp-profile-cal-pnl sp-profile-num ${
-                        cell.bucket.netPnl > 0
-                          ? "sp-profile-pos"
-                          : cell.bucket.netPnl < 0
-                            ? "sp-profile-neg"
-                            : ""
-                      }`}
-                    >
-                      {formatCompactCellInr(cell.bucket.netPnl)}
-                    </span>
-                    <span className="sp-profile-cal-count sp-profile-num">
-                      {cell.bucket.trades}t
-                    </span>
-                  </span>
-                ) : (
-                  <span className="sp-profile-cal-empty-label">
-                    {!cell.tradingDay && cell.inCurrentMonth ? "Closed" : ""}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+                          {cell.bucket ? (
+                            <span className="sp-profile-cal-metrics">
+                              <span
+                                className={`sp-profile-cal-pnl sp-profile-num ${
+                                  cell.bucket.netPnl > 0
+                                    ? "sp-profile-pos"
+                                    : cell.bucket.netPnl < 0
+                                      ? "sp-profile-neg"
+                                      : ""
+                                }`}
+                              >
+                                {formatCompactCellInr(cell.bucket.netPnl)}
+                              </span>
+                              <span className="sp-profile-cal-count sp-profile-num">
+                                {cell.bucket.trades}t
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="sp-profile-cal-empty-label">
+                              {!cell.tradingDay && cell.inCurrentMonth ? "Closed" : ""}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            },
+          )}
         </div>
       </div>
 
@@ -659,61 +673,77 @@ export const PNL_CALENDAR = memo(function PNL_CALENDAR({
             ) : (
               <ul className="sp-profile-day-trade-list">
                 {selectedDayTrades.map((trade) => {
-                  const pnl = trade.netPnl ?? 0;
-                  return (
-                    <li key={trade.id}>
-                      <button
-                        type="button"
-                        className="sp-profile-day-trade-item"
-                        onClick={() => onEditTrade?.(trade)}
-                      >
-                        <div className="sp-profile-day-trade-left">
-                          <StockLogoBadge
-                            symbol={trade.symbol}
-                            size="xs"
-                            decorative={true}
-                          />
-                          <div>
-                            <div className="sp-profile-day-trade-sym">
-                              {trade.symbol}
-                              <span className="sp-profile-chip-mini">
-                                {trade.side}
-                              </span>
-                            </div>
-                            <div className="sp-profile-day-trade-meta">
-                              <span className="sp-profile-num">
-                                {formatISTClock(trade.entryTimeMs)}
-                              </span>{" "}
-                              ·{" "}
-                              {resolveTradeSetupLabel(
-                                trade.strategyId,
-                                trade.customSetupTag,
-                              )}
-                            </div>
+                  const hasNetPnl =
+                    typeof trade.netPnl === "number" &&
+                    Number.isFinite(trade.netPnl);
+                  const pnl = hasNetPnl ? trade.netPnl : 0;
+                  const innerContent = (
+                    <>
+                      <div className="sp-profile-day-trade-left">
+                        <StockLogoBadge
+                          symbol={trade.symbol}
+                          size="xs"
+                          decorative={true}
+                        />
+                        <div>
+                          <div className="sp-profile-day-trade-sym">
+                            {trade.symbol}
+                            <span className="sp-profile-chip-mini">
+                              {trade.side}
+                            </span>
+                          </div>
+                          <div className="sp-profile-day-trade-meta">
+                            <span className="sp-profile-num">
+                              {formatISTClock(trade.entryTimeMs)}
+                            </span>{" "}
+                            ·{" "}
+                            {resolveTradeSetupLabel(
+                              trade.strategyId,
+                              trade.customSetupTag,
+                            )}
                           </div>
                         </div>
+                      </div>
 
-                        <div className="sp-profile-day-trade-right">
-                          <span
-                            className={`sp-profile-num ${
-                              trade.status !== "CLOSED"
-                                ? ""
-                                : pnl >= 0
-                                  ? "sp-profile-pos"
-                                  : "sp-profile-neg"
-                            }`}
-                          >
-                            {trade.status === "CLOSED"
+                      <div className="sp-profile-day-trade-right">
+                        <span
+                          className={`sp-profile-num ${
+                            trade.status !== "CLOSED" || !hasNetPnl
+                              ? ""
+                              : pnl >= 0
+                                ? "sp-profile-pos"
+                                : "sp-profile-neg"
+                          }`}
+                        >
+                          {trade.status === "CLOSED"
+                            ? hasNetPnl
                               ? fmtInr(pnl)
-                              : trade.status}
+                              : "—"
+                            : trade.status}
+                        </span>
+                        {trade.rMultiple !== undefined ? (
+                          <span className="sp-profile-day-trade-meta sp-profile-num">
+                            {fmtR(trade.rMultiple)}
                           </span>
-                          {trade.rMultiple !== undefined ? (
-                            <span className="sp-profile-day-trade-meta sp-profile-num">
-                              {fmtR(trade.rMultiple)}
-                            </span>
-                          ) : null}
+                        ) : null}
+                      </div>
+                    </>
+                  );
+                  return (
+                    <li key={trade.id}>
+                      {onEditTrade ? (
+                        <button
+                          type="button"
+                          className="sp-profile-day-trade-item"
+                          onClick={() => onEditTrade(trade)}
+                        >
+                          {innerContent}
+                        </button>
+                      ) : (
+                        <div className="sp-profile-day-trade-item">
+                          {innerContent}
                         </div>
-                      </button>
+                      )}
                     </li>
                   );
                 })}

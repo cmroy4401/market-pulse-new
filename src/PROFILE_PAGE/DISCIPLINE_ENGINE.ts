@@ -155,7 +155,8 @@ function isFiniteNum(value: unknown): value is number {
 function roundTo(value: number, decimals: number): number {
   if (!Number.isFinite(value)) return 0;
   const factor = 10 ** decimals;
-  return Math.round((value + Number.EPSILON) * factor) / factor;
+  const rounded = Math.round(value * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function clampPct(value: number): number {
@@ -281,13 +282,7 @@ export function suggestTradeGrade(
 ): TradeGrade {
   let points = 100;
 
-  const validSl =
-    isFiniteNum(trade.entryPrice) &&
-    trade.entryPrice > 0 &&
-    isFiniteNum(trade.stopLoss) &&
-    (trade.side === "LONG"
-      ? trade.stopLoss < trade.entryPrice
-      : trade.stopLoss > trade.entryPrice);
+  const validSl = hasValidStructuralSl(trade as JournalTradeRecord);
 
   if (!validSl) points -= 30;
 
@@ -302,11 +297,12 @@ export function suggestTradeGrade(
   }
 
   if (isRevengeFlagged) points -= 30;
-  points -= Math.min(35, trade.mistakes.length * 12);
+  const uniqueMistakeCount = new Set(trade.mistakes).size;
+  points -= Math.min(35, uniqueMistakeCount * 12);
 
   if (points >= 85) return "A";
   if (points >= 70) return "B";
-  if (points >= 50) return "C";
+  if (points >= 55) return "C";
   return "D";
 }
 
@@ -379,9 +375,10 @@ export function detectRevengeTrades(
       const currentHasSl = hasValidStructuralSl(trade);
       const sameSymbol = trade.symbol === matchedLoss.trade.symbol;
 
-      if (!currentHasSl && matchedLoss.hadValidSl) {
+      if (!currentHasSl) {
         reasons.push("RAPID_REENTRY_WITHOUT_SL");
       } else if (
+        currentHasSl === matchedLoss.hadValidSl &&
         currentRisk !== null &&
         matchedLoss.riskInr !== null &&
         currentRisk >= matchedLoss.riskInr * 0.999
@@ -409,14 +406,15 @@ export function detectRevengeTrades(
     }
 
     const netPnl = resolveRealizedNetPnl(trade);
-    if (netPnl !== null && netPnl < 0) {
-      const closedAtMs =
-        isFiniteNum(trade.exitTimeMs) && trade.exitTimeMs >= trade.entryTimeMs
-          ? trade.exitTimeMs
-          : trade.entryTimeMs;
+    if (
+      netPnl !== null &&
+      netPnl < 0 &&
+      isFiniteNum(trade.exitTimeMs) &&
+      trade.exitTimeMs >= trade.entryTimeMs
+    ) {
       priorLosses.push({
         trade,
-        closedAtMs,
+        closedAtMs: trade.exitTimeMs,
         riskInr: estimateTradeRiskInr(trade),
         hadValidSl: hasValidStructuralSl(trade),
       });
@@ -705,10 +703,10 @@ export function buildDisciplineAlerts(
     });
   }
 
-  // Surface top recurring mistake if it appears at least twice
+  // Surface top recurring mistake if it appears at least twice (deduped per trade)
   const mistakeCounts = new Map<MistakeTag, number>();
   for (const trade of activeTrades) {
-    for (const tag of trade.mistakes) {
+    for (const tag of new Set(trade.mistakes)) {
       mistakeCounts.set(tag, (mistakeCounts.get(tag) ?? 0) + 1);
     }
   }
@@ -803,8 +801,11 @@ export function buildDayDisciplineSummary(
   );
   const isOvertradingDay = overtradingDays.some((d) => d.dateKey === dateKey);
 
-  const revengeFlags = detectRevengeTrades(dayTrades);
-  const revengeTradeIds = revengeFlags.map((flag) => flag.tradeId);
+  const dayTradeIdSet = new Set(dayTrades.map((t) => t.id));
+  const revengeFlags = detectRevengeTrades(trades);
+  const revengeTradeIds = revengeFlags
+    .filter((flag) => dayTradeIdSet.has(flag.tradeId))
+    .map((flag) => flag.tradeId);
 
   const slDefinedCount = dayTrades.filter(hasValidStructuralSl).length;
   let checklistAvgPct: number | null = null;

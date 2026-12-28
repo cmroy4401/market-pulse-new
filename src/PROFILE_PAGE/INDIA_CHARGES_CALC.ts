@@ -181,7 +181,8 @@ function isFiniteNonNegative(value: unknown): value is number {
 function roundTo(value: number, decimals: number): number {
   if (!Number.isFinite(value)) return 0;
   const factor = 10 ** decimals;
-  return Math.round((value + Number.EPSILON) * factor) / factor;
+  const rounded = Math.round(value * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function resolveRateConfig(
@@ -442,15 +443,20 @@ export function calculatePositionSize(
   const riskAmountInr = roundTo((capitalInr * riskPct) / 100, 2);
   const perShareRisk = roundTo(rawPerShareRisk, 4);
 
-  const safeLotSize =
-    isFinitePositive(lotSize) && Number.isInteger(lotSize) ? lotSize : 1;
+  if (
+    lotSize !== undefined &&
+    (!isFinitePositive(lotSize) || !Number.isInteger(lotSize))
+  ) {
+    return makeInvalid("Lot size must be a positive whole number.");
+  }
+  const safeLotSize = lotSize ?? 1;
   const rawQty = Math.floor(riskAmountInr / rawPerShareRisk);
   const recommendedQty =
     safeLotSize > 1
       ? Math.floor(rawQty / safeLotSize) * safeLotSize
       : Math.max(0, rawQty);
 
-  const hasValidTarget = isFinitePositive(target);
+  const hasValidTarget = isFiniteNonNegative(target);
   let rMultipleTarget: number | null = null;
   let breakevenWinRatePct: number | null = null;
 
@@ -458,8 +464,9 @@ export function calculatePositionSize(
     const perShareReward =
       inferredSide === "LONG" ? target - entryPrice : entryPrice - target;
     if (Number.isFinite(perShareReward) && perShareReward > 0) {
-      rMultipleTarget = roundTo(perShareReward / rawPerShareRisk, 2);
-      breakevenWinRatePct = roundTo(100 / (1 + rMultipleTarget), 2);
+      const rawR = perShareReward / rawPerShareRisk;
+      rMultipleTarget = roundTo(rawR, 2);
+      breakevenWinRatePct = roundTo(100 / (1 + rawR), 2);
     }
   }
 

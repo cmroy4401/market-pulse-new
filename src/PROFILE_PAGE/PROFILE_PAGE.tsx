@@ -206,11 +206,6 @@ const TAB_OPTIONS: readonly CapsuleSegmentedOption<ProfileTabId>[] =
     { value: "SETTINGS", label: "Settings" },
   ]);
 
-function parsePositiveOrFallback(raw: string, fallback: number): number {
-  const n = Number(raw.trim());
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
 function parseNonNegativeOrFallback(raw: string, fallback: number): number {
   const n = Number(raw.trim());
   return Number.isFinite(n) && n >= 0 ? n : fallback;
@@ -296,6 +291,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
     createDefaultJournalFilterState(),
   );
   const [banner, setBanner] = useState<StatusBannerState | null>(null);
+  const [isSavingSettings, setIsSavingSettings] = useState<boolean>(false);
 
   // Trade Form Modal state
   const [tradeModalOpen, setTradeModalOpen] = useState<boolean>(false);
@@ -517,32 +513,55 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
   }, []);
 
   const handleSaveTrade = useCallback(async (record: JournalTradeRecord) => {
-    await upsertTrade(record);
-    const refreshed = await listTrades();
-    setTrades(refreshed);
-    setStorageStatus(getJournalStorageStatus());
-    setBanner({
-      tone: "ok",
-      message: `Saved ${record.symbol} (${record.side}, Qty ${record.qty}).`,
-    });
+    try {
+      await upsertTrade(record);
+      const refreshed = await listTrades();
+      setTrades(refreshed);
+      setStorageStatus(getJournalStorageStatus());
+      setBanner({
+        tone: "ok",
+        message: `Saved ${record.symbol} (${record.side}, Qty ${record.qty}).`,
+      });
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : "Failed to save trade.";
+      setBanner({ tone: "critical", message: msg });
+      throw error;
+    }
   }, []);
 
   const handleDeleteTrade = useCallback(async (tradeId: string) => {
-    await deleteTrade(tradeId);
-    const refreshed = await listTrades();
-    setTrades(refreshed);
-    setBanner({ tone: "info", message: "Trade deleted from local journal." });
+    try {
+      await deleteTrade(tradeId);
+      const refreshed = await listTrades();
+      setTrades(refreshed);
+      setBanner({ tone: "info", message: "Trade deleted from local journal." });
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : "Failed to delete trade.";
+      setBanner({ tone: "critical", message: msg });
+      throw error;
+    }
   }, []);
 
   const handleDeleteSelectedTrades = useCallback(
     async (tradeIds: readonly string[]) => {
-      const removedCount = await deleteTradesBulk(tradeIds);
-      const refreshed = await listTrades();
-      setTrades(refreshed);
-      setBanner({
-        tone: "info",
-        message: `Deleted ${removedCount} selected trade${removedCount === 1 ? "" : "s"}.`,
-      });
+      try {
+        const removedCount = await deleteTradesBulk(tradeIds);
+        const refreshed = await listTrades();
+        setTrades(refreshed);
+        setBanner({
+          tone: "info",
+          message: `Deleted ${removedCount} selected trade${removedCount === 1 ? "" : "s"}.`,
+        });
+      } catch (error) {
+        const msg =
+          error instanceof Error
+            ? error.message
+            : "Failed to delete selected trades.";
+        setBanner({ tone: "critical", message: msg });
+        throw error;
+      }
     },
     [],
   );
@@ -587,13 +606,20 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
   );
 
   const handleCsvImported = useCallback(async (result: BulkUpsertResult) => {
-    const refreshed = await listTrades();
-    setTrades(refreshed);
-    setStorageStatus(getJournalStorageStatus());
-    setBanner({
-      tone: "ok",
-      message: `CSV import complete: ${result.inserted} inserted, ${result.updated} updated, ${result.skippedDuplicates} duplicate(s) skipped.`,
-    });
+    try {
+      const refreshed = await listTrades();
+      setTrades(refreshed);
+      setStorageStatus(getJournalStorageStatus());
+      setBanner({
+        tone: "ok",
+        message: `CSV import complete: ${result.inserted} inserted, ${result.updated} updated, ${result.skippedDuplicates} duplicate(s) skipped.`,
+      });
+    } catch {
+      setBanner({
+        tone: "warn",
+        message: `Trades imported (${result.inserted} inserted), but refreshing the view failed — reload journal.`,
+      });
+    }
   }, []);
 
   const handleBackupJson = useCallback(async () => {
@@ -672,51 +698,88 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
   const handleSaveSettings = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      if (isSavingSettings) return;
+
+      const parseStrict = (raw: string): number | null => {
+        const cleaned = raw.replace(/[₹,\s]/g, "").trim();
+        if (!cleaned) return null;
+        const num = Number(cleaned);
+        return Number.isFinite(num) ? num : null;
+      };
+
+      const capital = parseStrict(settingsDraft.startingCapitalInr);
+      const maxLoss = parseStrict(settingsDraft.maxDailyLossInr);
+      const maxTrades = parseStrict(settingsDraft.maxTradesPerDay);
+      const riskPct = parseStrict(settingsDraft.defaultRiskPct);
+      const brokerage = parseStrict(settingsDraft.brokeragePerOrderInr);
+
+      const validationIssues: string[] = [];
+      if (capital === null || capital <= 0) {
+        validationIssues.push("Starting capital must be greater than zero.");
+      }
+      if (maxLoss === null || maxLoss < 0) {
+        validationIssues.push("Max daily loss must be 0 or greater.");
+      }
+      if (maxTrades === null || maxTrades < 1) {
+        validationIssues.push("Max trades per day must be at least 1.");
+      }
+      if (riskPct === null || riskPct <= 0 || riskPct > 100) {
+        validationIssues.push("Default risk % must be between 0 and 100.");
+      }
+      if (brokerage === null || brokerage < 0) {
+        validationIssues.push("Brokerage per order must be 0 or greater.");
+      }
+
+      if (validationIssues.length > 0) {
+        setBanner({ tone: "critical", message: validationIssues.join(" ") });
+        return;
+      }
+
       const next: TraderProfileSettings = {
         displayName: settingsDraft.displayName.trim(),
         tradingStyle: settingsDraft.tradingStyle,
-        startingCapitalInr: parsePositiveOrFallback(
-          settingsDraft.startingCapitalInr,
-          settings.startingCapitalInr,
-        ),
-        maxDailyLossInr: parseNonNegativeOrFallback(
-          settingsDraft.maxDailyLossInr,
-          settings.maxDailyLossInr,
-        ),
-        maxTradesPerDay: Math.max(
-          1,
-          Math.floor(
-            parsePositiveOrFallback(
-              settingsDraft.maxTradesPerDay,
-              settings.maxTradesPerDay,
-            ),
-          ),
-        ),
-        defaultRiskPct: Math.min(
-          100,
-          parsePositiveOrFallback(
-            settingsDraft.defaultRiskPct,
-            settings.defaultRiskPct,
-          ),
-        ),
-        brokeragePerOrderInr: parseNonNegativeOrFallback(
-          settingsDraft.brokeragePerOrderInr,
-          settings.brokeragePerOrderInr,
-        ),
+        startingCapitalInr: capital!,
+        maxDailyLossInr: maxLoss!,
+        maxTradesPerDay: Math.floor(maxTrades!),
+        defaultRiskPct: riskPct!,
+        brokeragePerOrderInr: brokerage!,
         defaultChecklistItems: settingsDraft.defaultChecklistItems,
         updatedAtMs: Date.now(),
       };
 
-      const saved = await saveProfileSettings(next);
-      setSettings(saved);
-      setSettingsDraft(settingsToDraft(saved));
-      setStorageStatus(getJournalStorageStatus());
-      setBanner({
-        tone: "ok",
-        message: "Trader profile & risk rules saved locally.",
-      });
+      setIsSavingSettings(true);
+      try {
+        const saved = await saveProfileSettings(next);
+        setSettings(saved);
+        setSettingsDraft(settingsToDraft(saved));
+        setChargesDraft((prev) => ({
+          ...prev,
+          brokeragePerOrderInr: String(saved.brokeragePerOrderInr),
+        }));
+        setSizerDraft((prev) => ({
+          ...prev,
+          capitalInr: String(saved.startingCapitalInr),
+          riskPct: String(saved.defaultRiskPct),
+          brokeragePerOrderInr: String(saved.brokeragePerOrderInr),
+        }));
+        setStorageStatus(getJournalStorageStatus());
+        setBanner({
+          tone: "ok",
+          message: "Trader profile & risk rules saved locally.",
+        });
+      } catch (error) {
+        setBanner({
+          tone: "critical",
+          message:
+            error instanceof Error
+              ? error.message
+              : "Failed to save profile settings.",
+        });
+      } finally {
+        setIsSavingSettings(false);
+      }
     },
-    [settingsDraft, settings],
+    [settingsDraft, isSavingSettings],
   );
 
   const handleAddChecklistItem = useCallback(() => {
@@ -753,13 +816,28 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
   }, []);
 
   const handleConfirmClearAllTrades = useCallback(async () => {
-    await clearAllTrades();
-    setTrades([]);
-    setConfirmClearAll(false);
-    setBanner({
-      tone: "warn",
-      message: "All trades cleared from IndexedDB. Profile settings were kept.",
-    });
+    try {
+      await clearAllTrades();
+      setTrades([]);
+      setTradeModalOpen(false);
+      setEditingTrade(null);
+      setPrefillDateKey(null);
+      setFilter(createDefaultJournalFilterState());
+      setConfirmClearAll(false);
+      setBanner({
+        tone: "warn",
+        message:
+          "All trades cleared from IndexedDB. Profile settings and daily notes were kept.",
+      });
+    } catch (error) {
+      setBanner({
+        tone: "critical",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Failed to clear trades from IndexedDB.",
+      });
+    }
   }, []);
 
   const traderDisplayTitle =
@@ -793,6 +871,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
         current="Profile & Journal"
         compactTitle="Journal"
         subtitle="100% Local IndexedDB"
+        infoKey="Stock Journal"
         showThemeToggle={true}
       >
         <Button
@@ -915,7 +994,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
             value={activeTab}
             onChange={setActiveTab}
             size="S"
-            role="tablist"
+            role="radiogroup"
             scrollable={true}
             ariaLabel="Profile and trading journal sections"
           />
@@ -950,7 +1029,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
             <article className="sp-profile-kpi-card">
               <span className="sp-profile-kpi-label">Win Rate</span>
               <strong className="sp-profile-kpi-val sp-profile-num">
-                {kpis.winRatePct !== null ? fmtPct(kpis.winRatePct) : "—"}
+                {kpis.winRatePct !== null ? fmtPct(kpis.winRatePct, { sign: "never" }) : "—"}
               </strong>
               <span className="sp-profile-kpi-sub sp-profile-num">
                 {kpis.winCount}W · {kpis.lossCount}L · {kpis.breakevenCount}BE
@@ -996,7 +1075,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
               </strong>
               <span className="sp-profile-kpi-sub sp-profile-num">
                 {kpis.maxDrawdownPct !== null
-                  ? `-${fmtPct(kpis.maxDrawdownPct)}`
+                  ? fmtPct(-kpis.maxDrawdownPct, { sign: "auto" })
                   : "—"}
               </span>
             </article>
@@ -1023,7 +1102,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
               <span className="sp-profile-kpi-sub sp-profile-num">
                 Retention{" "}
                 {kpis.profitRetentionPct !== null
-                  ? fmtPct(kpis.profitRetentionPct)
+                  ? fmtPct(kpis.profitRetentionPct, { sign: "never" })
                   : "—"}
               </span>
             </article>
@@ -1185,7 +1264,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                             </td>
                             <td className="sp-profile-align-right sp-profile-num">
                               {row.winRatePct !== null
-                                ? fmtPct(row.winRatePct)
+                                ? fmtPct(row.winRatePct, { sign: "never" })
                                 : "—"}
                             </td>
                             <td className="sp-profile-align-right sp-profile-num">
@@ -1304,7 +1383,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                   <span>SL Defined %</span>
                   <strong className="sp-profile-num">
                     {disciplineScore.slDefinedPct !== null
-                      ? fmtPct(disciplineScore.slDefinedPct)
+                      ? fmtPct(disciplineScore.slDefinedPct, { sign: "never" })
                       : "—"}
                   </strong>
                 </div>
@@ -1312,7 +1391,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                   <span>Checklist Avg %</span>
                   <strong className="sp-profile-num">
                     {disciplineScore.checklistCompletionPct !== null
-                      ? fmtPct(disciplineScore.checklistCompletionPct)
+                      ? fmtPct(disciplineScore.checklistCompletionPct, { sign: "never" })
                       : "—"}
                   </strong>
                 </div>
@@ -1320,7 +1399,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                   <span>Daily Loss Cap Kept</span>
                   <strong className="sp-profile-num">
                     {disciplineScore.maxDailyLossRespectedPct !== null
-                      ? fmtPct(disciplineScore.maxDailyLossRespectedPct)
+                      ? fmtPct(disciplineScore.maxDailyLossRespectedPct, { sign: "never" })
                       : "—"}
                   </strong>
                 </div>
@@ -1335,7 +1414,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                   <span>Graded Trades %</span>
                   <strong className="sp-profile-num">
                     {disciplineScore.gradeCompletenessPct !== null
-                      ? fmtPct(disciplineScore.gradeCompletenessPct)
+                      ? fmtPct(disciplineScore.gradeCompletenessPct, { sign: "never" })
                       : "—"}
                   </strong>
                 </div>
@@ -1370,7 +1449,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                       <span className="sp-profile-sub-cell sp-profile-num">
                         {row.trades}t ·{" "}
                         {row.winRatePct !== null
-                          ? fmtPct(row.winRatePct)
+                          ? fmtPct(row.winRatePct, { sign: "never" })
                           : "—"}
                       </span>
                     </div>
@@ -1408,7 +1487,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                       <span className="sp-profile-sub-cell sp-profile-num">
                         {slot.trades}t ·{" "}
                         {slot.winRatePct !== null
-                          ? fmtPct(slot.winRatePct)
+                          ? fmtPct(slot.winRatePct, { sign: "never" })
                           : "—"}
                       </span>
                     </div>
@@ -1462,7 +1541,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                           </td>
                           <td className="sp-profile-align-right sp-profile-num">
                             {row.winRatePct !== null
-                              ? fmtPct(row.winRatePct)
+                              ? fmtPct(row.winRatePct, { sign: "never" })
                               : "—"}
                           </td>
                           <td className="sp-profile-align-right sp-profile-num">
@@ -1544,7 +1623,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                           </td>
                           <td className="sp-profile-align-right sp-profile-num">
                             {row.winRatePct !== null
-                              ? fmtPct(row.winRatePct)
+                              ? fmtPct(row.winRatePct, { sign: "never" })
                               : "—"}
                           </td>
                           <td className="sp-profile-align-right sp-profile-num">
@@ -2000,7 +2079,7 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                     <dt>Breakeven Win Rate</dt>
                     <dd className="sp-profile-num">
                       {standaloneSizerResult.breakevenWinRatePct !== null
-                        ? fmtPct(standaloneSizerResult.breakevenWinRatePct)
+                        ? fmtPct(standaloneSizerResult.breakevenWinRatePct, { sign: "never" })
                         : "—"}
                     </dd>
                   </div>
@@ -2043,7 +2122,8 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                   type="submit"
                   size="SM"
                   intent="primary"
-                  lockWhilePending={true}
+                  loading={isSavingSettings}
+                  disabled={isSavingSettings}
                   loadingText="Saving..."
                   leadingIcon={<CheckMarkIcon size={14} />}
                 >
@@ -2214,6 +2294,12 @@ export const PROFILE_PAGE = memo(function PROFILE_PAGE({
                   placeholder="Add a pre-trade rule (e.g. Avoid first 5 minutes open noise)..."
                   value={newChecklistLabel}
                   onChange={(e) => setNewChecklistLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddChecklistItem();
+                    }
+                  }}
                 />
                 <label className="sp-profile-check-inline">
                   <input

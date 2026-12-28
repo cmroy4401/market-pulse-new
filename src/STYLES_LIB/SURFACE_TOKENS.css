@@ -202,6 +202,7 @@
     --flat: var(--neutral-500);
     --up-text: var(--success-800);
     --down-text: var(--error-800);
+    --warn: var(--warm-600);
     --warn-text: var(--warm-600);
 
     --dash-put: var(--success-600);

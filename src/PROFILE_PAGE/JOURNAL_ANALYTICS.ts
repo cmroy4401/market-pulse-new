@@ -262,7 +262,8 @@ function isFiniteNum(value: unknown): value is number {
 function roundTo(value: number, decimals: number): number {
   if (!Number.isFinite(value)) return 0;
   const factor = 10 ** decimals;
-  return Math.round((value + Number.EPSILON) * factor) / factor;
+  const rounded = Math.round(value * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function getIstComponents(ms: number): {
@@ -813,8 +814,23 @@ export function computeJournalKpis(
 
       if (maxDrawdownPct !== null && maxDrawdownPct > 1e-6) {
         const totalReturnPct = (netPnl / startingCapital) * 100;
+        const firstKey = dailySeries[0]?.dateKey;
+        const lastKey = dailySeries[dailySeries.length - 1]?.dateKey;
+        let elapsedDays = n;
+        if (firstKey && lastKey) {
+          const firstMs = Date.parse(`${firstKey}T00:00:00Z`);
+          const lastMs = Date.parse(`${lastKey}T00:00:00Z`);
+          if (Number.isFinite(firstMs) && Number.isFinite(lastMs)) {
+            elapsedDays = Math.max(
+              n,
+              Math.round((lastMs - firstMs) / 86_400_000) + 1,
+            );
+          }
+        }
         const annualizedReturnPct =
-          (totalReturnPct / n) * TRADING_DAYS_PER_YEAR;
+          elapsedDays >= 30
+            ? (totalReturnPct / elapsedDays) * 365
+            : (totalReturnPct / Math.max(n, 1)) * TRADING_DAYS_PER_YEAR;
         const rawCalmar = annualizedReturnPct / maxDrawdownPct;
         if (Number.isFinite(rawCalmar)) calmar = roundTo(rawCalmar, 2);
       }
@@ -1131,11 +1147,14 @@ export function buildStrategyPerformance(
 
   for (const item of closed) {
     const meta = getJournalStrategyMeta(item.trade.strategyId);
+    const trimmedStrategyId = item.trade.strategyId?.trim();
     const key = meta
       ? meta.id
       : item.trade.customSetupTag?.trim()
         ? `custom:${item.trade.customSetupTag.trim().toUpperCase()}`
-        : "UNTAGGED";
+        : trimmedStrategyId
+          ? `unknown:${trimmedStrategyId}`
+          : "UNTAGGED";
 
     const existing = groups.get(key) ?? {
       strategyId: meta ? meta.id : key,

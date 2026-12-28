@@ -38,7 +38,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
+  Rectangle,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -74,6 +74,7 @@ export interface ProfileChartsProps {
 }
 
 interface PnlBarDatum {
+  readonly key: string;
   readonly label: string;
   readonly netPnl: number;
   readonly grossPnl: number;
@@ -202,6 +203,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
   const pnlBarData = useMemo<PnlBarDatum[]>(() => {
     if (pnlPeriod === "MONTHLY") {
       return monthlyPnlSeries.map((m) => ({
+        key: m.monthKey,
         label: m.label,
         netPnl: m.netPnl,
         grossPnl: m.grossPnl,
@@ -212,6 +214,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
       }));
     }
     return dailyPnlSeries.map((d) => ({
+      key: d.dateKey,
       label: d.dateKey,
       netPnl: d.netPnl,
       grossPnl: d.grossPnl,
@@ -226,6 +229,19 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
     Number.isFinite(startingCapitalInr) && startingCapitalInr > 0
       ? startingCapitalInr
       : 0;
+
+  const equityDomain = useMemo<[number, number] | ["auto", "auto"]>(() => {
+    if (equityData.length === 0) return ["auto", "auto"];
+    let minVal = equityRefValue;
+    let maxVal = equityRefValue;
+    for (const pt of equityData) {
+      if (pt.equity < minVal) minVal = pt.equity;
+      if (pt.equity > maxVal) maxVal = pt.equity;
+    }
+    const span = maxVal - minVal;
+    const pad = span > 0 ? span * 0.08 : Math.max(Math.abs(maxVal) * 0.01, 100);
+    return [Math.floor(minVal - pad), Math.ceil(maxVal + pad)];
+  }, [equityData, equityRefValue]);
 
   const animateCharts = !reduceMotion;
 
@@ -254,7 +270,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
           {equityData.length === 0 ? (
             <EmptyChartPlaceholder message="Close at least one trade to plot your equity curve." />
           ) : (
-            <ResponsiveContainer width="100%" height={220}>
+            <ResponsiveContainer width="100%" height={220} minWidth={0}>
               <AreaChart
                 data={equityData}
                 margin={{ top: 8, right: 12, left: 4, bottom: 0 }}
@@ -286,6 +302,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
                   minTickGap={24}
                 />
                 <YAxis
+                  domain={equityDomain}
                   tickFormatter={formatCompactAxisInr}
                   stroke={palette.axisText}
                   tick={{ fill: palette.axisText, fontSize: 11 }}
@@ -301,7 +318,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
                     const pt = readTooltipDatum<EquityCurvePoint>(tooltipProps);
                     if (!pt) return null;
                     return (
-                      <div className="sp-profile-tooltip" role="status">
+                      <div className="sp-profile-tooltip" role="tooltip">
                         <div className="sp-profile-tooltip-title">
                           #{pt.index} · {pt.symbol} ({pt.dateKey})
                         </div>
@@ -368,7 +385,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
           {equityData.length === 0 ? (
             <EmptyChartPlaceholder message="Drawdown series appears once closed trades are recorded." />
           ) : (
-            <ResponsiveContainer width="100%" height={220}>
+            <ResponsiveContainer width="100%" height={220} minWidth={0}>
               <AreaChart
                 data={equityData}
                 margin={{ top: 8, right: 12, left: 4, bottom: 0 }}
@@ -416,21 +433,23 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
                   content={(tooltipProps) => {
                     const pt = readTooltipDatum<EquityCurvePoint>(tooltipProps);
                     if (!pt) return null;
+                    const ddToneClass =
+                      pt.drawdownInr < 0 ? "sp-profile-neg" : "";
                     return (
-                      <div className="sp-profile-tooltip" role="status">
+                      <div className="sp-profile-tooltip" role="tooltip">
                         <div className="sp-profile-tooltip-title">
                           {pt.dateKey} · {pt.symbol}
                         </div>
                         <div className="sp-profile-tooltip-row">
                           <span>Drawdown (INR)</span>
-                          <strong className="sp-profile-num sp-profile-neg">
+                          <strong className={`sp-profile-num ${ddToneClass}`}>
                             {fmtInr(pt.drawdownInr)}
                           </strong>
                         </div>
                         <div className="sp-profile-tooltip-row">
                           <span>Drawdown (%)</span>
-                          <strong className="sp-profile-num sp-profile-neg">
-                            {fmtPct(pt.drawdownPct)}
+                          <strong className={`sp-profile-num ${ddToneClass}`}>
+                            {fmtPct(pt.drawdownPct, { sign: "auto" })}
                           </strong>
                         </div>
                         <div className="sp-profile-tooltip-row">
@@ -473,7 +492,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
             value={pnlPeriod}
             onChange={setPnlPeriod}
             size="XS"
-            role="tablist"
+            role="radiogroup"
             ariaLabel="P&L aggregation period"
           />
         </header>
@@ -482,7 +501,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
           {pnlBarData.length === 0 ? (
             <EmptyChartPlaceholder message="Log closed trades to inspect daily or monthly net P&L bars." />
           ) : (
-            <ResponsiveContainer width="100%" height={220}>
+            <ResponsiveContainer width="100%" height={220} minWidth={0}>
               <BarChart
                 data={pnlBarData}
                 margin={{ top: 8, right: 12, left: 4, bottom: 0 }}
@@ -513,7 +532,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
                     const row = readTooltipDatum<PnlBarDatum>(tooltipProps);
                     if (!row) return null;
                     return (
-                      <div className="sp-profile-tooltip" role="status">
+                      <div className="sp-profile-tooltip" role="tooltip">
                         <div className="sp-profile-tooltip-title">
                           {row.label}
                         </div>
@@ -553,16 +572,28 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
                 />
                 <Bar
                   dataKey="netPnl"
-                  radius={[3, 3, 0, 0]}
                   isAnimationActive={animateCharts}
-                >
-                  {pnlBarData.map((entry) => (
-                    <Cell
-                      key={entry.label}
-                      fill={entry.netPnl >= 0 ? palette.up : palette.down}
-                    />
-                  ))}
-                </Bar>
+                  shape={(barProps: {
+                    x?: number;
+                    y?: number;
+                    width?: number;
+                    height?: number;
+                    payload?: PnlBarDatum;
+                  }) => {
+                    const val = barProps.payload?.netPnl ?? 0;
+                    const isNeg = val < 0;
+                    return (
+                      <Rectangle
+                        x={barProps.x}
+                        y={barProps.y}
+                        width={barProps.width}
+                        height={barProps.height}
+                        radius={isNeg ? [0, 0, 3, 3] : [3, 3, 0, 0]}
+                        fill={val >= 0 ? palette.up : palette.down}
+                      />
+                    );
+                  }}
+                />
               </BarChart>
             </ResponsiveContainer>
           )}
@@ -584,7 +615,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
           {!hasAnyRData ? (
             <EmptyChartPlaceholder message="Add a Stop Loss to closed trades to populate R-multiple distribution." />
           ) : (
-            <ResponsiveContainer width="100%" height={220}>
+            <ResponsiveContainer width="100%" height={220} minWidth={0}>
               <BarChart
                 data={rData}
                 margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
@@ -611,7 +642,7 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
                       readTooltipDatum<RMultipleBucket>(tooltipProps);
                     if (!bucket) return null;
                     return (
-                      <div className="sp-profile-tooltip" role="status">
+                      <div className="sp-profile-tooltip" role="tooltip">
                         <div className="sp-profile-tooltip-title">
                           Bucket: {bucket.label}
                         </div>
@@ -647,16 +678,26 @@ export const PROFILE_CHARTS = memo(function PROFILE_CHARTS({
                 />
                 <Bar
                   dataKey="count"
-                  radius={[3, 3, 0, 0]}
                   isAnimationActive={animateCharts}
-                >
-                  {rData.map((entry) => (
-                    <Cell
-                      key={entry.label}
-                      fill={entry.isPositive ? palette.up : palette.down}
+                  shape={(barProps: {
+                    x?: number;
+                    y?: number;
+                    width?: number;
+                    height?: number;
+                    payload?: RMultipleBucket;
+                  }) => (
+                    <Rectangle
+                      x={barProps.x}
+                      y={barProps.y}
+                      width={barProps.width}
+                      height={barProps.height}
+                      radius={[3, 3, 0, 0]}
+                      fill={
+                        barProps.payload?.isPositive ? palette.up : palette.down
+                      }
                     />
-                  ))}
-                </Bar>
+                  )}
+                />
               </BarChart>
             </ResponsiveContainer>
           )}

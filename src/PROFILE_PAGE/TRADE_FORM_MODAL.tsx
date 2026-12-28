@@ -279,18 +279,27 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
     createInitialDraft(initialTrade, initialDateKey),
   );
   const [suggestionsOpen, setSuggestionsOpen] = useState<boolean>(false);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState<number>(-1);
   const [errors, setErrors] = useState<readonly string[]>([]);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   const modalRef = useRef<HTMLDivElement | null>(null);
   const symbolInputRef = useRef<HTMLInputElement | null>(null);
   const autocompleteRef = useRef<HTMLDivElement | null>(null);
+  const submittingRef = useRef<boolean>(false);
+  const initialTradeRef = useRef<JournalTradeRecord | null>(initialTrade);
+  initialTradeRef.current = initialTrade;
+  const initialTradeId = initialTrade?.id ?? null;
 
   useEffect(() => {
     if (!open) return;
-    setDraft(createInitialDraft(initialTrade, initialDateKey));
+    setDraft(createInitialDraft(initialTradeRef.current, initialDateKey));
     setErrors([]);
     setSuggestionsOpen(false);
-  }, [open, initialTrade, initialDateKey]);
+    setActiveSuggestionIdx(-1);
+    setIsSubmitting(false);
+    submittingRef.current = false;
+  }, [open, initialTradeId, initialDateKey]);
 
   useDialog(open, onClose, {
     ref: modalRef,
@@ -301,6 +310,7 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
       if (suggestionsOpen) {
         event.preventDefault();
         setSuggestionsOpen(false);
+        setActiveSuggestionIdx(-1);
       }
     },
   });
@@ -311,6 +321,7 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
 
   useOutsideDismiss(suggestionsOpen, autocompleteRef, () => {
     setSuggestionsOpen(false);
+    setActiveSuggestionIdx(-1);
   });
 
   const isOptionInstrument =
@@ -413,20 +424,30 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
   ]);
 
   const handleSelectUnderlying = useCallback((item: Underlying) => {
-    setDraft((prev) => ({
-      ...prev,
-      symbol: item.symbol,
-      qty:
-        prev.qty.trim() === "" && item.lot !== null && item.lot > 0
-          ? String(item.lot)
-          : prev.qty,
-    }));
+    setDraft((prev) => {
+      const optionLike =
+        prev.instrumentType === "OPTION_CE" ||
+        prev.instrumentType === "OPTION_PE";
+      return {
+        ...prev,
+        symbol: item.symbol,
+        qty:
+          optionLike &&
+          prev.qty.trim() === "" &&
+          item.lot !== null &&
+          item.lot > 0
+            ? String(item.lot)
+            : prev.qty,
+      };
+    });
     setSuggestionsOpen(false);
+    setActiveSuggestionIdx(-1);
   }, []);
 
   const handleSubmit = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      if (submittingRef.current) return;
       const validationErrors: string[] = [];
 
       const canonicalSymbol = normalizeCanonicalSymbol(draft.symbol);
@@ -440,7 +461,7 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
       }
 
       const exitTimeMs =
-        draft.exitTimeLocal.trim().length > 0
+        draft.status === "CLOSED" && draft.exitTimeLocal.trim().length > 0
           ? istInputToEpochMs(draft.exitTimeLocal)
           : undefined;
       if (draft.status === "CLOSED") {
@@ -453,15 +474,6 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
             "Exit time must be greater than or equal to entry time.",
           );
         }
-      } else if (
-        exitTimeMs !== undefined &&
-        exitTimeMs !== null &&
-        entryTimeMs !== null &&
-        exitTimeMs < entryTimeMs
-      ) {
-        validationErrors.push(
-          "Exit time must be greater than or equal to entry time.",
-        );
       }
 
       const qty = parseOptionalNumber(draft.qty);
@@ -474,15 +486,16 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
         validationErrors.push("Entry price must be greater than zero.");
       }
 
-      const exitPrice = parseOptionalNumber(draft.exitPrice);
+      const exitPrice =
+        draft.status === "CLOSED"
+          ? parseOptionalNumber(draft.exitPrice)
+          : undefined;
       if (draft.status === "CLOSED") {
         if (exitPrice === undefined || exitPrice < 0) {
           validationErrors.push(
             "Exit price must be 0 or greater for closed trades.",
           );
         }
-      } else if (exitPrice !== undefined && exitPrice < 0) {
-        validationErrors.push("Exit price cannot be negative.");
       }
 
       const stopLoss = parseOptionalNumber(draft.stopLoss);
@@ -571,10 +584,10 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
         ...(isOptionInstrument && draft.optionExpiry.trim()
           ? { optionExpiry: draft.optionExpiry.trim() }
           : {}),
-        ...(exitTimeMs !== undefined && exitTimeMs !== null
+        ...(isClosed && exitTimeMs !== undefined && exitTimeMs !== null
           ? { exitTimeMs }
           : {}),
-        ...(exitPrice !== undefined ? { exitPrice } : {}),
+        ...(isClosed ? { exitPrice } : {}),
         ...(stopLoss !== undefined ? { stopLoss } : {}),
         ...(target !== undefined ? { target } : {}),
         ...(isClosed ? { grossPnl: calc.grossPnl, netPnl: calc.netPnl } : {}),
@@ -593,8 +606,19 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
           : {}),
       };
 
-      await onSave(record);
-      onClose();
+      submittingRef.current = true;
+      setIsSubmitting(true);
+      try {
+        await onSave(record);
+        onClose();
+      } catch (error) {
+        const msg =
+          error instanceof Error ? error.message : "Unable to save trade.";
+        setErrors([msg]);
+      } finally {
+        submittingRef.current = false;
+        setIsSubmitting(false);
+      }
     },
     [draft, initialTrade, isOptionInstrument, settings.brokeragePerOrderInr, onSave, onClose],
   );
@@ -653,34 +677,74 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
                   ref={symbolInputRef}
                   id="sp-tf-symbol"
                   type="text"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={suggestionsOpen && symbolMatches.length > 0}
+                  aria-controls="sp-tf-symbol-listbox"
+                  aria-activedescendant={
+                    suggestionsOpen && activeSuggestionIdx >= 0 && symbolMatches[activeSuggestionIdx]
+                      ? `sp-tf-opt-${activeSuggestionIdx}`
+                      : undefined
+                  }
                   autoComplete="off"
                   className="sp-profile-input sp-profile-input--with-icon"
                   placeholder="NIFTY, BANKNIFTY, RELIANCE..."
                   value={draft.symbol}
-                  onFocus={() => setSuggestionsOpen(true)}
+                  onClick={() => setSuggestionsOpen(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      if (!suggestionsOpen) {
+                        setSuggestionsOpen(true);
+                        setActiveSuggestionIdx(0);
+                      } else if (symbolMatches.length > 0) {
+                        setActiveSuggestionIdx((prev) => (prev + 1) % symbolMatches.length);
+                      }
+                    } else if (e.key === "ArrowUp" && suggestionsOpen && symbolMatches.length > 0) {
+                      e.preventDefault();
+                      setActiveSuggestionIdx((prev) =>
+                        prev <= 0 ? symbolMatches.length - 1 : prev - 1,
+                      );
+                    } else if (
+                      e.key === "Enter" &&
+                      suggestionsOpen &&
+                      activeSuggestionIdx >= 0 &&
+                      symbolMatches[activeSuggestionIdx]
+                    ) {
+                      e.preventDefault();
+                      handleSelectUnderlying(symbolMatches[activeSuggestionIdx]);
+                    }
+                  }}
                   onChange={(e) => {
                     setDraft((prev) => ({
                       ...prev,
                       symbol: e.target.value.toUpperCase(),
                     }));
                     setSuggestionsOpen(true);
+                    setActiveSuggestionIdx(-1);
                   }}
                 />
               </div>
 
               {suggestionsOpen && symbolMatches.length > 0 ? (
                 <ul
+                  id="sp-tf-symbol-listbox"
                   role="listbox"
                   aria-label="Matching instruments"
                   className="sp-profile-autocomplete-list"
                 >
-                  {symbolMatches.map((item) => (
+                  {symbolMatches.map((item, idx) => (
                     <li key={item.apiKey}>
                       <button
+                        id={`sp-tf-opt-${idx}`}
                         type="button"
                         role="option"
-                        aria-selected={draft.symbol === item.symbol}
-                        className="sp-profile-autocomplete-item"
+                        aria-selected={
+                          activeSuggestionIdx === idx || draft.symbol === item.symbol
+                        }
+                        className={`sp-profile-autocomplete-item${
+                          activeSuggestionIdx === idx ? " is-active" : ""
+                        }`}
                         onClick={() => handleSelectUnderlying(item)}
                       >
                         <StockLogoBadge
@@ -1115,8 +1179,12 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
           {/* Psychology: Emotions Before / After & Mistakes */}
           <div className="sp-profile-form-grid sp-profile-form-grid--2">
             <div className="sp-profile-field">
-              <span>Emotions Before Entry</span>
-              <div className="sp-profile-chip-row">
+              <span id="sp-tf-emo-before-label">Emotions Before Entry</span>
+              <div
+                className="sp-profile-chip-row"
+                role="group"
+                aria-labelledby="sp-tf-emo-before-label"
+              >
                 {EMOTION_TAGS.map((tag) => {
                   const active = draft.emotionsBefore.includes(tag);
                   return (
@@ -1143,8 +1211,12 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
             </div>
 
             <div className="sp-profile-field">
-              <span>Emotions After Exit</span>
-              <div className="sp-profile-chip-row">
+              <span id="sp-tf-emo-after-label">Emotions After Exit</span>
+              <div
+                className="sp-profile-chip-row"
+                role="group"
+                aria-labelledby="sp-tf-emo-after-label"
+              >
                 {EMOTION_TAGS.map((tag) => {
                   const active = draft.emotionsAfter.includes(tag);
                   return (
@@ -1172,8 +1244,12 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
           </div>
 
           <div className="sp-profile-field">
-            <span>Execution Mistakes (if any)</span>
-            <div className="sp-profile-chip-row">
+            <span id="sp-tf-mistakes-label">Execution Mistakes (if any)</span>
+            <div
+              className="sp-profile-chip-row"
+              role="group"
+              aria-labelledby="sp-tf-mistakes-label"
+            >
               {MISTAKE_TAGS.map((tag) => {
                 const active = draft.mistakes.includes(tag);
                 return (
@@ -1231,14 +1307,20 @@ export const TRADE_FORM_MODAL = memo(function TRADE_FORM_MODAL({
           </div>
 
           <footer className="sp-profile-modal-footer">
-            <Button size="SM" intent="secondary" onClick={onClose}>
+            <Button
+              size="SM"
+              intent="secondary"
+              disabled={isSubmitting}
+              onClick={onClose}
+            >
               Cancel
             </Button>
             <Button
               type="submit"
               size="SM"
               intent="primary"
-              lockWhilePending={true}
+              loading={isSubmitting}
+              disabled={isSubmitting}
               loadingText="Saving..."
               leadingIcon={<CheckMarkIcon size={14} />}
             >

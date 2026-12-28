@@ -187,7 +187,7 @@ export const IMPORT_PREVIEW_MODAL = memo(function IMPORT_PREVIEW_MODAL({
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = partiallyChecked;
     }
-  }, [partiallyChecked]);
+  }, [partiallyChecked, open, selectableCount]);
 
   const handleMappingChange = useCallback(
     (field: CsvColumnField, columnHeader: string) => {
@@ -237,15 +237,25 @@ export const IMPORT_PREVIEW_MODAL = memo(function IMPORT_PREVIEW_MODAL({
   const handleCommit = useCallback(async () => {
     if (selectedTrades.length === 0) return;
     setCommitError(null);
+    let result;
     try {
-      const result = await upsertTradesBulk(selectedTrades);
-      await onImported(result);
-      onClose();
+      result = await upsertTradesBulk(selectedTrades);
     } catch (error) {
       setCommitError(
         error instanceof Error
           ? error.message
           : "Failed to save imported trades to IndexedDB.",
+      );
+      return;
+    }
+    try {
+      await onImported(result);
+      onClose();
+    } catch (error) {
+      setCommitError(
+        error instanceof Error
+          ? `Trades were saved, but refreshing the view failed: ${error.message}`
+          : "Trades were saved, but refreshing the view failed. Reload the page.",
       );
     }
   }, [selectedTrades, onImported, onClose]);
@@ -372,8 +382,8 @@ export const IMPORT_PREVIEW_MODAL = memo(function IMPORT_PREVIEW_MODAL({
                       }
                     >
                       <option value="">— None —</option>
-                      {headers.map((header) => (
-                        <option key={`${item.field}-${header}`} value={header}>
+                      {headers.map((header, headerIdx) => (
+                        <option key={`${item.field}-${headerIdx}-${header}`} value={header}>
                           {header}
                         </option>
                       ))}
@@ -470,7 +480,10 @@ export const IMPORT_PREVIEW_MODAL = memo(function IMPORT_PREVIEW_MODAL({
                     const key = rowSelectionKey(row, idx);
                     const { trade, isDuplicate, sourceRowNumbers } = row;
                     const checked = !isDuplicate && selectedKeys.has(key);
-                    const pnl = trade.netPnl ?? 0;
+                    const hasNetPnl =
+                      typeof trade.netPnl === "number" &&
+                      Number.isFinite(trade.netPnl);
+                    const pnl = hasNetPnl ? trade.netPnl : 0;
 
                     return (
                       <tr
@@ -539,14 +552,16 @@ export const IMPORT_PREVIEW_MODAL = memo(function IMPORT_PREVIEW_MODAL({
                         </td>
                         <td
                           className={`sp-profile-align-right sp-profile-num ${
-                            pnl > 0
-                              ? "sp-profile-pos"
-                              : pnl < 0
-                                ? "sp-profile-neg"
-                                : ""
+                            !hasNetPnl
+                              ? ""
+                              : pnl > 0
+                                ? "sp-profile-pos"
+                                : pnl < 0
+                                  ? "sp-profile-neg"
+                                  : ""
                           }`}
                         >
-                          {fmtInr(pnl)}
+                          {hasNetPnl ? fmtInr(pnl) : "—"}
                         </td>
                         <td>
                           {isDuplicate ? (

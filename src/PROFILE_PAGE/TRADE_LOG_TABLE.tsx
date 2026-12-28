@@ -451,8 +451,12 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
 }: TradeLogTableProps) {
   const isMobile = useIsMobile();
 
-  const [sortCol, setSortCol] = useState<TradeSortColumn>("date");
-  const [sortDir, setSortDir] = useState<TradeSortDirection>("desc");
+  const [sortState, setSortState] = useState<{
+    readonly col: TradeSortColumn;
+    readonly dir: TradeSortDirection;
+  }>({ col: "date", dir: "desc" });
+  const sortCol = sortState.col;
+  const sortDir = sortState.dir;
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -462,6 +466,7 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState<boolean>(false);
   const [showFilters, setShowFilters] = useState<boolean>(true);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
@@ -502,10 +507,19 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
     return enriched;
   }, [trades, revengeById, overtradingByDate, sortCol, sortDir]);
 
-  // Prune selections whenever visible trade list changes
+  // Prune selections and expanded rows whenever visible trade list changes
   useEffect(() => {
     const visibleIds = new Set(trades.map((t) => t.id));
     setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setExpandedIds((prev) => {
       let changed = false;
       const next = new Set<string>();
       for (const id of prev) {
@@ -526,20 +540,21 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = partiallySelected;
     }
-  }, [partiallySelected]);
+  }, [partiallySelected, isMobile, visibleCount]);
 
   useEffect(() => {
     if (selectedCount === 0) setConfirmBulkDelete(false);
   }, [selectedCount]);
 
   const handleSort = useCallback((col: TradeSortColumn) => {
-    setSortCol((prevCol) => {
-      if (prevCol === col) {
-        setSortDir((prevDir) => (prevDir === "asc" ? "desc" : "asc"));
-        return prevCol;
+    setSortState((prev) => {
+      if (prev.col === col) {
+        return { col, dir: prev.dir === "asc" ? "desc" : "asc" };
       }
-      setSortDir(col === "symbol" || col === "instrumentType" ? "asc" : "desc");
-      return col;
+      return {
+        col,
+        dir: col === "symbol" || col === "instrumentType" ? "asc" : "desc",
+      };
     });
   }, []);
 
@@ -571,8 +586,15 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
 
   const handleConfirmSingleDelete = useCallback(
     async (tradeId: string) => {
-      await onDeleteTrade(tradeId);
-      setConfirmDeleteId(null);
+      setActionError(null);
+      try {
+        await onDeleteTrade(tradeId);
+        setConfirmDeleteId(null);
+      } catch (error) {
+        setActionError(
+          error instanceof Error ? error.message : "Failed to delete trade.",
+        );
+      }
     },
     [onDeleteTrade],
   );
@@ -580,9 +602,16 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
   const handleConfirmBulkDelete = useCallback(async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
-    await onDeleteSelectedTrades(ids);
-    setSelectedIds(new Set());
-    setConfirmBulkDelete(false);
+    setActionError(null);
+    try {
+      await onDeleteSelectedTrades(ids);
+      setSelectedIds(new Set());
+      setConfirmBulkDelete(false);
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : "Failed to delete selected trades.",
+      );
+    }
   }, [selectedIds, onDeleteSelectedTrades]);
 
   const resetFilters = useCallback(() => {
@@ -1058,6 +1087,12 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
         </div>
       ) : (
         /* Desktop Dense Tabular Table */
+        <>
+        {actionError ? (
+          <div className="sp-profile-alert sp-profile-alert--critical" role="alert">
+            <span>{actionError}</span>
+          </div>
+        ) : null}
         <div className="sp-profile-table-wrap">
           <table className="sp-profile-table">
             <thead>
@@ -1072,7 +1107,15 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                   />
                 </th>
                 <th className="sp-profile-col-expand" aria-label="Expand row" />
-                <th>
+                <th
+                  aria-sort={
+                    sortCol === "date"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn"
@@ -1081,7 +1124,15 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     Date (IST) {renderSortIndicator("date")}
                   </button>
                 </th>
-                <th>
+                <th
+                  aria-sort={
+                    sortCol === "symbol"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn"
@@ -1090,7 +1141,15 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     Symbol {renderSortIndicator("symbol")}
                   </button>
                 </th>
-                <th>
+                <th
+                  aria-sort={
+                    sortCol === "instrumentType"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn"
@@ -1099,7 +1158,15 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     Type {renderSortIndicator("instrumentType")}
                   </button>
                 </th>
-                <th>
+                <th
+                  aria-sort={
+                    sortCol === "side"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn"
@@ -1108,7 +1175,16 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     Side {renderSortIndicator("side")}
                   </button>
                 </th>
-                <th className="sp-profile-align-right">
+                <th
+                  className="sp-profile-align-right"
+                  aria-sort={
+                    sortCol === "qty"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn sp-profile-sort-btn--right"
@@ -1117,7 +1193,16 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     Qty {renderSortIndicator("qty")}
                   </button>
                 </th>
-                <th className="sp-profile-align-right">
+                <th
+                  className="sp-profile-align-right"
+                  aria-sort={
+                    sortCol === "netPnl"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn sp-profile-sort-btn--right"
@@ -1126,7 +1211,16 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     Net P&amp;L {renderSortIndicator("netPnl")}
                   </button>
                 </th>
-                <th className="sp-profile-align-right">
+                <th
+                  className="sp-profile-align-right"
+                  aria-sort={
+                    sortCol === "rMultiple"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn sp-profile-sort-btn--right"
@@ -1135,7 +1229,15 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     R {renderSortIndicator("rMultiple")}
                   </button>
                 </th>
-                <th>
+                <th
+                  aria-sort={
+                    sortCol === "grade"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn"
@@ -1144,7 +1246,15 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
                     Grade {renderSortIndicator("grade")}
                   </button>
                 </th>
-                <th>
+                <th
+                  aria-sort={
+                    sortCol === "discipline"
+                      ? sortDir === "asc"
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
                   <button
                     type="button"
                     className="sp-profile-sort-btn"
@@ -1284,6 +1394,7 @@ export const TRADE_LOG_TABLE = memo(function TRADE_LOG_TABLE({
             </tbody>
           </table>
         </div>
+        </>
       )}
     </section>
   );

@@ -69,11 +69,11 @@
 }
 
 .sp-profile-pos {
-  color: var(--up, #22c55e);
+  color: var(--up-text, var(--up, #22c55e));
 }
 
 .sp-profile-neg {
-  color: var(--down, #ef4444);
+  color: var(--down-text, var(--down, #ef4444));
 }
 
 .sp-profile-muted-copy {
@@ -179,7 +179,7 @@
   font-size: 14px;
   font-weight: 800;
   letter-spacing: 0.03em;
-  color: var(--accent, #38bdf8);
+  color: var(--text-accent, var(--accent, #38bdf8));
   background: color-mix(in srgb, var(--accent, #38bdf8) 14%, transparent);
   border: 1px solid color-mix(in srgb, var(--accent, #38bdf8) 38%, transparent);
 }
@@ -330,19 +330,19 @@
 }
 
 .sp-profile-badge--ok {
-  color: var(--up, #22c55e);
+  color: var(--up-text, var(--up, #22c55e));
   background: color-mix(in srgb, var(--up, #22c55e) 12%, transparent);
   border-color: color-mix(in srgb, var(--up, #22c55e) 30%, transparent);
 }
 
 .sp-profile-badge--warn {
-  color: var(--warn, #f59e0b);
+  color: var(--warn-text, var(--warn, #f59e0b));
   background: color-mix(in srgb, var(--warn, #f59e0b) 14%, transparent);
   border-color: color-mix(in srgb, var(--warn, #f59e0b) 34%, transparent);
 }
 
 .sp-profile-badge--critical {
-  color: var(--down, #ef4444);
+  color: var(--down-text, var(--down, #ef4444));
   background: color-mix(in srgb, var(--down, #ef4444) 14%, transparent);
   border-color: color-mix(in srgb, var(--down, #ef4444) 34%, transparent);
 }
@@ -385,7 +385,7 @@
 }
 
 .sp-profile-chip--warn.is-active {
-  color: var(--warn, #f59e0b);
+  color: var(--warn-text, var(--warn, #f59e0b));
   border-color: var(--warn, #f59e0b);
   background: color-mix(in srgb, var(--warn, #f59e0b) 16%, transparent);
 }
@@ -466,7 +466,7 @@
   padding: 0;
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--accent, #38bdf8);
+  color: var(--text-accent, var(--accent, #38bdf8));
   cursor: pointer;
   text-decoration: underline;
 }
@@ -520,7 +520,7 @@
   border: 1px solid var(--line, rgba(148, 163, 184, 0.34));
   border-radius: var(--radius-md, 10px);
   padding: 10px 12px;
-  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.28));
+  box-shadow: var(--shadow-3, 0 8px 24px rgba(0, 0, 0, 0.28));
   min-width: 180px;
   display: flex;
   flex-direction: column;
@@ -583,11 +583,30 @@
   gap: 8px;
 }
 
+.sp-profile-calendar-card {
+  min-width: 0;
+}
+
+.sp-profile-cal-grid-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .sp-profile-cal-weekdays,
 .sp-profile-cal-grid {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
+}
+
+.sp-profile-cal-grid > [role="gridcell"] {
+  display: flex;
+  min-width: 0;
+}
+
+.sp-profile-cal-grid > [role="gridcell"] > .sp-profile-cal-cell {
+  width: 100%;
 }
 
 .sp-profile-cal-weekday {
@@ -622,7 +641,9 @@
 }
 
 .sp-profile-cal-cell.is-outside {
-  opacity: 0.42;
+  background: color-mix(in srgb, var(--text-muted, #94a3b8) 5%, transparent);
+  color: var(--text-muted, #64748b);
+  border-style: dashed;
 }
 
 .sp-profile-cal-cell.is-non-trading {
@@ -971,7 +992,11 @@
   border-radius: var(--radius-md, 10px);
   border: 1px solid var(--line, rgba(148, 163, 184, 0.34));
   background: var(--surface-raised, #1e293b);
-  box-shadow: var(--shadow-lg, 0 14px 36px rgba(0, 0, 0, 0.36));
+  box-shadow: var(--shadow-4, 0 14px 36px rgba(0, 0, 0, 0.36));
+}
+
+.sp-profile-autocomplete-item.is-active {
+  background: color-mix(in srgb, var(--accent, #38bdf8) 14%, transparent);
 }
 
 .sp-profile-autocomplete-item {
@@ -1072,7 +1097,7 @@
   position: fixed;
   inset: 0;
   z-index: 90;
-  background: rgba(2, 6, 23, 0.68);
+  background: color-mix(in srgb, var(--bg, #020617) 72%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1087,7 +1112,7 @@
   background: var(--surface-card, var(--surface, #0f172a));
   border: 1px solid var(--line, rgba(148, 163, 184, 0.3));
   border-radius: var(--radius-lg, 14px);
-  box-shadow: var(--shadow-lg, 0 24px 48px rgba(0, 0, 0, 0.45));
+  box-shadow: var(--shadow-5, 0 24px 48px rgba(0, 0, 0, 0.45));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1533,6 +1558,7 @@
 
 .sp-profile-checklist-editor-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -1571,7 +1597,10 @@
   .sp-profile-input,
   .sp-profile-autocomplete-item,
   .sp-profile-day-trade-item,
-  .sp-profile-clear-input {
+  .sp-profile-clear-input,
+  .sp-profile-inline-link,
+  .sp-profile-sort-btn,
+  .sp-profile-check-inline {
     min-height: 44px;
   }
 
@@ -1645,5 +1674,25 @@
 
   .sp-profile-modal {
     max-height: calc(100dvh - 16px);
+  }
+
+  .sp-profile-calendar-title {
+    min-width: 104px;
+    font-size: 13.5px;
+  }
+
+  .sp-profile-cal-grid-wrap,
+  .sp-profile-cal-weekdays,
+  .sp-profile-cal-grid {
+    gap: 3px;
+  }
+
+  .sp-profile-cal-cell {
+    min-height: 54px;
+    padding: 3px;
+  }
+
+  .sp-profile-cal-pnl {
+    font-size: 10px;
   }
 }

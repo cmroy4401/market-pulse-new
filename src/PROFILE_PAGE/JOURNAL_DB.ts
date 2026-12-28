@@ -50,10 +50,7 @@
  * ============================================================================
  */
 
-import {
-  calculateTradeCharges,
-  computeTradeRMultiple,
-} from "./INDIA_CHARGES_CALC";
+import { calculateTradeCharges } from "./INDIA_CHARGES_CALC";
 import {
   createDefaultTraderProfileSettings,
   createZeroChargesBreakdown,
@@ -206,13 +203,23 @@ function setFallbackStatus(reason: string): void {
 function openJournalDatabase(): Promise<IDBDatabase | null> {
   if (dbOpenPromise) return dbOpenPromise;
 
-  dbOpenPromise = new Promise<IDBDatabase | null>((resolve) => {
+  const openPromise = new Promise<IDBDatabase | null>((resolve) => {
+    let settled = false;
+    const settle = (db: IDBDatabase | null, resetCache: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (resetCache && dbOpenPromise === openPromise) {
+        dbOpenPromise = null;
+      }
+      resolve(db);
+    };
+
     const idbFactory =
       typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined;
 
     if (!idbFactory) {
       setFallbackStatus("browser does not expose IndexedDB");
-      resolve(null);
+      settle(null, true);
       return;
     }
 
@@ -244,36 +251,45 @@ function openJournalDatabase(): Promise<IDBDatabase | null> {
 
       request.onsuccess = () => {
         const db = request.result;
+        if (settled) {
+          // Close late connection opened after onblocked/error fallback so we never leak handles.
+          db.close();
+          return;
+        }
         db.onversionchange = () => {
           db.close();
-          dbOpenPromise = null;
+          if (dbOpenPromise === openPromise) dbOpenPromise = null;
+        };
+        db.onclose = () => {
+          if (dbOpenPromise === openPromise) dbOpenPromise = null;
         };
         storageStatus = {
           backend: "indexeddb",
           available: true,
           warningMessage: null,
         };
-        resolve(db);
+        settle(db, false);
       };
 
       request.onerror = () => {
         const errMsg = request.error?.message || "open request failed";
         setFallbackStatus(errMsg);
-        resolve(null);
+        settle(null, true);
       };
 
       request.onblocked = () => {
         setFallbackStatus("database open blocked by another tab");
-        resolve(null);
+        settle(null, true);
       };
     } catch (error) {
       const msg = error instanceof Error ? error.message : "unknown error";
       setFallbackStatus(msg);
-      resolve(null);
+      settle(null, true);
     }
   });
 
-  return dbOpenPromise;
+  dbOpenPromise = openPromise;
+  return openPromise;
 }
 
 function idbRequestToPromise<T>(request: IDBRequest<T>): Promise<T> {
@@ -330,16 +346,20 @@ export function computeTradeImportHash(parts: {
   readonly entryPrice: number;
   readonly exitPrice?: number;
   readonly qty: number;
+  readonly occurrenceIndex?: number;
 }): string {
   const canonical = [
     normalizeCanonicalSymbol(parts.symbol),
     parts.instrumentType,
     parts.side,
-    Math.round(parts.entryTimeMs / 1000),
-    parts.exitTimeMs !== undefined ? Math.round(parts.exitTimeMs / 1000) : "OPEN",
+    Math.round(parts.entryTimeMs),
+    parts.exitTimeMs !== undefined ? Math.round(parts.exitTimeMs) : "OPEN",
     parts.entryPrice.toFixed(4),
     parts.exitPrice !== undefined ? parts.exitPrice.toFixed(4) : "NONE",
     parts.qty.toFixed(4),
+    ...(parts.occurrenceIndex !== undefined && parts.occurrenceIndex > 0
+      ? [`occ:${parts.occurrenceIndex}`]
+      : []),
   ].join("|");
   return `h_${fnv1aHex(canonical)}_${fnv1aHex(canonical.split("").reverse().join(""))}`;
 }
@@ -362,10 +382,13 @@ function sanitizeCharges(raw: unknown): TradeChargesBreakdown {
   const sebiFee = Math.max(0, readFinite(raw.sebiFee) ?? 0);
   const stampDuty = Math.max(0, readFinite(raw.stampDuty) ?? 0);
   const gst = Math.max(0, readFinite(raw.gst) ?? 0);
+  const componentSum =
+    Math.round((brokerage + stt + exchangeTxn + sebiFee + stampDuty + gst) * 100) /
+    100;
+  const rawTotal = readFinite(raw.totalCharges);
   const totalCharges = Math.max(
-    0,
-    readFinite(raw.totalCharges) ??
-      brokerage + stt + exchangeTxn + sebiFee + stampDuty + gst,
+    componentSum,
+    rawTotal !== undefined && rawTotal >= 0 ? rawTotal : componentSum,
   );
   return {
     brokerage,
@@ -424,17 +447,24 @@ function sanitizeTradeRecord(raw: unknown): JournalTradeRecord | null {
   const mfe = readFinite(raw.mfe);
 
   const emotionsBefore: EmotionTag[] = Array.isArray(raw.emotionsBefore)
-    ? raw.emotionsBefore.filter(isEmotionTag)
+    ? Array.from(new Set(raw.emotionsBefore.filter(isEmotionTag)))
     : [];
   const emotionsAfter: EmotionTag[] = Array.isArray(raw.emotionsAfter)
-    ? raw.emotionsAfter.filter(isEmotionTag)
+    ? Array.from(new Set(raw.emotionsAfter.filter(isEmotionTag)))
     : [];
   const mistakes: MistakeTag[] = Array.isArray(raw.mistakes)
-    ? raw.mistakes.filter(isMistakeTag)
+    ? Array.from(new Set(raw.mistakes.filter(isMistakeTag)))
     : [];
   const checklistPassedIds: string[] = Array.isArray(raw.checklistPassedIds)
-    ? raw.checklistPassedIds.filter(
-        (item): item is string => typeof item === "string" && item.trim().length > 0,
+    ? Array.from(
+        new Set(
+          raw.checklistPassedIds
+            .filter(
+              (item): item is string =>
+                typeof item === "string" && item.trim().length > 0,
+            )
+            .map((item) => item.trim()),
+        ),
       )
     : [];
 
@@ -578,6 +608,7 @@ export async function listTrades(): Promise<JournalTradeRecord[]> {
     }
     return sortTradesDesc(valid);
   } catch (error) {
+    dbOpenPromise = null;
     setFallbackStatus(error instanceof Error ? error.message : "read failed");
     return sortTradesDesc(Array.from(memoryTrades.values()));
   }
@@ -601,85 +632,140 @@ export async function upsertTrade(
     return sanitized;
   }
 
-  const tx = db.transaction(STORE_TRADES, "readwrite");
-  tx.objectStore(STORE_TRADES).put(sanitized);
-  await waitForTransaction(tx);
-  return sanitized;
+  try {
+    const tx = db.transaction(STORE_TRADES, "readwrite");
+    tx.objectStore(STORE_TRADES).put(sanitized);
+    await waitForTransaction(tx);
+    return sanitized;
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
+  }
 }
 
 /**
- * Bulk upserts trades with deterministic deduplication by `id` and `importHash`.
- * Existing trades with matching `importHash` (and different `id`) are skipped.
+ * Bulk upserts trades atomically with deterministic deduplication by `id` and
+ * `importHash` (or canonical fingerprint for manual trades).
  */
 export async function upsertTradesBulk(
   trades: readonly JournalTradeRecord[],
 ): Promise<BulkUpsertResult> {
-  const existing = await listTrades();
-  const existingIds = new Set<string>(existing.map((t) => t.id));
-  const existingHashes = new Set<string>();
-  for (const t of existing) {
-    if (t.importHash) existingHashes.add(t.importHash);
+  const db = await openJournalDatabase();
+  if (!db) {
+    const existingIds = new Set<string>(memoryTrades.keys());
+    const existingHashes = new Set<string>();
+    for (const t of memoryTrades.values()) {
+      if (t.importHash) existingHashes.add(t.importHash);
+      existingHashes.add(
+        computeTradeImportHash({
+          symbol: t.symbol,
+          instrumentType: t.instrumentType,
+          side: t.side,
+          entryTimeMs: t.entryTimeMs,
+          exitTimeMs: t.exitTimeMs,
+          entryPrice: t.entryPrice,
+          exitPrice: t.exitPrice,
+          qty: t.qty,
+        }),
+      );
+    }
+    let inserted = 0;
+    let updated = 0;
+    let skippedDuplicates = 0;
+    for (const candidate of trades) {
+      const sanitized = sanitizeTradeRecord(candidate);
+      if (!sanitized) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      const hash = sanitized.importHash;
+      const isExistingId = existingIds.has(sanitized.id);
+      if (!isExistingId && hash && existingHashes.has(hash)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (isExistingId) updated += 1;
+      else {
+        inserted += 1;
+        existingIds.add(sanitized.id);
+      }
+      if (hash) existingHashes.add(hash);
+      memoryTrades.set(sanitized.id, sanitized);
+    }
+    return { inserted, updated, skippedDuplicates, totalProcessed: trades.length };
   }
 
-  const toWrite: JournalTradeRecord[] = [];
-  const batchHashes = new Set<string>();
-  let inserted = 0;
-  let updated = 0;
-  let skippedDuplicates = 0;
+  try {
+    const tx = db.transaction(STORE_TRADES, "readwrite");
+    const store = tx.objectStore(STORE_TRADES);
+    const allRaw = await idbRequestToPromise(store.getAll());
 
-  for (const candidate of trades) {
-    const sanitized = sanitizeTradeRecord(candidate);
-    if (!sanitized) {
-      skippedDuplicates += 1;
-      continue;
+    const existingIds = new Set<string>();
+    const existingHashes = new Set<string>();
+    for (const rawItem of allRaw) {
+      const existing = sanitizeTradeRecord(rawItem);
+      if (!existing) continue;
+      existingIds.add(existing.id);
+      if (existing.importHash) existingHashes.add(existing.importHash);
+      existingHashes.add(
+        computeTradeImportHash({
+          symbol: existing.symbol,
+          instrumentType: existing.instrumentType,
+          side: existing.side,
+          entryTimeMs: existing.entryTimeMs,
+          exitTimeMs: existing.exitTimeMs,
+          entryPrice: existing.entryPrice,
+          exitPrice: existing.exitPrice,
+          qty: existing.qty,
+        }),
+      );
     }
 
-    const hash = sanitized.importHash;
-    const isExistingId = existingIds.has(sanitized.id);
+    const batchHashes = new Set<string>();
+    let inserted = 0;
+    let updated = 0;
+    let skippedDuplicates = 0;
 
-    if (!isExistingId && hash && (existingHashes.has(hash) || batchHashes.has(hash))) {
-      skippedDuplicates += 1;
-      continue;
+    for (const candidate of trades) {
+      const sanitized = sanitizeTradeRecord(candidate);
+      if (!sanitized) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      const hash = sanitized.importHash;
+      const isExistingId = existingIds.has(sanitized.id);
+      if (
+        !isExistingId &&
+        hash &&
+        (existingHashes.has(hash) || batchHashes.has(hash))
+      ) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (isExistingId) {
+        updated += 1;
+      } else {
+        inserted += 1;
+        existingIds.add(sanitized.id);
+      }
+      if (hash) {
+        batchHashes.add(hash);
+        existingHashes.add(hash);
+      }
+      store.put(sanitized);
     }
 
-    if (isExistingId) {
-      updated += 1;
-    } else {
-      inserted += 1;
-      existingIds.add(sanitized.id);
-    }
-    if (hash) {
-      batchHashes.add(hash);
-      existingHashes.add(hash);
-    }
-    toWrite.push(sanitized);
-  }
-
-  if (toWrite.length === 0) {
+    await waitForTransaction(tx);
     return {
       inserted,
       updated,
       skippedDuplicates,
       totalProcessed: trades.length,
     };
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
   }
-
-  const db = await openJournalDatabase();
-  if (!db) {
-    for (const item of toWrite) memoryTrades.set(item.id, item);
-  } else {
-    const tx = db.transaction(STORE_TRADES, "readwrite");
-    const store = tx.objectStore(STORE_TRADES);
-    for (const item of toWrite) store.put(item);
-    await waitForTransaction(tx);
-  }
-
-  return {
-    inserted,
-    updated,
-    skippedDuplicates,
-    totalProcessed: trades.length,
-  };
 }
 
 /** Deletes a single trade by `id`. */
@@ -693,9 +779,14 @@ export async function deleteTrade(id: string): Promise<void> {
     return;
   }
 
-  const tx = db.transaction(STORE_TRADES, "readwrite");
-  tx.objectStore(STORE_TRADES).delete(trimmed);
-  await waitForTransaction(tx);
+  try {
+    const tx = db.transaction(STORE_TRADES, "readwrite");
+    tx.objectStore(STORE_TRADES).delete(trimmed);
+    await waitForTransaction(tx);
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
+  }
 }
 
 /** Deletes multiple trades in a single IndexedDB transaction. */
@@ -711,14 +802,19 @@ export async function deleteTradesBulk(ids: readonly string[]): Promise<number> 
     return uniqueIds.length;
   }
 
-  const tx = db.transaction(STORE_TRADES, "readwrite");
-  const store = tx.objectStore(STORE_TRADES);
-  for (const id of uniqueIds) store.delete(id);
-  await waitForTransaction(tx);
-  return uniqueIds.length;
+  try {
+    const tx = db.transaction(STORE_TRADES, "readwrite");
+    const store = tx.objectStore(STORE_TRADES);
+    for (const id of uniqueIds) store.delete(id);
+    await waitForTransaction(tx);
+    return uniqueIds.length;
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
+  }
 }
 
-/** Clears all trades from the `trades` store (preserves profile settings). */
+/** Clears all trades from the `trades` store (preserves profile settings and daily notes). */
 export async function clearAllTrades(): Promise<void> {
   const db = await openJournalDatabase();
   if (!db) {
@@ -726,9 +822,14 @@ export async function clearAllTrades(): Promise<void> {
     return;
   }
 
-  const tx = db.transaction(STORE_TRADES, "readwrite");
-  tx.objectStore(STORE_TRADES).clear();
-  await waitForTransaction(tx);
+  try {
+    const tx = db.transaction(STORE_TRADES, "readwrite");
+    tx.objectStore(STORE_TRADES).clear();
+    await waitForTransaction(tx);
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
+  }
 }
 
 /** Loads trader profile settings or returns clean empty-name defaults. */
@@ -745,7 +846,9 @@ export async function loadProfileSettings(): Promise<TraderProfileSettings> {
     )) as StoredSettingsEntry | undefined;
     if (!entry) return createDefaultTraderProfileSettings();
     return sanitizeSettings(entry.value);
-  } catch {
+  } catch (error) {
+    dbOpenPromise = null;
+    setFallbackStatus(error instanceof Error ? error.message : "settings read failed");
     return memorySettings ?? createDefaultTraderProfileSettings();
   }
 }
@@ -765,14 +868,19 @@ export async function saveProfileSettings(
     return sanitized;
   }
 
-  const tx = db.transaction(STORE_SETTINGS, "readwrite");
-  const entry: StoredSettingsEntry = {
-    key: PROFILE_SETTINGS_KEY,
-    value: sanitized,
-  };
-  tx.objectStore(STORE_SETTINGS).put(entry);
-  await waitForTransaction(tx);
-  return sanitized;
+  try {
+    const tx = db.transaction(STORE_SETTINGS, "readwrite");
+    const entry: StoredSettingsEntry = {
+      key: PROFILE_SETTINGS_KEY,
+      value: sanitized,
+    };
+    tx.objectStore(STORE_SETTINGS).put(entry);
+    await waitForTransaction(tx);
+    return sanitized;
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
+  }
 }
 
 /** Retrieves a daily journal review note for an IST date key (`YYYY-MM-DD`). */
@@ -792,7 +900,9 @@ export async function getDailyNote(
       tx.objectStore(STORE_DAILY_NOTES).get(dateKey),
     );
     return sanitizeDailyNote(raw);
-  } catch {
+  } catch (error) {
+    dbOpenPromise = null;
+    setFallbackStatus(error instanceof Error ? error.message : "note read failed");
     return memoryDailyNotes.get(dateKey) ?? null;
   }
 }
@@ -815,10 +925,15 @@ export async function upsertDailyNote(
     return sanitized;
   }
 
-  const tx = db.transaction(STORE_DAILY_NOTES, "readwrite");
-  tx.objectStore(STORE_DAILY_NOTES).put(sanitized);
-  await waitForTransaction(tx);
-  return sanitized;
+  try {
+    const tx = db.transaction(STORE_DAILY_NOTES, "readwrite");
+    tx.objectStore(STORE_DAILY_NOTES).put(sanitized);
+    await waitForTransaction(tx);
+    return sanitized;
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
+  }
 }
 
 /** Lists all saved daily journal review notes ordered newest-first. */
@@ -841,7 +956,9 @@ export async function listDailyNotes(): Promise<DailyJournalNote[]> {
       if (sanitized) notes.push(sanitized);
     }
     return notes.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
-  } catch {
+  } catch (error) {
+    dbOpenPromise = null;
+    setFallbackStatus(error instanceof Error ? error.message : "notes read failed");
     return Array.from(memoryDailyNotes.values()).sort((a, b) =>
       b.dateKey.localeCompare(a.dateKey),
     );
@@ -858,9 +975,14 @@ export async function deleteDailyNote(dateKey: string): Promise<void> {
     return;
   }
 
-  const tx = db.transaction(STORE_DAILY_NOTES, "readwrite");
-  tx.objectStore(STORE_DAILY_NOTES).delete(dateKey);
-  await waitForTransaction(tx);
+  try {
+    const tx = db.transaction(STORE_DAILY_NOTES, "readwrite");
+    tx.objectStore(STORE_DAILY_NOTES).delete(dateKey);
+    await waitForTransaction(tx);
+  } catch (error) {
+    dbOpenPromise = null;
+    throw error;
+  }
 }
 /**
  * Exports full journal snapshot (settings, trades, and dailyNotes) as formatted
@@ -900,11 +1022,28 @@ export async function importTradesJson(raw: string): Promise<JsonImportResult> {
 
   let rawTrades: unknown[] = [];
   let rawNotes: unknown[] = [];
-  let settingsImported = false;
+  let pendingSettings: TraderProfileSettings | null = null;
 
   if (Array.isArray(parsed)) {
     rawTrades = parsed;
   } else if (isRecord(parsed)) {
+    const hasKnownKey =
+      Array.isArray(parsed.trades) ||
+      Array.isArray(parsed.dailyNotes) ||
+      isRecord(parsed.settings);
+    if (!hasKnownKey) {
+      throw new Error(
+        "Unrecognized backup JSON format: expected trades, dailyNotes, or settings.",
+      );
+    }
+    if (
+      parsed.schemaVersion !== undefined &&
+      parsed.schemaVersion !== JOURNAL_SCHEMA_VERSION
+    ) {
+      throw new Error(
+        `Unsupported backup schemaVersion (${String(parsed.schemaVersion)}). Expected ${JOURNAL_SCHEMA_VERSION}.`,
+      );
+    }
     if (Array.isArray(parsed.trades)) {
       rawTrades = parsed.trades;
     }
@@ -912,8 +1051,7 @@ export async function importTradesJson(raw: string): Promise<JsonImportResult> {
       rawNotes = parsed.dailyNotes;
     }
     if (isRecord(parsed.settings)) {
-      await saveProfileSettings(sanitizeSettings(parsed.settings));
-      settingsImported = true;
+      pendingSettings = sanitizeSettings(parsed.settings);
     }
   } else {
     throw new Error("Backup JSON must be an object or trade array.");
@@ -937,14 +1075,32 @@ export async function importTradesJson(raw: string): Promise<JsonImportResult> {
     );
   }
 
+  const validNotes: DailyJournalNote[] = [];
+  let invalidNoteCount = 0;
+  for (const item of rawNotes) {
+    const note = sanitizeDailyNote(item);
+    if (!note) {
+      invalidNoteCount += 1;
+      continue;
+    }
+    validNotes.push(note);
+  }
+  if (invalidNoteCount > 0) {
+    warnings.push(`Skipped ${invalidNoteCount} invalid daily note row(s).`);
+  }
+
   const bulkResult = await upsertTradesBulk(validTrades);
 
   let notesImported = 0;
-  for (const item of rawNotes) {
-    const note = sanitizeDailyNote(item);
-    if (!note) continue;
+  for (const note of validNotes) {
     await upsertDailyNote(note);
     notesImported += 1;
+  }
+
+  let settingsImported = false;
+  if (pendingSettings) {
+    await saveProfileSettings(pendingSettings);
+    settingsImported = true;
   }
 
   return {
@@ -959,11 +1115,24 @@ export async function importTradesJson(raw: string): Promise<JsonImportResult> {
 
 function escapeCsvCell(value: string | number | undefined | null): string {
   if (value === undefined || value === null) return "";
-  const str = String(value);
+  let str = String(value);
+  // Neutralize spreadsheet formula injection on string cells only (keep numeric P&L/R untouched).
+  if (typeof value === "string" && /^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
+}
+
+function safeIsoString(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms)) return "";
+  try {
+    return new Date(ms).toISOString();
+  } catch {
+    return "";
+  }
 }
 
 /**
@@ -1006,8 +1175,8 @@ export async function exportTradesCsv(
     lines.push(
       [
         t.id,
-        new Date(t.entryTimeMs).toISOString(),
-        t.exitTimeMs !== undefined ? new Date(t.exitTimeMs).toISOString() : "",
+        safeIsoString(t.entryTimeMs),
+        safeIsoString(t.exitTimeMs),
         t.symbol,
         t.instrumentType,
         t.side,
@@ -1070,7 +1239,7 @@ export function parseCsvRows(csvText: string): {
       continue;
     }
 
-    if (ch === '"') {
+    if (ch === '"' && currentField.length === 0) {
       inQuotes = true;
     } else if (ch === ",") {
       currentRow.push(currentField.trim());
@@ -1112,19 +1281,28 @@ function normalizeHeaderToken(header: string): string {
 function matchHeaderCandidate(
   headers: readonly string[],
   patterns: readonly string[],
+  claimed: Set<string>,
 ): string {
-  const normalizedMap = headers.map((raw) => ({
-    raw,
-    norm: normalizeHeaderToken(raw),
-  }));
+  const normalizedMap = headers
+    .filter((raw) => !claimed.has(raw))
+    .map((raw) => ({
+      raw,
+      norm: normalizeHeaderToken(raw),
+    }));
 
   for (const pat of patterns) {
     const exact = normalizedMap.find((h) => h.norm === pat);
-    if (exact) return exact.raw;
+    if (exact) {
+      claimed.add(exact.raw);
+      return exact.raw;
+    }
   }
   for (const pat of patterns) {
     const partial = normalizedMap.find((h) => h.norm.includes(pat));
-    if (partial) return partial.raw;
+    if (partial) {
+      claimed.add(partial.raw);
+      return partial.raw;
+    }
   }
   return "";
 }
@@ -1135,66 +1313,60 @@ function matchHeaderCandidate(
 export function detectCsvColumnMapping(
   headers: readonly string[],
 ): CsvColumnMapping {
-  return {
-    date: matchHeaderCandidate(headers, [
-      "entrytimeiso",
-      "executiontime",
-      "orderexecutiontime",
-      "tradedate",
-      "tradetime",
-      "date",
-      "time",
-      "timestamp",
-    ]),
-    symbol: matchHeaderCandidate(headers, [
-      "tradingsymbol",
-      "symbol",
-      "scripname",
-      "scrip",
-      "instrument",
-      "stock",
-    ]),
-    side: matchHeaderCandidate(headers, [
-      "transactiontype",
-      "tradetype",
-      "buysell",
-      "side",
-      "action",
-      "type",
-    ]),
-    qty: matchHeaderCandidate(headers, [
-      "quantity",
-      "qty",
-      "filledqty",
-      "filledquantity",
-      "shares",
-      "lots",
-    ]),
-    price: matchHeaderCandidate(headers, [
+  const claimed = new Set<string>();
+  const orderType = matchHeaderCandidate(
+    headers,
+    ["instrumenttype", "ordertype", "product", "segment", "series", "category"],
+    claimed,
+  );
+  const symbol = matchHeaderCandidate(
+    headers,
+    ["tradingsymbol", "symbol", "scripname", "scrip", "instrument", "stock"],
+    claimed,
+  );
+  const side = matchHeaderCandidate(
+    headers,
+    ["transactiontype", "tradetype", "buysell", "side", "action"],
+    claimed,
+  );
+  const qty = matchHeaderCandidate(
+    headers,
+    ["quantity", "qty", "filledqty", "filledquantity", "shares", "lots"],
+    claimed,
+  );
+  const price = matchHeaderCandidate(
+    headers,
+    [
       "entryprice",
       "tradeprice",
       "averageprice",
       "avgprice",
       "executionprice",
       "price",
-      "rate",
-    ]),
-    charges: matchHeaderCandidate(headers, [
-      "totalcharges",
-      "charges",
-      "brokerage",
-      "fees",
-      "taxes",
-    ]),
-    orderType: matchHeaderCandidate(headers, [
-      "instrumenttype",
-      "ordertype",
-      "product",
-      "segment",
-      "series",
-      "category",
-    ]),
-  };
+    ],
+    claimed,
+  );
+  const charges = matchHeaderCandidate(
+    headers,
+    ["totalcharges", "charges", "brokerage", "fees", "taxes"],
+    claimed,
+  );
+  const date = matchHeaderCandidate(
+    headers,
+    [
+      "entrytimeiso",
+      "executiontime",
+      "orderexecutiontime",
+      "tradedate",
+      "tradetime",
+      "timestamp",
+      "datetime",
+      "date",
+      "time",
+    ],
+    claimed,
+  );
+  return { date, symbol, side, qty, price, charges, orderType };
 }
 
 function parseNumericCell(raw: string | undefined): number | null {
@@ -1205,27 +1377,59 @@ function parseNumericCell(raw: string | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function buildValidatedIstMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  min: number,
+  sec: number,
+): number | null {
+  const dateKey = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  if (!isValidIstDateKey(dateKey)) return null;
+  if (hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) {
+    return null;
+  }
+  const iso = `${dateKey}T${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}+05:30`;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 function parseBrokerDateMs(raw: string | undefined): number | null {
   if (!raw) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // Handle DD-MM-YYYY or DD/MM/YYYY with optional HH:MM(:SS)
+  // Handle DD-MM-YYYY or DD/MM/YYYY with optional HH:MM(:SS) in IST (+05:30).
   const dmyMatch =
     /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(
       trimmed,
     );
   if (dmyMatch) {
-    const day = Number(dmyMatch[1]);
-    const month = Number(dmyMatch[2]);
-    const year = Number(dmyMatch[3]);
-    const hour = dmyMatch[4] ? Number(dmyMatch[4]) : 9;
-    const min = dmyMatch[5] ? Number(dmyMatch[5]) : 15;
-    const sec = dmyMatch[6] ? Number(dmyMatch[6]) : 0;
-    // Interpret Indian broker wall-clock timestamps in IST (+05:30).
-    const iso = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}+05:30`;
-    const ms = Date.parse(iso);
-    return Number.isFinite(ms) ? ms : null;
+    return buildValidatedIstMs(
+      Number(dmyMatch[3]),
+      Number(dmyMatch[2]),
+      Number(dmyMatch[1]),
+      dmyMatch[4] ? Number(dmyMatch[4]) : 9,
+      dmyMatch[5] ? Number(dmyMatch[5]) : 15,
+      dmyMatch[6] ? Number(dmyMatch[6]) : 0,
+    );
+  }
+
+  // Handle YYYY-MM-DD (optional wall-clock time without explicit timezone) in IST (+05:30).
+  const ymdMatch =
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(
+      trimmed,
+    );
+  if (ymdMatch) {
+    return buildValidatedIstMs(
+      Number(ymdMatch[1]),
+      Number(ymdMatch[2]),
+      Number(ymdMatch[3]),
+      ymdMatch[4] ? Number(ymdMatch[4]) : 9,
+      ymdMatch[5] ? Number(ymdMatch[5]) : 15,
+      ymdMatch[6] ? Number(ymdMatch[6]) : 0,
+    );
   }
 
   const direct = Date.parse(trimmed);
@@ -1322,7 +1526,9 @@ export function parseBrokerCsv(
   const warnings: string[] = [];
   const headerIndex = new Map<string, number>();
   headers.forEach((h, idx) => {
-    headerIndex.set(h, idx);
+    if (!headerIndex.has(h)) {
+      headerIndex.set(h, idx);
+    }
   });
 
   const colIdx = (colName: string): number =>
@@ -1349,6 +1555,18 @@ export function parseBrokerCsv(
       warnings,
       unmatchedOpenPositions: [],
     };
+  }
+
+  if (sideIdx < 0) {
+    warnings.push(
+      "Side/Buy-Sell column was not mapped; rows defaulted to LONG (verify column mapping before importing).",
+    );
+  }
+  const fallbackTimeMs = Date.now();
+  if (dateIdx < 0) {
+    warnings.push(
+      "Date/Time column was not mapped; rows defaulted to the current timestamp for preview ordering.",
+    );
   }
 
   const fills: ParsedExecutionFill[] = [];
@@ -1398,7 +1616,7 @@ export function parseBrokerCsv(
 
     fills.push({
       rowNumber,
-      timeMs: parsedTime ?? Date.now(),
+      timeMs: parsedTime ?? fallbackTimeMs,
       symbol,
       instrumentType: instrument,
       side,
@@ -1440,7 +1658,7 @@ export function parseBrokerCsv(
 
   const openQueues = new Map<string, OpenFillLot[]>();
   const parsedRows: CsvParsedTradeRow[] = [];
-  const seenBatchHashes = new Set<string>();
+  const batchOccurrenceCounts = new Map<string, number>();
   let duplicateCount = 0;
 
   for (const fill of orderedFills) {
@@ -1471,7 +1689,7 @@ export function parseBrokerCsv(
           : null;
 
       const charges: TradeChargesBreakdown =
-        explicitCombined !== null && explicitCombined > 0
+        explicitCombined !== null && explicitCombined >= 0
           ? {
               brokerage: Math.round(explicitCombined * 100) / 100,
               stt: 0,
@@ -1493,7 +1711,7 @@ export function parseBrokerCsv(
 
       const netPnl =
         Math.round((calc.grossPnl - charges.totalCharges) * 100) / 100;
-      const importHash = computeTradeImportHash({
+      const baseHash = computeTradeImportHash({
         symbol: head.symbol,
         instrumentType: head.instrumentType,
         side: head.side,
@@ -1503,19 +1721,25 @@ export function parseBrokerCsv(
         exitPrice: fill.price,
         qty: matchedQty,
       });
+      const occ = batchOccurrenceCounts.get(baseHash) ?? 0;
+      batchOccurrenceCounts.set(baseHash, occ + 1);
+      const importHash =
+        occ === 0
+          ? baseHash
+          : computeTradeImportHash({
+              symbol: head.symbol,
+              instrumentType: head.instrumentType,
+              side: head.side,
+              entryTimeMs: head.timeMs,
+              exitTimeMs: fill.timeMs,
+              entryPrice: head.price,
+              exitPrice: fill.price,
+              qty: matchedQty,
+              occurrenceIndex: occ,
+            });
 
-      const isDuplicate =
-        existingHashes.has(importHash) || seenBatchHashes.has(importHash);
+      const isDuplicate = existingHashes.has(importHash);
       if (isDuplicate) duplicateCount += 1;
-      seenBatchHashes.add(importHash);
-
-      const rMult = computeTradeRMultiple({
-        side: head.side,
-        entryPrice: head.price,
-        exitPrice: fill.price,
-        qty: matchedQty,
-        netPnl,
-      });
 
       const now = Date.now();
       const trade: JournalTradeRecord = {
@@ -1532,7 +1756,6 @@ export function parseBrokerCsv(
         charges,
         grossPnl: calc.grossPnl,
         netPnl,
-        ...(rMult !== null ? { rMultiple: rMult } : {}),
         emotionsBefore: [],
         emotionsAfter: [],
         mistakes: [],
@@ -1634,13 +1857,17 @@ export function getLegacyLocalStorageCount(): number {
 
     let count = 0;
     for (const key of LEGACY_LOCALSTORAGE_KEYS) {
-      const raw = storage.getItem(key);
-      if (!raw) continue;
-      const parsed: unknown = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        count += parsed.length;
-      } else if (isRecord(parsed) && Array.isArray(parsed.trades)) {
-        count += parsed.trades.length;
+      try {
+        const raw = storage.getItem(key);
+        if (!raw) continue;
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          count += parsed.length;
+        } else if (isRecord(parsed) && Array.isArray(parsed.trades)) {
+          count += parsed.trades.length;
+        }
+      } catch {
+        // Skip malformed legacy entry and keep inspecting remaining keys.
       }
     }
     return count;

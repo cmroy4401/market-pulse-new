@@ -40,6 +40,7 @@
  * ============================================================================
  */
 
+import { isValidDateKey } from "../SHARED_LIB";
 import {
   ALL_SIGNAL_DESCRIPTORS,
   type SignalStrategyDescriptor,
@@ -339,7 +340,6 @@ const MISTAKE_SET = new Set<string>(MISTAKE_TAGS);
 const STYLE_SET = new Set<string>(TRADING_STYLES.map((item) => item.value));
 const BIAS_SET = new Set<string>(DAILY_BIAS_OPTIONS.map((item) => item.value));
 
-const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Returns a fresh zeroed charges breakdown object. */
 export function createZeroChargesBreakdown(): TradeChargesBreakdown {
@@ -434,7 +434,7 @@ export function isValidMoodRating(value: unknown): value is MoodRating {
 
 /** Validates IST `YYYY-MM-DD` date keys used by `dailyNotes` and calendar. */
 export function isValidIstDateKey(value: unknown): value is string {
-  return typeof value === "string" && DATE_KEY_PATTERN.test(value);
+  return typeof value === "string" && isValidDateKey(value);
 }
 
 /** Formats human-readable label for a tag code (`EARLY_ENTRY` -> `Early Entry`). */

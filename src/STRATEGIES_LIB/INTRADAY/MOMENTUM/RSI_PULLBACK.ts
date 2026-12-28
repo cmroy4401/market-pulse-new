@@ -1,99 +1,201 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/RSI_PULLBACK.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/RSI_PULLBACK.ts
- * RSI PULLBACK & REBOUND INTRADAY MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric RSI(14) pullback-and-reclaim continuation signals
+ *   inside established `ema(20)`/`ema(50)` trends strictly causally up to
+ *   `ctx.evalIndex`, with ATR structural stops and R:R validation.
  *
- * Single Responsibility: Evaluates RSI Pullback strategy over vectorized FeatureFrame
- * typed buffers. Triggers when RSI (14) crosses back above 50 after a recent dip 
- * below 40 (within 6 bars), validating macro trend alignment (Close > EMA50) to 
- * filter out dead-cat bounces, session window lock (09:20-14:45 IST), and protected 
- * 6-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `RsiPullbackConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: RSI trend rebound with structural trend confirmation.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (6-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: RsiPullbackConfig, RsiPullbackConfigPatch
+ *   - Constants: DEFAULT_RSI_PULLBACK_CONFIG
+ *   - Functions: evaluateRsiPullback, createRsiPullbackDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`rsi`, `ema`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  rollingMin,
-  shiftArr,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  rsi,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates RSI Pullback strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function rsiPullback(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 7) {
-    return { signal, stop };
-  }
-
-  // Find the minimum RSI value over the previous 6 bars
-  const lowRsi = shiftArr(rollingMin(f.rsi, 6), 1);
-  
-  // CrossUp vector detection: RSI crossing above 50 mid-line
-  const cross = crossUp(f.rsi, 50);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const currentRsi = f.rsi[i];
-    const prevMinRsi = lowRsi[i];
-    const ema50Val = f.ema50[i];
-
-    // 2. Valid Levels Guard: RSI and EMA50 must be finite
-    if (
-      !Number.isFinite(currentRsi) ||
-      !Number.isFinite(prevMinRsi) ||
-      !Number.isFinite(ema50Val) ||
-      ema50Val <= 0
-    ) {
-      continue;
-    }
-
-    // 3. Washout Dip Guard: RSI must have dipped below 40 recently (momentum reload)
-    if (prevMinRsi >= 40) continue;
-
-    // 4. Macro Trend Alignment: Price must be strictly above the 50 EMA.
-    // (Prevents treating a weak oversold bounce in a downtrend as a momentum buy)
-    if (f.c[i] <= ema50Val) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low6Val = Number.isFinite(f.low6[i]) && f.low6[i] > 0 ? f.low6[i] : f.l[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: 6-Bar Low - (0.15 * ATR)
-    stop[i] = low6Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface RsiPullbackConfig {
+  readonly rsiPeriod: number;
+  readonly fastEmaPeriod: number;
+  readonly slowEmaPeriod: number;
+  readonly longDipMax: number;
+  readonly shortPopMin: number;
+  readonly slAtrMult: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'RSI_PULLBACK',
-  name: 'RSI pullback',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: rsiPullback,
+export interface RsiPullbackConfigPatch {
+  readonly rsiPeriod?: number;
+  readonly fastEmaPeriod?: number;
+  readonly slowEmaPeriod?: number;
+  readonly longDipMax?: number;
+  readonly shortPopMin?: number;
+  readonly slAtrMult?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_RSI_PULLBACK_CONFIG: RsiPullbackConfig = Object.freeze({
+  rsiPeriod: 14,
+  fastEmaPeriod: 20,
+  slowEmaPeriod: 50,
+  longDipMax: 45,
+  shortPopMin: 55,
+  slAtrMult: 1.0,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: RsiPullbackConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateRsiPullback(
+  ctx: StrategyContext,
+  patch?: RsiPullbackConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "RSI_PULLBACK";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 51) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: RsiPullbackConfig = { ...DEFAULT_RSI_PULLBACK_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const rsiSeries = rsi(sliced.close, cfg.rsiPeriod);
+  const ema20 = ema(sliced.close, cfg.fastEmaPeriod)[barIndex];
+  const ema50 = ema(sliced.close, cfg.slowEmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  const rsiCurr = rsiSeries[barIndex];
+  const rsiPrev = barIndex > 0 ? rsiSeries[barIndex - 1] : rsiCurr;
+  if (
+    !Number.isFinite(rsiCurr) ||
+    !Number.isFinite(rsiPrev) ||
+    !Number.isFinite(ema20) ||
+    !Number.isFinite(ema50) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "RSI_EMA_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong =
+    ema20 > ema50 &&
+    close > ema20 &&
+    rsiPrev <= cfg.longDipMax &&
+    rsiCurr > rsiPrev;
+  const isShort =
+    ema20 < ema50 &&
+    close < ema20 &&
+    rsiPrev >= cfg.shortPopMin &&
+    rsiCurr < rsiPrev;
+
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_RSI_PULLBACK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "RSI Pullback Reclaim",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.74,
+    reasons: [direction === "LONG" ? "RSI_LONG_CURL" : "RSI_SHORT_CURL"],
+    metadata: { rsi: rsiCurr, rsiPrev, ema20, ema50 },
+  };
+}
+
+export function createRsiPullbackDescriptor(
+  patch?: RsiPullbackConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "RSI_PULLBACK",
+    name: "RSI Pullback Reclaim",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateRsiPullback(ctx, patch),
+  };
+}

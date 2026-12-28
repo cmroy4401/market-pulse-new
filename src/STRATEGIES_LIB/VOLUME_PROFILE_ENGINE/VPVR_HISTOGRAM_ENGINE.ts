@@ -1,155 +1,339 @@
 // src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VPVR_HISTOGRAM_ENGINE.ts
-
-import type { LabCandle } from '../CORE/FEATURE_BUILDER';
-import { universeStore } from '../../DATA_HUB';
-
 /**
  * ============================================================================
- * VOLUME PROFILE (VPVR) HISTOGRAM & POC ENGINE
+ * FILE: src/STRATEGIES_LIB/VOLUME_PROFILE_ENGINE/VPVR_HISTOGRAM_ENGINE.ts
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Builds a fixed-bin visible-range volume profile histogram (`Float64Array`
+ *   bin prices, total volumes, buy/sell split volumes), Point of Control
+ *   (`poc`), `binSize`, `minPrice`, `maxPrice`, and flat overlay summary
+ *   strictly from valid `FeatureFrame` bars with positive volume. Zero trade
+ *   boxes, zero UI, zero fabricated volume weights.
  *
- * Single Responsibility: Calculates intraday price-binned volume distribution,
- * total session volume, and Point of Control (POC) strictly from real candle
- * volumes using adaptive index/stock price-step binning.
+ * INPUTS:
+ *   - `FeatureFrame` (from `../CORE`)
+ *   - `VpvrHistogramConfigPatch` (`binCount`, `startIndex`, `endIndex`)
+ *
+ * EXPORTS:
+ *   - Types: VolumeProfileBias, VpvrHistogramConfig, VpvrHistogramConfigPatch,
+ *     VpvrHistogramResult
+ *   - Constants: DEFAULT_VPVR_HISTOGRAM_CONFIG
+ *   - Functions: computeVpvrHistogram, toVpvrOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE` (`FeatureFrame`, `StructuralOverlayPayload`,
+ *     `OverlayDataRecord`)
+ *   - Downstream: `VAH_VAL_BOUNDS.ts` (#16), `LVN_NODE_DETECTOR.ts` (#17),
+ *     `VALUE_MIGRATION.ts` (#18), `FRESHNESS_TRACKER.ts` (#19), `index.ts` (#20)
  * ============================================================================
  */
 
-export interface VpvrBin {
-  price: number;
-  volume: number;
-  pctOfTotal: number;
-  isPoc: boolean;
+import type {
+  FeatureFrame,
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+
+/** Selector-aligned Volume Profile confluence bias (`data["bias"]`). */
+export type VolumeProfileBias =
+  | "BULLISH"
+  | "BEARISH"
+  | "NEUTRAL"
+  | "UNAVAILABLE";
+
+/** Histogram configuration with bounded bin-count guards. */
+export interface VpvrHistogramConfig {
+  readonly binCount: number;
+  readonly minBinCount: number;
+  readonly maxBinCount: number;
 }
 
-export interface VpvrReport {
-  symbol: string;
-  minPrice: number;
-  maxPrice: number;
-  pocPrice: number;
-  pocVolume: number;
-  totalVolume: number;
-  step: number;
-  bins: VpvrBin[];
+/** Optional partial overrides for `VpvrHistogramConfig`. */
+export interface VpvrHistogramConfigPatch {
+  readonly binCount?: number;
 }
 
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Visible-range volume histogram output (no entry/SL/target/RR fields). */
+export interface VpvrHistogramResult {
+  readonly available: boolean;
+  readonly startIndex: number;
+  readonly endIndex: number;
+  readonly validBarCount: number;
+  readonly binCount: number;
+  readonly binSize: number;
+  readonly minPrice: number;
+  readonly maxPrice: number;
+  readonly totalVolume: number;
+  readonly totalBuyVolume: number;
+  readonly totalSellVolume: number;
+  readonly pocIndex: number;
+  readonly pocPrice: number;
+  readonly pocVolume: number;
+  readonly lastValidClose: number;
+  readonly binLowPrices: Float64Array;
+  readonly binHighPrices: Float64Array;
+  readonly binMidPrices: Float64Array;
+  readonly binVolumes: Float64Array;
+  readonly binBuyVolumes: Float64Array;
+  readonly binSellVolumes: Float64Array;
 }
 
-/**
- * Institutional Adaptive Step Size:
- * Uses fixed lot-step equivalents for core indices to match exchange ladder,
- * falls back to dynamic range-based calculation for stocks.
- */
-function calculateDynamicStep(
-  symbol: string,
-  range: number,
-  currentPrice: number
+/** Default bounded histogram config for mobile/Acode 60fps safety. */
+export const DEFAULT_VPVR_HISTOGRAM_CONFIG: VpvrHistogramConfig = Object.freeze({
+  binCount: 64,
+  minBinCount: 8,
+  maxBinCount: 256,
+});
+
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
+}
+
+function clampBinCount(
+  raw: number | undefined,
+  cfg: VpvrHistogramConfig
 ): number {
-  const sym = symbol.toUpperCase().trim();
-  const inst = universeStore.getInstrument(sym);
-
-  // Core Index Fixed Steps (Matches Exchange Tick/Lot Structure)
-  if (inst?.isIndex) {
-    if (sym === 'MIDCPNIFTY') return 5;
-    if (sym === 'NIFTY' || sym === 'FINNIFTY') return 10;
-    if (sym === 'BANKNIFTY' || sym === 'SENSEX' || sym === 'BANKEX') return 20;
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return cfg.binCount;
   }
-
-  // Dynamic Stock Steps based on Price Range
-  if (range >= 500) return 10;
-  if (range >= 200) return 5;
-  if (range >= 50) return 2;
-  if (currentPrice >= 1000) return 2;
-  if (currentPrice >= 300) return 1;
-  return 0.5;
+  const truncated = Math.trunc(raw);
+  if (truncated < cfg.minBinCount) return cfg.minBinCount;
+  if (truncated > cfg.maxBinCount) return cfg.maxBinCount;
+  return truncated;
 }
 
+function createEmptyVpvrResult(
+  startIndex: number,
+  endIndex: number,
+  binCount: number
+): VpvrHistogramResult {
+  return {
+    available: false,
+    startIndex,
+    endIndex,
+    validBarCount: 0,
+    binCount,
+    binSize: 0,
+    minPrice: 0,
+    maxPrice: 0,
+    totalVolume: 0,
+    totalBuyVolume: 0,
+    totalSellVolume: 0,
+    pocIndex: -1,
+    pocPrice: 0,
+    pocVolume: 0,
+    lastValidClose: 0,
+    binLowPrices: new Float64Array(0),
+    binHighPrices: new Float64Array(0),
+    binMidPrices: new Float64Array(0),
+    binVolumes: new Float64Array(0),
+    binBuyVolumes: new Float64Array(0),
+    binSellVolumes: new Float64Array(0),
+  };
+}
 /**
- * Calculates intraday Volume Profile (VPVR) and POC strictly over real-volume candles.
- * Returns null if candles are empty or total real traded volume is <= 0.
+ * Computes a visible-range volume profile histogram strictly from valid bars
+ * where `validMask[i] === 1` and `volume[i] > 0`. Never fabricates volume
+ * weights for zero-volume spot index bars.
  */
-export function calculateVolumeProfile(
-  symbol: string,
-  candles: LabCandle[]
-): VpvrReport | null {
-  if (!candles || candles.length === 0) return null;
+export function computeVpvrHistogram(
+  frame: FeatureFrame,
+  configPatch?: VpvrHistogramConfigPatch,
+  rangeStart?: number,
+  rangeEnd?: number
+): VpvrHistogramResult {
+  const cfg = DEFAULT_VPVR_HISTOGRAM_CONFIG;
+  const bins = clampBinCount(configPatch?.binCount, cfg);
+  const n = frame.length;
 
-  let minP = Infinity;
-  let maxP = -Infinity;
+  if (n === 0) {
+    return createEmptyVpvrResult(0, 0, bins);
+  }
+
+  const start =
+    rangeStart !== undefined && Number.isFinite(rangeStart)
+      ? Math.max(0, Math.min(n, Math.trunc(rangeStart)))
+      : 0;
+  const end =
+    rangeEnd !== undefined && Number.isFinite(rangeEnd)
+      ? Math.max(start, Math.min(n, Math.trunc(rangeEnd)))
+      : n;
+
+  if (end <= start) {
+    return createEmptyVpvrResult(start, end, bins);
+  }
+
+  let minPrice = Infinity;
+  let maxPrice = -Infinity;
   let totalVolume = 0;
+  let validBarCount = 0;
+  let lastValidClose = NaN;
 
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    if (!(c.high > 0) || !(c.low > 0) || !(c.close > 0)) continue;
+  for (let i = start; i < end; i += 1) {
+    if (frame.validMask[i] !== 1) continue;
+    const vol = frame.volume[i];
+    const lo = frame.low[i];
+    const hi = frame.high[i];
+    const cl = frame.close[i];
+    if (
+      !isPosFinite(vol) ||
+      !isPosFinite(lo) ||
+      !isPosFinite(hi) ||
+      !isPosFinite(cl) ||
+      hi < lo
+    ) {
+      continue;
+    }
 
-    if (c.high > maxP) maxP = c.high;
-    if (c.low < minP) minP = c.low;
+    if (lo < minPrice) minPrice = lo;
+    if (hi > maxPrice) maxPrice = hi;
+    totalVolume += vol;
+    validBarCount += 1;
+    lastValidClose = cl;
+  }
 
-    if (c.volume > 0 && Number.isFinite(c.volume)) {
-      totalVolume += c.volume;
+  if (
+    validBarCount === 0 ||
+    totalVolume <= 0 ||
+    !Number.isFinite(minPrice) ||
+    !Number.isFinite(maxPrice) ||
+    !Number.isFinite(lastValidClose)
+  ) {
+    return createEmptyVpvrResult(start, end, bins);
+  }
+
+  const priceSpan = maxPrice - minPrice;
+  const binSize = priceSpan > 0 ? priceSpan / bins : Math.max(maxPrice * 1e-4, 1e-6);
+
+  const binLowPrices = new Float64Array(bins);
+  const binHighPrices = new Float64Array(bins);
+  const binMidPrices = new Float64Array(bins);
+  const binVolumes = new Float64Array(bins);
+  const binBuyVolumes = new Float64Array(bins);
+  const binSellVolumes = new Float64Array(bins);
+
+  for (let b = 0; b < bins; b += 1) {
+    const lowEdge = minPrice + b * binSize;
+    const highEdge = b === bins - 1 ? Math.max(maxPrice, lowEdge + binSize) : lowEdge + binSize;
+    binLowPrices[b] = lowEdge;
+    binHighPrices[b] = highEdge;
+    binMidPrices[b] = 0.5 * (lowEdge + highEdge);
+  }
+
+  let totalBuyVolume = 0;
+  let totalSellVolume = 0;
+
+  for (let i = start; i < end; i += 1) {
+    if (frame.validMask[i] !== 1) continue;
+    const vol = frame.volume[i];
+    const lo = frame.low[i];
+    const hi = frame.high[i];
+    const cl = frame.close[i];
+    if (
+      !isPosFinite(vol) ||
+      !isPosFinite(lo) ||
+      !isPosFinite(hi) ||
+      !isPosFinite(cl) ||
+      hi < lo
+    ) {
+      continue;
+    }
+
+    const range = hi - lo;
+    const closePos = range > 0 ? Math.max(0, Math.min(1, (cl - lo) / range)) : 0.5;
+    const buyVol = vol * closePos;
+    const sellVol = vol - buyVol;
+    totalBuyVolume += buyVol;
+    totalSellVolume += sellVol;
+
+    const rawStartBin = priceSpan > 0 ? Math.floor((lo - minPrice) / binSize) : 0;
+    const rawEndBin = priceSpan > 0 ? Math.floor((hi - minPrice) / binSize) : 0;
+    const bStart = Math.max(0, Math.min(bins - 1, rawStartBin));
+    const bEnd = Math.max(bStart, Math.min(bins - 1, rawEndBin));
+    const spanBins = bEnd - bStart + 1;
+    const share = 1 / spanBins;
+
+    for (let b = bStart; b <= bEnd; b += 1) {
+      binVolumes[b] += vol * share;
+      binBuyVolumes[b] += buyVol * share;
+      binSellVolumes[b] += sellVol * share;
     }
   }
 
-  // Zero Fake Data: do not synthesize a fake Volume Profile from 0-volume anomalies
-  if (minP === Infinity || maxP === -Infinity || totalVolume <= 0) {
-    return null;
-  }
-
-  const currentPrice = candles[candles.length - 1].close;
-  const range = Math.max(maxP - minP, 1);
-  const step = calculateDynamicStep(symbol, range, currentPrice);
-
-  const binMap = new Map<number, number>();
-
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    if (!(c.volume > 0) || !Number.isFinite(c.volume)) continue;
-    if (!(c.high > 0) || !(c.low > 0) || !(c.close > 0)) continue;
-
-    const midPx = (c.high + c.low + c.close) / 3;
-    const binKey = round2(Math.floor(midPx / step) * step);
-    binMap.set(binKey, (binMap.get(binKey) ?? 0) + c.volume);
-  }
-
-  if (binMap.size === 0) return null;
-
-  let maxBinVol = -1;
-  let pocPrice = round2(Math.floor(currentPrice / step) * step);
-
-  binMap.forEach((vol, price) => {
-    if (vol > maxBinVol) {
-      maxBinVol = vol;
-      pocPrice = price;
+  let pocIndex = 0;
+  let pocVolume = binVolumes[0];
+  for (let b = 1; b < bins; b += 1) {
+    if (binVolumes[b] > pocVolume) {
+      pocVolume = binVolumes[b];
+      pocIndex = b;
     }
-  });
-
-  const sortedPrices = Array.from(binMap.keys()).sort((a, b) => a - b);
-  const bins: VpvrBin[] = new Array(sortedPrices.length);
-
-  for (let i = 0; i < sortedPrices.length; i++) {
-    const price = sortedPrices[i];
-    const vol = binMap.get(price) ?? 0;
-    const pctOfTotal = round2((vol / totalVolume) * 100);
-    const isPoc = price === pocPrice;
-
-    bins[i] = {
-      price,
-      volume: vol,
-      pctOfTotal,
-      isPoc,
-    };
   }
 
   return {
-    symbol: symbol.toUpperCase().trim(),
-    minPrice: minP,
-    maxPrice: maxP,
-    pocPrice,
-    pocVolume: maxBinVol > 0 ? maxBinVol : 0,
+    available: true,
+    startIndex: start,
+    endIndex: end,
+    validBarCount,
+    binCount: bins,
+    binSize,
+    minPrice,
+    maxPrice,
     totalVolume,
-    step,
-    bins,
+    totalBuyVolume,
+    totalSellVolume,
+    pocIndex,
+    pocPrice: binMidPrices[pocIndex],
+    pocVolume,
+    lastValidClose,
+    binLowPrices,
+    binHighPrices,
+    binMidPrices,
+    binVolumes,
+    binBuyVolumes,
+    binSellVolumes,
+  };
+}
+
+/** Converts `VpvrHistogramResult` into a flat `StructuralOverlayPayload`. */
+export function toVpvrOverlayPayload(
+  frame: FeatureFrame,
+  result: VpvrHistogramResult,
+  id: string = "VPVR_HISTOGRAM_ENGINE",
+  name: string = "VPVR Histogram Engine"
+): StructuralOverlayPayload {
+  const bias: VolumeProfileBias = !result.available
+    ? "UNAVAILABLE"
+    : result.lastValidClose > result.pocPrice
+      ? "BULLISH"
+      : result.lastValidClose < result.pocPrice
+        ? "BEARISH"
+        : "NEUTRAL";
+
+  const data: OverlayDataRecord = {
+    bias,
+    available: result.available,
+    poc: result.available ? result.pocPrice : null,
+    pocVolume: result.available ? result.pocVolume : null,
+    totalVolume: result.totalVolume,
+    binCount: result.binCount,
+    binSize: result.available ? result.binSize : null,
+    minPrice: result.available ? result.minPrice : null,
+    maxPrice: result.available ? result.maxPrice : null,
+    validBarCount: result.validBarCount,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "VOLUME_PROFILE_ENGINE",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    data,
   };
 }

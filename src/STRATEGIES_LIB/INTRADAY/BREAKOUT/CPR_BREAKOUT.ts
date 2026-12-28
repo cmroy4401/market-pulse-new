@@ -1,94 +1,186 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/CPR_BREAKOUT.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/CPR_BREAKOUT.ts
- * CENTRAL PIVOT RANGE (CPR) INTRADAY BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates Central Pivot Range (TC/BC) breakout and breakdown signals
+ *   strictly causally up to `ctx.evalIndex`, with optional narrow-CPR
+ *   filtering, symmetric LONG/SHORT pivot anchors, and structural R:R gates.
  *
- * Single Responsibility: Evaluates Central Pivot Range (CPR) breakout strategy
- * over vectorized FeatureFrame typed buffers. Triggers only on narrow CPR days
- * (CPR width < 0.4%), validating breakout candle quality/volume expansion and
- * protected CPR Bottom + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `CprBreakoutConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Narrow CPR compression breakout validator (<0.4% width).
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (min(CPR Bot, 3-Bar Low) - ATR buffer).
+ * EXPORTS:
+ *   - Types: CprBreakoutConfig, CprBreakoutConfigPatch
+ *   - Constants: DEFAULT_CPR_BREAKOUT_CONFIG
+ *   - Functions: evaluateCprBreakout, createCprBreakoutDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`cprPivots`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  cprPivots,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Central Pivot Range (CPR) breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function cprBreak(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  const cross = crossUp(f.c, f.cprTop);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. CPR Top & Bottom Validation: Both must be finite and positive
-    const topVal = f.cprTop[i];
-    const botVal = f.cprBot[i];
-    if (
-      !Number.isFinite(topVal) ||
-      !Number.isFinite(botVal) ||
-      topVal <= 0 ||
-      botVal <= 0
-    ) {
-      continue;
-    }
-
-    // 2. Narrow CPR Compression Filter: CPR Width < 0.4% (rotational wide CPR days skipped)
-    const cprWidthPct =
-      Math.abs(topVal - botVal) / Math.max(Math.abs(f.c[i]), 1e-9);
-    if (cprWidthPct >= 0.004) continue;
-
-    // 3. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    // 4. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: min(CPR Bot, 3-Bar Low) - (0.15 * ATR)
-    const refSlBase = Math.min(botVal, low3Val);
-    stop[i] = refSlBase - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface CprBreakoutConfig {
+  readonly requireNarrowCpr: boolean;
+  readonly narrowWidthAtrRatio: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'CPR_BREAKOUT',
-  name: 'CPR breakout',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: cprBreak,
+export interface CprBreakoutConfigPatch {
+  readonly requireNarrowCpr?: boolean;
+  readonly narrowWidthAtrRatio?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_CPR_BREAKOUT_CONFIG: CprBreakoutConfig = Object.freeze({
+  requireNarrowCpr: true,
+  narrowWidthAtrRatio: 0.65,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.2,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: CprBreakoutConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateCprBreakout(
+  ctx: StrategyContext,
+  patch?: CprBreakoutConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "CPR_BREAKOUT";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: CprBreakoutConfig = { ...DEFAULT_CPR_BREAKOUT_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const pivots = cprPivots(sliced);
+  const atrVal = atr(sliced, 14)[barIndex];
+  const tc = pivots.tc[barIndex];
+  const bc = pivots.bc[barIndex];
+  const pivot = pivots.pivot[barIndex];
+  if (
+    !Number.isFinite(tc) ||
+    !Number.isFinite(bc) ||
+    !Number.isFinite(pivot) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "CPR_UNAVAILABLE" };
+  }
+
+  const topCpr = Math.max(tc, bc);
+  const botCpr = Math.min(tc, bc);
+  const cprWidth = topCpr - botCpr;
+  if (cfg.requireNarrowCpr && cprWidth > atrVal * cfg.narrowWidthAtrRatio) {
+    return { kind: "NONE", id, asOfMs, reason: "WIDE_CPR" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = close > topCpr;
+  const isShort = close < botCpr;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_CPR_BREAKOUT" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(pivot, botCpr) - atrVal * cfg.slAtrBuffer
+      : Math.max(pivot, topCpr) + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "CPR Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.75,
+    reasons: [direction === "LONG" ? "CPR_TC_BREAK" : "CPR_BC_BREAK"],
+    metadata: { tc, bc, pivot, cprWidth },
+  };
+}
+
+export function createCprBreakoutDescriptor(
+  patch?: CprBreakoutConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "CPR_BREAKOUT",
+    name: "CPR Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateCprBreakout(ctx, patch),
+  };
+}

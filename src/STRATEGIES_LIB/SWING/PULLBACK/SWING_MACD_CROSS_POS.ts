@@ -1,114 +1,213 @@
+// src/STRATEGIES_LIB/SWING/PULLBACK/SWING_MACD_CROSS_POS.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/SWING_MACD_CROSS_POS.ts
- * MACD BULLISH CROSSOVER IN POSITIVE TERRITORY STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric MACD signal-line crossover swing signals via
+ *   `macd(sliced.close, 12, 26, 9)` (`macdLine`, `signalLine`, `histogram`)
+ *   and `crossUp` / `crossDown` filtered by `sma(200)` trend context and
+ *   structural R:R validation.
  *
- * Single Responsibility: Evaluates Gerald Appel's Positive-Territory MACD Momentum
- * Crossover strategy over vectorized daily/swing FeatureFrame typed buffers.
- * Identifies high-conviction swing momentum continuation where the MACD line
- * crosses strictly above the Signal line (macds) while remaining in positive
- * territory above the zero centerline (MACD > 0), confirmed by a decisive green
- * candle close (Close > Open), macro uptrend alignment (200 SMA/EMA), finite
- * level checks, and a structural stop-loss anchored to the prior 10-day swing low
- * with an ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingMacdCrossPosConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Gerald Appel (Technical Analysis): Positive MACD Centerline Crossover System.
- *   - QuantConnect Lean: MACD Momentum Trend Continuation Model.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: 10-day low protected structural SL with ATR clamping.
+ * EXPORTS:
+ *   - Types: SwingMacdCrossPosConfig, SwingMacdCrossPosConfigPatch
+ *   - Constants: DEFAULT_SWING_MACD_CROSS_POS_CONFIG
+ *   - Functions: evaluateSwingMacdCrossPos, createSwingMacdCrossPosDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`macd`, `crossUp`, `crossDown`, `sma`, `atr`,
+ *     `sliceFeatureFrame`, `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  crossDown,
+  crossUp,
+  hasValidStructuralRR,
+  macd,
+  sliceFeatureFrame,
+  sma,
+} from "../../CORE";
 
-/**
- * Evaluates Positive MACD Crossover strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingMacd(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 35) {
-    return { signal, stop };
-  }
-
-  for (let i = 30; i < n; i++) {
-    const macdCur = f.macd[i];
-    const macdsCur = f.macds[i];
-    const macdPrev = f.macd[i - 1];
-    const macdsPrev = f.macds[i - 1];
-
-    // 1. Finite Level Guard: MACD and Signal line values must be valid and finite
-    if (
-      !Number.isFinite(macdCur) ||
-      !Number.isFinite(macdsCur) ||
-      !Number.isFinite(macdPrev) ||
-      !Number.isFinite(macdsPrev) ||
-      !Number.isFinite(f.c[i]) ||
-      !Number.isFinite(f.o[i])
-    ) {
-      continue;
-    }
-
-    // 2. Exact MACD Crossover Trigger: MACD line crosses strictly above Signal line
-    const isCrossover = macdCur > macdsCur && macdPrev <= macdsPrev;
-    if (!isCrossover) {
-      continue;
-    }
-
-    // 3. Positive Momentum Baseline Gate:
-    // Crossover must occur in positive territory above the zero centerline (MACD > 0)
-    if (macdCur <= 0) {
-      continue;
-    }
-
-    // 4. Bullish Reversal Candle Confirmation: Bar must close green
-    if (f.c[i] <= f.o[i]) {
-      continue;
-    }
-
-    // 5. Macro Bull Market Regime: Must be in a confirmed structural uptrend (Price > 200 SMA / Uptrend)
-    if (f.uptrend[i] !== 1) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Confirmed
-    signal[i] = 1;
-
-    // 7. Structural Protected Initial SL: Anchored below the 10-day swing low with a 0.4x ATR buffer,
-    // capped at 2.5x ATR to prevent excessive capital risk.
-    const ll10Val = f.ll10[i];
-    if (Number.isFinite(ll10Val) && ll10Val > 0 && ll10Val < f.c[i]) {
-      const structuralSl = ll10Val - 0.4 * curAtr;
-      const cappedSl = f.c[i] - 2.5 * curAtr;
-      stop[i] = Math.max(structuralSl, cappedSl);
-    } else {
-      stop[i] = f.c[i] - 2.2 * curAtr;
-    }
-  }
-
-  return { signal, stop };
+export interface SwingMacdCrossPosConfig {
+  readonly fastPeriod: number;
+  readonly slowPeriod: number;
+  readonly signalPeriod: number;
+  readonly trendSmaPeriod: number;
+  readonly slAtrMult: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_MACD_CROSS_POS',
-  name: 'MACD cross > 0',
-  category: 'SWING_PULLBACK',
-  enabled: true,
-  fn: swingMacd,
-});
+export interface SwingMacdCrossPosConfigPatch {
+  readonly fastPeriod?: number;
+  readonly slowPeriod?: number;
+  readonly signalPeriod?: number;
+  readonly trendSmaPeriod?: number;
+  readonly slAtrMult?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_MACD_CROSS_POS_CONFIG: SwingMacdCrossPosConfig =
+  Object.freeze({
+    fastPeriod: 12,
+    slowPeriod: 26,
+    signalPeriod: 9,
+    trendSmaPeriod: 200,
+    slAtrMult: 1.15,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingMacdCrossPosConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingMacdCrossPos(
+  ctx: StrategyContext,
+  patch?: SwingMacdCrossPosConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_MACD_CROSS_POS";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 205) {
+    return {
+      kind: "NONE",
+      id,
+      asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0,
+      reason: "INSUFFICIENT_BARS",
+    };
+  }
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingMacdCrossPosConfig = {
+    ...DEFAULT_SWING_MACD_CROSS_POS_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const m = macd(sliced.close, cfg.fastPeriod, cfg.slowPeriod, cfg.signalPeriod);
+  const sma200 = sma(sliced.close, cfg.trendSmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  const macdCurr = m.macdLine[barIndex];
+  const sigCurr = m.signalLine[barIndex];
+  const histCurr = m.histogram[barIndex];
+  if (
+    !Number.isFinite(macdCurr) ||
+    !Number.isFinite(sigCurr) ||
+    !Number.isFinite(histCurr) ||
+    !Number.isFinite(sma200) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "MACD_SMA_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong =
+    crossUp(m.macdLine, m.signalLine)[barIndex] === 1 &&
+    close > sma200 &&
+    histCurr > 0;
+  const isShort =
+    crossDown(m.macdLine, m.signalLine)[barIndex] === 1 &&
+    close < sma200 &&
+    histCurr < 0;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_MACD_SIGNAL_CROSS" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrBufferOrMult(cfg.slAtrMult));
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Swing MACD Cross",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.76,
+    reasons: [isLong ? "MACD_BULL_CROSS_SMA200" : "MACD_BEAR_CROSS_SMA200"],
+    metadata: { macdLine: macdCurr, signalLine: sigCurr, histogram: histCurr, sma200 },
+  };
+}
+
+function slAtrBufferOrMult(v: number): number {
+  return v;
+}
+
+export function createSwingMacdCrossPosDescriptor(
+  patch?: SwingMacdCrossPosConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_MACD_CROSS_POS",
+    name: "Swing MACD Cross",
+    category: "SWING",
+    group: "PULLBACK",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingMacdCrossPos(ctx, patch),
+  };
+}

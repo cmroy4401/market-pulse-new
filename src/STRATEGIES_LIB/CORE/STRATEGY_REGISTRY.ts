@@ -187,7 +187,7 @@ export function getSignalDescriptors(
 function validateDescriptors(
   descriptors: readonly StrategyDescriptor[]
 ): readonly StrategyDescriptor[] {
-  const seen: Record<string, boolean> = {};
+  const seen = Object.create(null) as Record<string, boolean>;
   const frozenList: StrategyDescriptor[] = new Array(descriptors.length);
 
   for (let i = 0; i < descriptors.length; i += 1) {
@@ -199,6 +199,19 @@ function validateDescriptors(
     if (seen[id]) {
       throw new Error(`Duplicate StrategyDescriptor id detected: "${id}".`);
     }
+    if (typeof d.name !== "string" || d.name.trim().length === 0) {
+      throw new Error(`StrategyDescriptor "${id}" is missing a valid name.`);
+    }
+    if (!Array.isArray(d.timeframes) || d.timeframes.length === 0) {
+      throw new Error(`StrategyDescriptor "${id}" must declare at least one timeframe.`);
+    }
+    if (
+      d.category !== "OVERLAY" &&
+      d.category !== "INTRADAY" &&
+      d.category !== "SWING"
+    ) {
+      throw new Error(`StrategyDescriptor "${id}" has invalid category.`);
+    }
     if (typeof d.evaluate !== "function") {
       throw new Error(`StrategyDescriptor "${id}" is missing an evaluate function.`);
     }
@@ -207,14 +220,30 @@ function validateDescriptors(
         `Overlay descriptor "${id}" must use group "OVERLAY".`
       );
     }
-    if (isSignalDescriptor(d) && d.group === "OVERLAY") {
-      throw new Error(
-        `Signal descriptor "${id}" cannot use group "OVERLAY".`
-      );
+    if (isSignalDescriptor(d)) {
+      if (d.group === "OVERLAY") {
+        throw new Error(
+          `Signal descriptor "${id}" cannot use group "OVERLAY".`
+        );
+      }
+      if (
+        !Number.isFinite(d.minStructuralRR) ||
+        d.minStructuralRR < 1.5
+      ) {
+        throw new Error(
+          `Signal descriptor "${id}" must declare finite minStructuralRR >= 1.5.`
+        );
+      }
     }
 
     seen[id] = true;
-    frozenList[i] = Object.freeze({ ...d, id }) as StrategyDescriptor;
+    const frozenTimeframes = Object.freeze(d.timeframes.slice());
+    frozenList[i] = Object.freeze({
+      ...d,
+      id,
+      name: d.name.trim(),
+      timeframes: frozenTimeframes,
+    }) as StrategyDescriptor;
   }
 
   return Object.freeze(frozenList);
@@ -224,7 +253,7 @@ function buildEnabledMap(
   descriptors: readonly StrategyDescriptor[],
   overrides?: Readonly<Record<string, boolean>>
 ): Readonly<Record<string, boolean>> {
-  const map: Record<string, boolean> = {};
+  const map = Object.create(null) as Record<string, boolean>;
   for (let i = 0; i < descriptors.length; i += 1) {
     const d = descriptors[i];
     const hasOverride =
@@ -240,15 +269,17 @@ function buildRegistryFromFrozen(
   descriptors: readonly StrategyDescriptor[],
   enabledMap: Readonly<Record<string, boolean>>
 ): StrategyRegistry {
-  const indexById: Record<string, StrategyDescriptor> = {};
+  const indexById = Object.create(null) as Record<string, StrategyDescriptor>;
   for (let i = 0; i < descriptors.length; i += 1) {
     const d = descriptors[i];
     indexById[d.id] = d;
   }
 
-  const getById = (id: string): StrategyDescriptor | undefined => indexById[id];
+  const getById = (id: string): StrategyDescriptor | undefined =>
+    Object.prototype.hasOwnProperty.call(indexById, id) ? indexById[id] : undefined;
 
-  const isEnabled = (id: string): boolean => enabledMap[id] === true;
+  const isEnabled = (id: string): boolean =>
+    Object.prototype.hasOwnProperty.call(enabledMap, id) && enabledMap[id] === true;
 
   const getEnabledDescriptors = (): readonly StrategyDescriptor[] => {
     const out: StrategyDescriptor[] = [];
@@ -258,7 +289,7 @@ function buildRegistryFromFrozen(
         out.push(d);
       }
     }
-    return out;
+    return Object.freeze(out);
   };
 
   const getEnabledOverlays = (): readonly OverlayStrategyDescriptor[] => {
@@ -269,7 +300,7 @@ function buildRegistryFromFrozen(
         out.push(d);
       }
     }
-    return out;
+    return Object.freeze(out);
   };
 
   const getEnabledSignals = (): readonly SignalStrategyDescriptor[] => {
@@ -280,7 +311,7 @@ function buildRegistryFromFrozen(
         out.push(d);
       }
     }
-    return out;
+    return Object.freeze(out);
   };
 
   const filterByCategory = (
@@ -293,7 +324,7 @@ function buildRegistryFromFrozen(
         out.push(d);
       }
     }
-    return out;
+    return Object.freeze(out);
   };
 
   const filterByGroup = (
@@ -306,7 +337,7 @@ function buildRegistryFromFrozen(
         out.push(d);
       }
     }
-    return out;
+    return Object.freeze(out);
   };
 
   const filterByTimeframe = (
@@ -319,14 +350,18 @@ function buildRegistryFromFrozen(
         out.push(d);
       }
     }
-    return out;
+    return Object.freeze(out);
   };
 
   const withEnabled = (id: string, enabled: boolean): StrategyRegistry => {
-    if (!indexById[id]) {
+    if (!Object.prototype.hasOwnProperty.call(indexById, id)) {
       return registry;
     }
-    const nextMap: Record<string, boolean> = { ...enabledMap, [id]: enabled };
+    const nextMap = Object.create(null) as Record<string, boolean>;
+    for (let i = 0; i < descriptors.length; i += 1) {
+      const key = descriptors[i].id;
+      nextMap[key] = key === id ? enabled : enabledMap[key] === true;
+    }
     return buildRegistryFromFrozen(descriptors, Object.freeze(nextMap));
   };
 
@@ -338,7 +373,7 @@ function buildRegistryFromFrozen(
   };
 
   const toggleEnabled = (id: string): StrategyRegistry => {
-    if (!indexById[id]) {
+    if (!Object.prototype.hasOwnProperty.call(indexById, id)) {
       return registry;
     }
     return withEnabled(id, enabledMap[id] !== true);
@@ -358,13 +393,13 @@ function buildRegistryFromFrozen(
       else if (d.category === "SWING") swing += 1;
     }
 
-    return {
+    return Object.freeze({
       total: descriptors.length,
       enabled: enabledCount,
       overlays,
       intraday,
       swing,
-    };
+    });
   };
 
   const toSnapshot = (): StrategyRegistrySnapshot => {
@@ -375,11 +410,11 @@ function buildRegistryFromFrozen(
       if (enabledMap[id] === true) enabledIds.push(id);
       else disabledIds.push(id);
     }
-    return {
-      enabledIds,
-      disabledIds,
+    return Object.freeze({
+      enabledIds: Object.freeze(enabledIds),
+      disabledIds: Object.freeze(disabledIds),
       stats: getStats(),
-    };
+    });
   };
 
   const registry: StrategyRegistry = Object.freeze({

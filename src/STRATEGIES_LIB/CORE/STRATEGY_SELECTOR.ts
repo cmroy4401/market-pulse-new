@@ -205,12 +205,16 @@ export function inferMarketRegime(frame: FeatureFrame): MarketRegime {
     }
   }
 
-  const avgTrPct = trCount > 0 ? (sumTrRatio / trCount) * 100 : 0;
-  if (avgTrPct >= 2.2) {
-    return "HIGH_VOLATILITY";
+  if (trCount === 0) {
+    return "UNKNOWN";
   }
-  if (trCount > 0 && avgTrPct <= 0.35) {
-    return "LOW_VOLATILITY";
+
+  const avgTrPct = (sumTrRatio / trCount) * 100;
+  if (avgTrPct >= 2.2) {
+    return "VOLATILE_EXPANSION";
+  }
+  if (avgTrPct <= 0.35) {
+    return "VOLATILE_COMPRESSION";
   }
 
   if (Number.isFinite(anchorClose) && anchorClose > 0) {
@@ -219,17 +223,41 @@ export function inferMarketRegime(frame: FeatureFrame): MarketRegime {
     if (retPct <= -1.8) return "TRENDING_DOWN";
   }
 
-  return "RANGE_BOUND";
+  return "RANGING";
 }
-function pickFirstTargetPrice(signal: BoxEligibleSignal): number {
+
+function computeVerifiedFirstTarget(signal: BoxEligibleSignal): number {
   const targets: readonly TargetLevel[] = signal.targets;
-  for (let i = 0; i < targets.length; i += 1) {
-    const px = targets[i].price;
-    if (!Number.isFinite(px) || px <= 0) continue;
-    if (signal.direction === "LONG" && px > signal.entry) return px;
-    if (signal.direction === "SHORT" && px < signal.entry) return px;
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return NaN;
   }
+  const t1 = targets[0];
+  if (!t1 || !Number.isFinite(t1.price) || t1.price <= 0) {
+    return NaN;
+  }
+  if (signal.direction === "LONG" && t1.price > signal.entry) return t1.price;
+  if (signal.direction === "SHORT" && t1.price < signal.entry) return t1.price;
   return NaN;
+}
+
+function computeActualRR(signal: BoxEligibleSignal, firstTarget: number): number {
+  if (
+    !Number.isFinite(signal.entry) ||
+    !Number.isFinite(signal.protectedSl) ||
+    !Number.isFinite(firstTarget)
+  ) {
+    return NaN;
+  }
+  const risk =
+    signal.direction === "LONG"
+      ? signal.entry - signal.protectedSl
+      : signal.protectedSl - signal.entry;
+  const reward =
+    signal.direction === "LONG"
+      ? firstTarget - signal.entry
+      : signal.entry - firstTarget;
+  if (risk <= 0 || reward <= 0) return NaN;
+  return reward / risk;
 }
 
 function passesSignalGate(
@@ -245,7 +273,7 @@ function passesSignalGate(
   ) {
     return false;
   }
-  const firstTarget = pickFirstTargetPrice(signal);
+  const firstTarget = computeVerifiedFirstTarget(signal);
   if (!Number.isFinite(firstTarget)) return false;
 
   return hasValidStructuralRR(
@@ -273,15 +301,19 @@ function computeRegimeFit(
     if (descriptor.group === "PULLBACK") return 0.7;
     return 0.25;
   }
-  if (regime === "RANGE_BOUND") {
+  if (regime === "RANGING") {
     if (descriptor.group === "CANDLE" || descriptor.group === "PULLBACK") return 0.9;
     return 0.45;
   }
-  if (regime === "HIGH_VOLATILITY") {
+  if (regime === "VOLATILE_EXPANSION") {
     if (descriptor.group === "BREAKOUT" || descriptor.group === "MOMENTUM") return 0.85;
     return 0.4;
   }
-  return descriptor.group === "CANDLE" ? 0.7 : 0.5;
+  if (regime === "VOLATILE_COMPRESSION") {
+    if (descriptor.group === "BREAKOUT") return 0.9;
+    return 0.5;
+  }
+  return 0.5;
 }
 
 function computeOverlayConfluence(
@@ -291,23 +323,33 @@ function computeOverlayConfluence(
   if (overlays.length === 0) return 0.5;
 
   let matches = 0;
-  let total = 0;
+  let recognized = 0;
 
   for (let i = 0; i < overlays.length; i += 1) {
     const ov = overlays[i];
+    if (!ov || !ov.data) continue;
     const data = ov.data;
-    total += 1;
 
     if (ov.overlayType === "DEALER_GEX_DRIFT") {
       const bias = data["regime"];
+      if (typeof bias !== "string" || bias === "UNAVAILABLE") continue;
+      recognized += 1;
       if (
-        (signal.direction === "LONG" && (bias === "POSITIVE_GAMMA" || bias === "BULL_DRIFT")) ||
-        (signal.direction === "SHORT" && (bias === "NEGATIVE_GAMMA" || bias === "BEAR_DRIFT"))
+        (signal.direction === "LONG" &&
+          (bias === "POSITIVE_GAMMA_CALM" ||
+            bias === "POSITIVE_GAMMA" ||
+            bias === "BULL_DRIFT")) ||
+        (signal.direction === "SHORT" &&
+          (bias === "NEGATIVE_GAMMA_VOLATILE" ||
+            bias === "NEGATIVE_GAMMA" ||
+            bias === "BEAR_DRIFT"))
       ) {
         matches += 1;
       }
     } else if (ov.overlayType === "VOLUME_PROFILE_ENGINE") {
       const bias = data["bias"];
+      if (typeof bias !== "string") continue;
+      recognized += 1;
       if (
         (signal.direction === "LONG" && bias === "BULLISH") ||
         (signal.direction === "SHORT" && bias === "BEARISH")
@@ -316,6 +358,8 @@ function computeOverlayConfluence(
       }
     } else if (ov.overlayType === "MARKET_PROFILE_TPO") {
       const bias = data["balance"];
+      if (typeof bias !== "string") continue;
+      recognized += 1;
       if (
         (signal.direction === "LONG" && bias === "ABOVE_VALUE") ||
         (signal.direction === "SHORT" && bias === "BELOW_VALUE")
@@ -325,17 +369,27 @@ function computeOverlayConfluence(
     }
   }
 
-  return total > 0 ? matches / total : 0.5;
+  return recognized > 0 ? matches / recognized : 0.5;
 }
 
 function computeBacktestEdge(
   metrics: BacktestMetrics | undefined
 ): number {
-  if (!metrics || metrics.insufficientData || metrics.trades === 0) {
+  if (!metrics || metrics.insufficientData || metrics.trades <= 0) {
     return 0.5;
   }
-  const expNorm = Math.max(0, Math.min(1, (metrics.expectancyR + 0.5) / 2.0));
-  const pfNorm = Math.max(0, Math.min(1, metrics.profitFactor / 2.5));
+  const expVal = Number.isFinite(metrics.expectancyR) ? metrics.expectancyR : NaN;
+  const pfVal =
+    metrics.profitFactor === Infinity
+      ? 2.5
+      : Number.isFinite(metrics.profitFactor)
+        ? metrics.profitFactor
+        : NaN;
+  if (!Number.isFinite(expVal) || !Number.isFinite(pfVal)) {
+    return 0.5;
+  }
+  const expNorm = Math.max(0, Math.min(1, (expVal + 0.5) / 2.0));
+  const pfNorm = Math.max(0, Math.min(1, pfVal / 2.5));
   return 0.6 * expNorm + 0.4 * pfNorm;
 }
 
@@ -346,14 +400,15 @@ function normalizeConfidence(raw: number): number {
 }
 
 function normalizeRR(rr: number, minRR: number): number {
-  if (!Number.isFinite(rr) || rr < minRR) return 0;
+  if (!Number.isFinite(rr) || !Number.isFinite(minRR) || rr + 1e-12 < minRR) return 0;
   return Math.max(0, Math.min(1, (rr - minRR) / 2.5 + 0.5));
 }
 
 /**
- * Evaluates enabled descriptors from `registry`, collects structural overlays,
- * enforces `rr >= minStructuralRR`, and returns at most ONE `primary` signal
- * for the chart R:R box.
+ * Evaluates enabled descriptors from `registry` in 2 deterministic passes
+ * (overlays first, signals second), enforces `rr >= minStructuralRR` using
+ * verified level geometry, and returns at most ONE `primary` signal for the
+ * chart R:R box.
  */
 export function selectPrimaryStrategy(
   registry: StrategyRegistry,
@@ -362,10 +417,24 @@ export function selectPrimaryStrategy(
   configPatch?: SelectorConfigPatch
 ): StrategySelectionResult {
   const cfg = resolveSelectorConfig(configPatch);
-  const regime = inferMarketRegime(context.frame);
+  const regime =
+    context.regime !== "UNKNOWN" ? context.regime : inferMarketRegime(context.frame);
 
   const overlays: StructuralOverlayPayload[] = [];
-  const candidates: ScoredSignalCandidate[] = [];
+  if (context.overlays && context.overlays.length > 0) {
+    for (let i = 0; i < context.overlays.length; i += 1) {
+      const ov = context.overlays[i];
+      if (ov && ov.kind === "OVERLAY") {
+        overlays.push(ov);
+      }
+    }
+  }
+
+  const candidateMeta: Array<{
+    cand: ScoredSignalCandidate;
+    confNorm: number;
+    actualRR: number;
+  }> = [];
 
   let evaluatedOverlays = 0;
   let emittedOverlays = 0;
@@ -376,110 +445,152 @@ export function selectPrimaryStrategy(
 
   const descriptors: readonly StrategyDescriptor[] = registry.descriptors;
 
+  // Pass 1: Evaluate all enabled structural overlays first so signal confluence is order-independent.
   for (let i = 0; i < descriptors.length; i += 1) {
     const d = descriptors[i];
-    if (!registry.isEnabled(d.id)) {
+    if (!registry.isEnabled(d.id) || !isOverlayDescriptor(d)) {
       continue;
     }
 
-    if (isOverlayDescriptor(d)) {
-      evaluatedOverlays += 1;
-      const res = d.evaluate(context);
-      if (res.kind === "NONE") {
-        neutralResults += 1;
-        continue;
-      }
-      if (res.kind === "OVERLAY") {
-        overlays.push(res);
-        emittedOverlays += 1;
-      }
+    evaluatedOverlays += 1;
+    const res = d.evaluate(context);
+    if (!res) {
+      neutralResults += 1;
       continue;
     }
-
-    if (isSignalDescriptor(d)) {
-      evaluatedSignals += 1;
-      const res = d.evaluate(context);
-      if (res.kind === "NONE") {
-        neutralResults += 1;
-        continue;
-      }
-      if (res.kind !== "SIGNAL") {
-        rejectedSignals += 1;
-        continue;
-      }
-
-      const effectiveMinRR = Math.max(cfg.minStructuralRR, d.minStructuralRR);
-      if (!passesSignalGate(res, effectiveMinRR)) {
-        rejectedSignals += 1;
-        continue;
-      }
-
-      acceptedSignals += 1;
-      const confNorm = normalizeConfidence(res.confidence);
-      const rrNorm = normalizeRR(res.rr, effectiveMinRR);
-      const regimeFit = computeRegimeFit(d, res, regime);
-      const overlayConfluence = computeOverlayConfluence(res, overlays);
-      const backtestEdge = computeBacktestEdge(
-        backtestByStrategyId ? backtestByStrategyId[d.id] : undefined
-      );
-
-      const w = cfg.weights;
-      const weightSum =
-        w.confidence + w.rr + w.regimeFit + w.overlayConfluence + w.backtestEdge;
-      const rawScore =
-        weightSum > 0
-          ? (w.confidence * confNorm +
-              w.rr * rrNorm +
-              w.regimeFit * regimeFit +
-              w.overlayConfluence * overlayConfluence +
-              w.backtestEdge * backtestEdge) /
-            weightSum
-          : confNorm;
-
-      candidates.push({
-        descriptorId: d.id,
-        descriptorName: d.name,
-        orderIndex: i,
-        score: rawScore,
-        regimeFit,
-        overlayConfluence,
-        backtestEdge,
-        signal: res,
-      });
+    if (res.kind === "NONE") {
+      neutralResults += 1;
+      continue;
+    }
+    if (res.kind === "OVERLAY") {
+      overlays.push(res);
+      emittedOverlays += 1;
     }
   }
 
-  candidates.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (b.signal.confidence !== a.signal.confidence) {
-      return b.signal.confidence - a.signal.confidence;
+  const contextMinRR =
+    context.minStructuralRR !== undefined &&
+    Number.isFinite(context.minStructuralRR) &&
+    context.minStructuralRR > 0
+      ? context.minStructuralRR
+      : cfg.minStructuralRR;
+  const globalMinRR = Math.max(cfg.minStructuralRR, contextMinRR);
+
+  // Pass 2: Evaluate enabled box-eligible signals against the complete overlay set.
+  for (let i = 0; i < descriptors.length; i += 1) {
+    const d = descriptors[i];
+    if (!registry.isEnabled(d.id) || !isSignalDescriptor(d)) {
+      continue;
     }
-    if (b.signal.rr !== a.signal.rr) return b.signal.rr - a.signal.rr;
-    return a.orderIndex - b.orderIndex;
+
+    evaluatedSignals += 1;
+    const res = d.evaluate(context);
+    if (!res) {
+      rejectedSignals += 1;
+      continue;
+    }
+    if (res.kind === "NONE") {
+      neutralResults += 1;
+      continue;
+    }
+    if (res.kind !== "SIGNAL") {
+      rejectedSignals += 1;
+      continue;
+    }
+
+    const descMinRR = Number.isFinite(d.minStructuralRR) ? d.minStructuralRR : globalMinRR;
+    const effectiveMinRR = Math.max(globalMinRR, descMinRR);
+    if (!passesSignalGate(res, effectiveMinRR)) {
+      rejectedSignals += 1;
+      continue;
+    }
+
+    const firstTarget = computeVerifiedFirstTarget(res);
+    const actualRR = computeActualRR(res, firstTarget);
+    if (!Number.isFinite(actualRR)) {
+      rejectedSignals += 1;
+      continue;
+    }
+
+    acceptedSignals += 1;
+    const confNorm = normalizeConfidence(res.confidence);
+    const rrNorm = normalizeRR(actualRR, effectiveMinRR);
+    const regimeFit = computeRegimeFit(d, res, regime);
+    const overlayConfluence = computeOverlayConfluence(res, overlays);
+    const btMetrics =
+      backtestByStrategyId &&
+      Object.prototype.hasOwnProperty.call(backtestByStrategyId, d.id)
+        ? backtestByStrategyId[d.id]
+        : undefined;
+    const backtestEdge = computeBacktestEdge(btMetrics);
+
+    const w = cfg.weights;
+    const weightSum =
+      w.confidence + w.rr + w.regimeFit + w.overlayConfluence + w.backtestEdge;
+    const rawScore =
+      weightSum > 0
+        ? (w.confidence * confNorm +
+            w.rr * rrNorm +
+            w.regimeFit * regimeFit +
+            w.overlayConfluence * overlayConfluence +
+            w.backtestEdge * backtestEdge) /
+          weightSum
+        : confNorm;
+
+    const safeScore = Number.isFinite(rawScore) ? rawScore : 0;
+    const cand: ScoredSignalCandidate = {
+      descriptorId: d.id,
+      descriptorName: d.name,
+      orderIndex: i,
+      score: safeScore,
+      regimeFit,
+      overlayConfluence,
+      backtestEdge,
+      signal: res,
+    };
+    candidateMeta.push({ cand, confNorm, actualRR });
+  }
+
+  candidateMeta.sort((a, b) => {
+    if (b.cand.score !== a.cand.score) return b.cand.score - a.cand.score;
+    if (b.confNorm !== a.confNorm) return b.confNorm - a.confNorm;
+    if (b.actualRR !== a.actualRR) return b.actualRR - a.actualRR;
+    return a.cand.orderIndex - b.cand.orderIndex;
   });
 
-  const winner = candidates.length > 0 ? candidates[0] : null;
+  const sortedCandidates = candidateMeta.map((m) => m.cand);
+  const winner = sortedCandidates.length > 0 ? sortedCandidates[0] : null;
   const runnersUp =
-    candidates.length > 1
-      ? candidates.slice(1, 1 + cfg.maxRunnersUp)
+    sortedCandidates.length > 1
+      ? sortedCandidates.slice(1, 1 + cfg.maxRunnersUp)
       : [];
 
+  const frame = context.frame;
+  const clampedIdx =
+    frame.length > 0
+      ? Math.max(0, Math.min(frame.length - 1, Math.trunc(context.evalIndex)))
+      : -1;
+  const asOfMs =
+    clampedIdx >= 0 && Number.isFinite(frame.timestampsMs[clampedIdx])
+      ? frame.timestampsMs[clampedIdx]
+      : 0;
+
   return Object.freeze({
-    symbol: context.symbol,
-    timeframe: context.timeframe,
-    asOfMs: context.asOfMs,
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
     regime,
     primary: winner ? winner.signal : null,
     primaryDescriptorId: winner ? winner.descriptorId : null,
-    runnersUp,
-    overlays,
-    telemetry: {
+    runnersUp: Object.freeze(runnersUp),
+    overlays: Object.freeze(overlays),
+    telemetry: Object.freeze({
       evaluatedOverlays,
       emittedOverlays,
       evaluatedSignals,
       acceptedSignals,
       rejectedSignals,
       neutralResults,
-    },
+    }),
   });
 }

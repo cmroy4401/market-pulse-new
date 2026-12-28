@@ -50,7 +50,6 @@ import {
 export type BacktestInstrumentMode =
   | "EQUITY_INTRADAY"
   | "EQUITY_DELIVERY"
-  | "FNO_FUTURES"
   | "FNO_OPTIONS"
   | "ZERO_COST";
 
@@ -204,7 +203,31 @@ export const DEFAULT_BACKTEST_COST_CONFIG: BacktestCostConfig = Object.freeze({
   brokeragePerLegInr: 20,
   sttBuyRate: 0,
   sttSellRate: 0.00025,
-  exchangeTxnRate: 0.0000325,
+  exchangeTxnRate: 0.0000297,
+  sebiFeeRate: 0.000001,
+  stampDutyBuyRate: 0.00003,
+  gstRate: 0.18,
+});
+
+const DELIVERY_COST_BASE: BacktestCostConfig = Object.freeze({
+  mode: "EQUITY_DELIVERY",
+  slippageBps: 5,
+  brokeragePerLegInr: 0,
+  sttBuyRate: 0.001,
+  sttSellRate: 0.001,
+  exchangeTxnRate: 0.0000297,
+  sebiFeeRate: 0.000001,
+  stampDutyBuyRate: 0.00015,
+  gstRate: 0.18,
+});
+
+const OPTIONS_COST_BASE: BacktestCostConfig = Object.freeze({
+  mode: "FNO_OPTIONS",
+  slippageBps: 10,
+  brokeragePerLegInr: 20,
+  sttBuyRate: 0,
+  sttSellRate: 0.001,
+  exchangeTxnRate: 0.0003503,
   sebiFeeRate: 0.000001,
   stampDutyBuyRate: 0.00003,
   gstRate: 0.18,
@@ -253,10 +276,17 @@ function resolveCostConfig(
     });
   }
 
-  const base = DEFAULT_BACKTEST_COST_CONFIG;
+  const base =
+    mode === "EQUITY_DELIVERY"
+      ? DELIVERY_COST_BASE
+      : mode === "FNO_OPTIONS"
+        ? OPTIONS_COST_BASE
+        : DEFAULT_BACKTEST_COST_CONFIG;
+  const rawSlip = nonNegOrDefault(patch.slippageBps, base.slippageBps);
+  const clampedSlip = rawSlip >= 10_000 ? 9_999 : rawSlip;
   return Object.freeze({
     mode,
-    slippageBps: nonNegOrDefault(patch.slippageBps, base.slippageBps),
+    slippageBps: clampedSlip,
     brokeragePerLegInr: nonNegOrDefault(
       patch.brokeragePerLegInr,
       base.brokeragePerLegInr
@@ -492,7 +522,7 @@ function aggregateMetrics(
   const netReturn =
     initialCapitalInr > 0 ? netPnlInr / initialCapitalInr : 0;
   const profitFactor =
-    grossLossInr > 0 ? grossProfitInr / grossLossInr : grossProfitInr > 0 ? 999 : 0;
+    grossLossInr > 0 ? grossProfitInr / grossLossInr : grossProfitInr > 0 ? Infinity : 0;
 
   return {
     trades: count,
@@ -552,6 +582,7 @@ export function runBacktest(
 
   let inPosition = false;
   let activeSignal: BoxEligibleSignal | null = null;
+  let activeSignalBarIndex = -1;
   let entryBarIndex = -1;
   let entryPrice = 0;
   let protectedSl = 0;
@@ -560,46 +591,70 @@ export function runBacktest(
   let quantity = 0;
   let peakFavorablePct = 0;
   let peakAdversePct = 0;
+  let lastValidClose = NaN;
+  let lastValidIdx = -1;
 
   let pendingSignal: BoxEligibleSignal | null = null;
   let pendingSignalBar = -1;
 
   for (let i = 0; i < n; i += 1) {
-    if (pendingSignal !== null && !inPosition && frame.validMask[i] === 1) {
-      const openPx = frame.open[i];
-      if (Number.isFinite(openPx) && openPx > 0) {
-        const dir = pendingSignal.direction;
-        const fillPrice =
-          dir === "LONG"
-            ? openPx * (1 + slipMult)
-            : openPx * (1 - slipMult);
-        const sl = pendingSignal.protectedSl;
-        const riskDist = dir === "LONG" ? fillPrice - sl : sl - fillPrice;
-        const tgt = pickFirstTargetPrice(pendingSignal, fillPrice);
+    const barValid = frame.validMask[i] === 1;
+    if (barValid && Number.isFinite(frame.close[i]) && frame.close[i] > 0) {
+      lastValidClose = frame.close[i];
+      lastValidIdx = i;
+    }
 
-        if (riskDist > 0 && Number.isFinite(tgt)) {
-          const riskBudget = equity * (cfg.riskPerTradePct / 100);
-          const qty = Math.floor(riskBudget / riskDist);
-          if (qty > 0) {
-            inPosition = true;
-            activeSignal = pendingSignal;
-            entryBarIndex = i;
-            entryPrice = fillPrice;
-            protectedSl = sl;
-            targetPrice = tgt;
-            riskPerUnit = riskDist;
-            quantity = qty;
-            peakFavorablePct = 0;
-            peakAdversePct = 0;
+    if (pendingSignal !== null && !inPosition) {
+      const sameDayOk =
+        pendingSignal.category !== "INTRADAY" ||
+        (frame.sessionBreakMask[i] === 0 &&
+          frame.istMinutes[i] < cfg.eodSquareOffMinuteIst);
+      if (barValid && sameDayOk) {
+        const openPx = frame.open[i];
+        if (Number.isFinite(openPx) && openPx > 0) {
+          const dir = pendingSignal.direction;
+          const fillPrice =
+            dir === "LONG"
+              ? openPx * (1 + slipMult)
+              : openPx * (1 - slipMult);
+          const sl = pendingSignal.protectedSl;
+          const riskDist = dir === "LONG" ? fillPrice - sl : sl - fillPrice;
+          const tgt = pickFirstTargetPrice(pendingSignal, fillPrice);
+
+          if (
+            riskDist > 0 &&
+            Number.isFinite(tgt) &&
+            hasValidStructuralRR(dir, fillPrice, sl, tgt, cfg.minStructuralRR)
+          ) {
+            const riskBudget = Math.max(0, equity) * (cfg.riskPerTradePct / 100);
+            const riskQty = Math.floor(riskBudget / riskDist);
+            const capitalQty =
+              fillPrice > 0 ? Math.floor(Math.max(0, equity) / fillPrice) : 0;
+            const qty = Math.min(riskQty, capitalQty);
+            if (qty > 0) {
+              inPosition = true;
+              activeSignal = pendingSignal;
+              activeSignalBarIndex = pendingSignalBar;
+              entryBarIndex = i;
+              entryPrice = fillPrice;
+              protectedSl = sl;
+              targetPrice = tgt;
+              riskPerUnit = riskDist;
+              quantity = qty;
+              peakFavorablePct = 0;
+              peakAdversePct = 0;
+            }
           }
         }
       }
+      // Pending signal always expires after its immediate next bar.
       pendingSignal = null;
       pendingSignalBar = -1;
     }
 
-    if (inPosition && activeSignal !== null && frame.validMask[i] === 1) {
+    if (inPosition && activeSignal !== null && barValid) {
       const dir = activeSignal.direction;
+      const op = frame.open[i];
       const hi = frame.high[i];
       const lo = frame.low[i];
       const cl = frame.close[i];
@@ -617,11 +672,23 @@ export function runBacktest(
       const slHit = dir === "LONG" ? lo <= protectedSl : hi >= protectedSl;
       const tgtHit = dir === "LONG" ? hi >= targetPrice : lo <= targetPrice;
 
-      if (slHit) {
+      if (
+        activeSignal.category === "INTRADAY" &&
+        i > entryBarIndex &&
+        frame.sessionBreakMask[i] === 1
+      ) {
+        exitPrice =
+          dir === "LONG" ? op * (1 - slipMult) : op * (1 + slipMult);
+        exitReason = "SESSION_BREAK";
+      } else if (slHit) {
+        const stopFillBase =
+          dir === "LONG"
+            ? Math.min(protectedSl, op)
+            : Math.max(protectedSl, op);
         exitPrice =
           dir === "LONG"
-            ? Math.min(protectedSl, cl) * (1 - slipMult)
-            : Math.max(protectedSl, cl) * (1 + slipMult);
+            ? stopFillBase * (1 - slipMult)
+            : stopFillBase * (1 + slipMult);
         exitReason = "SL";
       } else if (tgtHit) {
         exitPrice =
@@ -636,13 +703,6 @@ export function runBacktest(
         exitPrice =
           dir === "LONG" ? cl * (1 - slipMult) : cl * (1 + slipMult);
         exitReason = "EOD_IST";
-      } else if (
-        activeSignal.category === "INTRADAY" &&
-        i > entryBarIndex &&
-        frame.sessionBreakMask[i] === 1
-      ) {
-        exitPrice = frame.open[i];
-        exitReason = "SESSION_BREAK";
       } else if (i - entryBarIndex >= cfg.maxHoldingBars) {
         exitPrice =
           dir === "LONG" ? cl * (1 - slipMult) : cl * (1 + slipMult);
@@ -672,7 +732,7 @@ export function runBacktest(
           strategyId: activeSignal.id,
           category: activeSignal.category,
           direction: dir,
-          signalBarIndex: pendingSignalBar >= 0 ? pendingSignalBar : entryBarIndex,
+          signalBarIndex: activeSignalBarIndex >= 0 ? activeSignalBarIndex : entryBarIndex,
           entryBarIndex,
           exitBarIndex: i,
           entryTimeMs: frame.timestampsMs[entryBarIndex],
@@ -694,72 +754,85 @@ export function runBacktest(
 
         inPosition = false;
         activeSignal = null;
+        activeSignalBarIndex = -1;
       }
     }
 
-    equityCurve[i] = equity;
+    // Mark open positions to market so maxDrawdown captures unrealized drawdowns.
+    if (inPosition && activeSignal !== null && Number.isFinite(lastValidClose) && lastValidClose > 0) {
+      const unrealized =
+        activeSignal.direction === "LONG"
+          ? (lastValidClose - entryPrice) * quantity
+          : (entryPrice - lastValidClose) * quantity;
+      equityCurve[i] = equity + unrealized;
+    } else {
+      equityCurve[i] = equity;
+    }
 
-    if (!inPosition && pendingSignal === null && i < n - 1 && frame.validMask[i] === 1) {
+    if (!inPosition && pendingSignal === null && i < n - 1 && barValid) {
       const prefix = sliceFeatureFrame(frame, 0, i + 1);
       const evalResult = signalProvider(prefix, i);
       if (isValidBoxSignal(evalResult, cfg.minStructuralRR)) {
-        pendingSignal = evalResult;
-        pendingSignalBar = i;
+        const intradayAllowed =
+          evalResult.category !== "INTRADAY" ||
+          (frame.istMinutes[i] < cfg.eodSquareOffMinuteIst &&
+            frame.isLastBar[i] === 0);
+        if (intradayAllowed) {
+          pendingSignal = evalResult;
+          pendingSignalBar = i;
+        }
       }
     }
   }
 
-  if (inPosition && activeSignal !== null) {
-    const lastIdx = n - 1;
-    const lastClose = frame.close[lastIdx];
-    if (Number.isFinite(lastClose) && lastClose > 0) {
-      const dir = activeSignal.direction;
-      const exitPrice =
-        dir === "LONG" ? lastClose * (1 - slipMult) : lastClose * (1 + slipMult);
-      const grossPnl =
-        dir === "LONG"
-          ? (exitPrice - entryPrice) * quantity
-          : (entryPrice - exitPrice) * quantity;
-      const costInr = computeIndianTransactionCost(
-        dir,
-        entryPrice * quantity,
-        exitPrice * quantity,
-        cfg.cost
-      );
-      const netPnl = grossPnl - costInr;
-      const riskTotal = riskPerUnit * quantity;
-      const plannedRR =
-        riskTotal > 0
-          ? (Math.abs(targetPrice - entryPrice) * quantity) / riskTotal
-          : 0;
+  if (inPosition && activeSignal !== null && Number.isFinite(lastValidClose) && lastValidClose > 0) {
+    const exitIdx = lastValidIdx >= 0 ? lastValidIdx : n - 1;
+    const dir = activeSignal.direction;
+    const exitPrice =
+      dir === "LONG" ? lastValidClose * (1 - slipMult) : lastValidClose * (1 + slipMult);
+    const grossPnl =
+      dir === "LONG"
+        ? (exitPrice - entryPrice) * quantity
+        : (entryPrice - exitPrice) * quantity;
+    const costInr = computeIndianTransactionCost(
+      dir,
+      entryPrice * quantity,
+      exitPrice * quantity,
+      cfg.cost
+    );
+    const netPnl = grossPnl - costInr;
+    const riskTotal = riskPerUnit * quantity;
+    const plannedRR =
+      riskTotal > 0
+        ? (Math.abs(targetPrice - entryPrice) * quantity) / riskTotal
+        : 0;
 
-      equity += netPnl;
-      equityCurve[lastIdx] = equity;
+    equity += netPnl;
+    equityCurve[n - 1] = equity;
 
-      trades.push({
-        strategyId: activeSignal.id,
-        category: activeSignal.category,
-        direction: dir,
-        signalBarIndex: entryBarIndex,
-        entryBarIndex,
-        exitBarIndex: lastIdx,
-        entryTimeMs: frame.timestampsMs[entryBarIndex],
-        exitTimeMs: frame.timestampsMs[lastIdx],
-        entryPrice,
-        exitPrice,
-        protectedSl,
-        firstTargetPrice: targetPrice,
-        plannedRR,
-        quantity,
-        grossPnlInr: grossPnl,
-        totalCostInr: costInr,
-        netPnlInr: netPnl,
-        netR: riskTotal > 0 ? netPnl / riskTotal : 0,
-        maePct: peakAdversePct,
-        mfePct: peakFavorablePct,
-        exitReason: "END_OF_DATA",
-      });
-    }
+    trades.push({
+      strategyId: activeSignal.id,
+      category: activeSignal.category,
+      direction: dir,
+      signalBarIndex: activeSignalBarIndex >= 0 ? activeSignalBarIndex : entryBarIndex,
+      entryBarIndex,
+      exitBarIndex: exitIdx,
+      entryTimeMs: frame.timestampsMs[entryBarIndex],
+      exitTimeMs: frame.timestampsMs[exitIdx],
+      entryPrice,
+      exitPrice,
+      protectedSl,
+      firstTargetPrice: targetPrice,
+      plannedRR,
+      quantity,
+      grossPnlInr: grossPnl,
+      totalCostInr: costInr,
+      netPnlInr: netPnl,
+      netR: riskTotal > 0 ? netPnl / riskTotal : 0,
+      maePct: peakAdversePct,
+      mfePct: peakFavorablePct,
+      exitReason: "END_OF_DATA",
+    });
   }
 
   return {
@@ -779,7 +852,8 @@ export function runBacktest(
 
 /**
  * Runs a 3-window (configurable) zero-copy Walk-Forward backtest using
- * `sliceFeatureFrame` with zero lookahead across train/test splits.
+ * `sliceFeatureFrame` with zero lookahead across train/test splits and
+ * sequential equity compounding across out-of-sample test windows.
  */
 export function runWalkForwardBacktest(
   frame: FeatureFrame,
@@ -811,7 +885,8 @@ export function runWalkForwardBacktest(
 
   const chunkSize = Math.floor(n / winCount);
   const stitchedCurve = new Float64Array(n);
-  stitchedCurve.fill(cfg.initialCapitalInr);
+  let runningEquity = cfg.initialCapitalInr;
+  let anyInsufficient = false;
 
   for (let w = 0; w < winCount; w += 1) {
     const start = w * chunkSize;
@@ -819,16 +894,35 @@ export function runWalkForwardBacktest(
     const span = end - start;
     const split = start + Math.max(1, Math.floor(span * cfg.inSampleRatio));
 
+    stitchedCurve.fill(runningEquity, start, split);
+
     const trainSlice = sliceFeatureFrame(frame, start, split);
     const testSlice = sliceFeatureFrame(frame, split, end);
 
     const trainReport = runBacktest(trainSlice, signalProvider, cfg);
-    const testReport = runBacktest(testSlice, signalProvider, cfg);
+    const testReport = runBacktest(testSlice, signalProvider, {
+      ...cfg,
+      initialCapitalInr: runningEquity,
+    });
+
+    if (testReport.metrics.insufficientData) {
+      anyInsufficient = true;
+    }
 
     for (let t = 0; t < testReport.trades.length; t += 1) {
-      stitchedTrades.push(testReport.trades[t]);
+      const tr = testReport.trades[t];
+      stitchedTrades.push({
+        ...tr,
+        signalBarIndex: tr.signalBarIndex + split,
+        entryBarIndex: tr.entryBarIndex + split,
+        exitBarIndex: tr.exitBarIndex + split,
+      });
     }
+
     stitchedCurve.set(testReport.equityCurve, split);
+    if (testReport.equityCurve.length > 0) {
+      runningEquity = testReport.equityCurve[testReport.equityCurve.length - 1];
+    }
 
     windows.push({
       windowIndex: w,
@@ -849,9 +943,9 @@ export function runWalkForwardBacktest(
       stitchedTrades,
       cfg.initialCapitalInr,
       stitchedCurve,
-      false
+      anyInsufficient
     ),
     windows,
-    insufficientData: false,
+    insufficientData: anyInsufficient,
   };
 }

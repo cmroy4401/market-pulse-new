@@ -445,38 +445,21 @@ export function buildFeatureFrame(input: FeatureFrameInput): FeatureFrame {
   for (let i = 0; i < n; i += 1) {
     const c = candles[i];
     const ts = c.timestampMs;
+    let dayKey = 0;
 
     if (Number.isFinite(ts)) {
       timestampsMs[i] = ts;
-      const dayKey = toIstDayKey(ts, istOffsetMs);
+      dayKey = toIstDayKey(ts, istOffsetMs);
       istDayKeys[i] = dayKey;
       istMinutes[i] = toIstMinuteOfDay(ts, istOffsetMs);
-
-      if (dayKey > 0) {
-        if (prevDayKey === 0 || dayKey !== prevDayKey) {
-          sessionBreakMask[i] = 1;
-          isFirstBar[i] = 1;
-          if (lastValidDayIndex >= 0) {
-            isLastBar[lastValidDayIndex] = 1;
-          }
-          currentBarInDay = 0;
-          prevDayKey = dayKey;
-        } else {
-          currentBarInDay += 1;
-        }
-        barInDay[i] = currentBarInDay;
-        lastValidDayIndex = i;
-      } else {
-        barInDay[i] = -1;
-      }
     } else {
       timestampsMs[i] = NaN;
       istDayKeys[i] = 0;
       istMinutes[i] = -1;
-      barInDay[i] = -1;
     }
 
     if (!isValidOhlcCandle(c)) {
+      barInDay[i] = -1;
       open[i] = NaN;
       high[i] = NaN;
       low[i] = NaN;
@@ -487,6 +470,24 @@ export function buildFeatureFrame(input: FeatureFrameInput): FeatureFrame {
       logRet[i] = NaN;
       validMask[i] = 0;
       continue;
+    }
+
+    if (dayKey > 0) {
+      if (prevDayKey === 0 || dayKey !== prevDayKey) {
+        sessionBreakMask[i] = 1;
+        isFirstBar[i] = 1;
+        if (lastValidDayIndex >= 0) {
+          isLastBar[lastValidDayIndex] = 1;
+        }
+        currentBarInDay = 0;
+        prevDayKey = dayKey;
+      } else {
+        currentBarInDay += 1;
+      }
+      barInDay[i] = currentBarInDay;
+      lastValidDayIndex = i;
+    } else {
+      barInDay[i] = -1;
     }
 
     const o = c.open;
@@ -691,10 +692,10 @@ export function hasValidStructuralRR(
   if (direction === "LONG") {
     const risk = entry - protectedSl;
     const reward = firstTarget - entry;
-    return risk > 0 && reward > 0 && reward / risk >= minRR;
+    return risk > 0 && reward > 0 && reward + 1e-12 >= minRR * risk;
   }
 
   const risk = protectedSl - entry;
   const reward = entry - firstTarget;
-  return risk > 0 && reward > 0 && reward / risk >= minRR;
+  return risk > 0 && reward > 0 && reward + 1e-12 >= minRR * risk;
 }

@@ -339,18 +339,17 @@ export function rollingMaxDeque(values: Float64Array, period: number): Float64Ar
   const deque = new Int32Array(n);
   let head = 0;
   let tail = 0;
+  let lastInvalidIdx = -1;
 
   for (let i = 0; i < n; i += 1) {
     const v = values[i];
     if (!Number.isFinite(v)) {
       head = 0;
       tail = 0;
+      lastInvalidIdx = i;
       continue;
     }
 
-    while (head < tail && deque[tail - 1] <= i - p) {
-      tail -= 1;
-    }
     while (head < tail && values[deque[tail - 1]] <= v) {
       tail -= 1;
     }
@@ -361,7 +360,7 @@ export function rollingMaxDeque(values: Float64Array, period: number): Float64Ar
       head += 1;
     }
 
-    if (i >= p - 1 && head < tail) {
+    if (i >= p - 1 && i - lastInvalidIdx >= p && head < tail) {
       out[i] = values[deque[head]];
     }
   }
@@ -370,7 +369,7 @@ export function rollingMaxDeque(values: Float64Array, period: number): Float64Ar
 }
 
 /**
- * Rolling minimum via O(1)-amortized circular monotonic deque (Int32Array).
+ * Rolling minimum via O(1)-amortized monotonic deque (Int32Array).
  */
 export function rollingMinDeque(values: Float64Array, period: number): Float64Array {
   const n = values.length;
@@ -383,18 +382,17 @@ export function rollingMinDeque(values: Float64Array, period: number): Float64Ar
   const deque = new Int32Array(n);
   let head = 0;
   let tail = 0;
+  let lastInvalidIdx = -1;
 
   for (let i = 0; i < n; i += 1) {
     const v = values[i];
     if (!Number.isFinite(v)) {
       head = 0;
       tail = 0;
+      lastInvalidIdx = i;
       continue;
     }
 
-    while (head < tail && deque[tail - 1] <= i - p) {
-      tail -= 1;
-    }
     while (head < tail && values[deque[tail - 1]] >= v) {
       tail -= 1;
     }
@@ -405,7 +403,7 @@ export function rollingMinDeque(values: Float64Array, period: number): Float64Ar
       head += 1;
     }
 
-    if (i >= p - 1 && head < tail) {
+    if (i >= p - 1 && i - lastInvalidIdx >= p && head < tail) {
       out[i] = values[deque[head]];
     }
   }
@@ -643,9 +641,9 @@ export function adx(frame: FeatureFrame, period: number = 14): AdxResult {
     return { pdi, mdi, adx: adxOut };
   }
 
-  const plusDm = new Float64Array(n);
-  const minusDm = new Float64Array(n);
-  const trArr = new Float64Array(n);
+  const plusDm = allocNaN(n);
+  const minusDm = allocNaN(n);
+  const trArr = allocNaN(n);
 
   for (let i = 1; i < n; i += 1) {
     if (frame.validMask[i] === 0 || frame.validMask[i - 1] === 0) {
@@ -675,9 +673,7 @@ export function adx(frame: FeatureFrame, period: number = 14): AdxResult {
     mdi[i] = minusVal;
 
     const sumDi = plusVal + minusVal;
-    if (sumDi > 0) {
-      dx[i] = (Math.abs(plusVal - minusVal) / sumDi) * 100;
-    }
+    dx[i] = sumDi > 0 ? (Math.abs(plusVal - minusVal) / sumDi) * 100 : 0;
   }
 
   const adxSmoothed = rma(dx, p);
@@ -703,7 +699,8 @@ export function supertrend(
 
   let prevUpper = NaN;
   let prevLower = NaN;
-  let prevDir: Int8Array[number] = 1;
+  let prevDir: -1 | 1 = 1;
+  let lastValidClose = NaN;
   let hasPrev = false;
 
   for (let i = 0; i < n; i += 1) {
@@ -711,6 +708,7 @@ export function supertrend(
       continue;
     }
 
+    const currClose = frame.close[i];
     const hl2 = (frame.high[i] + frame.low[i]) * 0.5;
     const basicUpper = hl2 + multiplier * atrSeries[i];
     const basicLower = hl2 - multiplier * atrSeries[i];
@@ -718,22 +716,22 @@ export function supertrend(
     if (!hasPrev) {
       prevUpper = basicUpper;
       prevLower = basicLower;
-      prevDir = frame.close[i] >= hl2 ? 1 : -1;
+      prevDir = currClose >= hl2 ? 1 : -1;
       hasPrev = true;
     } else {
       const upper =
-        basicUpper < prevUpper || frame.close[i - 1] > prevUpper
+        basicUpper < prevUpper || lastValidClose > prevUpper
           ? basicUpper
           : prevUpper;
       const lower =
-        basicLower > prevLower || frame.close[i - 1] < prevLower
+        basicLower > prevLower || lastValidClose < prevLower
           ? basicLower
           : prevLower;
 
       let nextDir = prevDir;
-      if (prevDir === -1 && frame.close[i] > prevUpper) {
+      if (prevDir === -1 && currClose > prevUpper) {
         nextDir = 1;
-      } else if (prevDir === 1 && frame.close[i] < prevLower) {
+      } else if (prevDir === 1 && currClose < prevLower) {
         nextDir = -1;
       }
 
@@ -742,6 +740,7 @@ export function supertrend(
       prevDir = nextDir;
     }
 
+    lastValidClose = currClose;
     dir[i] = prevDir;
     line[i] = prevDir === 1 ? prevLower : prevUpper;
   }
@@ -812,14 +811,14 @@ export function sessionVwap(frame: FeatureFrame): Float64Array {
 
   for (let i = 0; i < n; i += 1) {
     const dayKey = frame.istDayKeys[i];
-    if (dayKey !== currentDay) {
+    if (dayKey > 0 && dayKey !== currentDay) {
       currentDay = dayKey;
       cumPv = 0;
       cumVol = 0;
       lastVwap = NaN;
     }
 
-    if (frame.validMask[i] === 1) {
+    if (dayKey > 0 && frame.validMask[i] === 1) {
       const vol = frame.volume[i];
       const tp = frame.typicalPrice[i];
       if (Number.isFinite(vol) && vol > 0 && Number.isFinite(tp)) {
@@ -829,7 +828,7 @@ export function sessionVwap(frame: FeatureFrame): Float64Array {
       }
     }
 
-    out[i] = lastVwap;
+    out[i] = dayKey > 0 ? lastVwap : NaN;
   }
 
   return out;
@@ -857,7 +856,7 @@ export function openingRange(frame: FeatureFrame): OpeningRangeResult {
 
   for (let i = 0; i < n; i += 1) {
     const dayKey = frame.istDayKeys[i];
-    if (dayKey !== currentDay) {
+    if (dayKey > 0 && dayKey !== currentDay) {
       currentDay = dayKey;
       h15 = NaN;
       l15 = NaN;
@@ -866,7 +865,7 @@ export function openingRange(frame: FeatureFrame): OpeningRangeResult {
     }
 
     const min = frame.istMinutes[i];
-    if (frame.validMask[i] === 1 && min >= openMin) {
+    if (dayKey > 0 && frame.validMask[i] === 1 && min >= openMin) {
       if (min < end15) {
         h15 = Number.isFinite(h15) ? Math.max(h15, frame.high[i]) : frame.high[i];
         l15 = Number.isFinite(l15) ? Math.min(l15, frame.low[i]) : frame.low[i];
@@ -877,10 +876,10 @@ export function openingRange(frame: FeatureFrame): OpeningRangeResult {
       }
     }
 
-    or15h[i] = h15;
-    or15l[i] = l15;
-    or30h[i] = h30;
-    or30l[i] = l30;
+    or15h[i] = dayKey > 0 ? h15 : NaN;
+    or15l[i] = dayKey > 0 ? l15 : NaN;
+    or30h[i] = dayKey > 0 ? h30 : NaN;
+    or30l[i] = dayKey > 0 ? l30 : NaN;
   }
 
   return { or15h, or15l, or30h, or30l };
@@ -906,7 +905,7 @@ export function sessionExtremes(frame: FeatureFrame): SessionExtremesResult {
 
   for (let i = 0; i < n; i += 1) {
     const dayKey = frame.istDayKeys[i];
-    if (dayKey !== currentDay) {
+    if (dayKey > 0 && dayKey !== currentDay) {
       if (currentDay !== 0 && Number.isFinite(dayHigh) && Number.isFinite(dayLow)) {
         prevHigh = dayHigh;
         prevLow = dayLow;
@@ -917,7 +916,7 @@ export function sessionExtremes(frame: FeatureFrame): SessionExtremesResult {
       dayLow = NaN;
     }
 
-    if (frame.validMask[i] === 1) {
+    if (dayKey > 0 && frame.validMask[i] === 1) {
       if (!Number.isFinite(dayOpen)) {
         dayOpen = frame.open[i];
       }
@@ -925,11 +924,11 @@ export function sessionExtremes(frame: FeatureFrame): SessionExtremesResult {
       dayLow = Number.isFinite(dayLow) ? Math.min(dayLow, frame.low[i]) : frame.low[i];
     }
 
-    dopen[i] = dayOpen;
-    hod[i] = dayHigh;
-    lod[i] = dayLow;
-    hodPrev[i] = prevHigh;
-    lodPrev[i] = prevLow;
+    dopen[i] = dayKey > 0 ? dayOpen : NaN;
+    hod[i] = dayKey > 0 ? dayHigh : NaN;
+    lod[i] = dayKey > 0 ? dayLow : NaN;
+    hodPrev[i] = dayKey > 0 ? prevHigh : NaN;
+    lodPrev[i] = dayKey > 0 ? prevLow : NaN;
   }
 
   return { dopen, hod, lod, hodPrev, lodPrev };
@@ -954,7 +953,7 @@ export function prevDayLevels(frame: FeatureFrame): PrevDayLevelsResult {
 
   for (let i = 0; i < n; i += 1) {
     const dayKey = frame.istDayKeys[i];
-    if (dayKey !== currentDay) {
+    if (dayKey > 0 && dayKey !== currentDay) {
       if (currentDay !== 0 && Number.isFinite(dayClose)) {
         prevH = dayHigh;
         prevL = dayLow;
@@ -966,15 +965,15 @@ export function prevDayLevels(frame: FeatureFrame): PrevDayLevelsResult {
       dayClose = NaN;
     }
 
-    if (frame.validMask[i] === 1) {
+    if (dayKey > 0 && frame.validMask[i] === 1) {
       dayHigh = Number.isFinite(dayHigh) ? Math.max(dayHigh, frame.high[i]) : frame.high[i];
       dayLow = Number.isFinite(dayLow) ? Math.min(dayLow, frame.low[i]) : frame.low[i];
       dayClose = frame.close[i];
     }
 
-    pdh[i] = prevH;
-    pdl[i] = prevL;
-    pdc[i] = prevC;
+    pdh[i] = dayKey > 0 ? prevH : NaN;
+    pdl[i] = dayKey > 0 ? prevL : NaN;
+    pdc[i] = dayKey > 0 ? prevC : NaN;
   }
 
   return { pdh, pdl, pdc };

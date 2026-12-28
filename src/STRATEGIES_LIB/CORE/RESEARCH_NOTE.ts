@@ -153,7 +153,12 @@ export function formatOverlaySummary(
     if (seenIds.indexOf(item.id) !== -1) continue;
     seenIds.push(item.id);
 
-    const metricCount = Object.keys(item.data).length;
+    let metricCount = 0;
+    const entries = Object.entries(item.data);
+    for (let k = 0; k < entries.length; k += 1) {
+      const val = entries[k][1];
+      if (val !== null && val !== undefined) metricCount += 1;
+    }
     out.push({
       id: item.id,
       name: item.name,
@@ -179,19 +184,30 @@ function pickFirstTarget(
   return NaN;
 }
 
-function formatTargetsLines(targets: readonly TargetLevel[]): string[] {
+function formatTargetsLines(
+  direction: BoxEligibleSignal["direction"],
+  entry: number,
+  targets: readonly TargetLevel[]
+): string[] {
   if (targets.length === 0) {
     return ["No structured targets provided."];
   }
   const lines: string[] = [];
   for (let i = 0; i < targets.length; i += 1) {
     const t = targets[i];
+    const dirOk =
+      isPosFinite(entry) &&
+      isPosFinite(t.price) &&
+      ((direction === "LONG" && t.price > entry) ||
+        (direction === "SHORT" && t.price < entry));
     const alloc =
       t.allocationPct !== undefined && Number.isFinite(t.allocationPct)
         ? ` (${fmtNum(t.allocationPct, 0)}%)`
         : "";
     lines.push(
-      `${t.label}: ${fmtNum(t.price, 2)} | Planned R:R ${fmtNum(t.rr, 2)}${alloc}`
+      `${t.label}: ${fmtNum(t.price, 2)} | Planned R:R ${fmtNum(t.rr, 2)}${alloc}${
+        dirOk ? "" : " [INVALID SIDE]"
+      }`
     );
   }
   return lines;
@@ -210,10 +226,20 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
 
   const warnings: ResearchWarning[] = [];
   const levelsFinite = isPosFinite(signal.entry) && isPosFinite(signal.protectedSl);
+  const slSideValid =
+    levelsFinite &&
+    ((signal.direction === "LONG" && signal.protectedSl < signal.entry) ||
+      (signal.direction === "SHORT" && signal.protectedSl > signal.entry));
+
   if (!levelsFinite) {
     warnings.push({
       code: "NON_FINITE_LEVELS",
       message: "Entry or protected SL is missing or non-positive.",
+    });
+  } else if (!slSideValid) {
+    warnings.push({
+      code: "NON_FINITE_LEVELS",
+      message: "Protected SL is placed on the wrong side of entry.",
     });
   }
 
@@ -229,7 +255,7 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
   }
 
   const rrGatePassed =
-    levelsFinite && Number.isFinite(firstTarget)
+    slSideValid && Number.isFinite(firstTarget)
       ? hasValidStructuralRR(
           signal.direction,
           signal.entry,
@@ -239,20 +265,24 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
         )
       : false;
 
-  if (levelsFinite && Number.isFinite(firstTarget) && !rrGatePassed) {
+  if (slSideValid && Number.isFinite(firstTarget) && !rrGatePassed) {
     warnings.push({
       code: "RR_BELOW_THRESHOLD",
       message: `Structural R:R is below minimum threshold (${fmtNum(minRR, 2)}R).`,
     });
   }
 
-  const riskPerUnit = levelsFinite
-    ? Math.abs(signal.entry - signal.protectedSl)
+  const riskPerUnit = slSideValid
+    ? signal.direction === "LONG"
+      ? signal.entry - signal.protectedSl
+      : signal.protectedSl - signal.entry
     : NaN;
   const plannedRR =
     Number.isFinite(riskPerUnit) && riskPerUnit > 0 && Number.isFinite(firstTarget)
-      ? Math.abs(firstTarget - signal.entry) / riskPerUnit
-      : signal.rr;
+      ? (signal.direction === "LONG"
+          ? firstTarget - signal.entry
+          : signal.entry - firstTarget) / riskPerUnit
+      : NaN;
 
   const cleanReasons: string[] = [];
   for (let i = 0; i < signal.reasons.length; i += 1) {
@@ -269,7 +299,7 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
     `Entry: ${fmtNum(signal.entry, 2)} | Protected SL: ${fmtNum(signal.protectedSl, 2)} | Risk/Unit: ${fmtNum(riskPerUnit, 2)}`,
     `Primary R:R: ${fmtNum(plannedRR, 2)} (Gate >= ${fmtNum(minRR, 2)}: ${rrGatePassed ? "PASS" : "FAIL"})`,
     `Signal Confidence: ${fmtNum(signal.confidence, 2)}`,
-    ...formatTargetsLines(signal.targets),
+    ...formatTargetsLines(signal.direction, signal.entry, signal.targets),
   ];
 
   const rationaleLines =
@@ -290,8 +320,14 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
   const backtestLines: string[] = [];
   const bt = input.backtestMetrics;
   if (bt) {
+    const pfLabel =
+      bt.profitFactor === Infinity
+        ? "∞ (0 loss)"
+        : Number.isFinite(bt.profitFactor)
+          ? fmtNum(bt.profitFactor, 2)
+          : "N/A";
     backtestLines.push(
-      `Trades: ${bt.trades} | Win Rate: ${fmtNum(bt.winRate * 100, 1)}% | PF: ${fmtNum(bt.profitFactor, 2)}`,
+      `Trades: ${bt.trades} | Win Rate: ${fmtNum(bt.winRate * 100, 1)}% | PF: ${pfLabel}`,
       `Expectancy: ${fmtNum(bt.expectancyR, 2)}R | Max DD: ${fmtNum(bt.maxDrawdown * 100, 1)}% | Net Return: ${fmtNum(bt.netReturn * 100, 2)}%`
     );
     if (bt.insufficientData) {
@@ -311,8 +347,11 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
   const optionLines: string[] = [];
   const plan = input.optionPlan;
   if (plan) {
+    const strikeText = Number.isInteger(plan.strike)
+      ? fmtNum(plan.strike, 0)
+      : fmtNum(plan.strike, 2);
     optionLines.push(
-      `${plan.right} Strike ${fmtNum(plan.strike, 0)} | Lots: ${plan.lots} (Qty ${plan.totalQty})`,
+      `${plan.right} Strike ${strikeText} | Lots: ${plan.lots} (Qty ${plan.totalQty})`,
       `LTP: ${fmtNum(plan.entryLtp, 2)} | SL: ${fmtNum(plan.slLtp, 2)} | Risk/Lot: INR ${fmtNum(plan.riskPerLotInr, 0)} | Cap: INR ${fmtNum(plan.capitalRequiredInr, 0)}`
     );
     if (plan.greeks) {
@@ -340,16 +379,16 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
       : ["All structural and data-completeness checks passed."];
 
   const sections: ResearchNoteSection[] = [
-    { title: "SETUP & R:R", lines: setupLines },
-    { title: "RATIONALE", lines: rationaleLines },
-    { title: "STRUCTURAL CONFLUENCE", lines: confluenceLines },
-    { title: "BACKTEST TELEMETRY", lines: backtestLines },
-    { title: "OPTION PLAN", lines: optionLines },
-    { title: "WARNINGS & GATES", lines: warningLines },
+    { title: "SETUP & R:R", lines: Object.freeze(setupLines) },
+    { title: "RATIONALE", lines: Object.freeze(rationaleLines) },
+    { title: "STRUCTURAL CONFLUENCE", lines: Object.freeze(confluenceLines) },
+    { title: "BACKTEST TELEMETRY", lines: Object.freeze(backtestLines) },
+    { title: "OPTION PLAN", lines: Object.freeze(optionLines) },
+    { title: "WARNINGS & GATES", lines: Object.freeze(warningLines) },
   ];
 
   return Object.freeze({
-    id: `${signal.id}:${signal.asOfMs}`,
+    id: `${signal.symbol}:${signal.timeframe}:${signal.id}:${signal.asOfMs}`,
     strategyId: signal.id,
     strategyName: signal.name,
     category: signal.category,
@@ -365,10 +404,10 @@ export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
     plannedRR,
     rrGatePassed,
     confidence: signal.confidence,
-    reasons: cleanReasons,
-    overlaySummaries,
-    warnings,
-    sections,
+    reasons: Object.freeze(cleanReasons),
+    overlaySummaries: Object.freeze(overlaySummaries),
+    warnings: Object.freeze(warnings),
+    sections: Object.freeze(sections),
   });
 }
 

@@ -127,6 +127,20 @@ function finitePosRatio(
   return patchVal;
 }
 
+function finiteNonNegRatio(
+  patchVal: number | undefined,
+  fallback: number,
+  maxExclusive?: number
+): number {
+  if (patchVal === undefined || !Number.isFinite(patchVal) || patchVal < 0) {
+    return fallback;
+  }
+  if (maxExclusive !== undefined && patchVal >= maxExclusive) {
+    return fallback;
+  }
+  return patchVal;
+}
+
 function resolvePatternConfig(
   patch?: CandlePatternConfigPatch
 ): CandlePatternConfig {
@@ -149,7 +163,7 @@ function resolvePatternConfig(
       patch.pinbarWickMinMultiplier,
       d.pinbarWickMinMultiplier
     ),
-    pinbarOppositeWickMaxRatio: finitePosRatio(
+    pinbarOppositeWickMaxRatio: finiteNonNegRatio(
       patch.pinbarOppositeWickMaxRatio,
       d.pinbarOppositeWickMaxRatio,
       1
@@ -159,7 +173,7 @@ function resolvePatternConfig(
       d.marubozuBodyMinRatio,
       1
     ),
-    marubozuWickMaxRatio: finitePosRatio(
+    marubozuWickMaxRatio: finiteNonNegRatio(
       patch.marubozuWickMaxRatio,
       d.marubozuWickMaxRatio,
       1
@@ -169,7 +183,7 @@ function resolvePatternConfig(
       d.soldierBodyMinRatio,
       1
     ),
-    soldierCloseZoneRatio: finitePosRatio(
+    soldierCloseZoneRatio: finiteNonNegRatio(
       patch.soldierCloseZoneRatio,
       d.soldierCloseZoneRatio,
       1
@@ -227,9 +241,10 @@ function passesAtrFloor(
   atrSeries: Float64Array | undefined,
   ratio: number
 ): boolean {
-  if (ratio <= 0 || !atrSeries || idx >= atrSeries.length) return true;
+  if (ratio <= 0 || !atrSeries) return true;
+  if (idx >= atrSeries.length) return false;
   const a = atrSeries[idx];
-  if (!Number.isFinite(a) || a <= 0) return true;
+  if (!Number.isFinite(a) || a <= 0) return false;
   const range = frame.high[idx] - frame.low[idx];
   return range >= a * ratio;
 }
@@ -422,27 +437,39 @@ export function nr7(
   const deque = new Int32Array(n);
   let head = 0;
   let tail = 0;
+  let lastInvalidIdx = -1;
+  let lastSessionBreakIdx = -1;
 
   for (let i = 0; i < n; i += 1) {
+    if (cfg.respectSessionBreaks && frame.sessionBreakMask[i] === 1) {
+      head = 0;
+      tail = 0;
+      lastSessionBreakIdx = i;
+    }
+
     const currR = ranges[i];
     if (!Number.isFinite(currR) || currR <= 0) {
       head = 0;
       tail = 0;
+      lastInvalidIdx = i;
       continue;
     }
 
-    if (i >= lookback) {
-      while (head < tail && deque[head] < i - lookback) {
-        head += 1;
-      }
-      if (tail - head === lookback && currR < ranges[deque[head]]) {
-        out[i] = 1;
-      }
+    while (head < tail && deque[head] < i - lookback) {
+      head += 1;
     }
 
-    while (head < tail && deque[tail - 1] <= i - lookback) {
-      tail -= 1;
+    const hasFullWindow =
+      i >= lookback &&
+      i - lastInvalidIdx > lookback &&
+      (!cfg.respectSessionBreaks ||
+        lastSessionBreakIdx < 0 ||
+        i - lastSessionBreakIdx >= lookback);
+
+    if (hasFullWindow && head < tail && currR < ranges[deque[head]]) {
+      out[i] = 1;
     }
+
     while (head < tail && ranges[deque[tail - 1]] >= currR) {
       tail -= 1;
     }
@@ -761,7 +788,14 @@ export function heikinAshi(
   let seeded = false;
 
   for (let i = 0; i < n; i += 1) {
-    if (!isBarValid(frame, i)) {
+    if (
+      frame.validMask[i] !== 1 ||
+      !Number.isFinite(frame.open[i]) ||
+      !Number.isFinite(frame.high[i]) ||
+      !Number.isFinite(frame.low[i]) ||
+      !Number.isFinite(frame.close[i]) ||
+      frame.high[i] < frame.low[i]
+    ) {
       continue;
     }
 

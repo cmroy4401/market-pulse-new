@@ -119,6 +119,8 @@ export interface OptionPlanInput {
   readonly riskPerTradePct: number;
   readonly dteDays?: number;
   readonly impliedVol?: number;
+  readonly riskFreeRate?: number;
+  readonly dividendYield?: number;
 }
 
 /** Structured option execution plan derived strictly from real market inputs. */
@@ -194,12 +196,13 @@ function calcIntrinsic(
   right: OptionRight,
   spot: number,
   strike: number,
-  discountFactor: number
+  rateDiscountFactor: number,
+  divDiscountFactor: number = 1
 ): number {
   if (right === "CALL") {
-    return Math.max(0, spot - strike * discountFactor);
+    return Math.max(0, spot * divDiscountFactor - strike * rateDiscountFactor);
   }
-  return Math.max(0, strike * discountFactor - spot);
+  return Math.max(0, strike * rateDiscountFactor - spot * divDiscountFactor);
 }
 
 /**
@@ -271,7 +274,12 @@ export function calcBlackScholesOption(
     rhoAnnual = -strike * tYears * expR * nNegD2;
   }
 
-  if (!Number.isFinite(price) || price < 0) {
+  if (!Number.isFinite(price)) {
+    return null;
+  }
+  if (price < 0 && price > -1e-6) {
+    price = 0;
+  } else if (price < 0) {
     return null;
   }
 
@@ -280,7 +288,7 @@ export function calcBlackScholesOption(
   const thetaPerDay = thetaAnnual / DEFAULT_OPTION_CALC_CONFIG.daysPerYear;
   const rhoPerRatePoint = rhoAnnual * 0.01;
 
-  const intrinsic = calcIntrinsic(right, spot, strike, expR);
+  const intrinsic = calcIntrinsic(right, spot, strike, expR, expQ);
   const timeValue = Math.max(0, price - intrinsic);
 
   return {
@@ -324,7 +332,8 @@ export function solveImpliedVolatility(input: ImpliedVolInput): number | null {
 
   const tYears = dteDays / DEFAULT_OPTION_CALC_CONFIG.daysPerYear;
   const expR = Math.exp(-r * tYears);
-  const intrinsic = calcIntrinsic(right, spot, strike, expR);
+  const expQ = Math.exp(-q * tYears);
+  const intrinsic = calcIntrinsic(right, spot, strike, expR, expQ);
   if (marketPrice < intrinsic - 1e-6) {
     return null;
   }
@@ -357,7 +366,7 @@ export function solveImpliedVolatility(input: ImpliedVolInput): number | null {
     return null;
   }
   if (marketPrice <= lowRes.price) {
-    return low;
+    return null;
   }
   if (marketPrice >= highRes.price) {
     return null;
@@ -444,7 +453,7 @@ export function selectOptionStrike(
   const right: OptionRight = input.direction === "LONG" ? "CALL" : "PUT";
   const mode: OptionStrikeMode = input.mode ?? "ATM";
   const step = input.strikeStep;
-  const atmStrike = Math.round(input.spot / step) * step;
+  const atmStrike = Number((Math.round(input.spot / step) * step).toFixed(6));
 
   let offsetSteps = 0;
   if (mode === "ITM_1") {
@@ -453,7 +462,10 @@ export function selectOptionStrike(
     offsetSteps = right === "CALL" ? 1 : -1;
   }
 
-  let selectedStrike = atmStrike + offsetSteps * step;
+  let selectedStrike = Number((atmStrike + offsetSteps * step).toFixed(6));
+  if (!isPosFinite(selectedStrike)) {
+    return null;
+  }
   let matchedChainStrike = false;
 
   if (input.availableStrikes && input.availableStrikes.length > 0) {
@@ -523,11 +535,14 @@ export function buildOptionPositionPlan(
 
   const maxRiskInr = input.capitalInr * (input.riskPerTradePct / 100);
   const riskPerLotInr = riskPerShare * lotSize;
-  if (!isPosFinite(maxRiskInr) || !isPosFinite(riskPerLotInr)) {
+  const costPerLotInr = input.optionLtp * lotSize;
+  if (!isPosFinite(maxRiskInr) || !isPosFinite(riskPerLotInr) || !isPosFinite(costPerLotInr)) {
     return null;
   }
 
-  const lots = Math.floor(maxRiskInr / riskPerLotInr);
+  const riskLots = Math.floor(maxRiskInr / riskPerLotInr);
+  const capitalLots = Math.floor(input.capitalInr / costPerLotInr);
+  const lots = Math.min(riskLots, capitalLots);
   if (lots <= 0) {
     return null;
   }
@@ -560,6 +575,8 @@ export function buildOptionPositionPlan(
           strike: input.strike,
           dteDays: input.dteDays,
           volatility: input.impliedVol,
+          riskFreeRate: input.riskFreeRate,
+          dividendYield: input.dividendYield,
         })
       : null;
 

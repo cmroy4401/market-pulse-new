@@ -1,100 +1,214 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/RS_PULLBACK.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/RS_PULLBACK.ts
- * RELATIVE STRENGTH LEADER EMA20 PULLBACK STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates Relative Strength pullback/reclaim signals vs `ctx.benchmarkFrame`
+ *   (aligned causally by timestamp) using real `roc` spread. Fails closed with
+ *   `reason: "BENCHMARK_UNAVAILABLE"` when no benchmark frame is present.
  *
- * Single Responsibility: Evaluates Relative Strength Leader Pullback strategy over 
- * vectorized FeatureFrame typed buffers. Triggers when a stock significantly 
- * outperforms the benchmark (RS > +0.5%) and dips into the 20 EMA zone 
- * ([EMA20 - 0.5*ATR, EMA20 + 0.1*ATR]) before closing green.
- * Validates finite data levels, macro trend alignment (EMA20 > EMA50), session 
- * window lock (09:20-14:45 IST), and protected 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `benchmarkFrame`, `minStructuralRR`)
+ *   - Optional `RsPullbackConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Relative Strength ranking combined with structural moving average dip-buy (Zero cross-strategy dependencies).
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (3-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: RsPullbackConfig, RsPullbackConfigPatch
+ *   - Constants: DEFAULT_RS_PULLBACK_CONFIG
+ *   - Functions: evaluateRsPullback, createRsPullbackDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`roc`, `ema`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  roc,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Relative Strength Pullback strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function rsPullback(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  for (let i = 1; i < n; i++) {
-    // 1. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const ema20Val = f.ema20[i];
-    const ema50Val = f.ema50[i];
-    const rsVal = f.rs[i];
-
-    // 2. Valid Levels Guard: EMAs and Relative Strength must be finite
-    if (
-      !Number.isFinite(ema20Val) ||
-      !Number.isFinite(ema50Val) ||
-      !Number.isFinite(rsVal) ||
-      ema20Val <= 0
-    ) {
-      continue;
-    }
-
-    // 3. Relative Strength Guard: Stock must be outperforming benchmark by > 0.5%
-    if (rsVal <= 0.5) continue;
-
-    // 4. Macro Trend Alignment: Fast EMA > Slow EMA (Uptrend required)
-    if (ema20Val <= ema50Val) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. ATR-Based Pullback Tolerance Zone: 
-    // Low must touch or dip slightly below EMA20 (within +0.1 to -0.5 ATR).
-    // Deep cuts are rejected to avoid catching a falling knife.
-    const dipLowerBound = ema20Val - 0.5 * barAtr;
-    const dipUpperBound = ema20Val + 0.1 * barAtr;
-    
-    if (f.l[i] > dipUpperBound || f.l[i] < dipLowerBound) continue;
-
-    // 6. Rebound Confirmation: Close must be green (C > O) and reclaim above EMA20
-    if (f.c[i] <= f.o[i] || f.c[i] <= ema20Val) continue;
-
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 7. Signal Accepted
-    signal[i] = 1;
-
-    // 8. Fixed Protected Initial SL: 3-Bar Low - (0.15 * ATR)
-    stop[i] = low3Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface RsPullbackConfig {
+  readonly rocPeriod: number;
+  readonly minRsSpread: number;
+  readonly emaPeriod: number;
+  readonly slAtrMult: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'RS_PULLBACK',
-  name: 'RS pullback',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: rsPullback,
+export interface RsPullbackConfigPatch {
+  readonly rocPeriod?: number;
+  readonly minRsSpread?: number;
+  readonly emaPeriod?: number;
+  readonly slAtrMult?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_RS_PULLBACK_CONFIG: RsPullbackConfig = Object.freeze({
+  rocPeriod: 10,
+  minRsSpread: 0.35,
+  emaPeriod: 20,
+  slAtrMult: 1.0,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: RsPullbackConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+function findCausalBenchmarkIndex(bench: FeatureFrame, targetMs: number): number {
+  let lo = 0;
+  let hi = bench.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (bench.timestampsMs[mid] <= targetMs) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+export function evaluateRsPullback(
+  ctx: StrategyContext,
+  patch?: RsPullbackConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "RS_PULLBACK";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 21) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const bench = ctx.benchmarkFrame;
+  if (!bench || bench.length === 0) {
+    return { kind: "NONE", id, asOfMs, reason: "BENCHMARK_UNAVAILABLE" };
+  }
+
+  const benchIdx = findCausalBenchmarkIndex(bench, asOfMs);
+  if (benchIdx < 0 || bench.validMask[benchIdx] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "BENCHMARK_UNAVAILABLE" };
+  }
+
+  const cfg: RsPullbackConfig = { ...DEFAULT_RS_PULLBACK_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const benchSliced = sliceFeatureFrame(bench, 0, benchIdx + 1);
+
+  const stockRoc = roc(sliced.close, cfg.rocPeriod)[barIndex];
+  const benchRoc = roc(benchSliced.close, cfg.rocPeriod)[benchIdx];
+  const emaVal = ema(sliced.close, cfg.emaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(stockRoc) ||
+    !Number.isFinite(benchRoc) ||
+    !Number.isFinite(emaVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "RS_METRICS_UNAVAILABLE" };
+  }
+
+  const spread = stockRoc - benchRoc;
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+
+  const isLong = spread >= cfg.minRsSpread && close > emaVal && close > open;
+  const isShort = spread <= -cfg.minRsSpread && close < emaVal && close < open;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_RS_PULLBACK_EDGE" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Relative Strength Pullback",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.77,
+    reasons: [direction === "LONG" ? "RS_OUTPERFORM_LONG" : "RS_UNDERPERFORM_SHORT"],
+    metadata: { stockRoc, benchRoc, spread },
+  };
+}
+
+export function createRsPullbackDescriptor(
+  patch?: RsPullbackConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "RS_PULLBACK",
+    name: "Relative Strength Pullback",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateRsPullback(ctx, patch),
+  };
+}

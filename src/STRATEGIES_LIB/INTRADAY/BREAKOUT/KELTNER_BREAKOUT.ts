@@ -1,80 +1,193 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/KELTNER_BREAKOUT.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/KELTNER_BREAKOUT.ts
- * KELTNER CHANNEL INTRADAY BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates Keltner Channel breakout and breakdown signals gated by ATR
+ *   volatility and ADX trend strength strictly causally up to `ctx.evalIndex`,
+ *   with symmetric LONG/SHORT stops and structural R:R validation.
  *
- * Single Responsibility: Evaluates Keltner Channel upper band breakout strategy over
- * vectorized FeatureFrame typed buffers. Validates finite KCU levels, session window
- * lock (09:20-14:45 IST), breakout candle body/volume expansion, and protected
- * EMA20 + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `KeltnerBreakoutConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Keltner Channel upper band volatility breakout validator.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (EMA20 - ATR buffer).
+ * EXPORTS:
+ *   - Types: KeltnerBreakoutConfig, KeltnerBreakoutConfigPatch
+ *   - Constants: DEFAULT_KELTNER_BREAKOUT_CONFIG
+ *   - Functions: evaluateKeltnerBreakout, createKeltnerBreakoutDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`keltnerChannels`, `adx`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  adx,
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  keltnerChannels,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Keltner Channel upper band breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function keltnerBreak(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 6) {
-    return { signal, stop };
-  }
-
-  const cross = crossUp(f.c, f.kcu);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Valid Keltner Level Guard: KCU upper channel must be finite and positive
-    const kcuVal = f.kcu[i];
-    if (!Number.isFinite(kcuVal) || kcuVal <= 0) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    // 3. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const ema20Val = Number.isFinite(f.ema20[i]) && f.ema20[i] > 0 ? f.ema20[i] : f.c[i];
-
-    // 4. Signal Accepted
-    signal[i] = 1;
-
-    // 5. Fixed Protected Initial SL: EMA20 - (0.15 * ATR)
-    stop[i] = ema20Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface KeltnerBreakoutConfig {
+  readonly kcPeriod: number;
+  readonly kcMult: number;
+  readonly minAdx: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'KELTNER_BREAKOUT',
-  name: 'Keltner break',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: keltnerBreak,
+export interface KeltnerBreakoutConfigPatch {
+  readonly kcPeriod?: number;
+  readonly kcMult?: number;
+  readonly minAdx?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_KELTNER_BREAKOUT_CONFIG: KeltnerBreakoutConfig = Object.freeze({
+  kcPeriod: 20,
+  kcMult: 1.5,
+  minAdx: 20,
+  slAtrBuffer: 0.3,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: KeltnerBreakoutConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateKeltnerBreakout(
+  ctx: StrategyContext,
+  patch?: KeltnerBreakoutConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "KELTNER_BREAKOUT";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 21) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: KeltnerBreakoutConfig = { ...DEFAULT_KELTNER_BREAKOUT_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const kc = keltnerChannels(sliced, cfg.kcPeriod, cfg.kcMult);
+  const adxVal = adx(sliced, 14)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (!Number.isFinite(adxVal) || adxVal < cfg.minAdx) {
+    return { kind: "NONE", id, asOfMs, reason: "ADX_BELOW_THRESHOLD" };
+  }
+
+  const upper = kc.upper[barIndex];
+  const lower = kc.lower[barIndex];
+  const mid = kc.middle[barIndex];
+  if (
+    !Number.isFinite(upper) ||
+    !Number.isFinite(lower) ||
+    !Number.isFinite(mid) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "KC_ATR_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = close > upper;
+  const isShort = close < lower;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_KC_BREAKOUT" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? mid - atrVal * cfg.slAtrBuffer
+      : mid + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Keltner Channel Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: Math.min(0.92, 0.65 + (adxVal - cfg.minAdx) * 0.01),
+    reasons: [
+      direction === "LONG" ? "KC_UPPER_BREAK" : "KC_LOWER_BREAK",
+      `ADX_${adxVal.toFixed(0)}`,
+    ],
+    metadata: { upper, lower, mid, adx: adxVal },
+  };
+}
+
+export function createKeltnerBreakoutDescriptor(
+  patch?: KeltnerBreakoutConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "KELTNER_BREAKOUT",
+    name: "Keltner Channel Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateKeltnerBreakout(ctx, patch),
+  };
+}

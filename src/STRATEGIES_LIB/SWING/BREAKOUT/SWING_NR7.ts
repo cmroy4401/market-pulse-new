@@ -1,103 +1,181 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_NR7.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_NR7.ts
- * NR7 (NARROWEST RANGE OF 7 DAYS) BREAKOUT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric NR7 narrow-range breakout and breakdown swing signals
+ *   using `nr7(sliced, { respectSessionBreaks: false })` on `barIndex - 1`
+ *   filtered by `ema(20)` vs `ema(50)` trend bias and structural R:R.
  *
- * Single Responsibility: Evaluates Toby Crabel / Linda Raschke NR7 Volatility
- * Compression Breakout strategy over vectorized daily/swing FeatureFrame typed
- * buffers. Identifies contraction where the prior session has the narrowest range
- * of the last 7 bars (nr7[i - 1]), followed by an expansion bar closing above the
- * NR7 day high, supported by macro uptrend momentum (200 SMA/EMA), institutional
- * volume expansion (> 1.2x 20-day avg volume), finite price checks, and a
- * protected stop-loss anchored below the NR7 low with an ATR safety clamp.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingNr7ConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - Toby Crabel (Day Trading with Short Term Price Patterns): NR7 expansion mechanics.
- *   - Linda Raschke (Street Smarts): NR7 breakout with volume ignition.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Minimum-width structural SL to avoid micro-stop whipsaws.
+ * EXPORTS:
+ *   - Types: SwingNr7Config, SwingNr7ConfigPatch
+ *   - Constants: DEFAULT_SWING_NR7_CONFIG
+ *   - Functions: evaluateSwingNr7, createSwingNr7Descriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`nr7`, `ema`, `atr`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  ema,
+  hasValidStructuralRR,
+  nr7,
+  sliceFeatureFrame,
+} from "../../CORE";
 
-/**
- * Evaluates NR7 Breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingNr7(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 8) {
-    return { signal, stop };
-  }
-
-  // Pre-shift prior day High and Low to prevent lookahead bias
-  const ph = shiftArr(f.h, 1);
-  const pl = shiftArr(f.l, 1);
-
-  for (let i = 7; i < n; i++) {
-    const nr7High = ph[i];
-    const nr7Low = pl[i];
-
-    // 1. Finite Level Guard: Prior day extremes must be valid and positive
-    if (!Number.isFinite(nr7High) || !Number.isFinite(nr7Low) || nr7High <= nr7Low) {
-      continue;
-    }
-
-    // 2. NR7 Volatility Contraction Gate: Prior bar must be confirmed NR7
-    if (f.nr7[i - 1] !== 1) {
-      continue;
-    }
-
-    // 3. Volatility Expansion Breakout: Daily close must break above the NR7 day high
-    if (f.c[i] <= nr7High) {
-      continue;
-    }
-
-    // 4. Macro Trend Alignment: Must be in confirmed structural uptrend (Price > SMA200, SMA50 >= SMA200)
-    if (f.uptrend[i] !== 1) {
-      continue;
-    }
-
-    // 5. Volume Expansion Guard: Breakout volume must exceed 1.2x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.2 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Confirmed
-    signal[i] = 1;
-
-    // 7. Structural Protected Initial SL: Anchored below the NR7 low with 0.35x ATR buffer.
-    // Clamped to a minimum 1.2x ATR distance from entry close to eliminate micro-stop noise whipsaws.
-    const structuralSl = nr7Low - 0.35 * curAtr;
-    const minDistanceSl = f.c[i] - 1.2 * curAtr;
-    stop[i] = Math.min(structuralSl, minDistanceSl);
-  }
-
-  return { signal, stop };
+export interface SwingNr7Config {
+  readonly fastEmaPeriod: number;
+  readonly slowEmaPeriod: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_NR7',
-  name: 'NR7 breakout',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingNr7,
+export interface SwingNr7ConfigPatch {
+  readonly fastEmaPeriod?: number;
+  readonly slowEmaPeriod?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_NR7_CONFIG: SwingNr7Config = Object.freeze({
+  fastEmaPeriod: 20,
+  slowEmaPeriod: 50,
+  slAtrBuffer: 0.2,
+  t1Rr: 1.5,
+  t2Rr: 2.25,
+  t3Rr: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingNr7Config
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingNr7(
+  ctx: StrategyContext,
+  patch?: SwingNr7ConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_NR7";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 52) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingNr7Config = { ...DEFAULT_SWING_NR7_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const nr7Flags = nr7(sliced, { respectSessionBreaks: false });
+  if (nr7Flags[barIndex - 1] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_PRIOR_NR7" };
+  }
+
+  const ema20 = ema(sliced.close, cfg.fastEmaPeriod)[barIndex];
+  const ema50 = ema(sliced.close, cfg.slowEmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(ema20) || !Number.isFinite(ema50) || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
+  }
+
+  const nr7High = sliced.high[barIndex - 1];
+  const nr7Low = sliced.low[barIndex - 1];
+  const close = sliced.close[barIndex];
+  const isLong = close > nr7High && ema20 >= ema50;
+  const isShort = close < nr7Low && ema20 <= ema50;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_NR7_BREAKOUT" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? nr7Low - atrVal * cfg.slAtrBuffer
+      : nr7High + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "NR7 Compression Breakout",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.76,
+    reasons: [isLong ? "NR7_BREAK_LONG" : "NR7_BREAK_SHORT"],
+    metadata: { nr7High, nr7Low, ema20, ema50 },
+  };
+}
+
+export function createSwingNr7Descriptor(
+  patch?: SwingNr7ConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_NR7",
+    name: "NR7 Compression Breakout",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingNr7(ctx, patch),
+  };
+}

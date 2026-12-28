@@ -1,94 +1,196 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/VWAP_PULLBACK.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/VWAP_PULLBACK.ts
- * VWAP PULLBACK & REBOUND INTRADAY STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric intraday `sessionVwap` pullback-and-reclaim signals
+ *   after establishing distance from VWAP, strictly causally up to
+ *   `ctx.evalIndex`, safe for zero-volume spot indices with R:R validation.
  *
- * Single Responsibility: Evaluates VWAP Pullback strategy over vectorized 
- * FeatureFrame typed buffers. Validates finite VWAP/EMA levels, macro trend 
- * alignment (EMA9 > EMA21), VWAP dip-touch, session window lock (09:20-14:45 IST),
- * green closing confirmation, and protected 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `VwapPullbackConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: VWAP bounce reversion filter with trend alignment.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (3-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: VwapPullbackConfig, VwapPullbackConfigPatch
+ *   - Constants: DEFAULT_VWAP_PULLBACK_CONFIG
+ *   - Functions: evaluateVwapPullback, createVwapPullbackDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sessionVwap`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sessionVwap,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates VWAP Pullback & Rebound strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function vwapPullback(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  for (let i = 1; i < n; i++) {
-    // 1. Session Window Lock: Entry allowed after 3 bars (k >= 3) up to 14:45 IST (mins <= 885)
-    if (f.k[i] < 3 || f.mins[i] > 885) continue;
-
-    const vwapVal = f.vwap[i];
-    const ema9Val = f.ema9[i];
-    const ema21Val = f.ema21[i];
-
-    // 2. Valid Levels Guard: VWAP and EMAs must be finite
-    if (
-      !Number.isFinite(vwapVal) ||
-      !Number.isFinite(ema9Val) ||
-      !Number.isFinite(ema21Val)
-    ) {
-      continue;
-    }
-
-    // 3. Macro Trend Alignment: Fast EMA > Slow EMA
-    // (Note: `f.sign` safely mirrors PE data, so EMA9 > EMA21 works symmetrically for both CE & PE)
-    if (ema9Val <= ema21Val) continue;
-
-    // 4. VWAP Touch Validation: Low must dip near or below VWAP (0.08% buffer)
-    const touch =
-      f.sign > 0
-        ? f.l[i] <= vwapVal * 1.0008
-        : f.l[i] <= vwapVal * 0.9992;
-
-    if (!touch) continue;
-
-    // 5. Rebound Confirmation: Close must be green (C > O) and reclaim above VWAP (C > VWAP)
-    if (f.c[i] <= f.o[i] || f.c[i] <= vwapVal) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 6. Signal Accepted
-    signal[i] = 1;
-
-    // 7. Fixed Protected Initial SL: 3-Bar Low - (0.2 * ATR)
-    stop[i] = low3Val - 0.2 * barAtr;
-  }
-
-  return { signal, stop };
+export interface VwapPullbackConfig {
+  readonly priorExtensionAtr: number;
+  readonly bandAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'VWAP_PULLBACK',
-  name: 'VWAP pullback',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: vwapPullback,
+export interface VwapPullbackConfigPatch {
+  readonly priorExtensionAtr?: number;
+  readonly bandAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_VWAP_PULLBACK_CONFIG: VwapPullbackConfig = Object.freeze({
+  priorExtensionAtr: 0.9,
+  bandAtr: 0.35,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: VwapPullbackConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateVwapPullback(
+  ctx: StrategyContext,
+  patch?: VwapPullbackConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "VWAP_PULLBACK";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 16) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: VwapPullbackConfig = { ...DEFAULT_VWAP_PULLBACK_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const vwapSeries = sessionVwap(sliced);
+  const atrVal = atr(sliced, 14)[barIndex];
+  const vwapCurr = vwapSeries[barIndex];
+  if (!Number.isFinite(vwapCurr) || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VWAP_ATR_UNAVAILABLE" };
+  }
+
+  const lookStart = Math.max(0, barIndex - 8);
+  let maxExtUp = 0;
+  let maxExtDn = 0;
+  for (let i = lookStart; i < barIndex; i += 1) {
+    const v = vwapSeries[i];
+    if (!Number.isFinite(v)) continue;
+    const diff = sliced.close[i] - v;
+    if (diff > maxExtUp) maxExtUp = diff;
+    if (-diff > maxExtDn) maxExtDn = -diff;
+  }
+
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+  const low = sliced.low[barIndex];
+  const high = sliced.high[barIndex];
+  const band = atrVal * cfg.bandAtr;
+
+  const isLong =
+    maxExtUp >= atrVal * cfg.priorExtensionAtr &&
+    low <= vwapCurr + band &&
+    close > vwapCurr &&
+    close > open;
+  const isShort =
+    maxExtDn >= atrVal * cfg.priorExtensionAtr &&
+    high >= vwapCurr - band &&
+    close < vwapCurr &&
+    close < open;
+
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_VWAP_PULLBACK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(low, vwapCurr) - atrVal * cfg.slAtrBuffer
+      : Math.max(high, vwapCurr) + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "VWAP Pullback Reclaim",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.76,
+    reasons: [direction === "LONG" ? "VWAP_PULLBACK_LONG" : "VWAP_PULLBACK_SHORT"],
+    metadata: { vwap: vwapCurr, atr: atrVal },
+  };
+}
+
+export function createVwapPullbackDescriptor(
+  patch?: VwapPullbackConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "VWAP_PULLBACK",
+    name: "VWAP Pullback Reclaim",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateVwapPullback(ctx, patch),
+  };
+}

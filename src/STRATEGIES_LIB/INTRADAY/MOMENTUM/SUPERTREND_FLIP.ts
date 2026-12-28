@@ -1,83 +1,169 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/SUPERTREND_FLIP.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/SUPERTREND_FLIP.ts
- * SUPERTREND FLIP INTRADAY MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Supertrend direction flips (`-1 -> +1` LONG,
+ *   `+1 -> -1` SHORT) strictly causally up to `ctx.evalIndex`, anchoring
+ *   protective stops to the Supertrend line and enforcing R:R validation.
  *
- * Single Responsibility: Evaluates Supertrend directional flip strategy over 
- * vectorized FeatureFrame typed buffers. Triggers when the Supertrend (10, 3.0) 
- * flips from bearish to bullish, validating finite trend lines, session window 
- * lock (09:20-14:45 IST), momentum/volatility confirmation (ADX >= 20 or RVOL >= 1.25x),
- * and protected Supertrend Line + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SupertrendFlipConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Trend flip momentum expansion validator (filters chop).
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (Trend Line - ATR buffer).
+ * EXPORTS:
+ *   - Types: SupertrendFlipConfig, SupertrendFlipConfigPatch
+ *   - Constants: DEFAULT_SUPERTREND_FLIP_CONFIG
+ *   - Functions: evaluateSupertrendFlip, createSupertrendFlipDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`supertrend`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+  supertrend,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Supertrend Flip strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function supertrendFlip(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 2) {
-    return { signal, stop };
-  }
-
-  for (let i = 1; i < n; i++) {
-    // 1. Flip Detection: Current bar direction is Bullish (> 0) while prior was Bearish (< 0)
-    // (Note: `f.sign` mirrors PE data automatically, making this logic perfectly symmetric)
-    if (!(f.stDir[i] > 0 && f.stDir[i - 1] < 0)) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const stLineVal = f.stLine[i];
-    
-    // 3. Valid Levels Guard: Supertrend line must be finite and positive
-    if (!Number.isFinite(stLineVal) || stLineVal <= 0) continue;
-
-    const adxVal = Number.isFinite(f.adx[i]) ? f.adx[i] : 0;
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-
-    // 4. Momentum / Volatility Expansion Guard:
-    // Supertrend frequently whipsaws in sideways/chop zones.
-    // Require either a strong ADX trend confirmation (>= 20) OR a volume surge (>= 1.25x).
-    if (adxVal < 20 && rvolVal < 1.25) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: Supertrend Line - (0.15 * ATR)
-    stop[i] = stLineVal - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface SupertrendFlipConfig {
+  readonly atrPeriod: number;
+  readonly multiplier: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SUPERTREND_FLIP',
-  name: 'Supertrend flip',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: supertrendFlip,
-});
+export interface SupertrendFlipConfigPatch {
+  readonly atrPeriod?: number;
+  readonly multiplier?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_SUPERTREND_FLIP_CONFIG: SupertrendFlipConfig =
+  Object.freeze({
+    atrPeriod: 10,
+    multiplier: 3,
+    t1R: 1.5,
+    t2R: 2.25,
+    t3R: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SupertrendFlipConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateSupertrendFlip(
+  ctx: StrategyContext,
+  patch?: SupertrendFlipConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SUPERTREND_FLIP";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 12) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: SupertrendFlipConfig = {
+    ...DEFAULT_SUPERTREND_FLIP_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const st = supertrend(sliced, cfg.atrPeriod, cfg.multiplier);
+  const dirCurr = st.direction[barIndex];
+  const dirPrev = st.direction[barIndex - 1];
+  const line = st.line[barIndex];
+
+  if (!Number.isFinite(line) || line <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "SUPERTREND_UNAVAILABLE" };
+  }
+
+  const isLong = dirPrev < 0 && dirCurr > 0;
+  const isShort = dirPrev > 0 && dirCurr < 0;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_SUPERTREND_FLIP" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = sliced.close[barIndex];
+  const protectedSl = line;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Supertrend Flip",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.78,
+    reasons: [direction === "LONG" ? "ST_FLIP_LONG" : "ST_FLIP_SHORT"],
+    metadata: { stLine: line, dirPrev, dirCurr },
+  };
+}
+
+export function createSupertrendFlipDescriptor(
+  patch?: SupertrendFlipConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SUPERTREND_FLIP",
+    name: "Supertrend Flip",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSupertrendFlip(ctx, patch),
+  };
+}

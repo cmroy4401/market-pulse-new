@@ -1,0 +1,463 @@
+/* src/STYLES_LIB/GRID_SYSTEM.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/GRID_SYSTEM.css — STEP 02B (FILE 7/13)
+ * OPTION CHAIN GRID COMPATIBILITY & REUSABLE INSTITUTIONAL GRID / TABLE SYSTEM
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Serve as the unlayered grid & tabular layout polish sheet (Group B,
+ *   Option 1 Hybrid `@layer` contract) with zero impact on untouched Market
+ *   Tab / Option Chain visuals while equipping upcoming modular tabs
+ *   (`INTRADAY_BOOSTER`, `STOCKS_TAB`, `AI_AGENTS`, `PROFILE_PAGE`) with
+ *   overflow-proof responsive grids and sticky financial data tables:
+ *     - Registers 4 spec-valid, computationally independent `@property`
+ *       primitives (`--sp-grid-gap`, `--sp-itm-tint-alpha`,
+ *       `--sp-grid-scrollbar-size`, `--sp-spot-line-opacity`).
+ *     - Preserves 100% of legacy `.chain-table-container` rules (`border-radius`,
+ *       headers, `.val-cell`, `.strike-cell`, `.atm-row`, `.oi-bar-cell`,
+ *       `.chg-cell::before` suppression) with zero resting drop shadow.
+ *     - Fixes the 6px scrollbar thumb collapse bug caused by `5/13`'s global
+ *       `border: 3px solid transparent; background-clip: padding-box;` by
+ *       explicitly resetting `border: 0; background-clip: border-box;` on
+ *       `.chain-table-container` and `.sp-table-wrap` scrollbars.
+ *     - Guards `--chain-itm-fill` with `var(--chain-itm-fill, var(--success-200))`
+ *       so ITM row tints never silently fail if legacy sheets are removed.
+ *     - Merges duplicate legacy spot-divider blocks into one clean declaration
+ *       (overridden cleanly on `[data-active-tab="chain"]` by `9/13`).
+ *     - Adds opt-in `.sp-grid*`, `.sp-table-wrap`, `.sp-table`, sticky column/
+ *       header z-index ladder, container-query responsive grids, and
+ *       `[data-virtual-row]` `content-visibility: auto` for 213 F&O tables.
+ *     - Provides `prefers-contrast: more`, `forced-colors: active`, and
+ *       `@media print` repeating-header table pagination.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Tokens from `1/13`–`6/13` (`--surface*`, `--table-*`,
+ *              `--border*`, `--line*`, `--hairline`, `--accent`, `--radius-lg`,
+ *              `--components-Chip-*`, `--fluid-col-min*`, `--fluid-space-*`).
+ *   - Exports: 4 typed `--sp-*` grid properties, `--z-grid-sticky-col/head/
+ *              corner`, `--sp-grid-row-h`, legacy `.chain-table-container`
+ *              rules, and opt-in `.sp-grid*` / `.sp-table*` / `.sp-num` /
+ *              `[data-virtual-row]` classes.
+ *   - State:   Pure CSS sheet (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 7/12, unlayered).
+ *   - Paired with: `MOTION_TOKENS.css` (5/13), `SURFACE_TOKENS.css` (6/13),
+ *                  `MARKET_LEVELS.css` (9/13), `DATA_SURFACE_FINISH.css` (10/13),
+ *                  `INTRADAY_BOOSTER/`, `STOCKS_TAB/`, and `AI_AGENTS/`.
+ * ============================================================================
+ */
+
+/* ── 1. Typed Grid Primitives (Computationally Independent Values) ────────── */
+@property --sp-grid-gap {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 12px;
+}
+
+@property --sp-itm-tint-alpha {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 12%;
+}
+
+@property --sp-grid-scrollbar-size {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 6px;
+}
+
+@property --sp-spot-line-opacity {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0.3;
+}
+
+:root {
+  --z-grid-sticky-col: 2;
+  --z-grid-sticky-head: 4;
+  --z-grid-sticky-corner: 6;
+
+  --sp-grid-row-h: 52px;
+  --sp-grid-head-pad-y: 8px;
+  --sp-grid-head-pad-x: 6px;
+  --sp-grid-cell-pad-y: 6px;
+  --sp-grid-cell-pad-x: 8px;
+}
+
+/* ── 2. Option Chain Table Grid Geometry (0% Visual Drift) ────────────────── */
+/* Resting tables carry no drop shadow; depth belongs to hairline borders. */
+.app .chain-table-container {
+  border-radius: var(--radius-lg);
+}
+
+.app .chain-table-container .chain-table th {
+  padding: var(--sp-grid-head-pad-y) var(--sp-grid-head-pad-x);
+  background: var(--terminal-panel-strong);
+  border-bottom: 1px solid var(--border);
+  border-top: none;
+}
+
+.app .chain-table-container .chain-table .val-cell {
+  padding: var(--sp-grid-cell-pad-y) var(--sp-grid-cell-pad-x);
+  border-bottom: 1px solid var(--border2);
+}
+
+.app .chain-table-container .chain-table .strike-cell {
+  padding: var(--sp-grid-cell-pad-y) 12px;
+  background: var(--surface);
+  border-left: 1px solid var(--border2);
+  border-right: 1px solid var(--border2);
+  border-bottom: 1px solid var(--border2);
+  text-align: center;
+}
+
+/* Guarded ITM/OTM tints (safe fallback if legacy precision sheet is absent). */
+.app .chain-table-container .chain-table .ce-itm td:not(.strike-cell):not(.oi-bar-cell),
+.app .chain-table-container .chain-table .pe-itm td:not(.strike-cell):not(.oi-bar-cell) {
+  background: color-mix(
+    in srgb,
+    var(--chain-itm-fill, var(--success-200)) var(--sp-itm-tint-alpha),
+    var(--surface)
+  );
+}
+
+/* Consolidated Spot Divider fallback (overridden on chain tab by 9/13). */
+.app .chain-table-container .spot-divider-row td {
+  padding: 6px 0 !important;
+  height: auto !important;
+  border: none;
+  background: transparent !important;
+}
+
+.app .chain-table-container .spot-divider {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px !important;
+  margin: 0 !important;
+}
+
+.app .chain-table-container .spot-divider::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px !important;
+  background: var(--accent) !important;
+  opacity: var(--sp-spot-line-opacity) !important;
+}
+
+/* ATM Row Highlight. */
+.chain-table-container .chain-table .atm-row td {
+  border-top: 1px solid var(--components-Chip-stroke-selected);
+  border-bottom: 1px solid var(--components-Chip-stroke-selected);
+}
+
+.chain-table-container .chain-table .atm-row .strike-cell {
+  background: var(--components-Chip-surface-selected);
+  border-left: 2px solid var(--accent);
+  border-right: 2px solid var(--accent);
+}
+
+/* OI Bar cell container & CHG% decorative line suppression. */
+.chain-table-container .oi-bar-cell {
+  position: relative;
+  padding: 0;
+  vertical-align: bottom;
+}
+
+.app .chain-table .chg-cell::before,
+.app .chain-table td.chg-cell.val-up::before,
+.app .chain-table td.chg-cell.val-down::before {
+  content: none !important;
+  display: none !important;
+}
+
+/* Compact 6px container scrollbar (resets 5/13's 3px transparent thumb border
+   so the 6px thumb never collapses to 0px visible thickness). */
+.chain-table-container::-webkit-scrollbar,
+.sp-table-wrap::-webkit-scrollbar {
+  width: var(--sp-grid-scrollbar-size);
+  height: var(--sp-grid-scrollbar-size);
+}
+
+.chain-table-container::-webkit-scrollbar-track,
+.sp-table-wrap::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chain-table-container::-webkit-scrollbar-thumb,
+.sp-table-wrap::-webkit-scrollbar-thumb {
+  background-color: var(--surface2);
+  background-clip: border-box;
+  border: 0;
+  border-radius: var(--radius-lg);
+}
+
+@media (hover: hover) {
+  .chain-table-container::-webkit-scrollbar-thumb:hover,
+  .sp-table-wrap::-webkit-scrollbar-thumb:hover {
+    background-color: var(--line-strong);
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .chain-table-container,
+  .sp-table-wrap {
+    scrollbar-width: thin;
+    scrollbar-color: var(--surface2) transparent;
+  }
+}
+/* ── 3. Opt-In Responsive Card Grids (Steps 04–08 Modular Tabs) ───────────── */
+/* Zero impact on legacy Market Tab; consumes 6/13 overflow-safe min() tracks. */
+.sp-grid-container {
+  container-type: inline-size;
+  min-width: 0;
+  width: 100%;
+}
+
+.sp-grid {
+  display: grid;
+  gap: var(--fluid-space-md, var(--sp-grid-gap));
+  min-width: 0;
+  width: 100%;
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(var(--fluid-col-min, min(100%, 240px)), 1fr)
+  );
+}
+
+.sp-grid > * {
+  min-width: 0;
+}
+
+.sp-grid--tight {
+  gap: var(--fluid-space-xs, 8px);
+}
+
+.sp-grid--sm {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(var(--fluid-col-min-sm, min(100%, 168px)), 1fr)
+  );
+}
+
+.sp-grid--md {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(var(--fluid-col-min, min(100%, 240px)), 1fr)
+  );
+}
+
+.sp-grid--lg {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(var(--fluid-col-min-lg, min(100%, 320px)), 1fr)
+  );
+}
+
+.sp-grid--2col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.sp-grid--3col {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.sp-grid--4col {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@container (max-width: 960px) {
+  .sp-grid--4col {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 720px) {
+  .sp-grid--3col {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 520px) {
+  .sp-grid--2col,
+  .sp-grid--3col,
+  .sp-grid--4col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ── 4. Opt-In Institutional Financial Data Table (Sticky & 213 F&O Ready) ── */
+.sp-table-wrap {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--table-body-surface, var(--surface));
+}
+
+.sp-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+
+.sp-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-grid-sticky-head);
+  padding: var(--sp-grid-head-pad-y) 10px;
+  background: var(--table-head-surface, var(--surface-raised));
+  border-bottom: 1px solid var(--line);
+  color: var(--text-muted);
+  font-size: var(--text-meta, 11px);
+  font-weight: var(--font-weight-semibold, 600);
+  letter-spacing: var(--tracking-caps, 0.06em);
+  text-transform: uppercase;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.sp-table tbody td {
+  padding: 8px 10px;
+  background: var(--table-body-surface, var(--surface));
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+  font-size: var(--text-dense, 13px);
+  line-height: var(--leading-snug, 1.25);
+}
+
+.sp-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.sp-table .sp-num {
+  text-align: end;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}
+
+/* Sticky leading symbol column & top-left corner intersection. */
+.sp-table .sp-sticky-col {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: var(--z-grid-sticky-col);
+  background: var(--table-body-surface, var(--surface));
+  box-shadow: inset -1px 0 0 var(--line);
+}
+
+.sp-table thead th.sp-sticky-col {
+  z-index: var(--z-grid-sticky-corner);
+  background: var(--table-head-surface, var(--surface-raised));
+}
+
+@media (hover: hover) {
+  .sp-table tbody tr:hover td,
+  .sp-table tbody tr:hover td.sp-sticky-col {
+    background: var(--table-hover-surface, var(--hover-wash));
+  }
+}
+
+.sp-table tbody tr:focus-within td,
+.sp-table tbody tr:focus-within td.sp-sticky-col {
+  background: var(--selection-wash, var(--hover-wash));
+}
+
+/* Opt-in offscreen rendering skip for long 213 F&O screener tables. */
+.sp-table tbody tr[data-virtual-row] {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--sp-grid-row-h);
+}
+
+/* ── 5. Increased Contrast Preference (WCAG 2.2 AA+) ──────────────────────── */
+@media (prefers-contrast: more) {
+  :root {
+    --sp-itm-tint-alpha: 20%;
+    --sp-spot-line-opacity: 0.7;
+  }
+
+  .app .chain-table-container .chain-table th,
+  .app .chain-table-container .chain-table .val-cell,
+  .app .chain-table-container .chain-table .strike-cell,
+  .sp-table-wrap,
+  .sp-table thead th,
+  .sp-table tbody td {
+    border-color: var(--line-strong);
+  }
+}
+
+/* ── 6. Windows High Contrast (Forced Colors) Safety ──────────────────────── */
+@media (forced-colors: active) {
+  .chain-table-container,
+  .sp-table-wrap {
+    border: 1px solid ButtonBorder;
+    scrollbar-color: auto;
+  }
+
+  .app .chain-table-container .chain-table th,
+  .app .chain-table-container .chain-table .val-cell,
+  .app .chain-table-container .chain-table .strike-cell,
+  .sp-table thead th,
+  .sp-table tbody td {
+    border-color: ButtonBorder;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  .chain-table-container .chain-table .atm-row td,
+  .chain-table-container .chain-table .atm-row .strike-cell {
+    border-color: Highlight;
+  }
+
+  .sp-table .sp-sticky-col {
+    box-shadow: inset -1px 0 0 ButtonBorder;
+  }
+}
+
+/* ── 7. Clean Institutional Print Table Pagination ────────────────────────── */
+@media print {
+  .chain-table-container,
+  .sp-table-wrap {
+    overflow: visible !important;
+    max-height: none !important;
+    border: 1px solid var(--line-strong);
+    border-radius: 0;
+  }
+
+  .chain-table thead,
+  .sp-table thead {
+    display: table-header-group;
+  }
+
+  .chain-table tr,
+  .sp-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .sp-table thead th,
+  .sp-table .sp-sticky-col {
+    position: static;
+    box-shadow: none;
+  }
+
+  .sp-table tbody tr[data-virtual-row] {
+    content-visibility: visible;
+    contain-intrinsic-block-size: auto;
+  }
+}

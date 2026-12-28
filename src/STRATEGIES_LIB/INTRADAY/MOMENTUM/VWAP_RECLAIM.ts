@@ -1,81 +1,188 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/VWAP_RECLAIM.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/VWAP_RECLAIM.ts
- * VWAP RECLAIM INTRADAY MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric `sessionVwap` crossover/reclaim signals (`crossUp`/
+ *   `crossDown` on `close` vs VWAP) with ATR body gating, optional RVOL
+ *   confirmation when volume > 0, and structural R:R validation.
  *
- * Single Responsibility: Evaluates VWAP Reclaim strategy over vectorized FeatureFrame
- * typed buffers. Triggers when price crosses up through VWAP, validating finite VWAP levels,
- * session window lock (09:20-14:45 IST), breakout candle body/volume expansion (RVOL >= 1.25x
- * or solid body >= 45% range), and protected 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `VwapReclaimConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: VWAP Cross / Reclaim filter blocking low-volume chop.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (3-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: VwapReclaimConfig, VwapReclaimConfigPatch
+ *   - Constants: DEFAULT_VWAP_RECLAIM_CONFIG
+ *   - Functions: evaluateVwapReclaim, createVwapReclaimDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sessionVwap`, `crossUp`, `crossDown`, `atr`,
+ *     `rvol`, `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  crossDown,
   crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  rvol,
+  sessionVwap,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates VWAP Reclaim strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function vwapReclaim(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  const cross = crossUp(f.c, f.vwap);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Valid VWAP Guard: VWAP must be finite and positive
-    const vwapVal = f.vwap[i];
-    if (!Number.isFinite(vwapVal) || vwapVal <= 0) continue;
-
-    // 2. Session Window Lock: Entry allowed after 3 bars (k >= 3) up to 14:45 IST (mins <= 885)
-    if (f.k[i] < 3 || f.mins[i] > 885) continue;
-
-    // 3. Breakout Quality & Volume Filter: Body >= 45% range OR RVOL >= 1.25x
-    // (Prevents getting chopped in sideways VWAP oscillations)
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.45 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.25) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 4. Signal Accepted
-    signal[i] = 1;
-
-    // 5. Fixed Protected Initial SL: 3-Bar Low - (0.15 * ATR)
-    stop[i] = low3Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface VwapReclaimConfig {
+  readonly minBodyAtr: number;
+  readonly minRvolWhenPresent: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'VWAP_RECLAIM',
-  name: 'VWAP reclaim',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: vwapReclaim,
+export interface VwapReclaimConfigPatch {
+  readonly minBodyAtr?: number;
+  readonly minRvolWhenPresent?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_VWAP_RECLAIM_CONFIG: VwapReclaimConfig = Object.freeze({
+  minBodyAtr: 0.35,
+  minRvolWhenPresent: 1.15,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: VwapReclaimConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateVwapReclaim(
+  ctx: StrategyContext,
+  patch?: VwapReclaimConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "VWAP_RECLAIM";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 15) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: VwapReclaimConfig = { ...DEFAULT_VWAP_RECLAIM_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const vwapSeries = sessionVwap(sliced);
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(vwapSeries[barIndex]) || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VWAP_ATR_UNAVAILABLE" };
+  }
+
+  const body = Math.abs(sliced.close[barIndex] - sliced.open[barIndex]);
+  if (body < atrVal * cfg.minBodyAtr) {
+    return { kind: "NONE", id, asOfMs, reason: "WEAK_RECLAIM_BODY" };
+  }
+
+  const isLong = crossUp(sliced.close, vwapSeries)[barIndex] === 1;
+  const isShort = crossDown(sliced.close, vwapSeries)[barIndex] === 1;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_VWAP_CROSS" };
+  }
+
+  const reasons: string[] = [isLong ? "VWAP_CROSS_UP" : "VWAP_CROSS_DOWN"];
+  if (sliced.volume[barIndex] > 0) {
+    const rv = rvol(sliced, 20)[barIndex];
+    if (Number.isFinite(rv) && rv < cfg.minRvolWhenPresent) {
+      return { kind: "NONE", id, asOfMs, reason: "LOW_RVOL" };
+    }
+    if (Number.isFinite(rv)) reasons.push(`RVOL_${rv.toFixed(2)}`);
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = sliced.close[barIndex];
+  const vwapVal = vwapSeries[barIndex];
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], vwapVal) - atrVal * cfg.slAtrBuffer
+      : Math.max(sliced.high[barIndex], vwapVal) + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "VWAP Reclaim",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.75,
+    reasons,
+    metadata: { vwap: vwapVal, atr: atrVal },
+  };
+}
+
+export function createVwapReclaimDescriptor(
+  patch?: VwapReclaimConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "VWAP_RECLAIM",
+    name: "VWAP Reclaim",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateVwapReclaim(ctx, patch),
+  };
+}

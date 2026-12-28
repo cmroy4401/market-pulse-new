@@ -91,9 +91,9 @@ export interface InitialBalanceResult {
 /** Default NSE/BSE IST Initial Balance window (`09:15–10:15 IST` = `555–615`). */
 export const DEFAULT_INITIAL_BALANCE_CONFIG: InitialBalanceConfig =
   Object.freeze({
-    ibStartMinuteIst: IST_SESSION_CONSTANTS.OPEN_MINUTE_IST,
-    ibEndMinuteIst: IST_SESSION_CONSTANTS.OPEN_MINUTE_IST + 60,
-    sessionCloseMinuteIst: IST_SESSION_CONSTANTS.CLOSE_MINUTE_IST,
+    ibStartMinuteIst: IST_SESSION_CONSTANTS.MARKET_OPEN_MIN,
+    ibEndMinuteIst: IST_SESSION_CONSTANTS.MARKET_OPEN_MIN + 60,
+    sessionCloseMinuteIst: IST_SESSION_CONSTANTS.MARKET_CLOSE_MIN,
     trendExtensionMultiple: 2.0,
     normalVariationMultiple: 1.25,
   });
@@ -102,32 +102,41 @@ function isPosFinite(v: number): boolean {
   return Number.isFinite(v) && v > 0;
 }
 
+function resolveLastFiniteTimestampMs(frame: FeatureFrame): number {
+  for (let i = frame.length - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 function resolveIbConfig(
   patch?: InitialBalanceConfigPatch
 ): InitialBalanceConfig {
   const d = DEFAULT_INITIAL_BALANCE_CONFIG;
   const start =
-    patch?.ibStartMinuteIst !== undefined && Number.isFinite(patch.ibStartMinuteIst)
+    patch?.ibStartMinuteIst !== undefined &&
+    Number.isFinite(patch.ibStartMinuteIst)
       ? Math.trunc(patch.ibStartMinuteIst)
       : d.ibStartMinuteIst;
-  const end =
-    patch?.ibEndMinuteIst !== undefined &&
-    Number.isFinite(patch.ibEndMinuteIst) &&
-    patch.ibEndMinuteIst > start
+  const candidateEnd =
+    patch?.ibEndMinuteIst !== undefined && Number.isFinite(patch.ibEndMinuteIst)
       ? Math.trunc(patch.ibEndMinuteIst)
       : d.ibEndMinuteIst;
+  const end = candidateEnd > start ? candidateEnd : start + 60;
   const trendMult =
     patch?.trendExtensionMultiple !== undefined &&
     Number.isFinite(patch.trendExtensionMultiple) &&
     patch.trendExtensionMultiple > 1
       ? patch.trendExtensionMultiple
       : d.trendExtensionMultiple;
-  const varMult =
+  const rawVarMult =
     patch?.normalVariationMultiple !== undefined &&
     Number.isFinite(patch.normalVariationMultiple) &&
     patch.normalVariationMultiple >= 1
       ? patch.normalVariationMultiple
       : d.normalVariationMultiple;
+  const varMult = Math.min(rawVarMult, trendMult);
 
   return {
     ibStartMinuteIst: start,
@@ -137,17 +146,21 @@ function resolveIbConfig(
     normalVariationMultiple: varMult,
   };
 }
+
 function classifyDayType(
   ibComplete: boolean,
   extMultiple: number,
   extUp: number,
   extDown: number,
+  hasZeroIbBreakout: boolean,
   cfg: InitialBalanceConfig
 ): TpoDayType {
   if (!ibComplete) return "FORMING";
+  // Classic Market Profile: extensions on BOTH sides of IB denote a NEUTRAL day.
+  if (extUp > 0 && extDown > 0) return "NEUTRAL";
+  if (hasZeroIbBreakout) return "TREND";
   if (extMultiple >= cfg.trendExtensionMultiple) return "TREND";
   if (extMultiple >= cfg.normalVariationMultiple) return "NORMAL_VARIATION";
-  if (extUp > 0 && extDown > 0) return "NEUTRAL";
   return "NORMAL";
 }
 
@@ -155,9 +168,15 @@ function classifyBalanceVsIb(
   close: number,
   ibHigh: number,
   ibLow: number,
+  resolvedDayKey: number,
   tpo?: TpoDistributionResult
 ): TpoBalanceState {
-  if (tpo && tpo.available && tpo.balance !== "UNAVAILABLE") {
+  if (
+    tpo &&
+    tpo.available &&
+    tpo.balance !== "UNAVAILABLE" &&
+    tpo.dayKey === resolvedDayKey
+  ) {
     return tpo.balance;
   }
   if (!isPosFinite(close) || !isPosFinite(ibHigh) || !isPosFinite(ibLow)) {
@@ -183,7 +202,10 @@ export function computeInitialBalanceExt(
 
   const empty: InitialBalanceResult = {
     available: false,
-    dayKey: targetDayKey ?? 0,
+    dayKey:
+      targetDayKey !== undefined && Number.isFinite(targetDayKey)
+        ? Math.trunc(targetDayKey)
+        : 0,
     ibComplete: false,
     ibBarCount: 0,
     ibHigh: 0,
@@ -202,8 +224,13 @@ export function computeInitialBalanceExt(
 
   if (n === 0) return empty;
 
-  let resolvedDayKey = targetDayKey ?? 0;
-  if (!resolvedDayKey || resolvedDayKey <= 0) {
+  let resolvedDayKey = 0;
+  if (targetDayKey !== undefined) {
+    if (!Number.isFinite(targetDayKey) || targetDayKey <= 0) {
+      return empty;
+    }
+    resolvedDayKey = Math.trunc(targetDayKey);
+  } else {
     for (let i = n - 1; i >= 0; i -= 1) {
       const dk =
         frame.istDayKeys && frame.istDayKeys.length === n && frame.istDayKeys[i] > 0
@@ -278,14 +305,22 @@ export function computeInitialBalanceExt(
   const extUp = Math.max(0, sessionHigh - ibHigh);
   const extDown = Math.max(0, ibLow - sessionLow);
   const totalSessionRange = Math.max(0, sessionHigh - sessionLow);
-  const extMultiple = ibRange > 0 ? totalSessionRange / ibRange : 1;
+  const hasZeroIbBreakout = ibRange === 0 && totalSessionRange > 0;
+  const extMultiple = ibRange > 0 ? totalSessionRange / ibRange : 0;
 
-  const balance = classifyBalanceVsIb(lastValidClose, ibHigh, ibLow, tpo);
+  const balance = classifyBalanceVsIb(
+    lastValidClose,
+    ibHigh,
+    ibLow,
+    resolvedDayKey,
+    tpo
+  );
   const dayType = classifyDayType(
     ibComplete,
     extMultiple,
     extUp,
     extDown,
+    hasZeroIbBreakout,
     cfg
   );
 
@@ -334,11 +369,10 @@ export function toInitialBalanceOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "MARKET_PROFILE_TPO",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(frame),
     data,
   };
 }

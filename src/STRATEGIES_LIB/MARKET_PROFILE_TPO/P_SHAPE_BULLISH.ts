@@ -109,6 +109,14 @@ function resolvePShapeConfig(patch?: PShapeConfigPatch): PShapeConfig {
     minUpperBellSharePct: minBell,
   };
 }
+function resolveLastFiniteTimestampMs(frame: FeatureFrame): number {
+  for (let i = frame.length - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
  * Evaluates whether a `TpoDistributionResult` exhibits a bullish P-shape
  * (short-covering / upper-bell distribution with a narrow lower stem).
@@ -141,19 +149,23 @@ export function detectPShapeBullish(
     };
   }
 
-  const splitIdx = Math.max(1, Math.min(rows - 1, Math.floor(rows * 0.5)));
+  // Symmetric split: on odd row counts, split the exact center row 50/50.
+  const half = Math.floor(rows * 0.5);
   let lowerSum = 0;
   let upperSum = 0;
-  let lowerRows = 0;
-  let upperRows = 0;
+  let halfRows = half;
 
-  for (let i = 0; i < splitIdx; i += 1) {
+  for (let i = 0; i < half; i += 1) {
     lowerSum += counts[i];
-    lowerRows += 1;
   }
-  for (let i = splitIdx; i < rows; i += 1) {
+  for (let i = rows - half; i < rows; i += 1) {
     upperSum += counts[i];
-    upperRows += 1;
+  }
+  if (rows % 2 === 1) {
+    const midWeight = counts[half] * 0.5;
+    lowerSum += midWeight;
+    upperSum += midWeight;
+    halfRows += 0.5;
   }
 
   const total = lowerSum + upperSum;
@@ -171,8 +183,8 @@ export function detectPShapeBullish(
     };
   }
 
-  const lowerDensity = lowerRows > 0 ? lowerSum / lowerRows : 0;
-  const upperDensity = upperRows > 0 ? upperSum / upperRows : 0;
+  const lowerDensity = halfRows > 0 ? lowerSum / halfRows : 0;
+  const upperDensity = halfRows > 0 ? upperSum / halfRows : 0;
   const stemRatio =
     upperDensity > 0 ? lowerDensity / upperDensity : lowerDensity > 0 ? 1 : 0;
 
@@ -233,11 +245,10 @@ export function toPShapeOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "MARKET_PROFILE_TPO",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(frame),
     data,
   };
 }

@@ -43,6 +43,7 @@ import type {
   StrategyNeutralResult,
   StructuralOverlayPayload,
 } from "../CORE";
+import { sliceFeatureFrame } from "../CORE";
 import type {
   ValueAreaConfigPatch,
   ValueAreaResult,
@@ -50,7 +51,6 @@ import type {
 import { computeValueAreaBounds } from "./VAH_VAL_BOUNDS";
 import type {
   ValueMigrationConfigPatch,
-  ValueMigrationKind,
   ValueMigrationResult,
 } from "./VALUE_MIGRATION";
 import { computeValueMigration } from "./VALUE_MIGRATION";
@@ -156,6 +156,22 @@ function resolveFreshnessConfig(
 
   return { touchToleranceBps: tol, consumeAcceptanceBars: consumeBars };
 }
+function resolveLastFiniteTimestampMs(
+  frame: FeatureFrame,
+  endIndex?: number
+): number {
+  const n = frame.length;
+  const upper =
+    endIndex !== undefined && Number.isFinite(endIndex)
+      ? Math.max(0, Math.min(n, Math.trunc(endIndex)))
+      : n;
+  for (let i = upper - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
  * Tracks whether `POC`, `VAH`, `VAL`, `HVN`, and `LVN` levels remain
  * `"VIRGIN"`, become `"TESTED"`, or are `"CONSUMED"` across subsequent
@@ -201,7 +217,7 @@ export function trackProfileLevelFreshness(
 
   for (let c = 0; c < candidates.length; c += 1) {
     const cand = candidates[c];
-    if (!isPosFinite(cand.price)) continue;
+    if (!isPosFinite(cand.price) || !Number.isFinite(cand.originIndex)) continue;
 
     const startScan = Math.max(0, Math.trunc(cand.originIndex) + 1);
     const band = cand.price * tolRatio;
@@ -223,19 +239,27 @@ export function trackProfileLevelFreshness(
       if (touched) {
         touchCount += 1;
         lastTouchIndex = i;
+        acceptanceBarCount = 0;
+        continue;
       }
 
-      const acceptedBeyond =
-        Math.abs(cl - cand.price) > band &&
-        ((cl > cand.price + band && lo > cand.price - band) ||
-          (cl < cand.price - band && hi < cand.price + band));
-      if (acceptedBeyond) {
-        acceptanceBarCount += 1;
+      // Only accumulate acceptance bars after the level has actually been touched,
+      // so untouched levels gapped away from stay VIRGIN.
+      if (touchCount > 0) {
+        const acceptedBeyond =
+          Math.abs(cl - cand.price) > band &&
+          ((cl > cand.price + band && lo > cand.price - band) ||
+            (cl < cand.price - band && hi < cand.price + band));
+        if (acceptedBeyond) {
+          acceptanceBarCount += 1;
+        } else {
+          acceptanceBarCount = 0;
+        }
       }
     }
 
     const state: LevelFreshnessState =
-      acceptanceBarCount >= cfg.consumeAcceptanceBars
+      touchCount > 0 && acceptanceBarCount >= cfg.consumeAcceptanceBars
         ? "CONSUMED"
         : touchCount > 0
           ? "TESTED"
@@ -307,12 +331,19 @@ export function toVolumeProfileOverlayPayload(
   const data: OverlayDataRecord = {
     bias,
     available,
-    poc: valueArea.available ? valueArea.pocPrice : histogram.available ? histogram.pocPrice : null,
+    poc: valueArea.available
+      ? valueArea.pocPrice
+      : histogram.available
+        ? histogram.pocPrice
+        : null,
     vah: valueArea.available ? valueArea.vahPrice : null,
     val: valueArea.available ? valueArea.valPrice : null,
     totalVolume: available ? histogram.totalVolume : 0,
     migration: migration.available ? migration.migration : "UNAVAILABLE",
     virginPoc: freshness.available ? freshness.virginPoc : false,
+    nearestVirginPocPrice: freshness.available
+      ? freshness.nearestVirginPocPrice
+      : null,
     virginCount: freshness.virginCount,
     testedCount: freshness.testedCount,
     consumedCount: freshness.consumedCount,
@@ -322,11 +353,13 @@ export function toVolumeProfileOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "VOLUME_PROFILE_ENGINE",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(
+      frame,
+      histogram.available ? histogram.endIndex : undefined
+    ),
     data,
   };
 }
@@ -349,7 +382,21 @@ export function createVolumeProfileOverlayDescriptor(
     evaluate: (
       ctx: StrategyContext
     ): StructuralOverlayPayload | StrategyNeutralResult => {
-      const frame = ctx.frame;
+      const parentFrame = ctx.frame;
+      if (parentFrame.length === 0) {
+        return {
+          kind: "NONE",
+          id,
+          asOfMs: 0,
+          reason: "VOLUME_PROFILE_UNAVAILABLE",
+        };
+      }
+
+      const evalEnd = Number.isFinite(ctx.evalIndex)
+        ? Math.max(1, Math.min(parentFrame.length, Math.trunc(ctx.evalIndex) + 1))
+        : parentFrame.length;
+      const frame = sliceFeatureFrame(parentFrame, 0, evalEnd);
+
       const ext = ctx as VolumeProfileContext;
       const vpCfg = ext.volumeProfile;
 
@@ -358,9 +405,7 @@ export function createVolumeProfileOverlayDescriptor(
         return {
           kind: "NONE",
           id,
-          symbol: ctx.symbol,
-          timeframe: ctx.timeframe,
-          asOfMs: ctx.asOfMs,
+          asOfMs: resolveLastFiniteTimestampMs(frame),
           reason: "VOLUME_PROFILE_UNAVAILABLE",
         };
       }
@@ -372,28 +417,67 @@ export function createVolumeProfileOverlayDescriptor(
       );
       const migration = computeValueMigration(frame, vpCfg?.migration);
 
-      const candidates: ProfileLevelCandidate[] = [
-        { kind: "POC", price: hist.pocPrice, originIndex: hist.endIndex - 1 },
-      ];
-      if (va.available) {
-        candidates.push(
-          { kind: "VAH", price: va.vahPrice, originIndex: hist.endIndex - 1 },
-          { kind: "VAL", price: va.valPrice, originIndex: hist.endIndex - 1 }
+      // Prefer tracking the previous completed session's levels so current-session
+      // bars are genuinely scanned for touch/acceptance freshness.
+      const prevSession = migration.previousSession;
+      const candidates: ProfileLevelCandidate[] = [];
+      if (prevSession) {
+        const originIndex = Math.max(0, prevSession.endIndex - 1);
+        const prevHist = computeVpvrHistogram(
+          frame,
+          vpCfg?.histogram,
+          prevSession.startIndex,
+          prevSession.endIndex,
+          prevSession.dayKey
         );
-      }
-      for (let i = 0; i < nodes.hvnNodes.length; i += 1) {
-        candidates.push({
-          kind: "HVN",
-          price: nodes.hvnNodes[i].price,
-          originIndex: hist.endIndex - 1,
-        });
-      }
-      for (let i = 0; i < nodes.lvnNodes.length; i += 1) {
-        candidates.push({
-          kind: "LVN",
-          price: nodes.lvnNodes[i].price,
-          originIndex: hist.endIndex - 1,
-        });
+        const prevNodes = prevHist.available
+          ? detectVolumeProfileNodes(prevHist, vpCfg?.nodes)
+          : null;
+
+        candidates.push(
+          { kind: "POC", price: prevSession.poc, originIndex },
+          { kind: "VAH", price: prevSession.vah, originIndex },
+          { kind: "VAL", price: prevSession.val, originIndex }
+        );
+        if (prevNodes) {
+          for (let i = 0; i < prevNodes.hvnNodes.length; i += 1) {
+            candidates.push({
+              kind: "HVN",
+              price: prevNodes.hvnNodes[i].price,
+              originIndex,
+            });
+          }
+          for (let i = 0; i < prevNodes.lvnNodes.length; i += 1) {
+            candidates.push({
+              kind: "LVN",
+              price: prevNodes.lvnNodes[i].price,
+              originIndex,
+            });
+          }
+        }
+      } else {
+        const originIndex = Math.max(0, hist.endIndex - 1);
+        candidates.push({ kind: "POC", price: hist.pocPrice, originIndex });
+        if (va.available) {
+          candidates.push(
+            { kind: "VAH", price: va.vahPrice, originIndex },
+            { kind: "VAL", price: va.valPrice, originIndex }
+          );
+        }
+        for (let i = 0; i < nodes.hvnNodes.length; i += 1) {
+          candidates.push({
+            kind: "HVN",
+            price: nodes.hvnNodes[i].price,
+            originIndex,
+          });
+        }
+        for (let i = 0; i < nodes.lvnNodes.length; i += 1) {
+          candidates.push({
+            kind: "LVN",
+            price: nodes.lvnNodes[i].price,
+            originIndex,
+          });
+        }
       }
 
       const freshness = trackProfileLevelFreshness(

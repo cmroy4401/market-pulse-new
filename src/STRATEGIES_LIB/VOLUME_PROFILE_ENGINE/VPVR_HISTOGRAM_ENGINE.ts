@@ -134,6 +134,22 @@ function createEmptyVpvrResult(
     binSellVolumes: new Float64Array(0),
   };
 }
+function resolveLastFiniteTimestampMs(
+  frame: FeatureFrame,
+  endIndex?: number
+): number {
+  const n = frame.length;
+  const upper =
+    endIndex !== undefined && Number.isFinite(endIndex)
+      ? Math.max(0, Math.min(n, Math.trunc(endIndex)))
+      : n;
+  for (let i = upper - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
  * Computes a visible-range volume profile histogram strictly from valid bars
  * where `validMask[i] === 1` and `volume[i] > 0`. Never fabricates volume
@@ -143,7 +159,8 @@ export function computeVpvrHistogram(
   frame: FeatureFrame,
   configPatch?: VpvrHistogramConfigPatch,
   rangeStart?: number,
-  rangeEnd?: number
+  rangeEnd?: number,
+  requiredDayKey?: number
 ): VpvrHistogramResult {
   const cfg = DEFAULT_VPVR_HISTOGRAM_CONFIG;
   const bins = clampBinCount(configPatch?.binCount, cfg);
@@ -166,6 +183,18 @@ export function computeVpvrHistogram(
     return createEmptyVpvrResult(start, end, bins);
   }
 
+  const filterDay =
+    requiredDayKey !== undefined &&
+    Number.isFinite(requiredDayKey) &&
+    requiredDayKey > 0
+      ? Math.trunc(requiredDayKey)
+      : 0;
+  const dayKeys = frame.istDayKeys;
+  const canFilterDay = filterDay > 0;
+  if (canFilterDay && (!dayKeys || dayKeys.length < end)) {
+    return createEmptyVpvrResult(start, end, bins);
+  }
+
   let minPrice = Infinity;
   let maxPrice = -Infinity;
   let totalVolume = 0;
@@ -173,6 +202,7 @@ export function computeVpvrHistogram(
   let lastValidClose = NaN;
 
   for (let i = start; i < end; i += 1) {
+    if (canFilterDay && dayKeys[i] !== filterDay) continue;
     if (frame.validMask[i] !== 1) continue;
     const vol = frame.volume[i];
     const lo = frame.low[i];
@@ -206,7 +236,8 @@ export function computeVpvrHistogram(
   }
 
   const priceSpan = maxPrice - minPrice;
-  const binSize = priceSpan > 0 ? priceSpan / bins : Math.max(maxPrice * 1e-4, 1e-6);
+  const binSize =
+    priceSpan > 0 ? priceSpan / bins : Math.max(maxPrice * 1e-4, 1e-6);
 
   const binLowPrices = new Float64Array(bins);
   const binHighPrices = new Float64Array(bins);
@@ -217,16 +248,22 @@ export function computeVpvrHistogram(
 
   for (let b = 0; b < bins; b += 1) {
     const lowEdge = minPrice + b * binSize;
-    const highEdge = b === bins - 1 ? Math.max(maxPrice, lowEdge + binSize) : lowEdge + binSize;
+    const highEdge =
+      b === bins - 1 ? Math.max(maxPrice, lowEdge + binSize) : lowEdge + binSize;
     binLowPrices[b] = lowEdge;
     binHighPrices[b] = highEdge;
     binMidPrices[b] = 0.5 * (lowEdge + highEdge);
   }
 
+  // O(n + bins) range-add via difference arrays followed by one prefix-sum pass.
+  const diffTotal = new Float64Array(bins + 1);
+  const diffBuy = new Float64Array(bins + 1);
+  const diffSell = new Float64Array(bins + 1);
   let totalBuyVolume = 0;
   let totalSellVolume = 0;
 
   for (let i = start; i < end; i += 1) {
+    if (canFilterDay && dayKeys[i] !== filterDay) continue;
     if (frame.validMask[i] !== 1) continue;
     const vol = frame.volume[i];
     const lo = frame.low[i];
@@ -243,31 +280,50 @@ export function computeVpvrHistogram(
     }
 
     const range = hi - lo;
-    const closePos = range > 0 ? Math.max(0, Math.min(1, (cl - lo) / range)) : 0.5;
+    const closePos =
+      range > 0 ? Math.max(0, Math.min(1, (cl - lo) / range)) : 0.5;
     const buyVol = vol * closePos;
     const sellVol = vol - buyVol;
     totalBuyVolume += buyVol;
     totalSellVolume += sellVol;
 
-    const rawStartBin = priceSpan > 0 ? Math.floor((lo - minPrice) / binSize) : 0;
+    const rawStartBin =
+      priceSpan > 0 ? Math.floor((lo - minPrice) / binSize) : 0;
     const rawEndBin = priceSpan > 0 ? Math.floor((hi - minPrice) / binSize) : 0;
     const bStart = Math.max(0, Math.min(bins - 1, rawStartBin));
     const bEnd = Math.max(bStart, Math.min(bins - 1, rawEndBin));
-    const spanBins = bEnd - bStart + 1;
-    const share = 1 / spanBins;
+    const share = 1 / (bEnd - bStart + 1);
 
-    for (let b = bStart; b <= bEnd; b += 1) {
-      binVolumes[b] += vol * share;
-      binBuyVolumes[b] += buyVol * share;
-      binSellVolumes[b] += sellVol * share;
-    }
+    const vShare = vol * share;
+    const buyShare = buyVol * share;
+    const sellShare = sellVol * share;
+
+    diffTotal[bStart] += vShare;
+    diffTotal[bEnd + 1] -= vShare;
+    diffBuy[bStart] += buyShare;
+    diffBuy[bEnd + 1] -= buyShare;
+    diffSell[bStart] += sellShare;
+    diffSell[bEnd + 1] -= sellShare;
   }
 
+  let runTotal = 0;
+  let runBuy = 0;
+  let runSell = 0;
   let pocIndex = 0;
-  let pocVolume = binVolumes[0];
-  for (let b = 1; b < bins; b += 1) {
-    if (binVolumes[b] > pocVolume) {
-      pocVolume = binVolumes[b];
+  let pocVolume = -Infinity;
+
+  for (let b = 0; b < bins; b += 1) {
+    runTotal += diffTotal[b];
+    runBuy += diffBuy[b];
+    runSell += diffSell[b];
+    const tv = runTotal > 0 ? runTotal : 0;
+    const bv = runBuy > 0 ? runBuy : 0;
+    const sv = runSell > 0 ? runSell : 0;
+    binVolumes[b] = tv;
+    binBuyVolumes[b] = bv;
+    binSellVolumes[b] = sv;
+    if (tv > pocVolume) {
+      pocVolume = tv;
       pocIndex = b;
     }
   }
@@ -285,8 +341,8 @@ export function computeVpvrHistogram(
     totalBuyVolume,
     totalSellVolume,
     pocIndex,
-    pocPrice: binMidPrices[pocIndex],
-    pocVolume,
+    pocPrice: priceSpan > 0 ? binMidPrices[pocIndex] : minPrice,
+    pocVolume: pocVolume > 0 ? pocVolume : 0,
     lastValidClose,
     binLowPrices,
     binHighPrices,
@@ -304,11 +360,13 @@ export function toVpvrOverlayPayload(
   id: string = "VPVR_HISTOGRAM_ENGINE",
   name: string = "VPVR Histogram Engine"
 ): StructuralOverlayPayload {
+  const refPoc =
+    result.maxPrice <= result.minPrice ? result.minPrice : result.pocPrice;
   const bias: VolumeProfileBias = !result.available
     ? "UNAVAILABLE"
-    : result.lastValidClose > result.pocPrice
+    : result.lastValidClose > refPoc
       ? "BULLISH"
-      : result.lastValidClose < result.pocPrice
+      : result.lastValidClose < refPoc
         ? "BEARISH"
         : "NEUTRAL";
 
@@ -329,11 +387,13 @@ export function toVpvrOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "VOLUME_PROFILE_ENGINE",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(
+      frame,
+      result.available ? result.endIndex : undefined
+    ),
     data,
   };
 }

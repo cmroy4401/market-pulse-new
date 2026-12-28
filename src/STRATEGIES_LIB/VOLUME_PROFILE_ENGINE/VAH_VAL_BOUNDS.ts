@@ -119,10 +119,19 @@ function classifyProfileBias(
   return "NEUTRAL";
 }
 
+function resolveLastFiniteTimestampMs(frame: FeatureFrame): number {
+  for (let i = frame.length - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
- * Expands symmetrically in two-bin steps from the POC bin until
- * `valueAreaPct` (default 70%) of total histogram volume is captured.
- * Returns `available: false` when the histogram is unavailable or empty.
+ * Expands in two-bin AMT steps from the POC bin along the higher-volume
+ * side until `valueAreaPct` (default 70%) of total histogram volume is
+ * captured. Returns `available: false` when the histogram is unavailable or
+ * malformed.
  */
 export function computeValueAreaBounds(
   histogram: VpvrHistogramResult,
@@ -136,7 +145,10 @@ export function computeValueAreaBounds(
     bins <= 0 ||
     histogram.totalVolume <= 0 ||
     histogram.pocIndex < 0 ||
-    histogram.pocIndex >= bins
+    histogram.pocIndex >= bins ||
+    histogram.binVolumes.length < bins ||
+    histogram.binHighPrices.length < bins ||
+    histogram.binLowPrices.length < bins
   ) {
     return {
       available: false,
@@ -185,20 +197,18 @@ export function computeValueAreaBounds(
                 : cfg.tieBreak === "HIGHER_BIN";
 
       if (preferHigh) {
-        const nextHigh = Math.min(bins - 1, highIdx + 1);
-        accumulated += vols[nextHigh];
-        highIdx = nextHigh;
-        if (accumulated < targetVolume && lowIdx > 0) {
-          lowIdx -= 1;
-          accumulated += vols[lowIdx];
-        }
-      } else {
-        const nextLow = Math.max(0, lowIdx - 1);
-        accumulated += vols[nextLow];
-        lowIdx = nextLow;
+        highIdx += 1;
+        accumulated += vols[highIdx];
         if (accumulated < targetVolume && highIdx < bins - 1) {
           highIdx += 1;
           accumulated += vols[highIdx];
+        }
+      } else {
+        lowIdx -= 1;
+        accumulated += vols[lowIdx];
+        if (accumulated < targetVolume && lowIdx > 0) {
+          lowIdx -= 1;
+          accumulated += vols[lowIdx];
         }
       }
     } else if (canGoHigh) {
@@ -259,11 +269,10 @@ export function toValueAreaOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "VOLUME_PROFILE_ENGINE",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(frame),
     data,
   };
 }

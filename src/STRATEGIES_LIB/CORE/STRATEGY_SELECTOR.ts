@@ -348,7 +348,7 @@ function computeOverlayConfluence(
       }
     } else if (ov.overlayType === "VOLUME_PROFILE_ENGINE") {
       const bias = data["bias"];
-      if (typeof bias !== "string") continue;
+      if (typeof bias !== "string" || bias === "UNAVAILABLE") continue;
       recognized += 1;
       if (
         (signal.direction === "LONG" && bias === "BULLISH") ||
@@ -358,7 +358,7 @@ function computeOverlayConfluence(
       }
     } else if (ov.overlayType === "MARKET_PROFILE_TPO") {
       const bias = data["balance"];
-      if (typeof bias !== "string") continue;
+      if (typeof bias !== "string" || bias === "UNAVAILABLE") continue;
       recognized += 1;
       if (
         (signal.direction === "LONG" && bias === "ABOVE_VALUE") ||

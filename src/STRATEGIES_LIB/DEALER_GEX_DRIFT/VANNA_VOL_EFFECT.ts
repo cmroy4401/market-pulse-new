@@ -31,9 +31,9 @@ import type {
   OverlayDataRecord,
   StructuralOverlayPayload,
 } from "../CORE";
-import { calcBlackScholesOption } from "../CORE";
+import { calcBlackScholesOption, normalPdf } from "../CORE";
 
-/** Single real option-chain strike row for Vanna computation. */
+/** Single real option-chain strike row for Vanna computation (IV in decimal, e.g. 0.15 = 15%). */
 export interface VannaStrikeInput {
   readonly strike: number;
   readonly callOi: number;
@@ -80,6 +80,8 @@ export interface VannaEffectResult {
   readonly strikes: readonly VannaStrikeOutput[];
 }
 
+const MIN_VOL_EPS = 1e-6;
+
 function isPosFinite(v: number): boolean {
   return Number.isFinite(v) && v > 0;
 }
@@ -104,6 +106,9 @@ function calcVannaFromBs(
   r: number,
   q: number
 ): number | null {
+  if (!isPosFinite(iv) || iv < MIN_VOL_EPS) {
+    return null;
+  }
   const bs = calcBlackScholesOption({
     right,
     spot,
@@ -119,15 +124,15 @@ function calcVannaFromBs(
 
   const tYears = dteDays / 365;
   const expQ = Math.exp(-q * tYears);
-  const pdfD1 = Math.exp(-0.5 * bs.d1 * bs.d1) / Math.sqrt(2 * Math.PI);
+  const pdfD1 = normalPdf(bs.d1);
   const vanna = -expQ * pdfD1 * (bs.d2 / iv);
   return Number.isFinite(vanna) ? vanna : null;
 }
+
 /**
  * Computes per-strike and aggregate Vanna (dDelta/dVol) plus projected
- * hedge-share drift for an explicit `ivShockPts` (e.g. `+2` for +2 vol pts).
- * Returns `available: false` when spot, DTE, lotSize, ivShockPts, or rows
- * are invalid/missing.
+ * option-book delta drift (`dealerPositionSign * netVanna * shockVol`,
+ * offsetting hedge trade is opposite sign) for an explicit `ivShockPts`.
  */
 export function computeVannaEffect(input: VannaChainInput): VannaEffectResult {
   const empty: VannaEffectResult = {
@@ -226,6 +231,7 @@ export function computeVannaEffect(input: VannaChainInput): VannaEffectResult {
 
     const rowNetVanna = callVanna + putVanna;
     const rowDrift = callDrift + putDrift;
+    if (!Number.isFinite(rowNetVanna) || !Number.isFinite(rowDrift)) continue;
     if (rowNetVanna === 0 && rowDrift === 0) continue;
 
     netVanna += rowNetVanna;
@@ -265,14 +271,18 @@ export function toVannaOverlayPayload(
   id: string = "VANNA_VOL_EFFECT",
   name: string = "Vanna Vol Effect"
 ): StructuralOverlayPayload {
-  const regime = !result.available
+  const flowBias = !result.available
     ? "UNAVAILABLE"
-    : result.projectedHedgeShares >= 0
-      ? "POSITIVE_GAMMA_CALM"
-      : "NEGATIVE_GAMMA_VOLATILE";
+    : result.projectedHedgeShares > 0
+      ? "POSITIVE_DELTA_DRIFT"
+      : result.projectedHedgeShares < 0
+        ? "NEGATIVE_DELTA_DRIFT"
+        : "NEUTRAL";
 
   const data: OverlayDataRecord = {
-    regime,
+    // Do not conflate directional Vanna delta flow with gamma regime.
+    regime: "UNAVAILABLE",
+    flowBias,
     available: result.available,
     ivShockPts: result.ivShockPts,
     netVanna: result.available ? result.netVanna : null,
@@ -287,7 +297,6 @@ export function toVannaOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "DEALER_GEX_DRIFT",
     symbol: input.symbol,
     timeframe: input.timeframe,

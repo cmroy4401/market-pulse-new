@@ -32,7 +32,7 @@ import type {
   OverlayDataRecord,
   StructuralOverlayPayload,
 } from "../CORE";
-import { calcBlackScholesOption } from "../CORE";
+import { calcBlackScholesOption, normalPdf } from "../CORE";
 
 /** Expiry unwind classification gated strictly on valid DTE / hours. */
 export type CharmExpiryRisk =
@@ -41,7 +41,7 @@ export type CharmExpiryRisk =
   | "NORMAL_DECAY"
   | "UNAVAILABLE";
 
-/** Single real option-chain strike row for Charm computation. */
+/** Single real option-chain strike row for Charm computation (IV in decimal, e.g. 0.15 = 15%). */
 export interface CharmStrikeInput {
   readonly strike: number;
   readonly callOi: number;
@@ -131,21 +131,22 @@ function calcCharmPerSharePerDay(
   if (!isPosFinite(sqrtT)) return null;
 
   const expQ = Math.exp(-q * tYears);
-  const pdfD1 = Math.exp(-0.5 * bs.d1 * bs.d1) / Math.sqrt(2 * Math.PI);
-  const numerator =
-    2 * (r - q) * tYears - bs.d2 * iv * sqrtT;
+  const pdfD1 = normalPdf(bs.d1);
+  const numerator = 2 * (r - q) * tYears - bs.d2 * iv * sqrtT;
   const denom = 2 * tYears * iv * sqrtT;
   if (!Number.isFinite(denom) || denom === 0) return null;
 
-  const dDeltaDTau =
-    right === "CALL"
-      ? q * expQ * bs.delta - expQ * pdfD1 * (numerator / denom)
-      : -q * expQ * Math.abs(bs.delta) - expQ * pdfD1 * (numerator / denom);
+  // Exact BSM Charm = dDelta/dt (calendar time forward toward expiry).
+  // `bs.delta` already includes exp(-q * T), so `q * bs.delta` is exact for both
+  // CALL (+q * exp(-qT) * N(d1)) and PUT (-q * exp(-qT) * N(-d1)).
+  const charmAnnual =
+    q * bs.delta - expQ * pdfD1 * (numerator / denom);
+  void right;
 
-  // Convert dDelta/d(time-to-expiry in years) into per-calendar-day decay.
-  const charmPerDay = -dDeltaDTau / 365;
+  const charmPerDay = charmAnnual / 365;
   return Number.isFinite(charmPerDay) ? charmPerDay : null;
 }
+
 function classifyExpiryRisk(
   dteDays: number,
   effectiveHours: number
@@ -263,7 +264,7 @@ export function computeCharmDecay(input: CharmChainInput): CharmDecayResult {
     }
 
     const rowNetCharm = callCharm + putCharm;
-    if (rowNetCharm === 0) continue;
+    if (!Number.isFinite(rowNetCharm) || rowNetCharm === 0) continue;
 
     netCharm += rowNetCharm;
     projectedDecayShares += rowNetCharm;
@@ -305,14 +306,9 @@ export function toCharmOverlayPayload(
   id: string = "CHARM_WIND_DECAY",
   name: string = "Charm Wind Decay"
 ): StructuralOverlayPayload {
-  const regime = !result.available
-    ? "UNAVAILABLE"
-    : result.expiryRisk === "PIN_UNWIND_HIGH"
-      ? "NEGATIVE_GAMMA_VOLATILE"
-      : "POSITIVE_GAMMA_CALM";
-
   const data: OverlayDataRecord = {
-    regime,
+    // Do not conflate DTE expiry proximity with gamma regime.
+    regime: "UNAVAILABLE",
     available: result.available,
     expiryRisk: result.expiryRisk,
     dteDays: result.dteDays,
@@ -329,7 +325,6 @@ export function toCharmOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "DEALER_GEX_DRIFT",
     symbol: input.symbol,
     timeframe: input.timeframe,

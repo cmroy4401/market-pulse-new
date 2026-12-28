@@ -109,6 +109,14 @@ function resolveDShapeConfig(patch?: DShapeConfigPatch): DShapeConfig {
     maxSkewMagnitude: maxSkew,
   };
 }
+function resolveLastFiniteTimestampMs(frame: FeatureFrame): number {
+  for (let i = frame.length - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
  * Evaluates whether a `TpoDistributionResult` forms a balanced D-shape
  * (central POC, symmetric upper/lower distribution, rotational regime).
@@ -140,14 +148,20 @@ export function detectDShapeBalance(
     };
   }
 
-  const midIdx = Math.floor(rows * 0.5);
+  // Symmetric split: on odd row counts, split the exact center row 50/50.
+  const half = Math.floor(rows * 0.5);
   let lowerSum = 0;
   let upperSum = 0;
-  for (let i = 0; i < midIdx; i += 1) {
+  for (let i = 0; i < half; i += 1) {
     lowerSum += counts[i];
   }
-  for (let i = midIdx; i < rows; i += 1) {
+  for (let i = rows - half; i < rows; i += 1) {
     upperSum += counts[i];
+  }
+  if (rows % 2 === 1) {
+    const midWeight = counts[half] * 0.5;
+    lowerSum += midWeight;
+    upperSum += midWeight;
   }
 
   const total = lowerSum + upperSum;
@@ -177,7 +191,7 @@ export function detectDShapeBalance(
 
   const tailMax = Math.max(lowerTail, upperTail);
   const tailSymmetryScore =
-    tailMax > 0 ? Math.min(lowerTail, upperTail) / tailMax : 1;
+    tailMax > 0 ? Math.min(lowerTail, upperTail) / tailMax : 0;
 
   const skewMagnitude = Math.abs(upperSum - lowerSum) / total;
 
@@ -235,11 +249,10 @@ export function toDShapeOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "MARKET_PROFILE_TPO",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(frame),
     data,
   };
 }

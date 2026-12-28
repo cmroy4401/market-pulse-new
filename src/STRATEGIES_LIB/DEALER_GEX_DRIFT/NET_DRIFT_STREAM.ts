@@ -38,11 +38,11 @@ import type {
   StrategyNeutralResult,
   StructuralOverlayPayload,
 } from "../CORE";
-import type { CharmExpiryRisk, GexChainInput, GexRegime } from "./GEX_WALLS_ENGINE";
+import type { GexChainInput, GexRegime } from "./GEX_WALLS_ENGINE";
 import { computeGexWalls } from "./GEX_WALLS_ENGINE";
 import type { VannaChainInput } from "./VANNA_VOL_EFFECT";
 import { computeVannaEffect } from "./VANNA_VOL_EFFECT";
-import type { CharmChainInput } from "./CHARM_WIND_DECAY";
+import type { CharmChainInput, CharmExpiryRisk } from "./CHARM_WIND_DECAY";
 import { computeCharmDecay } from "./CHARM_WIND_DECAY";
 
 /** Combined strike row accepted by all three GEX drift engines. */
@@ -114,10 +114,21 @@ function isPosFinite(v: number): boolean {
 }
 
 function clamp(v: number, min: number, max: number): number {
+  if (!Number.isFinite(v)) return 0;
   if (v < min) return min;
   if (v > max) return max;
   return v;
 }
+
+function resolveContextAsOfMs(ctx: StrategyContext): number {
+  const frame = ctx.frame;
+  if (!frame || frame.length === 0) return 0;
+  const rawIdx = Number.isFinite(ctx.evalIndex) ? Math.trunc(ctx.evalIndex) : frame.length - 1;
+  const idx = Math.max(0, Math.min(frame.length - 1, rawIdx));
+  const ts = frame.timestampsMs[idx];
+  return Number.isFinite(ts) ? ts : 0;
+}
+
 /**
  * Computes a unified dealer drift snapshot from `GEX_WALLS_ENGINE`,
  * `VANNA_VOL_EFFECT`, and `CHARM_WIND_DECAY` using strictly real inputs.
@@ -195,24 +206,30 @@ export function computeNetDriftStream(
   const charm = computeCharmDecay(charmInput);
 
   const spotToFlipPct =
-    gex.zeroGamma !== null && isPosFinite(input.spot)
+    gex.zeroGamma !== null &&
+    Number.isFinite(gex.zeroGamma) &&
+    isPosFinite(input.spot)
       ? ((input.spot - gex.zeroGamma) / input.spot) * 100
       : null;
 
+  const gexDenom = Math.abs(gex.totalCallGex) + Math.abs(gex.totalPutGex);
   const gexScale =
-    Math.abs(gex.totalCallGex) + Math.abs(gex.totalPutGex) > 0
-      ? gex.netGex / (Math.abs(gex.totalCallGex) + Math.abs(gex.totalPutGex))
+    Number.isFinite(gexDenom) && gexDenom > 0 && Number.isFinite(gex.netGex)
+      ? clamp(gex.netGex / gexDenom, -1, 1)
       : 0;
 
   const vannaShares = vanna && vanna.available ? vanna.projectedHedgeShares : 0;
   const charmShares = charm.available ? charm.projectedDecayShares : 0;
+  const hasVannaFlow = vanna !== null && vanna.available && Math.abs(vannaShares) > 0;
+  const flowDenom = Math.abs(vannaShares) + Math.abs(charmShares);
   const flowScale =
-    Math.abs(vannaShares) + Math.abs(charmShares) > 0
-      ? (vannaShares + charmShares) /
-        (Math.abs(vannaShares) + Math.abs(charmShares))
+    hasVannaFlow && Number.isFinite(flowDenom) && flowDenom > 0
+      ? clamp((vannaShares + charmShares) / flowDenom, -1, 1)
       : 0;
 
-  const biasScore = clamp(0.65 * gexScale + 0.35 * flowScale, -1, 1);
+  const biasScore = hasVannaFlow
+    ? clamp(0.65 * gexScale + 0.35 * flowScale, -1, 1)
+    : clamp(gexScale, -1, 1);
 
   return {
     available: true,
@@ -261,7 +278,6 @@ export function toDealerGexOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "DEALER_GEX_DRIFT",
     symbol: input.symbol,
     timeframe: input.timeframe,
@@ -282,29 +298,28 @@ export function createDealerGexOverlayDescriptor(
     category: "OVERLAY",
     group: "OVERLAY",
     overlayType: "DEALER_GEX_DRIFT",
-    timeframes: ["1m", "3m", "5m", "15m", "30m", "1h", "1d"],
+    timeframes: ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"],
     minStructuralRR: 0,
     defaultEnabled,
     evaluate: (
       ctx: StrategyContext
     ): StructuralOverlayPayload | StrategyNeutralResult => {
+      const asOfMs = resolveContextAsOfMs(ctx);
       const ext = ctx as DealerGexContext;
       const chain = ext.optionChain;
       if (!chain) {
         return {
           kind: "NONE",
           id,
-          symbol: ctx.symbol,
-          timeframe: ctx.timeframe,
-          asOfMs: ctx.asOfMs,
+          asOfMs,
           reason: "OPTION_CHAIN_UNAVAILABLE",
         };
       }
 
       const streamInput: NetDriftStreamInput = {
-        symbol: ctx.symbol,
-        timeframe: ctx.timeframe,
-        asOfMs: ctx.asOfMs,
+        symbol: ctx.frame.symbol,
+        timeframe: ctx.frame.timeframe,
+        asOfMs,
         spot: chain.spot,
         dteDays: chain.dteDays,
         lotSize: chain.lotSize,
@@ -320,9 +335,7 @@ export function createDealerGexOverlayDescriptor(
         return {
           kind: "NONE",
           id,
-          symbol: ctx.symbol,
-          timeframe: ctx.timeframe,
-          asOfMs: ctx.asOfMs,
+          asOfMs,
           reason: "GEX_DRIFT_UNAVAILABLE",
         };
       }

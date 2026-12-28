@@ -105,8 +105,8 @@ function isNonNegFinite(v: number): boolean {
 
 function resolveDealerSign(raw: number | undefined): number {
   if (raw === undefined || !Number.isFinite(raw) || raw === 0) {
-    // Default -1 reflects traditional dealer short-option gamma hedging sign.
-    return -1;
+    // Standard dealer-positioning GEX: Call gamma adds (+), Put gamma subtracts (-).
+    return 1;
   }
   return raw > 0 ? 1 : -1;
 }
@@ -124,6 +124,7 @@ function interpolateZeroGamma(
 
     if (!Number.isFinite(g0) || !Number.isFinite(g1)) continue;
     if (g0 === 0) return prev.strike;
+    if (g1 === 0) return curr.strike;
 
     const crossed = (g0 > 0 && g1 < 0) || (g0 < 0 && g1 > 0);
     if (crossed) {
@@ -136,6 +137,7 @@ function interpolateZeroGamma(
 
   return null;
 }
+
 /**
  * Computes Call/Put/Net GEX per strike, Call/Put walls, and Zero-Gamma
  * crossing from real option-chain rows using `calcBlackScholesOption`.
@@ -183,33 +185,52 @@ export function computeGexWalls(input: GexChainInput): GexWallsResult {
       : 0;
   const dealerSign = resolveDealerSign(input.dealerGammaSign);
   const spotSqScale = input.spot * input.spot * 0.01 * input.lotSize;
+  if (!isPosFinite(spotSqScale)) {
+    return empty;
+  }
 
-  const sortedRows = input.rows
-    .filter((row) => isPosFinite(row.strike))
-    .slice()
-    .sort((a, b) => a.strike - b.strike);
+  // Aggregate duplicate strikes using OI-weighted implied volatility.
+  const aggMap = new Map<
+    number,
+    { callOi: number; callOiIv: number; putOi: number; putOiIv: number }
+  >();
+  for (let i = 0; i < input.rows.length; i += 1) {
+    const row = input.rows[i];
+    if (!isPosFinite(row.strike)) continue;
+    let bucket = aggMap.get(row.strike);
+    if (!bucket) {
+      bucket = { callOi: 0, callOiIv: 0, putOi: 0, putOiIv: 0 };
+      aggMap.set(row.strike, bucket);
+    }
+    if (isNonNegFinite(row.callOi) && row.callOi > 0 && isPosFinite(row.callIv)) {
+      bucket.callOi += row.callOi;
+      bucket.callOiIv += row.callOi * row.callIv;
+    }
+    if (isNonNegFinite(row.putOi) && row.putOi > 0 && isPosFinite(row.putIv)) {
+      bucket.putOi += row.putOi;
+      bucket.putOiIv += row.putOi * row.putIv;
+    }
+  }
+
+  const sortedStrikes = Array.from(aggMap.keys()).sort((a, b) => a - b);
 
   const strikeOutputs: GexStrikeOutput[] = [];
   let totalCallGex = 0;
   let totalPutGex = 0;
   let cumulativeNetGex = 0;
 
-  let maxCallGex = -Infinity;
+  let maxCallAbsGex = -1;
   let callWall: number | null = null;
   let maxPutAbsGex = -1;
   let putWall: number | null = null;
 
-  for (let i = 0; i < sortedRows.length; i += 1) {
-    const row = sortedRows[i];
-    const hasCall =
-      isNonNegFinite(row.callOi) &&
-      row.callOi > 0 &&
-      isPosFinite(row.callIv);
-    const hasPut =
-      isNonNegFinite(row.putOi) &&
-      row.putOi > 0 &&
-      isPosFinite(row.putIv);
+  for (let i = 0; i < sortedStrikes.length; i += 1) {
+    const strike = sortedStrikes[i];
+    const bucket = aggMap.get(strike);
+    if (!bucket) continue;
 
+    const hasCall = bucket.callOi > 0 && bucket.callOiIv > 0;
+    const hasPut = bucket.putOi > 0 && bucket.putOiIv > 0;
     if (!hasCall && !hasPut) continue;
 
     let callGamma = 0;
@@ -218,57 +239,79 @@ export function computeGexWalls(input: GexChainInput): GexWallsResult {
     let putGex = 0;
 
     if (hasCall) {
+      const callIv = bucket.callOiIv / bucket.callOi;
       const callBs = calcBlackScholesOption({
         right: "CALL",
         spot: input.spot,
-        strike: row.strike,
+        strike,
         dteDays: input.dteDays,
-        volatility: row.callIv,
+        volatility: callIv,
         riskFreeRate: r,
         dividendYield: q,
       });
       if (callBs && Number.isFinite(callBs.gamma)) {
-        callGamma = callBs.gamma;
-        callGex = callGamma * row.callOi * spotSqScale * dealerSign;
+        const val = callBs.gamma * bucket.callOi * spotSqScale * dealerSign;
+        if (Number.isFinite(val)) {
+          callGamma = callBs.gamma;
+          callGex = val;
+        }
       }
     }
 
     if (hasPut) {
+      const putIv = bucket.putOiIv / bucket.putOi;
       const putBs = calcBlackScholesOption({
         right: "PUT",
         spot: input.spot,
-        strike: row.strike,
+        strike,
         dteDays: input.dteDays,
-        volatility: row.putIv,
+        volatility: putIv,
         riskFreeRate: r,
         dividendYield: q,
       });
       if (putBs && Number.isFinite(putBs.gamma)) {
-        putGamma = putBs.gamma;
-        putGex = -putGamma * row.putOi * spotSqScale * dealerSign;
+        const val = -putBs.gamma * bucket.putOi * spotSqScale * dealerSign;
+        if (Number.isFinite(val)) {
+          putGamma = putBs.gamma;
+          putGex = val;
+        }
       }
     }
 
     if (callGex === 0 && putGex === 0) continue;
 
     const netGex = callGex + putGex;
-    cumulativeNetGex += netGex;
-    totalCallGex += callGex;
-    totalPutGex += putGex;
+    if (!Number.isFinite(netGex)) continue;
 
-    if (callGex > maxCallGex && callGex > 0) {
-      maxCallGex = callGex;
-      callWall = row.strike;
+    const nextCum = cumulativeNetGex + netGex;
+    const nextTotalCall = totalCallGex + callGex;
+    const nextTotalPut = totalPutGex + putGex;
+    if (
+      !Number.isFinite(nextCum) ||
+      !Number.isFinite(nextTotalCall) ||
+      !Number.isFinite(nextTotalPut)
+    ) {
+      continue;
+    }
+
+    cumulativeNetGex = nextCum;
+    totalCallGex = nextTotalCall;
+    totalPutGex = nextTotalPut;
+
+    const callAbs = Math.abs(callGex);
+    if (callAbs > maxCallAbsGex && callAbs > 0) {
+      maxCallAbsGex = callAbs;
+      callWall = strike;
     }
 
     const putAbs = Math.abs(putGex);
     if (putAbs > maxPutAbsGex && putAbs > 0) {
       maxPutAbsGex = putAbs;
-      putWall = row.strike;
+      putWall = strike;
     }
 
     strikeOutputs.push({
-      strike: row.strike,
+      strike,
       callGamma,
       putGamma,
       callGex,
@@ -283,6 +326,10 @@ export function computeGexWalls(input: GexChainInput): GexWallsResult {
   }
 
   const netGex = totalCallGex + totalPutGex;
+  if (!Number.isFinite(netGex)) {
+    return empty;
+  }
+
   const threshold =
     input.calmNetGexThreshold !== undefined &&
     Number.isFinite(input.calmNetGexThreshold) &&
@@ -332,7 +379,6 @@ export function toGexOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "DEALER_GEX_DRIFT",
     symbol: input.symbol,
     timeframe: input.timeframe,

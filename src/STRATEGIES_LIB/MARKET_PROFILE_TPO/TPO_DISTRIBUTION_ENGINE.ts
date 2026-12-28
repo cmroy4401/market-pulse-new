@@ -40,7 +40,11 @@ import type {
   OverlayDataRecord,
   StructuralOverlayPayload,
 } from "../CORE";
-import { IST_SESSION_CONSTANTS, toIstDayKey } from "../CORE";
+import {
+  IST_SESSION_CONSTANTS,
+  toIstDayKey,
+  toIstMinuteOfDay,
+} from "../CORE";
 
 /** Selector-aligned TPO balance state (`data["balance"]`). */
 export type TpoBalanceState =
@@ -120,8 +124,6 @@ export interface TpoDistributionResult {
   readonly rows: readonly TpoPriceRow[];
 }
 
-const IST_OFFSET_MS = 330 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
 const TPO_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /** Default IST TPO configuration anchored to `09:15 IST` (`555` min). */
@@ -132,8 +134,8 @@ export const DEFAULT_TPO_DISTRIBUTION_CONFIG: TpoDistributionConfig =
     maxRowCount: 256,
     periodMinutes: 30,
     valueAreaPct: 0.7,
-    sessionOpenMinuteIst: IST_SESSION_CONSTANTS.OPEN_MINUTE_IST,
-    sessionCloseMinuteIst: IST_SESSION_CONSTANTS.CLOSE_MINUTE_IST,
+    sessionOpenMinuteIst: IST_SESSION_CONSTANTS.MARKET_OPEN_MIN,
+    sessionCloseMinuteIst: IST_SESSION_CONSTANTS.MARKET_CLOSE_MIN,
   });
 
 function isPosFinite(v: number): boolean {
@@ -142,10 +144,7 @@ function isPosFinite(v: number): boolean {
 
 /** Computes minutes since midnight in IST (`0..1439`) from epoch ms. */
 export function istMinuteOfDayFromMs(timestampMs: number): number {
-  if (!Number.isFinite(timestampMs)) return -1;
-  const istMs = timestampMs + IST_OFFSET_MS;
-  const mod = ((istMs % DAY_MS) + DAY_MS) % DAY_MS;
-  return Math.floor(mod / 60000);
+  return toIstMinuteOfDay(timestampMs, IST_SESSION_CONSTANTS.OFFSET_MS);
 }
 
 /** Maps a zero-based TPO period index to a deterministic period letter. */
@@ -214,6 +213,22 @@ function classifyTpoBalance(
   return "INSIDE_VALUE";
 }
 
+function resolveLastFiniteTimestampMs(
+  frame: FeatureFrame,
+  endIndex?: number
+): number {
+  const n = frame.length;
+  const upper =
+    endIndex !== undefined && Number.isFinite(endIndex)
+      ? Math.max(0, Math.min(n, Math.trunc(endIndex)))
+      : n;
+  for (let i = upper - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
  * Builds the TPO distribution for the latest (or specified) valid IST session
  * (`dayKey > 0`). Returns `available: false` on partial/empty sessions.
@@ -228,7 +243,7 @@ export function computeTpoDistribution(
   const periodMin =
     configPatch?.periodMinutes !== undefined &&
     Number.isFinite(configPatch.periodMinutes) &&
-    configPatch.periodMinutes > 0
+    configPatch.periodMinutes >= 1
       ? Math.trunc(configPatch.periodMinutes)
       : cfg.periodMinutes;
   const vaPct =
@@ -244,8 +259,18 @@ export function computeTpoDistribution(
     return createEmptyTpoResult(0, 0, 0, rowsCount);
   }
 
-  let resolvedDayKey = targetDayKey ?? 0;
-  if (!resolvedDayKey || resolvedDayKey <= 0) {
+  let resolvedDayKey = 0;
+  if (targetDayKey !== undefined) {
+    if (!Number.isFinite(targetDayKey) || targetDayKey <= 0) {
+      return createEmptyTpoResult(
+        Number.isFinite(targetDayKey) ? Math.trunc(targetDayKey) : 0,
+        0,
+        0,
+        rowsCount
+      );
+    }
+    resolvedDayKey = Math.trunc(targetDayKey);
+  } else {
     for (let i = n - 1; i >= 0; i -= 1) {
       const dk =
         frame.istDayKeys && frame.istDayKeys.length === n && frame.istDayKeys[i] > 0
@@ -277,6 +302,11 @@ export function computeTpoDistribution(
     if (dk !== resolvedDayKey) continue;
     if (frame.validMask[i] !== 1) continue;
 
+    const minIst = istMinuteOfDayFromMs(frame.timestampsMs[i]);
+    if (minIst < cfg.sessionOpenMinuteIst || minIst > cfg.sessionCloseMinuteIst) {
+      continue;
+    }
+
     const hi = frame.high[i];
     const lo = frame.low[i];
     const cl = frame.close[i];
@@ -307,6 +337,8 @@ export function computeTpoDistribution(
   const bucketCounts = new Uint16Array(rowsCount);
   const bucketWeights = new Float64Array(rowsCount);
   const periodMasks = new Int32Array(rowsCount);
+  // Lazy overflow sets for periodIdx >= 30 (e.g. periodMinutes < 15).
+  let overflowPeriodSets: Map<number, Set<number>> | null = null;
 
   const periodHighs = new Map<number, number>();
   const periodLows = new Map<number, number>();
@@ -342,11 +374,24 @@ export function computeTpoDistribution(
     const bEnd = Math.max(bStart, Math.min(rowsCount - 1, Math.floor((hi - minPrice) / tickSize)));
 
     for (let b = bStart; b <= bEnd; b += 1) {
-      if (bit !== 0 && (periodMasks[b] & bit) === 0) {
-        periodMasks[b] |= bit;
-        bucketCounts[b] += 1;
-      } else if (bit === 0) {
-        bucketCounts[b] += 1;
+      if (bit !== 0) {
+        if ((periodMasks[b] & bit) === 0) {
+          periodMasks[b] |= bit;
+          bucketCounts[b] += 1;
+        }
+      } else {
+        if (!overflowPeriodSets) {
+          overflowPeriodSets = new Map<number, Set<number>>();
+        }
+        let seen = overflowPeriodSets.get(b);
+        if (!seen) {
+          seen = new Set<number>();
+          overflowPeriodSets.set(b, seen);
+        }
+        if (!seen.has(periodIdx)) {
+          seen.add(periodIdx);
+          bucketCounts[b] += 1;
+        }
       }
       bucketWeights[b] += 1;
     }
@@ -500,11 +545,13 @@ export function toTpoDistributionOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "MARKET_PROFILE_TPO",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(
+      frame,
+      result.available ? result.endIndex : undefined
+    ),
     data,
   };
 }

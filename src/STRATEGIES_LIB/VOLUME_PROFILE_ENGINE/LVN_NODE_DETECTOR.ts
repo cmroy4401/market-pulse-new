@@ -154,6 +154,14 @@ function calcPercentile(values: Float64Array, p: number): number {
   const idx = Math.max(0, Math.min(n - 1, Math.floor(p * (n - 1))));
   return sorted[idx];
 }
+function resolveLastFiniteTimestampMs(frame: FeatureFrame): number {
+  for (let i = frame.length - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
  * Detects High Volume Nodes (HVN) and Low Volume Nodes (LVN) from a valid
  * `VpvrHistogramResult`. Returns `available: false` when the profile is
@@ -170,7 +178,11 @@ export function detectVolumeProfileNodes(
     !histogram.available ||
     bins < 3 ||
     histogram.totalVolume <= 0 ||
-    histogram.maxPrice <= histogram.minPrice
+    histogram.maxPrice <= histogram.minPrice ||
+    histogram.binVolumes.length < bins ||
+    histogram.binMidPrices.length < bins ||
+    histogram.binLowPrices.length < bins ||
+    histogram.binHighPrices.length < bins
   ) {
     return {
       available: false,
@@ -191,8 +203,8 @@ export function detectVolumeProfileNodes(
   if (maxSmoothed <= 0 || hvnThreshold <= lvnThreshold) {
     return {
       available: false,
-      hvnThreshold,
-      lvnThreshold,
+      hvnThreshold: 0,
+      lvnThreshold: 0,
       hvnNodes: [],
       lvnNodes: [],
     };
@@ -202,12 +214,24 @@ export function detectVolumeProfileNodes(
   const lvns: VolumeProfileNode[] = [];
 
   for (let i = 0; i < bins; i += 1) {
-    const prev = i > 0 ? smoothed[i - 1] : smoothed[i];
     const curr = smoothed[i];
-    const next = i < bins - 1 ? smoothed[i + 1] : smoothed[i];
+    let isLocalMax = false;
+    let isLocalMin = false;
 
-    const isLocalMax = curr >= prev && curr >= next && (i === 0 || curr > prev || i === bins - 1 || curr > next);
-    const isLocalMin = curr <= prev && curr <= next && (i === 0 || curr < prev || i === bins - 1 || curr < next);
+    if (i === 0) {
+      const next = smoothed[1];
+      isLocalMax = curr > next;
+      isLocalMin = curr < next;
+    } else if (i === bins - 1) {
+      const prev = smoothed[bins - 2];
+      isLocalMax = curr > prev;
+      isLocalMin = curr < prev;
+    } else {
+      const prev = smoothed[i - 1];
+      const next = smoothed[i + 1];
+      isLocalMax = curr >= prev && curr >= next && (curr > prev || curr > next);
+      isLocalMin = curr <= prev && curr <= next && (curr < prev || curr < next);
+    }
 
     if (isLocalMax && curr >= hvnThreshold) {
       hvns.push({
@@ -234,8 +258,12 @@ export function detectVolumeProfileNodes(
     }
   }
 
-  hvns.sort((a, b) => b.smoothedVolume - a.smoothedVolume || a.binIndex - b.binIndex);
-  lvns.sort((a, b) => a.smoothedVolume - b.smoothedVolume || a.binIndex - b.binIndex);
+  hvns.sort(
+    (a, b) => b.smoothedVolume - a.smoothedVolume || a.binIndex - b.binIndex
+  );
+  lvns.sort(
+    (a, b) => a.smoothedVolume - b.smoothedVolume || a.binIndex - b.binIndex
+  );
 
   return {
     available: true,
@@ -254,24 +282,25 @@ export function toVolumeNodeOverlayPayload(
   id: string = "LVN_NODE_DETECTOR",
   name: string = "LVN / HVN Node Detector"
 ): StructuralOverlayPayload {
-  const nearestHvn = nodes.hvnNodes.length > 0 ? nodes.hvnNodes[0].price : null;
-  const nearestLvn = nodes.lvnNodes.length > 0 ? nodes.lvnNodes[0].price : null;
+  const topHvn = nodes.hvnNodes.length > 0 ? nodes.hvnNodes[0].price : null;
+  const topLvn = nodes.lvnNodes.length > 0 ? nodes.lvnNodes[0].price : null;
 
-  const bias: VolumeProfileBias = !nodes.available || !histogram.available
-    ? "UNAVAILABLE"
-    : nearestHvn !== null && histogram.lastValidClose > nearestHvn
-      ? "BULLISH"
-      : nearestHvn !== null && histogram.lastValidClose < nearestHvn
-        ? "BEARISH"
-        : "NEUTRAL";
+  const bias: VolumeProfileBias =
+    !nodes.available || !histogram.available
+      ? "UNAVAILABLE"
+      : topHvn !== null && histogram.lastValidClose > topHvn
+        ? "BULLISH"
+        : topHvn !== null && histogram.lastValidClose < topHvn
+          ? "BEARISH"
+          : "NEUTRAL";
 
   const data: OverlayDataRecord = {
     bias,
     available: nodes.available,
     hvnCount: nodes.hvnNodes.length,
     lvnCount: nodes.lvnNodes.length,
-    topHvnPrice: nearestHvn,
-    topLvnPrice: nearestLvn,
+    topHvnPrice: topHvn,
+    topLvnPrice: topLvn,
     hvnThreshold: nodes.available ? nodes.hvnThreshold : null,
     lvnThreshold: nodes.available ? nodes.lvnThreshold : null,
   };
@@ -280,11 +309,10 @@ export function toVolumeNodeOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "VOLUME_PROFILE_ENGINE",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(frame),
     data,
   };
 }

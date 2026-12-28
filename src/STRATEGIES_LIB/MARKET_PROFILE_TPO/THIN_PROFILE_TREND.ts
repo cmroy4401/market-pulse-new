@@ -44,6 +44,7 @@ import type {
   StrategyNeutralResult,
   StructuralOverlayPayload,
 } from "../CORE";
+import { sliceFeatureFrame } from "../CORE";
 import type {
   BShapeConfigPatch,
   BShapeDetectionResult,
@@ -57,6 +58,7 @@ import { detectDShapeBalance } from "./D_SHAPE_BALANCE";
 import type {
   InitialBalanceConfigPatch,
   InitialBalanceResult,
+  TpoDayType,
 } from "./INITIAL_BALANCE_EXT";
 import { computeInitialBalanceExt } from "./INITIAL_BALANCE_EXT";
 import type {
@@ -66,7 +68,6 @@ import type {
 import { detectPShapeBullish } from "./P_SHAPE_BULLISH";
 import type {
   TpoBalanceState,
-  TpoDayType,
   TpoDistributionConfigPatch,
   TpoDistributionResult,
 } from "./TPO_DISTRIBUTION_ENGINE";
@@ -163,6 +164,22 @@ function resolveThinConfig(patch?: ThinProfileConfigPatch): ThinProfileConfig {
     maxAvgTposPerRow: avg,
   };
 }
+function resolveLastFiniteTimestampMs(
+  frame: FeatureFrame,
+  endIndex?: number
+): number {
+  const n = frame.length;
+  const upper =
+    endIndex !== undefined && Number.isFinite(endIndex)
+      ? Math.max(0, Math.min(n, Math.trunc(endIndex)))
+      : n;
+  for (let i = upper - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 /**
  * Evaluates whether a TPO session forms an elongated thin-profile trend day
  * using single-print ratio, IB extension multiple, TPO density, and close
@@ -191,19 +208,20 @@ export function detectThinProfileTrend(
 
   const singlePrintRatio = tpo.singlePrintCount / tpo.rowCount;
   const avgTposPerRow = tpo.totalTpos / tpo.rowCount;
-  const extensionMultiple = ib.available ? ib.extMultiple : 1;
+  const extensionMultiple = ib.available ? ib.extMultiple : 0;
 
   const span = tpo.maxPrice - tpo.minPrice;
   const closeLocationPct =
     span > 0 ? clamp01((tpo.lastValidClose - tpo.minPrice) / span) : 0.5;
 
   const spOk = singlePrintRatio >= cfg.minSinglePrintRatio;
-  const extOk = extensionMultiple >= cfg.minExtensionMultiple;
+  // Fail closed when Initial Balance is unavailable.
+  const extOk = ib.available && extensionMultiple >= cfg.minExtensionMultiple;
   const densityOk = avgTposPerRow <= cfg.maxAvgTposPerRow;
   const detected = spOk && extOk && densityOk;
 
   const spScore = clamp01(singlePrintRatio / Math.max(cfg.minSinglePrintRatio * 2, 0.01));
-  const extScore = clamp01((extensionMultiple - 1) / 2);
+  const extScore = ib.available ? clamp01((extensionMultiple - 1) / 2) : 0;
   const densityScore = clamp01(1 - avgTposPerRow / Math.max(cfg.maxAvgTposPerRow * 2, 1));
   const strength = clamp01(0.4 * spScore + 0.35 * extScore + 0.25 * densityScore);
 
@@ -211,9 +229,11 @@ export function detectThinProfileTrend(
     ? "THIN_TREND_PROFILE_CONFIRMED"
     : !spOk
       ? "SINGLE_PRINTS_LOW"
-      : !extOk
-        ? "IB_EXTENSION_LOW"
-        : "TPO_DENSITY_TOO_HIGH";
+      : !ib.available
+        ? "IB_UNAVAILABLE"
+        : !extOk
+          ? "IB_EXTENSION_LOW"
+          : "TPO_DENSITY_TOO_HIGH";
 
   return {
     available: true,
@@ -275,6 +295,8 @@ export function toMarketProfileTpoOverlayPayload(
     ibLow: ib.available ? ib.ibLow : null,
     ibComplete: ib.ibComplete,
     singlePrintCount: tpo.singlePrintCount,
+    closeLocationPct: thin.available ? thin.closeLocationPct : null,
+    strength: thin.available ? thin.strength : null,
     thinTrendDetected: thin.detected,
     pShapeDetected: pShape.detected,
     bShapeDetected: bShape.detected,
@@ -285,11 +307,13 @@ export function toMarketProfileTpoOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "MARKET_PROFILE_TPO",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(
+      frame,
+      tpo.available ? tpo.endIndex : undefined
+    ),
     data,
   };
 }
@@ -312,7 +336,21 @@ export function createMarketProfileTpoOverlayDescriptor(
     evaluate: (
       ctx: StrategyContext
     ): StructuralOverlayPayload | StrategyNeutralResult => {
-      const frame = ctx.frame;
+      const parentFrame = ctx.frame;
+      if (parentFrame.length === 0) {
+        return {
+          kind: "NONE",
+          id,
+          asOfMs: 0,
+          reason: "TPO_SESSION_UNAVAILABLE",
+        };
+      }
+
+      const evalEnd = Number.isFinite(ctx.evalIndex)
+        ? Math.max(1, Math.min(parentFrame.length, Math.trunc(ctx.evalIndex) + 1))
+        : parentFrame.length;
+      const frame = sliceFeatureFrame(parentFrame, 0, evalEnd);
+
       const ext = ctx as MarketProfileTpoContext;
       const cfg = ext.marketProfileTpo;
 
@@ -325,9 +363,7 @@ export function createMarketProfileTpoOverlayDescriptor(
         return {
           kind: "NONE",
           id,
-          symbol: ctx.symbol,
-          timeframe: ctx.timeframe,
-          asOfMs: ctx.asOfMs,
+          asOfMs: resolveLastFiniteTimestampMs(frame),
           reason: "TPO_SESSION_UNAVAILABLE",
         };
       }

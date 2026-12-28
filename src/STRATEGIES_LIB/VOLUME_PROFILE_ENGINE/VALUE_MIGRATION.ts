@@ -24,9 +24,9 @@
  *   None (100% pure, deterministic, stateless engine).
  *
  * CONNECTED MODULES:
- *   - Upstream: `../CORE` (`FeatureFrame`, `IST_SESSION_CONSTANTS`,
- *     `StructuralOverlayPayload`, `OverlayDataRecord`),
- *     `VPVR_HISTOGRAM_ENGINE.ts` (#15), `VAH_VAL_BOUNDS.ts` (#16)
+ *   - Upstream: `../CORE` (`FeatureFrame`, `StructuralOverlayPayload`,
+ *     `OverlayDataRecord`), `VPVR_HISTOGRAM_ENGINE.ts` (#15),
+ *     `VAH_VAL_BOUNDS.ts` (#16)
  *   - Downstream: `FRESHNESS_TRACKER.ts` (#19), `index.ts` (#20)
  * ============================================================================
  */
@@ -111,6 +111,14 @@ interface DayRange {
   readonly endIndex: number;
 }
 
+function resolveLastFiniteTimestampMs(frame: FeatureFrame): number {
+  for (let i = frame.length - 1; i >= 0; i -= 1) {
+    const ts = frame.timestampsMs[i];
+    if (Number.isFinite(ts) && ts > 0) return ts;
+  }
+  return 0;
+}
+
 function collectValidIstSessions(frame: FeatureFrame): DayRange[] {
   const n = frame.length;
   const dayKeys = frame.istDayKeys;
@@ -118,9 +126,7 @@ function collectValidIstSessions(frame: FeatureFrame): DayRange[] {
     return [];
   }
 
-  const ranges: DayRange[] = [];
-  let activeDay = 0;
-  let activeStart = -1;
+  const byDay = new Map<number, { startIndex: number; endIndex: number }>();
 
   for (let i = 0; i < n; i += 1) {
     const dk = dayKeys[i];
@@ -129,29 +135,23 @@ function collectValidIstSessions(frame: FeatureFrame): DayRange[] {
       continue;
     }
 
-    if (activeStart === -1) {
-      activeDay = dk;
-      activeStart = i;
-    } else if (dk !== activeDay) {
-      ranges.push({
-        dayKey: activeDay,
-        startIndex: activeStart,
-        endIndex: i,
-      });
-      activeDay = dk;
-      activeStart = i;
+    const existing = byDay.get(dk);
+    if (!existing) {
+      byDay.set(dk, { startIndex: i, endIndex: i + 1 });
+    } else if (i + 1 > existing.endIndex) {
+      existing.endIndex = i + 1;
     }
   }
 
-  if (activeStart !== -1) {
-    ranges.push({
-      dayKey: activeDay,
-      startIndex: activeStart,
-      endIndex: n,
-    });
-  }
-
-  return ranges;
+  const keys = Array.from(byDay.keys()).sort((a, b) => a - b);
+  return keys.map((dayKey) => {
+    const span = byDay.get(dayKey)!;
+    return {
+      dayKey,
+      startIndex: span.startIndex,
+      endIndex: span.endIndex,
+    };
+  });
 }
 
 function buildSessionSnapshot(
@@ -163,7 +163,8 @@ function buildSessionSnapshot(
     frame,
     cfg.histogram,
     range.startIndex,
-    range.endIndex
+    range.endIndex,
+    range.dayKey
   );
   if (!hist.available || hist.totalVolume <= 0) {
     return null;
@@ -185,6 +186,17 @@ function buildSessionSnapshot(
     valueArea: va,
   };
 }
+
+function isHigherBias(
+  prev: SessionValueAreaSnapshot,
+  curr: SessionValueAreaSnapshot
+): boolean {
+  if (curr.poc !== prev.poc) return curr.poc > prev.poc;
+  const currMid = (curr.vah + curr.val) * 0.5;
+  const prevMid = (prev.vah + prev.val) * 0.5;
+  return currMid > prevMid;
+}
+
 function classifyMigration(
   prev: SessionValueAreaSnapshot,
   curr: SessionValueAreaSnapshot,
@@ -213,13 +225,14 @@ function classifyMigration(
     return { migration: "INSIDE_PREVIOUS", overlapRatio };
   }
 
+  const higher = isHigherBias(prev, curr);
   if (overlapRatio <= overlapTolerancePct) {
-    return curr.poc >= prev.poc
+    return higher
       ? { migration: "HIGHER_VALUE", overlapRatio }
       : { migration: "LOWER_VALUE", overlapRatio };
   }
 
-  return curr.poc >= prev.poc
+  return higher
     ? { migration: "OVERLAPPING_HIGHER", overlapRatio }
     : { migration: "OVERLAPPING_LOWER", overlapRatio };
 }
@@ -299,7 +312,11 @@ export function computeValueMigration(
     };
   }
 
-  const classified = classifyMigration(prevSnap, currSnap, cfg.overlapTolerancePct);
+  const classified = classifyMigration(
+    prevSnap,
+    currSnap,
+    cfg.overlapTolerancePct
+  );
   const bias = mapMigrationToBias(classified.migration);
 
   return {
@@ -322,8 +339,8 @@ export function toValueMigrationOverlayPayload(
   id: string = "VALUE_MIGRATION",
   name: string = "Value Area Migration"
 ): StructuralOverlayPayload {
-  const curr = result.currentSession;
-  const prev = result.previousSession;
+  const curr = result.available ? result.currentSession : null;
+  const prev = result.available ? result.previousSession : null;
 
   const data: OverlayDataRecord = {
     bias: result.bias,
@@ -342,11 +359,10 @@ export function toValueMigrationOverlayPayload(
     kind: "OVERLAY",
     id,
     name,
-    category: "OVERLAY",
     overlayType: "VOLUME_PROFILE_ENGINE",
     symbol: frame.symbol,
     timeframe: frame.timeframe,
-    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    asOfMs: resolveLastFiniteTimestampMs(frame),
     data,
   };
 }

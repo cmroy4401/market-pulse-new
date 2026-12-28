@@ -1,115 +1,177 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_INSIDE_DAY.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_INSIDE_DAY.ts
- * INSIDE-DAY BREAKOUT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Inside-Day breakout and breakdown swing signals using
+ *   `insideBar(sliced, { respectSessionBreaks: false })` on `barIndex - 1`,
+ *   triggering on a fresh close outside the mother bar with ATR-buffered SL.
  *
- * Single Responsibility: Evaluates Inside-Day Breakout strategy over vectorized
- * daily/swing FeatureFrame typed buffers. Identifies contraction where the prior
- * session was an Inside Bar completely engulfed within its mother bar (insidePrev[i]),
- * followed by a breakout expansion where the current day closes above the mother
- * bar high (h2[i]), confirming macro uptrend momentum (200 SMA/EMA), institutional
- * volume participation (> 1.2x 20-day avg volume), finite price checks, and a
- * structural dual-anchor stop-loss placed below the lower of inside bar and mother
- * bar with an ATR safety clamp.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingInsideDayConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Inside Bar Mother-Bar Breakout Pattern.
- *   - Price Action Lab: Dual-anchor structural stop-loss mechanics.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Minimum-width structural SL to avoid micro-stop whipsaws.
+ * EXPORTS:
+ *   - Types: SwingInsideDayConfig, SwingInsideDayConfigPatch
+ *   - Constants: DEFAULT_SWING_INSIDE_DAY_CONFIG
+ *   - Functions: evaluateSwingInsideDay, createSwingInsideDayDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`insideBar`, `atr`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  insideBar,
+  sliceFeatureFrame,
+} from "../../CORE";
 
-/**
- * Evaluates Inside-Day Breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingInside(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 8) {
-    return { signal, stop };
-  }
-
-  // Pre-shift historical values to prevent lookahead bias:
-  // - h2, l2: Mother bar (bar i - 2) extremes
-  // - pl: Inside bar (bar i - 1) low
-  const h2 = shiftArr(f.h, 2);
-  const l2 = shiftArr(f.l, 2);
-  const pl = shiftArr(f.l, 1);
-
-  for (let i = 3; i < n; i++) {
-    const motherHigh = h2[i];
-    const motherLow = l2[i];
-    const insideLow = pl[i];
-
-    // 1. Finite Level Guard: Mother bar and inside bar levels must be valid and positive
-    if (
-      !Number.isFinite(motherHigh) ||
-      !Number.isFinite(motherLow) ||
-      !Number.isFinite(insideLow) ||
-      motherHigh <= motherLow
-    ) {
-      continue;
-    }
-
-    // 2. Inside Day Setup Gate: Prior bar (i - 1) must be a confirmed Inside Bar
-    if (f.insidePrev[i] !== 1) {
-      continue;
-    }
-
-    // 3. Mother Bar Breakout Trigger: Current daily close must break above the mother bar high
-    if (f.c[i] <= motherHigh) {
-      continue;
-    }
-
-    // 4. Macro Trend Alignment: Must be in confirmed structural uptrend (Price > SMA200, SMA50 >= SMA200)
-    if (f.uptrend[i] !== 1) {
-      continue;
-    }
-
-    // 5. Volume Expansion Guard: Breakout volume must exceed 1.2x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.2 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Confirmed
-    signal[i] = 1;
-
-    // 7. Structural Dual-Anchor SL: Anchored below the lower of inside bar low and mother bar low
-    // with 0.35x ATR buffer, clamped to a minimum 1.2x ATR distance from entry close to eliminate
-    // micro-stop noise whipsaws.
-    const structuralLow = Math.min(insideLow, motherLow);
-    const structuralSl = structuralLow - 0.35 * curAtr;
-    const minDistanceSl = f.c[i] - 1.2 * curAtr;
-    stop[i] = Math.min(structuralSl, minDistanceSl);
-  }
-
-  return { signal, stop };
+export interface SwingInsideDayConfig {
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_INSIDE_DAY',
-  name: 'Inside-day breakout',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingInside,
-});
+export interface SwingInsideDayConfigPatch {
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_INSIDE_DAY_CONFIG: SwingInsideDayConfig =
+  Object.freeze({
+    slAtrBuffer: 0.2,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingInsideDayConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingInsideDay(
+  ctx: StrategyContext,
+  patch?: SwingInsideDayConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_INSIDE_DAY";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 4) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(2, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingInsideDayConfig = {
+    ...DEFAULT_SWING_INSIDE_DAY_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const ibFlags = insideBar(sliced, { respectSessionBreaks: false });
+  if (ibFlags[barIndex - 1] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_PRIOR_INSIDE_DAY" };
+  }
+
+  const motherHigh = sliced.high[barIndex - 2];
+  const motherLow = sliced.low[barIndex - 2];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "ATR_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const prevClose = sliced.close[barIndex - 1];
+  const isLong = close > motherHigh && prevClose <= motherHigh;
+  const isShort = close < motherLow && prevClose >= motherLow;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_INSIDE_DAY_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? motherLow - atrVal * cfg.slAtrBuffer
+      : motherHigh + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Inside Day Breakout",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.75,
+    reasons: [isLong ? "INSIDE_DAY_BREAK_LONG" : "INSIDE_DAY_BREAK_SHORT"],
+    metadata: { motherHigh, motherLow },
+  };
+}
+
+export function createSwingInsideDayDescriptor(
+  patch?: SwingInsideDayConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_INSIDE_DAY",
+    name: "Inside Day Breakout",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingInsideDay(ctx, patch),
+  };
+}

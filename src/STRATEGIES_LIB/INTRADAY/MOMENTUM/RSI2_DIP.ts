@@ -1,95 +1,194 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/RSI2_DIP.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/RSI2_DIP.ts
- * CONNORS RSI(2) WASHOUT DIP-BUY STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Connors-style RSI(2) extreme dip/pop mean-reversion
+ *   signals inside an `ema` trend filter strictly causally up to `ctx.evalIndex`,
+ *   with ATR structural stops and R:R validation.
  *
- * Single Responsibility: Evaluates Connors RSI(2) washout dip-buy strategy over 
- * vectorized FeatureFrame typed buffers. Triggers when the 2-period RSI dips below 
- * extreme thresholds (< 10) on the prior bar, validating macro trend alignment 
- * (Close > EMA50), session window lock (09:20-14:45 IST), bullish rebound confirmation
- * (green candle), and protected 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `Rsi2DipConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: High-frequency mean-reversion algorithm using short-period RSI.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (min(Current Low, 3-Bar Low) - ATR buffer).
+ * EXPORTS:
+ *   - Types: Rsi2DipConfig, Rsi2DipConfigPatch
+ *   - Constants: DEFAULT_RSI2_DIP_CONFIG
+ *   - Functions: evaluateRsi2Dip, createRsi2DipDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`rsi`, `ema`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  shiftArr,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  rsi,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Connors RSI(2) Dip-Buy strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function rsi2Dip(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  const prevRsi2 = shiftArr(f.rsi2, 1);
-
-  for (let i = 1; i < n; i++) {
-    // 1. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const currentRsi2 = f.rsi2[i];
-    const prevRsi2Val = prevRsi2[i];
-    const ema50Val = f.ema50[i];
-
-    // 2. Valid Levels Guard: RSI2 and EMA50 must be finite
-    if (
-      !Number.isFinite(currentRsi2) ||
-      !Number.isFinite(prevRsi2Val) ||
-      !Number.isFinite(ema50Val) ||
-      ema50Val <= 0
-    ) {
-      continue;
-    }
-
-    // 3. Washout Dip Guard: Prior bar RSI(2) must be in extreme oversold territory (< 10)
-    if (prevRsi2Val >= 10) continue;
-
-    // 4. Macro Trend Alignment: Price must be strictly above the 50 EMA.
-    // (A deep washout in a downtrend is a falling knife, not a dip-buy)
-    if (f.c[i] <= ema50Val) continue;
-
-    // 5. Rebound Confirmation: Close must be green (C > O)
-    if (f.c[i] <= f.o[i]) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 6. Signal Accepted
-    signal[i] = 1;
-
-    // 7. Fixed Protected Initial SL: min(Current Low, 3-Bar Low) - (0.15 * ATR)
-    const refSlBase = Math.min(f.l[i], low3Val);
-    stop[i] = refSlBase - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface Rsi2DipConfig {
+  readonly rsiPeriod: number;
+  readonly trendEmaPeriod: number;
+  readonly oversoldThreshold: number;
+  readonly overboughtThreshold: number;
+  readonly slAtrMult: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'RSI2_DIP',
-  name: 'RSI2 dip',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: rsi2Dip,
+export interface Rsi2DipConfigPatch {
+  readonly rsiPeriod?: number;
+  readonly trendEmaPeriod?: number;
+  readonly oversoldThreshold?: number;
+  readonly overboughtThreshold?: number;
+  readonly slAtrMult?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_RSI2_DIP_CONFIG: Rsi2DipConfig = Object.freeze({
+  rsiPeriod: 2,
+  trendEmaPeriod: 20,
+  oversoldThreshold: 12,
+  overboughtThreshold: 88,
+  slAtrMult: 0.9,
+  t1R: 1.5,
+  t2R: 2.0,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: Rsi2DipConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateRsi2Dip(
+  ctx: StrategyContext,
+  patch?: Rsi2DipConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "RSI2_DIP";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 21) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: Rsi2DipConfig = { ...DEFAULT_RSI2_DIP_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const rsiSeries = rsi(sliced.close, cfg.rsiPeriod);
+  const emaVal = ema(sliced.close, cfg.trendEmaPeriod)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  const rsiCurr = rsiSeries[barIndex];
+  const rsiPrev = barIndex > 0 ? rsiSeries[barIndex - 1] : rsiCurr;
+  if (
+    !Number.isFinite(rsiCurr) ||
+    !Number.isFinite(rsiPrev) ||
+    !Number.isFinite(emaVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "RSI2_UNAVAILABLE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong =
+    close > emaVal &&
+    rsiPrev <= cfg.oversoldThreshold &&
+    rsiCurr > rsiPrev;
+  const isShort =
+    close < emaVal &&
+    rsiPrev >= cfg.overboughtThreshold &&
+    rsiCurr < rsiPrev;
+
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_RSI2_EXTREME" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "RSI(2) Dip / Pop",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.72,
+    reasons: [direction === "LONG" ? "RSI2_OVERSOLD_RECLAIM" : "RSI2_OVERBOUGHT_REJECT"],
+    metadata: { rsi2: rsiCurr, ema: emaVal },
+  };
+}
+
+export function createRsi2DipDescriptor(
+  patch?: Rsi2DipConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "RSI2_DIP",
+    name: "RSI(2) Dip / Pop",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateRsi2Dip(ctx, patch),
+  };
+}

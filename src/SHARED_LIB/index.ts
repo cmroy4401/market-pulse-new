@@ -1,33 +1,466 @@
 // src/SHARED_LIB/index.ts
-
 /**
  * ============================================================================
- * CENTRAL SHARED LIBRARY MAIN BARREL EXPORT
- * Single Responsibility: Conflict-free single entry point re-exporting all 7
- * SHARED_LIB sub-barrels (SESSION, FORMAT, ERRORS, THEME, LOGOS, HOOKS,
- * CHROME_UI).
- * Rule: Outer modules MUST import shared utilities/UI via `@/SHARED_LIB` or
- * `../SHARED_LIB` (never deep-import internal sub-files).
+ * FILE: src/SHARED_LIB/index.ts — STEP 02 (FILE 37/37)
+ * CENTRAL SHARED LIBRARY ROOT BARREL (EXPLICIT TREE-SHAKEABLE FACADE)
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Expose the complete, collision-free public API of `src/SHARED_LIB/` across
+ *   all 7 sub-barrels in strict bottom-up acyclic order (pure utilities first,
+ *   React/DOM hooks and UI chrome last):
+ *     - Replaces all 7 legacy `export *` wildcards with explicit named value
+ *       and `export type` re-exports to prevent silent symbol leaks and TS2308
+ *       collisions.
+ *     - Strict value vs. `export type` separation for `isolatedModules` and
+ *       `verbatimModuleSyntax` compatibility under TypeScript 5.8.
+ *     - Zero runtime statements, zero CSS imports, zero `default` re-exports,
+ *       and zero deep sub-file bypass imports so Vite 8 tree-shakes cleanly
+ *       with `"sideEffects": ["*.css"]`.
+ *     - Single-source ownership: `DataError` (class) is exported once as a
+ *       value/type binding; `ThemeMode` is sourced once from `./THEME`;
+ *       `PageAction`, `PageExplanation`, and `PageTerm` come solely from
+ *       `./CHROME_UI` (`PAGE_INFO_CONTENT`).
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  7 sub-barrels under `src/SHARED_LIB/`: `./SESSION`, `./FORMAT`,
+ *              `./ERRORS`, `./THEME`, `./LOGOS`, `./HOOKS`, `./CHROME_UI`.
+ *   - Exports: 267 runtime exports (constants, pure helpers, error class,
+ *              providers, icons, hooks, and UI primitives) and 104 TypeScript
+ *              type exports.
+ *   - State:   Stateless pure re-export facade (zero module-level state).
+ *
+ * Connected Modules:
+ *   - Re-exports: `./SESSION`, `./FORMAT`, `./ERRORS`, `./THEME`, `./LOGOS`,
+ *                 `./HOOKS`, `./CHROME_UI`.
+ *   - Used by:    `src/STRATEGIES_LIB/`, `src/HEADER_SHELL/`,
+ *                 `src/PROFILE_PAGE/`, `src/AI_AGENTS/`,
+ *                 `src/INTRADAY_BOOSTER/`, `src/STOCKS_TAB/`,
+ *                 `src/CHART_PAGE/`, and root app entry files.
  * ============================================================================
  */
 
-// 01. NSE Market Calendar & Intraday Session Engine (CAS 15:40, Muhurat, Holidays)
-export * from './SESSION';
+/* ── 1. NSE Market Calendar & Intraday Session Engine (./SESSION) ────────── */
 
-// 02. Number Formatters, IST Time Formatters, Build-Up Classifier & Market Vocabulary
-export * from './FORMAT';
+export {
+  getIstDateInt,
+  getIstWeekday,
+  isMarketHoliday,
+  isMuhuratTradingDay,
+  isTradingDay,
+  getPreviousTradingDay,
+  getShiftedTradingDateStr,
+  MARKET_OPEN_MINUTE,
+  LEGACY_CLOSE_MINUTE,
+  CAS_EFFECTIVE_DATE,
+  CAS_EFFECTIVE_DATE_INT,
+  CAS_PHASE1_START_MINUTE,
+  CAS_PHASE1_END_MINUTE,
+  CAS_PHASE1_CLOSE_MINUTE,
+  REVISED_CAS_EFFECTIVE_DATE,
+  REVISED_CAS_EFFECTIVE_DATE_INT,
+  CAS_START_MINUTE,
+  CAS_END_MINUTE,
+  DERIVATIVES_CLOSE_MINUTE,
+  INDEX_EXPIRY_CLOSE_MINUTE,
+  MARKET_CLOSE_MINUTE,
+  MUHURAT_OPEN_MINUTE,
+  MUHURAT_CLOSE_MINUTE,
+  normalizeSessionEpochMs,
+  marketParts,
+  getIstMinuteOfDay,
+  marketOpenMinuteFor,
+  marketCloseMinuteFor,
+  isMarketSessionTime,
+  marketSessionBounds,
+  isExpirySettled,
+  filterLiveExpiries,
+  getMarketPhase,
+  marketSessionProgress,
+  getLatestTradingSessionDate,
+  tradingDaysUntil,
+  formatMarketClockTime,
+} from './SESSION';
 
-// 03. Typed Data Error Taxonomy & User-Facing Safe Error Display Models
-export * from './ERRORS';
+export type {
+  MarketPhase,
+  MarketTimeParts,
+  SessionCloseOptions,
+} from './SESSION';
 
-// 04. Zero-Jank Document Theme Engine & React 19 Theme Subscription Hooks
-export * from './THEME';
+/* ── 2. Formatters, Build-Up Classifier & Vocabulary (./FORMAT) ──────────── */
 
-// 05. Underlyings Catalogue Loader, Brand Logo Manifest & StockLogoBadge UI
-export * from './LOGOS';
+export {
+  fmtNum,
+  fmtOiLakh,
+  compactUnits,
+  signedCompactUnits,
+  fmtPrice,
+  fmtTickPrice,
+  fmtLevel,
+  fmtIv,
+  fmtIvChange,
+  fmtGreek,
+  fmtPct,
+  fmtSigned,
+  fmtR,
+  fmtInr,
+  fmtInrCompact,
+  normalizeEpochMs,
+  getISTDateObject,
+  getISTDateTime,
+  formatISTClock,
+  formatIST24hClock,
+  formatISTDate,
+  formatISTShortDateTime,
+  formatISTDateKey,
+  formatLatency,
+  formatRelativeTime,
+  isDomesticSessionOpen,
+  BUILD_UP_NOISE_FLOOR,
+  classifyBuildUp,
+  classify,
+  isBullishBuildUp,
+  isBearishBuildUp,
+  isFreshBuildUp,
+  isUnwindingBuildUp,
+  normalizeBuildUpCode,
+  toBuildUpDisplayLabel,
+  optionSideLabel,
+  OPEN_INTEREST,
+  OI_ABBR,
+  openInterestTitle,
+  GAMMA_EXPOSURE,
+  GEX_ABBR,
+  gammaExposureTitle,
+  IMPLIED_VOLATILITY,
+  IV_ABBR,
+  impliedVolatilityTitle,
+  ATM_IMPLIED_VOLATILITY,
+  ATM_IV_ABBR,
+  atmIvTitle,
+  BUILDUP_TERMS,
+  getBuildUpTerm,
+  buildUpName,
+  buildUpWord,
+  buildUpNameLower,
+  buildUpCode,
+  buildUpTip,
+  buildUpTone,
+  buildUpOiDir,
+  strikeLabel,
+  contractLabel,
+  ADVISORY_PATTERNS,
+  findAdvisoryPhrase,
+  isDescriptiveCopy,
+} from './FORMAT';
 
-// 06. Shared React Hooks (MediaQuery, FitScrollerHeight, Modal Dialog, OutsideDismiss)
-export * from './HOOKS';
+export type {
+  GreekKind,
+  BuildUpCode,
+  BuildUp,
+  BuildUpDisplayLabel,
+  BuildUpWindow,
+  BuildUpNoiseFloor,
+  VocabularyCase,
+  BuildUpTone,
+  BuildUpOiDir,
+  OptionSideLabelOptions,
+  BuildUpTerm,
+  AdvisoryPatternRule,
+  AdvisoryMatch,
+} from './FORMAT';
+/* ── 3. Typed Data Errors & Safe User-Facing Copy (./ERRORS) ─────────────── */
 
-// 07. Shared Design-System Chrome UI (IconsProvider, Button, CapsuleSegmented, ThemeToggle, PageBar, PageInfo)
-export * from './CHROME_UI';
+export {
+  DATA_ERROR_CODES,
+  DATA_ERROR_META,
+  DataError,
+  isDataErrorCode,
+  isDataError,
+  getDataErrorMeta,
+  isRetryableErrorCode,
+  isRetryableError,
+  isAbortDataError,
+  isAuthDataError,
+  isRateLimitDataError,
+  getErrorFingerprint,
+  classifyHttpStatus,
+  normalizeDataError,
+  createDataError,
+  ERROR_MESSAGES,
+  getSafeErrorMessage,
+  toSafeErrorMessage,
+  shouldSurfaceError,
+  formatSafeErrorText,
+  toErrorDisplayModel,
+} from './ERRORS';
+
+export type {
+  DataErrorCode,
+  DataErrorSeverity,
+  DataErrorCategory,
+  DataErrorMeta,
+  DataErrorOptions,
+  NormalizeDataErrorContext,
+  SerializedDataError,
+  SafeErrorMessage,
+  FormatErrorTextOptions,
+  ErrorDisplayModel,
+} from './ERRORS';
+
+/* ── 4. Zero-Jank Document Theme Engine & Hooks (./THEME) ────────────────── */
+
+export {
+  THEME_STORAGE_KEY,
+  isValidTheme,
+  getTheme,
+  readStoredTheme,
+  subscribeTheme,
+  applyTheme,
+  initTheme,
+  toggleTheme,
+  useTheme,
+  useIsDarkTheme,
+  useThemeController,
+  useInitTheme,
+} from './THEME';
+
+export type {
+  ThemeMode,
+  ThemeController,
+} from './THEME';
+
+/* ── 5. Underlyings Catalogue, Logo Manifest & Badge UI (./LOGOS) ────────── */
+
+export {
+  PINNED_SYMBOLS,
+  HEADER_MARKET_SYMBOLS,
+  loadUnderlyings,
+  getThemeDirectory,
+  getUniverse,
+  getUnderlyingBySymbol,
+  getPinnedUnderlyings,
+  getUnderlyingsByKind,
+  searchUnderlyings,
+  getRecent,
+  pushRecent,
+  clearRecent,
+  LOGO_BASE_PATH,
+  LOGO_MANIFEST_PATH,
+  loadUnderlyingLogos,
+  getLogoEntry,
+  underlyingLogoUrl,
+  markLogoUrlFailed,
+  isLogoUrlFailed,
+  clearFailedLogoUrls,
+  isLogoManifestLoaded,
+  getLogoCount,
+  getLogoManifestVersion,
+  subscribeLogoManifest,
+  getSymbolMonogram,
+  StockLogoBadge,
+} from './LOGOS';
+
+export type {
+  Underlying,
+  ThemeDirectoryEntry,
+  ThemeDirectory,
+  UnderlyingLogoEntry,
+  UnderlyingLogo,
+  StockBadgeSize,
+  StockBadgeRadius,
+  StockLogoBadgeProps,
+} from './LOGOS';
+
+/* ── 6. Shared React & DOM Lifecycle Hooks (./HOOKS) ─────────────────────── */
+
+export {
+  MEDIA_QUERIES,
+  useMediaQuery,
+  useIsMobile,
+  useIsTabletOrBelow,
+  usePrefersReducedMotion,
+  useIsCoarsePointer,
+  useIsHoverCapable,
+  useFitScrollerHeight,
+  useFitHeight,
+  getActiveDialogDepth,
+  useDialog,
+  useOutsideDismiss,
+} from './HOOKS';
+
+export type {
+  FitHeightOptions,
+  UseDialogOptions,
+  OutsideDismissOptions,
+} from './HOOKS';
+/* ── 7. Design-System Chrome UI Primitives & Help Dialog (./CHROME_UI) ───── */
+
+export {
+  OPTICAL_BOLD_BELOW_PX,
+  DEFAULT_ICON_SIZE_PX,
+  UI_ICON_SIZES,
+  UI_ICON_REGISTRY,
+  resolveIconSize,
+  resolveOpticalWeight,
+  UiIconProvider,
+  createUiGlyph,
+  UiIcon,
+  GammaIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  SearchIcon,
+  DragHandleIcon,
+  AddCircleIcon,
+  RemoveCircleIcon,
+  ResetIcon,
+  CloseIcon,
+  GearIcon,
+  AlertTriangleIcon,
+  WavesIcon,
+  ChartBarIcon,
+  InfoCircleIcon,
+  ExternalLinkIcon,
+  CheckMarkIcon,
+  MinusMarkIcon,
+  SunIcon,
+  MoonIcon,
+  RefreshIcon,
+  FilterIcon,
+  SlidersIcon,
+  TrendUpIcon,
+  TrendDownIcon,
+  EyeIcon,
+  EyeOffIcon,
+  CopyIcon,
+  MenuIcon,
+  BUTTON_SIZE_CLASS_MAP,
+  BUTTON_INTENTS,
+  resolveButtonState,
+  buildButtonClassName,
+  composeButtonRefs,
+  composeEventHandlers,
+  useButtonGroupDefaults,
+  ButtonGroupProvider,
+  Button,
+  CAPSULE_SEGMENTED_SIZE_CLASS_MAP,
+  CAPSULE_SEGMENTED_INTENTS,
+  extractOptionLabelText,
+  resolveNextOptionIndex,
+  computeThumbMetrics,
+  computeOverflowEdges,
+  buildSegmentedClassName,
+  resolveOptionRoleProps,
+  CapsuleSegmented,
+  THEME_TOGGLE_SIZES,
+  THEME_TOGGLE_VARIANTS,
+  THEME_TOGGLE_KNOB_ICON_PX,
+  THEME_TOGGLE_SLOT_ICON_PX,
+  resolveNextTheme,
+  buildThemeToggleClassName,
+  buildThemeToggleAriaLabel,
+  buildThemeToggleTitle,
+  canUseViewTransition,
+  ThemeToggle,
+  PAGE_BAR_SURFACES,
+  PAGE_BAR_DENSITIES,
+  normalizeRoutePath,
+  isSameRoutePath,
+  sanitizeSafeHref,
+  buildBreadcrumbTrail,
+  resolveMobileBackTarget,
+  buildPageBarClassName,
+  PageBar,
+  GLOSSARY_TERMS,
+  PAGE_EXPLANATIONS,
+  normalizeLookupKey,
+  pageTerm,
+  searchGlossaryTerms,
+  tokenizeHighlightSpans,
+  mergePageTerms,
+  resolveExplanationMeta,
+  getPageExplanation,
+  listPageExplanationKeys,
+  getAllGlossaryTerms,
+  PAGE_INFO_SECTIONS,
+  PHONE_VISIBLE_TERMS,
+  SHEET_DISMISS_DISTANCE_PX,
+  SHEET_DISMISS_VELOCITY_PX_MS,
+  buildDialogSections,
+  computeBodyScrollEdges,
+  computeSheetSwipeOutcome,
+  formatSearchResultSummary,
+  PageInfoDialog,
+  PageInfo,
+} from './CHROME_UI';
+
+export type {
+  UiIconSizeToken,
+  UiIconSize,
+  UiIconProps,
+  UiIconProviderProps,
+  UiIconName,
+  UiIconComponentProps,
+  ButtonSize,
+  ButtonIntent,
+  ButtonVisualState,
+  ButtonSpinnerPlacement,
+  ButtonGroupDefaults,
+  ButtonGroupProviderProps,
+  ButtonProps,
+  ButtonStateInput,
+  ButtonClassNameInput,
+  CapsuleSegmentedSize,
+  CapsuleSegmentedIntent,
+  CapsuleSegmentedOrientation,
+  CapsuleSegmentedRole,
+  CapsuleSegmentedActivationMode,
+  CapsuleSegmentedOption,
+  CapsuleSegmentedProps,
+  CapsuleThumbMetrics,
+  CapsuleOverflowEdges,
+  CapsuleOptionRoleProps,
+  CapsuleSegmentedClassNameInput,
+  ThumbMeasurementInput,
+  OverflowEdgesInput,
+  NextOptionDirectionOptions,
+  ThemeToggleSize,
+  ThemeToggleVariant,
+  ThemeToggleSource,
+  ThemeToggleLabelPosition,
+  ThemeToggleSizeMap,
+  ThemeToggleProps,
+  ThemeToggleClassNameInput,
+  PageBarSurface,
+  PageBarDensity,
+  PageBarElement,
+  PageBarCrumb,
+  ResolvedPageBarCrumb,
+  PageBarBackTarget,
+  PageBarClassNameInput,
+  PageBarProps,
+  BreadcrumbTrailInput,
+  MobileBackTargetInput,
+  PageTone,
+  GlossaryCategory,
+  GlossaryRecord,
+  GlossaryTermId,
+  PageTerm,
+  PageTermOptions,
+  PageLegendChip,
+  PageAction,
+  PageExplanation,
+  PageExplanationKey,
+  HighlightSpan,
+  PageExplanationMeta,
+  PageInfoSection,
+  BodyScrollEdges,
+  BodyScrollInput,
+  SheetSwipeInput,
+  SheetSwipeOutcome,
+  PageInfoDialogProps,
+  PageInfoProps,
+} from './CHROME_UI';

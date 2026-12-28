@@ -1,0 +1,116 @@
+// src/STRATEGIES_LIB/SWING/PULLBACK/index.ts
+/**
+ * ============================================================================
+ * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/index.ts
+ * ============================================================================
+ * SINGLE RESPONSIBILITY:
+ *   Explicit barrel exporting all 7 swing pullback strategy configs, patches,
+ *   defaults, evaluators, descriptor factories, and the frozen
+ *   `SWING_PULLBACK_DESCRIPTORS` registry array with zero collisions.
+ *
+ * INPUTS:
+ *   - Modules #1-#7 inside `src/STRATEGIES_LIB/SWING/PULLBACK/`
+ *
+ * EXPORTS:
+ *   - All explicit types & values from `SWING_3_DOWN_DAYS` through
+ *     `SWING_SUPERTREND_FLIP`
+ *   - `SWING_PULLBACK_DESCRIPTORS`
+ *
+ * IN-MEMORY STATE:
+ *   None (pure barrel module).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `./SWING_3_DOWN_DAYS` through `./SWING_SUPERTREND_FLIP`,
+ *     `../../CORE`
+ *   - Downstream: `../index.ts`, `src/STRATEGIES_LIB/index.ts`
+ * ============================================================================
+ */
+import type { SignalStrategyDescriptor } from "../../CORE";
+import { createSwing3DownDaysDescriptor } from "./SWING_3_DOWN_DAYS";
+import { createSwingBbLowReversionDescriptor } from "./SWING_BB_LOW_REVERSION";
+import { createSwingMacdCrossPosDescriptor } from "./SWING_MACD_CROSS_POS";
+import { createSwingPullback20Descriptor } from "./SWING_PULLBACK_20";
+import { createSwingPullback50Descriptor } from "./SWING_PULLBACK_50";
+import { createSwingRsi2DipDescriptor } from "./SWING_RSI2_DIP";
+import { createSwingSupertrendFlipDescriptor } from "./SWING_SUPERTREND_FLIP";
+
+export type {
+  Swing3DownDaysConfig,
+  Swing3DownDaysConfigPatch,
+} from "./SWING_3_DOWN_DAYS";
+export {
+  DEFAULT_SWING_3_DOWN_DAYS_CONFIG,
+  evaluateSwing3DownDays,
+  createSwing3DownDaysDescriptor,
+} from "./SWING_3_DOWN_DAYS";
+
+export type {
+  SwingBbLowReversionConfig,
+  SwingBbLowReversionConfigPatch,
+} from "./SWING_BB_LOW_REVERSION";
+export {
+  DEFAULT_SWING_BB_LOW_REVERSION_CONFIG,
+  evaluateSwingBbLowReversion,
+  createSwingBbLowReversionDescriptor,
+} from "./SWING_BB_LOW_REVERSION";
+
+export type {
+  SwingMacdCrossPosConfig,
+  SwingMacdCrossPosConfigPatch,
+} from "./SWING_MACD_CROSS_POS";
+export {
+  DEFAULT_SWING_MACD_CROSS_POS_CONFIG,
+  evaluateSwingMacdCrossPos,
+  createSwingMacdCrossPosDescriptor,
+} from "./SWING_MACD_CROSS_POS";
+
+export type {
+  SwingPullback20Config,
+  SwingPullback20ConfigPatch,
+} from "./SWING_PULLBACK_20";
+export {
+  DEFAULT_SWING_PULLBACK_20_CONFIG,
+  evaluateSwingPullback20,
+  createSwingPullback20Descriptor,
+} from "./SWING_PULLBACK_20";
+
+export type {
+  SwingPullback50Config,
+  SwingPullback50ConfigPatch,
+} from "./SWING_PULLBACK_50";
+export {
+  DEFAULT_SWING_PULLBACK_50_CONFIG,
+  evaluateSwingPullback50,
+  createSwingPullback50Descriptor,
+} from "./SWING_PULLBACK_50";
+
+export type {
+  SwingRsi2DipConfig,
+  SwingRsi2DipConfigPatch,
+} from "./SWING_RSI2_DIP";
+export {
+  DEFAULT_SWING_RSI2_DIP_CONFIG,
+  evaluateSwingRsi2Dip,
+  createSwingRsi2DipDescriptor,
+} from "./SWING_RSI2_DIP";
+
+export type {
+  SwingSupertrendFlipConfig,
+  SwingSupertrendFlipConfigPatch,
+} from "./SWING_SUPERTREND_FLIP";
+export {
+  DEFAULT_SWING_SUPERTREND_FLIP_CONFIG,
+  evaluateSwingSupertrendFlip,
+  createSwingSupertrendFlipDescriptor,
+} from "./SWING_SUPERTREND_FLIP";
+
+export const SWING_PULLBACK_DESCRIPTORS: readonly SignalStrategyDescriptor[] =
+  Object.freeze([
+    createSwing3DownDaysDescriptor(),
+    createSwingBbLowReversionDescriptor(),
+    createSwingMacdCrossPosDescriptor(),
+    createSwingPullback20Descriptor(),
+    createSwingPullback50Descriptor(),
+    createSwingRsi2DipDescriptor(),
+    createSwingSupertrendFlipDescriptor(),
+  ]);

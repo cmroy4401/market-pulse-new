@@ -1,0 +1,88 @@
+/* src/STYLES_LIB/PIXEL_CLEAN.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/PIXEL_CLEAN.css — STEP 02B (FILE 12/13)
+ * FINAL PIXEL-CLEAN RENDER AUTHORITY, WEIGHT CAP & CONTRAST/PRINT GUARDS
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Serve as the final unlayered pixel-cleanup tail before `index.css`
+ *   (Option 1 Hybrid `@layer` contract), preserving crisp header ink and
+ *   weight normalization without adding layout shifts or `!important` bloat:
+ *     - Registers 2 spec-valid `@property` primitives (`--sp-pixel-hairline-w`,
+ *       `--sp-pixel-strong-weight`).
+ *     - Keeps `.chain-side-nav-button` and `.strike-header-button` on full
+ *       strength `--text` ink and caps `#root > .app :is(b, strong)` at `700`
+ *       to match Manrope's 4 shipped faces (`400–700`).
+ *     - Adds `prefers-contrast: more`, `forced-colors: active` system
+ *       keywords, and `@media print` shadow/border polish.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Tokens from `1/13`–`6/13` (`--text`, `--line-strong`).
+ *   - Exports: 2 typed `--sp-pixel-*` primitives and final pixel-edge rules.
+ *   - State:   Pure CSS sheet (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 12/12, unlayered).
+ *   - Paired with: `TYPOGRAPHY.css` (3/13), `MARKET_LEVELS.css` (9/13),
+ *                  `DATA_SURFACE_FINISH.css` (10/13), `COMPAT_GAPS.css` (11/13).
+ * ============================================================================
+ */
+
+/* ── 1. Typed Pixel Primitives ──────────────────────────────────────────── */
+@property --sp-pixel-hairline-w {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 1px;
+}
+
+@property --sp-pixel-strong-weight {
+  syntax: "<integer>";
+  inherits: true;
+  initial-value: 700;
+}
+
+/* ── 2. Chain Section Headers & Bold Weight Cap ─────────────────────────── */
+.app :is(
+  .chain-side-nav-button,
+  .strike-header-button
+) {
+  color: var(--text);
+}
+
+#root > .app :is(b, strong) {
+  font-weight: var(--sp-pixel-strong-weight);
+}
+
+/* ── 3. Increased Contrast Preference (WCAG 2.2 AA+) ──────────────────────── */
+@media (prefers-contrast: more) {
+  .app :is(
+    .chain-side-nav-button,
+    .strike-header-button
+  ) {
+    color: var(--text);
+  }
+}
+
+/* ── 4. Windows High Contrast (Forced Colors) Safety ──────────────────────── */
+@media (forced-colors: active) {
+  .app :is(
+    .chain-side-nav-button,
+    .strike-header-button
+  ) {
+    color: CanvasText;
+  }
+
+  #root > .app :is(b, strong) {
+    color: CanvasText;
+  }
+}
+
+/* ── 5. Clean Institutional Print Polish ──────────────────────────────────── */
+@media print {
+  #root > .app :is(b, strong) {
+    font-weight: 700;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}

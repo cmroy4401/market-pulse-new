@@ -1,121 +1,209 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_VOL_SQUEEZE.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_VOL_SQUEEZE.ts
- * VOLATILITY SQUEEZE BREAKOUT STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric volatility-squeeze release swing breakouts using
+ *   `bollingerBands(sliced.close, 20, 2)`, `keltnerChannels(sliced, 20, 14, 1.5)`,
+ *   and `ttmSqueeze(sliced)` with momentum agreement and structural R:R.
  *
- * Single Responsibility: Evaluates Volatility Squeeze Breakout strategy (John Carter
- * TTM Squeeze / Bollinger Band Compression) over vectorized daily/swing FeatureFrame
- * typed buffers. Identifies extreme multi-day volatility contraction where Bollinger
- * Band Width compresses within 10% of its 120-bar low or compresses inside Keltner
- * Channels, followed by an expansion candle closing above the Upper Bollinger Band (bbu),
- * supported by macro trend alignment (200 SMA/EMA), institutional volume surge (> 1.25x),
- * and protected stop-loss anchored to the Middle Band (20 SMA) with an ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingVolSqueezeConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: TTM Squeeze Volatility Contraction & Expansion System.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Protected mean-reversion baseline (20 SMA) SL with ATR buffer.
+ * EXPORTS:
+ *   - Types: SwingVolSqueezeConfig, SwingVolSqueezeConfigPatch
+ *   - Constants: DEFAULT_SWING_VOL_SQUEEZE_CONFIG
+ *   - Functions: evaluateSwingVolSqueeze, createSwingVolSqueezeDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`bollingerBands`, `keltnerChannels`, `ttmSqueeze`,
+ *     `atr`, `sliceFeatureFrame`, `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  bollingerBands,
+  hasValidStructuralRR,
+  keltnerChannels,
+  sliceFeatureFrame,
+  ttmSqueeze,
+} from "../../CORE";
 
-/**
- * Evaluates Volatility Squeeze Breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingSqueeze(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 25) {
-    return { signal, stop };
-  }
-
-  // Pre-shift 1-bar historical values to prevent lookahead bias
-  const prevBbw = shiftArr(f.bbw, 1);
-  const prevMin = shiftArr(f.bbwMin, 1);
-
-  for (let i = 20; i < n; i++) {
-    const bbuVal = f.bbu[i];
-    const bbmVal = f.bbm[i];
-    const prevBbwVal = prevBbw[i];
-    const prevMinVal = prevMin[i];
-
-    // 1. Finite Level Guard: Bollinger Upper & Middle Bands must be valid numbers
-    if (!Number.isFinite(bbuVal) || !Number.isFinite(bbmVal)) {
-      continue;
-    }
-
-    // 2. Volatility Compression Gate:
-    // Prior bar must be in a confirmed squeeze (BB inside Keltner) OR
-    // Bollinger Band Width must be compressed within 10% of its 120-bar low
-    const isCompressed =
-      f.squeeze[i - 1] === 1 ||
-      (Number.isFinite(prevBbwVal) &&
-        Number.isFinite(prevMinVal) &&
-        prevMinVal > 0 &&
-        prevBbwVal <= prevMinVal * 1.1);
-
-    if (!isCompressed) {
-      continue;
-    }
-
-    // 3. Volatility Expansion Breakout: Daily close must break above the Upper Bollinger Band
-    if (f.c[i] <= bbuVal) {
-      continue;
-    }
-
-    // 4. Macro Trend Alignment: Must be trading above the 200 SMA / broader uptrend
-    const above200 = Number.isFinite(f.sma200[i]) && f.sma200[i] > 0
-      ? f.c[i] > f.sma200[i]
-      : f.uptrend[i] === 1;
-
-    if (!above200) {
-      continue;
-    }
-
-    // 5. Volume Expansion Guard: Ignition bar volume must exceed 1.25x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.25 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Confirmed
-    signal[i] = 1;
-
-    // 7. Protected Initial SL: Anchored to the Middle Band (20 SMA) with a 0.4x ATR safety buffer,
-    // capped at 2.5x ATR to avoid excessive capital risk.
-    if (bbmVal > 0 && bbmVal < f.c[i]) {
-      const baselineSl = bbmVal - 0.4 * curAtr;
-      const cappedSl = f.c[i] - 2.5 * curAtr;
-      stop[i] = Math.max(baselineSl, cappedSl);
-    } else {
-      stop[i] = f.c[i] - 2.2 * curAtr;
-    }
-  }
-
-  return { signal, stop };
+export interface SwingVolSqueezeConfig {
+  readonly bbPeriod: number;
+  readonly bbMult: number;
+  readonly kcEmaPeriod: number;
+  readonly kcAtrPeriod: number;
+  readonly kcMult: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_VOL_SQUEEZE',
-  name: 'Volatility squeeze break',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingSqueeze,
-});
+export interface SwingVolSqueezeConfigPatch {
+  readonly bbPeriod?: number;
+  readonly bbMult?: number;
+  readonly kcEmaPeriod?: number;
+  readonly kcAtrPeriod?: number;
+  readonly kcMult?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_VOL_SQUEEZE_CONFIG: SwingVolSqueezeConfig =
+  Object.freeze({
+    bbPeriod: 20,
+    bbMult: 2,
+    kcEmaPeriod: 20,
+    kcAtrPeriod: 14,
+    kcMult: 1.5,
+    slAtrBuffer: 0.25,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingVolSqueezeConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingVolSqueeze(
+  ctx: StrategyContext,
+  patch?: SwingVolSqueezeConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_VOL_SQUEEZE";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 22) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(1, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingVolSqueezeConfig = {
+    ...DEFAULT_SWING_VOL_SQUEEZE_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const bb = bollingerBands(sliced.close, cfg.bbPeriod, cfg.bbMult);
+  const kc = keltnerChannels(sliced, cfg.kcEmaPeriod, cfg.kcAtrPeriod, cfg.kcMult);
+  const sq = ttmSqueeze(sliced);
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  const bbMid = bb.mid[barIndex];
+  const kcMid = kc.mid[barIndex];
+  const bbUpper = bb.upper[barIndex];
+  const bbLower = bb.lower[barIndex];
+  const mom = sq.momentum[barIndex];
+
+  if (
+    !Number.isFinite(bbMid) ||
+    !Number.isFinite(kcMid) ||
+    !Number.isFinite(bbUpper) ||
+    !Number.isFinite(bbLower) ||
+    !Number.isFinite(mom) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "SQUEEZE_UNAVAILABLE" };
+  }
+
+  const released = sq.squeezeOn[barIndex - 1] === 1 && sq.squeezeOn[barIndex] === 0;
+  if (!released) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_SQUEEZE_RELEASE" };
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = close > bbUpper && mom > 0;
+  const isShort = close < bbLower && mom < 0;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_VOL_SQUEEZE_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(bbMid, kcMid) - atrVal * cfg.slAtrBuffer
+      : Math.max(bbMid, kcMid) + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Volatility Squeeze Breakout",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.8,
+    reasons: [isLong ? "SQUEEZE_LONG_BREAK" : "SQUEEZE_SHORT_BREAK"],
+    metadata: { bbUpper, bbLower, bbMid, kcMid, momentum: mom },
+  };
+}
+
+export function createSwingVolSqueezeDescriptor(
+  patch?: SwingVolSqueezeConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_VOL_SQUEEZE",
+    name: "Volatility Squeeze Breakout",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingVolSqueeze(ctx, patch),
+  };
+}

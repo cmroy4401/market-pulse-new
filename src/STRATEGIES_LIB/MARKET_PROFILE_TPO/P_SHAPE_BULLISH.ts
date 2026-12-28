@@ -1,166 +1,243 @@
 // src/STRATEGIES_LIB/MARKET_PROFILE_TPO/P_SHAPE_BULLISH.ts
-
-import type { LabCandle } from '../CORE/FEATURE_BUILDER';
-import type { TpoReport } from './TPO_DISTRIBUTION_ENGINE';
-
 /**
  * ============================================================================
- * P-SHAPE BULLISH MARKET PROFILE CONFIRMATION ENGINE
+ * FILE: src/STRATEGIES_LIB/MARKET_PROFILE_TPO/P_SHAPE_BULLISH.ts — STEP 03 (#23)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Detects a bullish P-shape TPO profile (narrow lower stem + fat upper bell
+ *   concentration + upper POC position) and outputs flat detection metrics
+ *   (`detected`, `strength`, `pocPositionPct`, `stemRatio`, `reason`) plus
+ *   `StructuralOverlayPayload`. Zero trade boxes, zero UI, zero fake prints.
  *
- * Single Responsibility: Detects P-Shape Profile (top-heavy TPO node +
- * bottom thin single-print buying tail) and evaluates dip-buy confluence.
+ * INPUTS:
+ *   - `FeatureFrame`, `StructuralOverlayPayload`, `OverlayDataRecord` (from `../CORE`)
+ *   - `TpoDistributionResult` (from `TPO_DISTRIBUTION_ENGINE.ts` #21)
+ *   - `PShapeConfigPatch` (`minPocPositionPct`, `maxStemRatio`, `minBellSharePct`)
+ *
+ * EXPORTS:
+ *   - Types: PShapeConfig, PShapeConfigPatch, PShapeDetectionResult
+ *   - Constants: DEFAULT_P_SHAPE_CONFIG
+ *   - Functions: detectPShapeBullish, toPShapeOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless detector).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE`, `TPO_DISTRIBUTION_ENGINE.ts` (#21)
+ *   - Downstream: `B_SHAPE_BEARISH.ts` (#24), `THIN_PROFILE_TREND.ts` (#26),
+ *     `index.ts` (#27)
  * ============================================================================
  */
 
-export interface PShapeAnalysis {
-  isPShape: boolean;
-  buyingTailTop: number | null;
-  pocPrice: number | null;
-  confidencePct: number;
-  description: string;
+import type {
+  FeatureFrame,
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import type {
+  TpoBalanceState,
+  TpoDistributionResult,
+} from "./TPO_DISTRIBUTION_ENGINE";
+
+/** Configuration thresholds for P-shape (upper-distribution) detection. */
+export interface PShapeConfig {
+  readonly minPocPositionPct: number;
+  readonly maxStemRatio: number;
+  readonly minUpperBellSharePct: number;
 }
 
-export interface PShapeSignalResult {
-  triggered: boolean;
-  side: 'CE';
-  entryPrice: number;
-  stopLoss: number;
-  target: number;
-  buyingTailTop: number;
-  reason: string;
+/** Optional partial overrides for `PShapeConfig`. */
+export interface PShapeConfigPatch {
+  readonly minPocPositionPct?: number;
+  readonly maxStemRatio?: number;
+  readonly minUpperBellSharePct?: number;
 }
 
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Typed P-shape structural output (no entry/SL/target/RR fields). */
+export interface PShapeDetectionResult {
+  readonly available: boolean;
+  readonly detected: boolean;
+  readonly strength: number;
+  readonly pocPositionPct: number;
+  readonly stemRatio: number;
+  readonly upperBellSharePct: number;
+  readonly lowerStemSharePct: number;
+  readonly balance: TpoBalanceState;
+  readonly reason: string;
 }
 
-function calcLocalAtr(candles: LabCandle[], period = 14): number {
-  if (!candles || candles.length === 0) return 0;
-  if (candles.length === 1) {
-    return Math.max(candles[0].high - candles[0].low, 1e-6);
-  }
+/** Default structural thresholds for bullish P-shape profiles. */
+export const DEFAULT_P_SHAPE_CONFIG: PShapeConfig = Object.freeze({
+  minPocPositionPct: 0.62,
+  maxStemRatio: 0.55,
+  minUpperBellSharePct: 0.45,
+});
 
-  const start = Math.max(1, candles.length - period);
-  let sum = 0;
-  let count = 0;
-  for (let i = start; i < candles.length; i++) {
-    const cur = candles[i];
-    const prev = candles[i - 1];
-    const tr = Math.max(
-      cur.high - cur.low,
-      Math.abs(cur.high - prev.close),
-      Math.abs(cur.low - prev.close)
-    );
-    if (Number.isFinite(tr) && tr > 0) {
-      sum += tr;
-      count++;
-    }
-  }
-  const last = candles[candles.length - 1];
-  return count > 0 ? sum / count : Math.max(last.high - last.low, 1e-6);
+function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  if (v < 0) return 0;
+  if (v > 1) return 1;
+  return v;
 }
 
-export function analyzePShapeProfile(
-  report: TpoReport | null
-): PShapeAnalysis {
-  if (!report || !report.bins || report.bins.length < 5) {
+function resolvePShapeConfig(patch?: PShapeConfigPatch): PShapeConfig {
+  const d = DEFAULT_P_SHAPE_CONFIG;
+  const minPoc =
+    patch?.minPocPositionPct !== undefined &&
+    Number.isFinite(patch.minPocPositionPct) &&
+    patch.minPocPositionPct > 0 &&
+    patch.minPocPositionPct < 1
+      ? patch.minPocPositionPct
+      : d.minPocPositionPct;
+  const maxStem =
+    patch?.maxStemRatio !== undefined &&
+    Number.isFinite(patch.maxStemRatio) &&
+    patch.maxStemRatio > 0
+      ? patch.maxStemRatio
+      : d.maxStemRatio;
+  const minBell =
+    patch?.minUpperBellSharePct !== undefined &&
+    Number.isFinite(patch.minUpperBellSharePct) &&
+    patch.minUpperBellSharePct > 0 &&
+    patch.minUpperBellSharePct < 1
+      ? patch.minUpperBellSharePct
+      : d.minUpperBellSharePct;
+
+  return {
+    minPocPositionPct: minPoc,
+    maxStemRatio: maxStem,
+    minUpperBellSharePct: minBell,
+  };
+}
+/**
+ * Evaluates whether a `TpoDistributionResult` exhibits a bullish P-shape
+ * (short-covering / upper-bell distribution with a narrow lower stem).
+ */
+export function detectPShapeBullish(
+  tpo: TpoDistributionResult,
+  configPatch?: PShapeConfigPatch
+): PShapeDetectionResult {
+  const cfg = resolvePShapeConfig(configPatch);
+  const rows = tpo.rowCount;
+  const counts = tpo.bucketCounts;
+
+  if (
+    !tpo.available ||
+    rows < 6 ||
+    tpo.totalTpos <= 0 ||
+    tpo.pocIndex < 0 ||
+    counts.length < rows
+  ) {
     return {
-      isPShape: false,
-      buyingTailTop: null,
-      pocPrice: null,
-      confidencePct: 0,
-      description: 'Insufficient TPO bins to classify P-Shape',
+      available: false,
+      detected: false,
+      strength: 0,
+      pocPositionPct: 0,
+      stemRatio: 0,
+      upperBellSharePct: 0,
+      lowerStemSharePct: 0,
+      balance: "UNAVAILABLE",
+      reason: "TPO_UNAVAILABLE",
     };
   }
 
-  const minP = report.bins[0].price;
-  const maxP = report.bins[report.bins.length - 1].price;
-  const range = Math.max(maxP - minP, 1);
-  const pocP = report.tpoPocPrice;
+  const splitIdx = Math.max(1, Math.min(rows - 1, Math.floor(rows * 0.5)));
+  let lowerSum = 0;
+  let upperSum = 0;
+  let lowerRows = 0;
+  let upperRows = 0;
 
-  const pocPosPct = (pocP - minP) / range;
-  const pocInUpperHalf = pocPosPct >= 0.55;
-
-  const lowerThreshold = minP + range * 0.35;
-  let thinTpoCount = 0;
-  let thinTpoBins = 0;
-  let highestThinPx = minP;
-
-  for (let i = 0; i < report.bins.length; i++) {
-    const b = report.bins[i];
-    if (b.price <= lowerThreshold) {
-      thinTpoBins++;
-      if (b.tpoCount <= Math.max(2, Math.floor(report.tpoPocCount * 0.3))) {
-        thinTpoCount++;
-        highestThinPx = Math.max(highestThinPx, b.price);
-      }
-    }
+  for (let i = 0; i < splitIdx; i += 1) {
+    lowerSum += counts[i];
+    lowerRows += 1;
+  }
+  for (let i = splitIdx; i < rows; i += 1) {
+    upperSum += counts[i];
+    upperRows += 1;
   }
 
-  const hasThinTail = thinTpoBins > 0 && thinTpoCount / thinTpoBins >= 0.6;
-  const isPShape = pocInUpperHalf && hasThinTail;
-
-  let confidencePct = 0;
-  if (isPShape) {
-    confidencePct = Math.min(
-      95,
-      Math.round(55 + pocPosPct * 25 + (report.botTailPrice ? 15 : 0))
-    );
+  const total = lowerSum + upperSum;
+  if (total <= 0) {
+    return {
+      available: false,
+      detected: false,
+      strength: 0,
+      pocPositionPct: 0,
+      stemRatio: 0,
+      upperBellSharePct: 0,
+      lowerStemSharePct: 0,
+      balance: "UNAVAILABLE",
+      reason: "EMPTY_TPO_BUCKETS",
+    };
   }
 
-  const buyingTailTop = isPShape ? round2(highestThinPx) : null;
+  const lowerDensity = lowerRows > 0 ? lowerSum / lowerRows : 0;
+  const upperDensity = upperRows > 0 ? upperSum / upperRows : 0;
+  const stemRatio =
+    upperDensity > 0 ? lowerDensity / upperDensity : lowerDensity > 0 ? 1 : 0;
+
+  const upperBellSharePct = upperSum / total;
+  const lowerStemSharePct = lowerSum / total;
+  const pocPositionPct = rows > 1 ? tpo.pocIndex / (rows - 1) : 0.5;
+
+  const pocOk = pocPositionPct >= cfg.minPocPositionPct;
+  const stemOk = stemRatio <= cfg.maxStemRatio;
+  const bellOk = upperBellSharePct >= cfg.minUpperBellSharePct;
+  const detected = pocOk && stemOk && bellOk;
+
+  const pocScore = clamp01(pocPositionPct);
+  const stemScore = clamp01(1 - stemRatio);
+  const bellScore = clamp01(upperBellSharePct);
+  const strength = clamp01(0.4 * pocScore + 0.35 * stemScore + 0.25 * bellScore);
+
+  const reason = detected
+    ? "P_SHAPE_UPPER_BELL_CONFIRMED"
+    : !pocOk
+      ? "POC_NOT_IN_UPPER_ZONE"
+      : !stemOk
+        ? "LOWER_STEM_TOO_THICK"
+        : "UPPER_BELL_SHARE_LOW";
 
   return {
-    isPShape,
-    buyingTailTop,
-    pocPrice: pocP,
-    confidencePct,
-    description: isPShape
-      ? `P-Shape Profile · Buyers in Control · Defense Wall @ ${buyingTailTop}`
-      : 'Not a P-Shape profile',
+    available: true,
+    detected,
+    strength,
+    pocPositionPct,
+    stemRatio,
+    upperBellSharePct,
+    lowerStemSharePct,
+    balance: tpo.balance,
+    reason,
   };
 }
 
-export function evaluatePShapeBuySignal(
-  analysis: PShapeAnalysis,
-  candles: LabCandle[]
-): PShapeSignalResult | null {
-  if (
-    !analysis.isPShape ||
-    !analysis.buyingTailTop ||
-    !candles ||
-    candles.length < 3
-  ) {
-    return null;
-  }
+/** Converts `PShapeDetectionResult` into a flat `StructuralOverlayPayload`. */
+export function toPShapeOverlayPayload(
+  frame: FeatureFrame,
+  result: PShapeDetectionResult,
+  id: string = "P_SHAPE_BULLISH",
+  name: string = "P-Shape Bullish TPO"
+): StructuralOverlayPayload {
+  const data: OverlayDataRecord = {
+    balance: result.balance,
+    available: result.available,
+    shape: result.detected ? "P_SHAPE" : "NONE",
+    detected: result.detected,
+    strength: result.available ? result.strength : null,
+    pocPositionPct: result.available ? result.pocPositionPct : null,
+    stemRatio: result.available ? result.stemRatio : null,
+    reason: result.reason,
+  };
 
-  const tailTop = analysis.buyingTailTop;
-  const last = candles[candles.length - 1];
-  const prev = candles[candles.length - 2];
-  const atr = calcLocalAtr(candles, 14);
-
-  const dippedInTail =
-    last.low <= tailTop + atr * 0.35 && last.low >= tailTop - atr * 1.5;
-  const closedGreen = last.close > last.open && last.close > prev.close;
-
-  if (dippedInTail && closedGreen) {
-    const entryPrice = round2(last.close);
-    const stopLoss = round2(last.low - atr * 0.25);
-    const risk = Math.max(1, entryPrice - stopLoss);
-    const target = round2(entryPrice + risk * 2.2);
-
-    return {
-      triggered: true,
-      side: 'CE',
-      entryPrice,
-      stopLoss,
-      target,
-      buyingTailTop: tailTop,
-      reason: `P-Shape Buy on Dip @ Thin Tail ${tailTop} (Ref SL ${stopLoss})`,
-    };
-  }
-
-  return null;
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "MARKET_PROFILE_TPO",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    data,
+  };
 }

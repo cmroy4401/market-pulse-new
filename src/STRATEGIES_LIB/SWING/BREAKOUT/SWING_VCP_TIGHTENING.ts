@@ -1,115 +1,210 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_VCP_TIGHTENING.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_VCP_TIGHTENING.ts
- * VCP (VOLATILITY CONTRACTION PATTERN) TIGHTENING BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Volatility Contraction Pattern (VCP) breakouts using
+ *   causally confirmed `swingPoints(sliced, k, k)` contractions in trend
+ *   (`sma50` vs `sma200`), zero lookahead, and structural R:R validation.
  *
- * Single Responsibility: Evaluates Mark Minervini's Volatility Contraction
- * Pattern (VCP) breakout strategy on daily/swing FeatureFrame typed buffers.
- * Identifies high-probability swing breakouts where price tightens within a
- * 10-day base (< 3.5x ATR range), consolidates within 10% of 52-week highs (hh252),
- * maintains macro uptrend alignment (200 SMA/EMA), and breaks out past the
- * 10-day high with a > 1.3x 20-day average volume expansion.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingVcpTighteningConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Minervini Trend Template & Volatility Contraction algorithm.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization with zero heap garbage collection.
- *   - LMAX Disruptor: Protected swing stop-loss placed below 10-day base low with ATR buffer.
+ * EXPORTS:
+ *   - Types: SwingVcpTighteningConfig, SwingVcpTighteningConfigPatch
+ *   - Constants: DEFAULT_SWING_VCP_TIGHTENING_CONFIG
+ *   - Functions: evaluateSwingVcpTightening, createSwingVcpTighteningDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`swingPoints`, `sma`, `atr`, `sliceFeatureFrame`,
+ *     `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  rollingMax,
-  rollingMin,
-  shiftArr,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  sliceFeatureFrame,
+  sma,
+  swingPoints,
+} from "../../CORE";
 
-/**
- * Evaluates VCP Tightening Breakout strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingVcp(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 20) {
-    return { signal, stop };
-  }
-
-  // 1. Calculate prior 10-day base extremes (shifted by 1 bar to prevent lookahead)
-  const hh10 = shiftArr(rollingMax(f.h, 10), 1);
-  const ll10 = shiftArr(rollingMin(f.l, 10), 1);
-
-  for (let i = 10; i < n; i++) {
-    const baseHigh = hh10[i];
-    const baseLow = ll10[i];
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 2. Finite Level Guard: Base high, base low, and ATR must be finite and positive
-    if (!Number.isFinite(baseHigh) || !Number.isFinite(baseLow) || baseHigh <= baseLow) {
-      continue;
-    }
-
-    const range10 = baseHigh - baseLow;
-
-    // 3. Volatility Contraction Filter: 10-day base range must be tight (< 3.5x ATR)
-    if (range10 >= 3.5 * curAtr) {
-      continue;
-    }
-
-    // 4. Proximity to 52-Week High (Within 10% of 252-day high / ATH):
-    // On Bullish frame (f.sign > 0): c >= 0.90 * hh252
-    // On Mirrored Bearish frame (f.sign < 0): symmetric distance from negative extreme
-    const hh252Val = f.hh252[i];
-    const isNearHigh = Number.isFinite(hh252Val) && Math.abs(hh252Val) > 1e-6
-      ? f.sign > 0
-        ? f.c[i] >= 0.90 * hh252Val
-        : f.c[i] >= hh252Val - 0.10 * Math.abs(hh252Val)
-      : true;
-
-    if (!isNearHigh) {
-      continue;
-    }
-
-    // 5. Macro Trend Alignment: Must be in structural uptrend (Price > SMA200, SMA50 >= SMA200)
-    if (f.uptrend[i] !== 1) {
-      continue;
-    }
-
-    // 6. Volume Expansion Guard: Breakout candle volume must exceed 1.3x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.3 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    // 7. Base Breakout Trigger: Current candle close must break above the 10-day base high
-    if (f.c[i] <= baseHigh) {
-      continue;
-    }
-
-    // 8. Signal Confirmed
-    signal[i] = 1;
-
-    // 9. Fixed Protected Initial SL: Placed below the 10-day base low with 0.4x ATR safety buffer
-    stop[i] = baseLow - 0.4 * curAtr;
-  }
-
-  return { signal, stop };
+export interface SwingVcpTighteningConfig {
+  readonly pivotK: number;
+  readonly slAtrBuffer: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_VCP_TIGHTENING',
-  name: 'VCP tightening break',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingVcp,
-});
+export interface SwingVcpTighteningConfigPatch {
+  readonly pivotK?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_VCP_TIGHTENING_CONFIG: SwingVcpTighteningConfig =
+  Object.freeze({
+    pivotK: 3,
+    slAtrBuffer: 0.25,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingVcpTighteningConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingVcpTightening(
+  ctx: StrategyContext,
+  patch?: SwingVcpTighteningConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_VCP_TIGHTENING";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const cfg: SwingVcpTighteningConfig = {
+    ...DEFAULT_SWING_VCP_TIGHTENING_CONFIG,
+    ...patch,
+  };
+  const k = Math.max(1, Math.trunc(cfg.pivotK));
+  const len = frame.length;
+  if (len < Math.max(202, k * 2 + 6)) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const sma50 = sma(sliced.close, 50)[barIndex];
+  const sma200 = sma(sliced.close, 200)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(sma50) || !Number.isFinite(sma200) || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
+  }
+
+  const swings = swingPoints(sliced, k, k);
+  const maxConfirmed = barIndex - k;
+  const highs: number[] = [];
+  const lows: number[] = [];
+  let prevH = NaN;
+  let prevL = NaN;
+  for (let i = k; i <= maxConfirmed; i += 1) {
+    const h = swings.swh[i];
+    if (Number.isFinite(h) && h !== prevH) {
+      highs.push(h);
+      prevH = h;
+    }
+    const l = swings.swl[i];
+    if (Number.isFinite(l) && l !== prevL) {
+      lows.push(l);
+      prevL = l;
+    }
+  }
+
+  if (highs.length < 3 || lows.length < 3) {
+    return { kind: "NONE", id, asOfMs, reason: "INSUFFICIENT_VCP_SWINGS" };
+  }
+
+  const n = Math.min(highs.length, lows.length);
+  const r0 = highs[n - 3] - lows[n - 3];
+  const r1 = highs[n - 2] - lows[n - 2];
+  const r2 = highs[n - 1] - lows[n - 1];
+  const contracting = r0 > r1 && r1 > r2 && r2 > 0;
+  if (!contracting) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_VCP_CONTRACTION" };
+  }
+
+  const close = sliced.close[barIndex];
+  const lastHigh = highs[n - 1];
+  const lastLow = lows[n - 1];
+  const isLong = close > sma50 && sma50 > sma200 && close > lastHigh;
+  const isShort = close < sma50 && sma50 < sma200 && close < lastLow;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_VCP_BREAKOUT" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? lastLow - atrVal * cfg.slAtrBuffer
+      : lastHigh + atrVal * cfg.slAtrBuffer;
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "VCP Contraction Breakout",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.79,
+    reasons: [isLong ? "VCP_BREAK_LONG" : "VCP_BREAK_SHORT"],
+    metadata: { r0, r1, r2, lastHigh, lastLow },
+  };
+}
+
+export function createSwingVcpTighteningDescriptor(
+  patch?: SwingVcpTighteningConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_VCP_TIGHTENING",
+    name: "VCP Contraction Breakout",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingVcpTightening(ctx, patch),
+  };
+}

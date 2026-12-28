@@ -92,6 +92,39 @@ export default defineConfig(({ mode }) => {
   const devPort = resolvePort(process.env.PORT, DEFAULT_DEV_PORT);
   const previewPort = resolvePort(process.env.PORT, DEFAULT_PREVIEW_PORT);
 
+  const apiProxy = {
+    // Long-lived SSE stream rule MUST precede `/api` with zero proxy timeout & no buffering.
+    '/api/stream': {
+      target: apiTarget,
+      changeOrigin: true,
+      timeout: 0,
+      proxyTimeout: 0,
+      headers: {
+        'Cache-Control': 'no-cache',
+        'Accept-Encoding': 'identity',
+        'X-Accel-Buffering': 'no',
+      },
+    },
+    '/api': {
+      target: apiTarget,
+      changeOrigin: true,
+      timeout: 30_000,
+      proxyTimeout: 30_000,
+    },
+    '/health': {
+      target: apiTarget,
+      changeOrigin: true,
+      timeout: 10_000,
+      proxyTimeout: 10_000,
+    },
+    '/healthz': {
+      target: apiTarget,
+      changeOrigin: true,
+      timeout: 10_000,
+      proxyTimeout: 10_000,
+    },
+  };
+
   return {
     plugins: [react(), tailwindcss()],
 
@@ -108,44 +141,14 @@ export default defineConfig(({ mode }) => {
       host: '0.0.0.0',
       port: devPort,
       strictPort: true,
-      proxy: {
-        // Long-lived SSE stream rule MUST precede `/api` with zero proxy timeout & no buffering.
-        '/api/stream': {
-          target: apiTarget,
-          changeOrigin: true,
-          timeout: 0,
-          proxyTimeout: 0,
-          headers: {
-            'Cache-Control': 'no-cache',
-            'Accept-Encoding': 'identity',
-            'X-Accel-Buffering': 'no',
-          },
-        },
-        '/api': {
-          target: apiTarget,
-          changeOrigin: true,
-          timeout: 30_000,
-          proxyTimeout: 30_000,
-        },
-        '/health': {
-          target: apiTarget,
-          changeOrigin: true,
-          timeout: 10_000,
-          proxyTimeout: 10_000,
-        },
-        '/healthz': {
-          target: apiTarget,
-          changeOrigin: true,
-          timeout: 10_000,
-          proxyTimeout: 10_000,
-        },
-      },
+      proxy: apiProxy,
     },
 
     preview: {
       host: '0.0.0.0',
       port: previewPort,
       allowedHosts: true,
+      proxy: apiProxy,
     },
 
     build: {

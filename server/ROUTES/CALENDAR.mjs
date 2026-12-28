@@ -38,6 +38,7 @@ import { isEtagFresh } from './QUOTES.mjs';
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const YEAR_RE = /^\d{4}$/;
 const CALENDAR_CACHE_TTL_MS = 12 * 60 * 60_000;
+const CALENDAR_ERROR_RETRY_MS = 60_000;
 const CALENDAR_REFRESH_COOLDOWN_MS = 30_000;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 
@@ -232,11 +233,18 @@ export function parseUpstoxHolidaysPayload(payload) {
       );
     }
 
-    if (nseOpen && typeof nseOpen === 'object') {
+    const isMuhurat = /muhurat|diwali|laxmi/i.test(name);
+    const utcDay = new Date(`${date}T00:00:00Z`).getUTCDay();
+    const isWeekendDate = utcDay === 0 || utcDay === 6;
+
+    if (
+      nseOpen &&
+      typeof nseOpen === 'object' &&
+      (holidayType === 'SPECIAL_TIMING' || isMuhurat || isWeekendDate)
+    ) {
       const openObj = /** @type {Record<string, unknown>} */ (nseOpen);
       const openMinuteIst = epochMsToIstMinute(openObj.start_time);
       const closeMinuteIst = epochMsToIstMinute(openObj.end_time);
-      const isMuhurat = /muhurat|diwali|laxmi/i.test(name);
       specialSessions.push(
         Object.freeze({
           date,
@@ -450,14 +458,18 @@ export function createCalendarRoute(deps = {}) {
         at: Date.now(),
         upstream: parsed,
         error: null,
+        failed: false,
+        failedAt: 0,
       };
       return parsed;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       cache = {
-        at: Date.now(),
+        at: cache?.upstream ? cache.at : 0,
         upstream: cache?.upstream ?? null,
         error: msg,
+        failed: true,
+        failedAt: Date.now(),
       };
       return cache.upstream;
     } finally {
@@ -467,7 +479,16 @@ export function createCalendarRoute(deps = {}) {
 
   async function getUpstreamHolidays(forceRefresh) {
     const now = Date.now();
-    const cacheFresh = cache !== null && now - cache.at < CALENDAR_CACHE_TTL_MS;
+    const successFresh =
+      cache !== null &&
+      cache.upstream !== null &&
+      !cache.failed &&
+      now - cache.at < CALENDAR_CACHE_TTL_MS;
+    const errorBackoffActive =
+      cache !== null &&
+      cache.failed &&
+      now - cache.failedAt < CALENDAR_ERROR_RETRY_MS;
+    const cacheFresh = successFresh || errorBackoffActive;
     const cooldownActive =
       forceRefresh && now - lastRefreshAttemptAt < CALENDAR_REFRESH_COOLDOWN_MS;
 
@@ -475,7 +496,7 @@ export function createCalendarRoute(deps = {}) {
       return {
         upstream: cache.upstream,
         throttled: cooldownActive,
-        syncedAt: cache.at,
+        syncedAt: cache.upstream ? cache.at : null,
         error: cache.error,
       };
     }
@@ -495,7 +516,7 @@ export function createCalendarRoute(deps = {}) {
     return {
       upstream,
       throttled: false,
-      syncedAt: cache?.at ?? now,
+      syncedAt: cache?.upstream ? cache.at : null,
       error: cache?.error ?? null,
     };
   }

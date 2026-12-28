@@ -24,8 +24,9 @@
  *       holiday expiry roll conventions.
  *
  * Inputs / Exports / In-Memory State:
- *   - Inputs:  None (100% pure leaf module; safe in browser, Web Workers, and
- *              Termux/Node tests).
+ *   - Inputs:  `API_ENDPOINTS`, `buildApiUrl` from `../../DATA_HUB` (used only
+ *              when `syncMarketCalendar` runs; calendar math stays pure and
+ *              safe in browser, Web Workers, and Termux/Node tests).
  *   - Exports: `CALENDAR_STORAGE_KEY`, `DEFAULT_CALENDAR_SYNC_ENDPOINT`,
  *              `NSE_HOLIDAYS_2026`, `NSE_HOLIDAYS_2027`,
  *              `NSE_SPECIAL_SESSIONS`, `IstDateKey`, `DayOfWeek`,
@@ -1101,6 +1102,25 @@ export function parseExternalHolidayPayload(
 
   // Format 1: Normalized Stock Pulse backend schema
   if (Array.isArray(rawPayload.holidays)) {
+    const normalizeBackendSource = (raw: unknown): HolidaySource => {
+      switch (raw) {
+        case 'builtin-official':
+          return 'builtin-official';
+        case 'fixed-national-fallback':
+          return 'fixed-national-fallback';
+        case 'upstox-api':
+        case 'synced-upstox':
+          return 'synced-upstox';
+        case 'synced-nse':
+          return 'synced-nse';
+        case 'manual-override':
+        case 'runtime-override':
+          return 'runtime-override';
+        default:
+          return 'synced-backend';
+      }
+    };
+
     for (const item of rawPayload.holidays) {
       if (!isRecord(item)) {
         continue;
@@ -1115,18 +1135,22 @@ export function parseExternalHolidayPayload(
       if (!date || !name) {
         continue;
       }
+      const verified = item.verified !== false;
+      const source = normalizeBackendSource(item.source);
       holidays.push(
         Object.freeze({
           date,
           name,
           segments: ALL_EQUITY_FO_SEGMENTS,
-          verified: item.verified !== false,
-          source: 'synced-backend',
+          verified,
+          source,
           circular:
             typeof item.circular === 'string' ? item.circular : undefined,
         })
       );
-      years.add(Number(date.slice(0, 4)));
+      if (verified && source !== 'fixed-national-fallback') {
+        years.add(Number(date.slice(0, 4)));
+      }
     }
 
     if (Array.isArray(rawPayload.specialSessions)) {
@@ -1139,6 +1163,8 @@ export function parseExternalHolidayPayload(
         if (!date || !name) {
           continue;
         }
+        const verified = s.verified !== false;
+        const source = normalizeBackendSource(s.source);
         specialSessions.push(
           Object.freeze({
             date,
@@ -1155,18 +1181,31 @@ export function parseExternalHolidayPayload(
               typeof s.preOpenMinuteIst === 'number'
                 ? s.preOpenMinuteIst
                 : null,
-            verified: s.verified !== false,
-            source: 'synced-backend',
+            verified,
+            source,
             note: typeof s.note === 'string' ? s.note : undefined,
           })
         );
-        years.add(Number(date.slice(0, 4)));
+        if (verified && source !== 'fixed-national-fallback') {
+          years.add(Number(date.slice(0, 4)));
+        }
       }
     }
 
     if (Array.isArray(rawPayload.coveredYears)) {
+      const uncoveredYear =
+        rawPayload.coversRequestedYear === false &&
+        typeof rawPayload.year === 'number' &&
+        Number.isInteger(rawPayload.year)
+          ? rawPayload.year
+          : null;
       for (const yr of rawPayload.coveredYears) {
-        if (typeof yr === 'number' && Number.isInteger(yr) && yr >= 2026) {
+        if (
+          typeof yr === 'number' &&
+          Number.isInteger(yr) &&
+          yr >= 2026 &&
+          yr !== uncoveredYear
+        ) {
           years.add(yr);
         }
       }

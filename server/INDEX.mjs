@@ -38,7 +38,7 @@
  *              object, catalogue unsubscribe handle, and safety shutdown timer.
  *
  * Connected Modules:
- *   - Imports: All 17 modular files under server/
+ *   - Imports: All 18 modular files under server/
  *   - Used by: package.json ("start": "node server/INDEX.mjs")
  * ============================================================================
  */
@@ -348,7 +348,7 @@ export function createAppServer(overrides = {}) {
       getQuoteCache: () => marketCache.getQuotesMap(),
     });
 
-  // 2. Wire all 8 modular route handlers
+  // 2. Wire all 9 modular route handlers
   const streamRoute = createStreamRoute({
     marketCache,
     provider,

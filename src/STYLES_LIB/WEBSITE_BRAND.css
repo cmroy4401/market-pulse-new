@@ -1,0 +1,181 @@
+/* src/STYLES_LIB/WEBSITE_BRAND.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/WEBSITE_BRAND.css — STEP 02B (FILE 4/13)
+ * BRAND IDENTITY, CHROME GEOMETRY, RADIUS SCALE & SIGNATURE FOCUS PRIMITIVES
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Own Stock Pulse's brand identity tokens, chrome geometry, canonical
+ *   border-radius ladder, specular edge/glow/focus-ring primitives, editorial
+ *   serif voice, and native browser control tinting inside `@layer sp-brand`
+ *   (Option 1 Hybrid `@layer` cascade):
+ *     - Registers 5 spec-valid, computationally independent `@property`
+ *       primitives for edge-highlight alpha, accent-glow alpha, dual focus
+ *       ring widths, and pagebar height.
+ *     - Owns `--brand-wine` (#8f1d5c) with theme-aware wash, border, and
+ *       WCAG AA ink pairings (`--brand-wine-wash`, `--brand-wine-border`,
+ *       `--brand-wine-ink`).
+ *     - Avoids duplicating `--font-display`, `--font-sans`, and
+ *       `--font-figures` (single source of truth in `3/13: TYPOGRAPHY.css`);
+ *       owns brand editorial `--font-accent` (`Newsreader`) + opt-in
+ *       `[data-ui-type="editorial"]` and hard `--ui-type-min: 10px` floor.
+ *     - Fixes light-mode `--edge-highlight` so white/tinted cards get a crisp
+ *       specular top highlight instead of a dark 7% grey top line.
+ *     - Deliberately keeps `--radius-md` OFF `:root` so `.oi-design` (6/13)
+ *       and chrome scopes preserve their isolated corner radii.
+ *     - Applies native `accent-color`, `caret-color`, and AA-safe `::selection`
+ *       tinting, plus `prefers-contrast: more`, `forced-colors: active`, and
+ *       `@media print` guards with zero `!important`.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Master `@layer` order (`THEME_TOKENS.css` 1/13) and semantic
+ *              palette roles (`COLOUR_SYSTEM.css` 2/13).
+ *   - Exports: 5 typed `--sp-*` brand/chrome properties, `--brand-wine*`,
+ *              `--font-accent`, `--ui-type-min`, `--pagebar-h`, `--box-radius`,
+ *              `--radius-sm`, `--radius`, `--radius-lg`, `--radius-xl`,
+ *              `--radius-pill`, `--edge-highlight`, `--glow-accent-soft`,
+ *              `--focus-ring-double`, and `--brand-selection-bg`.
+ *   - State:   Pure CSS layer (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 4/12).
+ *   - Consumed by: `THEME_TOKENS.css` (`--ui-type-min`, `--radius-lg`),
+ *                  `CHROME_UI/*.css` (`--focus-ring-double`, `--pagebar-h`),
+ *                  `DATA_SURFACE_FINISH.css` (`--edge-highlight`,
+ *                  `--glow-accent-soft`), and all modular UI tabs.
+ * ============================================================================
+ */
+
+/* ── 1. Typed Brand & Chrome Geometry Primitives ──────────────────────────── */
+@property --sp-edge-highlight-alpha {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 7%;
+}
+
+@property --sp-accent-glow-alpha {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 14%;
+}
+
+@property --sp-focus-inner-w {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 2px;
+}
+
+@property --sp-focus-outer-w {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 4px;
+}
+
+@property --sp-pagebar-h {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 48px;
+}
+
+@layer sp-brand {
+  /* ── 2. Brand Identity, Chrome Geometry & Radius Authority (Dark Default) ── */
+  :root {
+    --brand-wine: #8f1d5c;
+    --brand-wine-wash: color-mix(in srgb, var(--brand-wine) 18%, transparent);
+    --brand-wine-border: color-mix(in srgb, var(--brand-wine) 42%, var(--line-strong));
+    --brand-wine-ink: var(--brand-300);
+
+    --font-accent: "Newsreader", Georgia, serif;
+
+    /* Canonical typography floor & chrome geometry. */
+    --ui-type-min: 10px;
+    --pagebar-h: var(--sp-pagebar-h);
+    --box-radius: 12px;
+
+    /* Global corner radius ladder (`--radius-md` intentionally kept scoped). */
+    --radius-sm: 6px;
+    --radius: 9px;
+    --radius-lg: 12px;
+    --radius-xl: 16px;
+    --radius-pill: 999px;
+
+    /* Signature specular edge, hover halo & dual-ring focus primitives. */
+    --edge-highlight: inset 0 1px 0
+      color-mix(in srgb, var(--capital-white) var(--sp-edge-highlight-alpha), transparent);
+    --glow-accent-soft: 0 0 0 3px
+      color-mix(in srgb, var(--accent) var(--sp-accent-glow-alpha), transparent);
+    --focus-ring-double:
+      0 0 0 var(--sp-focus-inner-w) var(--bg),
+      0 0 0 var(--sp-focus-outer-w) var(--accent-ring);
+
+    /* Native browser controls & text selection brand tinting. */
+    --brand-selection-bg: color-mix(in srgb, var(--accent) 34%, transparent);
+    accent-color: var(--accent);
+    caret-color: var(--accent-text);
+  }
+
+  /* ── 3. Light-Theme Brand & Specular Edge Parity ────────────────────────── */
+  :root[data-theme="light"] {
+    --sp-edge-highlight-alpha: 72%;
+    --sp-accent-glow-alpha: 12%;
+
+    --brand-wine-wash: color-mix(in srgb, var(--brand-wine) 10%, transparent);
+    --brand-wine-border: color-mix(in srgb, var(--brand-wine) 32%, var(--line-strong));
+    --brand-wine-ink: var(--brand-wine);
+    --brand-selection-bg: var(--accent-wash);
+  }
+
+  /* ── 4. Opt-In Editorial Serif Role & Branded Selection ─────────────────── */
+  [data-ui-type="editorial"] {
+    font-family: var(--font-accent);
+    font-optical-sizing: auto;
+    letter-spacing: -0.01em;
+    text-wrap: balance;
+  }
+
+  ::selection {
+    background-color: var(--brand-selection-bg);
+    color: var(--text);
+  }
+
+  /* ── 5. Increased Contrast Preference (WCAG 2.2 AA+) ────────────────────── */
+  @media (prefers-contrast: more) {
+    :root {
+      --sp-focus-outer-w: 5px;
+      --sp-accent-glow-alpha: 24%;
+      --edge-highlight: inset 0 1px 0 color-mix(in srgb, var(--text) 22%, transparent);
+    }
+
+    :root[data-theme="light"] {
+      --edge-highlight: inset 0 1px 0 color-mix(in srgb, var(--text) 16%, transparent);
+    }
+  }
+
+  /* ── 6. Windows High Contrast (Forced Colors) Safety ────────────────────── */
+  @media (forced-colors: active) {
+    :root {
+      --edge-highlight: none;
+      --glow-accent-soft: none;
+      --focus-ring-double: none;
+      accent-color: Highlight;
+      caret-color: CanvasText;
+    }
+
+    ::selection {
+      background-color: Highlight;
+      color: HighlightText;
+    }
+  }
+
+  /* ── 7. Clean Institutional Print Polish ────────────────────────────────── */
+  @media print {
+    :root {
+      --edge-highlight: none;
+      --glow-accent-soft: none;
+      --focus-ring-double: none;
+      --brand-wine-ink: var(--brand-wine);
+      --brand-wine-wash: transparent;
+    }
+  }
+}

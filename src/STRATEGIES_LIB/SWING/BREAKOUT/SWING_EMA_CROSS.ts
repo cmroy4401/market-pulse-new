@@ -1,117 +1,195 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_EMA_CROSS.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_EMA_CROSS.ts
- * EMA20 / SMA50 DUAL MOVING AVERAGE CROSSOVER STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric `ema(20)` / `ema(50)` crossover swing signals via
+ *   `crossUp` / `crossDown` confirmed by candle direction and
+ *   `adx(sliced, 14).adx[barIndex]`, strictly causal with R:R validation.
  *
- * Single Responsibility: Evaluates QuantConnect / Stan Weinstein Stage 2 Dual
- * Moving Average Crossover strategy over vectorized daily/swing FeatureFrame
- * typed buffers. Triggers when the fast 20-day EMA crosses above the medium
- * 50-day SMA, confirming macro uptrend baseline alignment (Price > 200 SMA/EMA),
- * decisive bullish candle close (Close > Open), volume participation (> 1.15x
- * 20-day avg volume), and a structural stop-loss anchored to the prior 10-day low
- * with an ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingEmaCrossConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Dual Moving Average Trend Crossover Algorithm.
- *   - Stan Weinstein (Secrets for Profiting in Bull and Bear Markets): Stage 2 Transition.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Structural 10-day swing low protected SL with ATR buffer.
+ * EXPORTS:
+ *   - Types: SwingEmaCrossConfig, SwingEmaCrossConfigPatch
+ *   - Constants: DEFAULT_SWING_EMA_CROSS_CONFIG
+ *   - Functions: evaluateSwingEmaCross, createSwingEmaCrossDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`ema`, `crossUp`, `crossDown`, `adx`, `atr`,
+ *     `sliceFeatureFrame`, `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  adx,
+  atr,
+  crossDown,
+  crossUp,
+  ema,
+  hasValidStructuralRR,
+  sliceFeatureFrame,
+} from "../../CORE";
 
-/**
- * Evaluates EMA20/SMA50 Crossover strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingEmaCross(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 51) {
-    return { signal, stop };
-  }
-
-  for (let i = 50; i < n; i++) {
-    const ema20Cur = f.ema20[i];
-    const sma50Cur = f.sma50[i];
-    const ema20Prev = f.ema20[i - 1];
-    const sma50Prev = f.sma50[i - 1];
-
-    // 1. Finite Level Guard: Moving average levels must be valid and positive
-    if (
-      !Number.isFinite(ema20Cur) ||
-      !Number.isFinite(sma50Cur) ||
-      !Number.isFinite(ema20Prev) ||
-      !Number.isFinite(sma50Prev) ||
-      ema20Cur <= 0 ||
-      sma50Cur <= 0
-    ) {
-      continue;
-    }
-
-    // 2. Exact Crossover Trigger: Fast EMA20 crosses strictly above Medium SMA50
-    const isCrossover = ema20Cur > sma50Cur && ema20Prev <= sma50Prev;
-    if (!isCrossover) {
-      continue;
-    }
-
-    // 3. Macro Trend Alignment: Price must be trading above 200 SMA macro baseline
-    const above200 = Number.isFinite(f.sma200[i]) && f.sma200[i] > 0
-      ? f.c[i] > f.sma200[i]
-      : f.uptrend[i] === 1;
-
-    if (!above200) {
-      continue;
-    }
-
-    // 4. Bullish Confirmation Candle: Bar must close green
-    if (f.c[i] <= f.o[i]) {
-      continue;
-    }
-
-    // 5. Volume Expansion Guard: Daily volume must exceed 1.15x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.15 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Confirmed
-    signal[i] = 1;
-
-    // 7. Structural Protected Initial SL: Anchored below the 10-day base low with a 0.4x ATR buffer,
-    // capped at 2.5x ATR to avoid excessive capital drawdown.
-    const ll10Val = f.ll10[i];
-    if (Number.isFinite(ll10Val) && ll10Val > 0 && ll10Val < f.c[i]) {
-      const structuralSl = ll10Val - 0.4 * curAtr;
-      const cappedSl = f.c[i] - 2.5 * curAtr;
-      stop[i] = Math.max(structuralSl, cappedSl);
-    } else {
-      stop[i] = f.c[i] - 2.2 * curAtr;
-    }
-  }
-
-  return { signal, stop };
+export interface SwingEmaCrossConfig {
+  readonly fastPeriod: number;
+  readonly slowPeriod: number;
+  readonly minAdx: number;
+  readonly slAtrMult: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_EMA_CROSS',
-  name: 'EMA20/SMA50 cross',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingEmaCross,
-});
+export interface SwingEmaCrossConfigPatch {
+  readonly fastPeriod?: number;
+  readonly slowPeriod?: number;
+  readonly minAdx?: number;
+  readonly slAtrMult?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_EMA_CROSS_CONFIG: SwingEmaCrossConfig =
+  Object.freeze({
+    fastPeriod: 20,
+    slowPeriod: 50,
+    minAdx: 18,
+    slAtrMult: 1.15,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingEmaCrossConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingEmaCross(
+  ctx: StrategyContext,
+  patch?: SwingEmaCrossConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_EMA_CROSS";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 52) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingEmaCrossConfig = {
+    ...DEFAULT_SWING_EMA_CROSS_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const fast = ema(sliced.close, cfg.fastPeriod);
+  const slow = ema(sliced.close, cfg.slowPeriod);
+  const adxVal = adx(sliced, 14).adx[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(fast[barIndex]) ||
+    !Number.isFinite(slow[barIndex]) ||
+    !Number.isFinite(adxVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
+  }
+  if (adxVal < cfg.minAdx) {
+    return { kind: "NONE", id, asOfMs, reason: "ADX_BELOW_THRESHOLD" };
+  }
+
+  const close = sliced.close[barIndex];
+  const open = sliced.open[barIndex];
+  const isLong = crossUp(fast, slow)[barIndex] === 1 && close > open;
+  const isShort = crossDown(fast, slow)[barIndex] === 1 && close < open;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_EMA_CROSS" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(slow[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(slow[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Swing EMA 20/50 Cross",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.76,
+    reasons: [isLong ? "EMA_GOLDEN_CROSS_20_50" : "EMA_DEATH_CROSS_20_50"],
+    metadata: { fast: fast[barIndex], slow: slow[barIndex], adx: adxVal },
+  };
+}
+
+export function createSwingEmaCrossDescriptor(
+  patch?: SwingEmaCrossConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_EMA_CROSS",
+    name: "Swing EMA 20/50 Cross",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["4h", "1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingEmaCross(ctx, patch),
+  };
+}

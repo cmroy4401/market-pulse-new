@@ -1,88 +1,220 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/HEIKIN_ASHI_IMPULSE.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/HEIKIN_ASHI_IMPULSE.ts
- * HEIKIN-ASHI IMPULSE INTRADAY MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Heikin-Ashi consecutive impulse candles with
+ *   flat/no opposite wicks (`open ≈ low` for LONG, `open ≈ high` for SHORT)
+ *   filtered by `ema` and `adx` strictly causally up to `ctx.evalIndex`.
  *
- * Single Responsibility: Evaluates Heikin-Ashi impulse breakout strategy over 
- * vectorized FeatureFrame typed buffers. Triggers on the first no-lower-wick 
- * bullish Heikin-Ashi candle following a bearish sequence, validating macro trend 
- * alignment (Close > EMA50), session window lock (09:20-14:45 IST), breakout 
- * candle body/volume expansion, and protected 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `HeikinAshiImpulseConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Heikin-Ashi smoothed momentum validator with structural trend confirmation.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (3-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: HeikinAshiImpulseConfig, HeikinAshiImpulseConfigPatch
+ *   - Constants: DEFAULT_HEIKIN_ASHI_IMPULSE_CONFIG
+ *   - Functions: evaluateHeikinAshiImpulse, createHeikinAshiImpulseDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`heikinAshi`, `ema`, `adx`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  adx,
+  atr,
+  ema,
+  hasValidStructuralRR,
+  heikinAshi,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Heikin-Ashi Impulse strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function heikinAshi(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  for (let i = 1; i < n; i++) {
-    // 1. Heikin-Ashi Flip Guard: Current HA candle must be a strong impulse (no lower wick)
-    // and the previous HA candle must have been bearish (or neutral, but not bullish).
-    // (Note: f.sign mirroring handles PE vs CE symmetry seamlessly)
-    if (f.haNowickBull[i] !== 1 || f.haBullPrev[i] === 1) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const ema50Val = f.ema50[i];
-
-    // 3. Valid Levels Guard: EMA50 must be finite
-    if (!Number.isFinite(ema50Val) || ema50Val <= 0) continue;
-
-    // 4. Macro Trend Alignment: Price must be strictly above the 50 EMA.
-    // (Prevents trading a counter-trend HA flip which is often a trap)
-    if (f.c[i] <= ema50Val) continue;
-
-    // 5. Breakout Quality & Volume Filter: Body >= 40% range OR RVOL >= 1.2x
-    // (Ensures the impulse is backed by actual momentum, not just smoothing artifact)
-    const rvolVal = Number.isFinite(f.rvol[i]) ? f.rvol[i] : 1.0;
-    const bodyQuality = f.rng[i] > 0 ? f.body[i] >= 0.4 * f.rng[i] : true;
-    if (!bodyQuality && rvolVal < 1.2) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 6. Signal Accepted
-    signal[i] = 1;
-
-    // 7. Fixed Protected Initial SL: min(Current Low, 3-Bar Low) - (0.15 * ATR)
-    const refSlBase = Math.min(f.l[i], low3Val);
-    stop[i] = refSlBase - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface HeikinAshiImpulseConfig {
+  readonly consecutiveBars: number;
+  readonly emaPeriod: number;
+  readonly minAdx: number;
+  readonly wickTolAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'HEIKIN_ASHI_IMPULSE',
-  name: 'Heikin-Ashi',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: heikinAshi,
-});
+export interface HeikinAshiImpulseConfigPatch {
+  readonly consecutiveBars?: number;
+  readonly emaPeriod?: number;
+  readonly minAdx?: number;
+  readonly wickTolAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_HEIKIN_ASHI_IMPULSE_CONFIG: HeikinAshiImpulseConfig =
+  Object.freeze({
+    consecutiveBars: 3,
+    emaPeriod: 20,
+    minAdx: 20,
+    wickTolAtr: 0.05,
+    slAtrBuffer: 0.25,
+    t1R: 1.5,
+    t2R: 2.25,
+    t3R: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: HeikinAshiImpulseConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateHeikinAshiImpulse(
+  ctx: StrategyContext,
+  patch?: HeikinAshiImpulseConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "HEIKIN_ASHI_IMPULSE";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  const cfg: HeikinAshiImpulseConfig = {
+    ...DEFAULT_HEIKIN_ASHI_IMPULSE_CONFIG,
+    ...patch,
+  };
+  const streak = Math.max(2, Math.trunc(cfg.consecutiveBars));
+  if (len < Math.max(21, streak)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const ha = heikinAshi(sliced);
+  const emaVal = ema(sliced.close, cfg.emaPeriod)[barIndex];
+  const adxVal = adx(sliced, 14).adx[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(emaVal) ||
+    !Number.isFinite(adxVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "HA_INDICATORS_UNAVAILABLE" };
+  }
+  if (adxVal < cfg.minAdx) {
+    return { kind: "NONE", id, asOfMs, reason: "ADX_BELOW_THRESHOLD" };
+  }
+
+  const wickTol = atrVal * cfg.wickTolAtr;
+  let allBull = barIndex + 1 >= streak;
+  let allBear = barIndex + 1 >= streak;
+  let windowLow = Infinity;
+  let windowHigh = -Infinity;
+
+  for (let i = barIndex - streak + 1; i <= barIndex; i += 1) {
+    if (i < 0) {
+      allBull = false;
+      allBear = false;
+      break;
+    }
+    const o = ha.open[i];
+    const c = ha.close[i];
+    const h = ha.high[i];
+    const l = ha.low[i];
+    if (l < windowLow) windowLow = l;
+    if (h > windowHigh) windowHigh = h;
+
+    if (!(c > o && Math.abs(o - l) <= wickTol)) allBull = false;
+    if (!(c < o && Math.abs(h - o) <= wickTol)) allBear = false;
+  }
+
+  const close = sliced.close[barIndex];
+  const isLong = allBull && close > emaVal;
+  const isShort = allBear && close < emaVal;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_HA_IMPULSE" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? windowLow - atrVal * cfg.slAtrBuffer
+      : windowHigh + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Heikin Ashi Impulse",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.78,
+    reasons: [direction === "LONG" ? "HA_BULL_IMPULSE" : "HA_BEAR_IMPULSE"],
+    metadata: { streak, adx: adxVal, ema: emaVal },
+  };
+}
+
+export function createHeikinAshiImpulseDescriptor(
+  patch?: HeikinAshiImpulseConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "HEIKIN_ASHI_IMPULSE",
+    name: "Heikin Ashi Impulse",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateHeikinAshiImpulse(ctx, patch),
+  };
+}

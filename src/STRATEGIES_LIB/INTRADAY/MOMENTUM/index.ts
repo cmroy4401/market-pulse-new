@@ -4,39 +4,34 @@
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/index.ts
  * ============================================================================
  * SINGLE RESPONSIBILITY:
- *   Barrel exporting all 13 intraday momentum strategy configs, patches,
+ *   Barrel exporting all 8 intraday momentum strategy configs, patches,
  *   defaults, evaluators, descriptor factories, and the frozen
  *   `INTRADAY_MOMENTUM_DESCRIPTORS` registry array.
  *
  * INPUTS:
- *   - Modules #1-#13 inside `src/STRATEGIES_LIB/INTRADAY/MOMENTUM/`
+ *   - Modules #1-#8 inside `src/STRATEGIES_LIB/INTRADAY/MOMENTUM/`
  *
  * EXPORTS:
- *   - All types & values from `ADX_TREND` through `VWAP_EMA_RSI_COMBO`
+ *   - All types & values from `ADX_TREND` through `VWAP_RECLAIM`
  *   - `INTRADAY_MOMENTUM_DESCRIPTORS`
  *
  * IN-MEMORY STATE:
  *   None (pure barrel module).
  *
  * CONNECTED MODULES:
- *   - Upstream: `./ADX_TREND` through `./VWAP_EMA_RSI_COMBO`, `../../CORE`
+ *   - Upstream: `./ADX_TREND` through `./VWAP_RECLAIM`, `../../CORE`
  *   - Downstream: `../index.ts`, `src/STRATEGIES_LIB/index.ts`
  * ============================================================================
  */
 import type { SignalStrategyDescriptor } from "../../CORE";
 import { createAdxTrendDescriptor } from "./ADX_TREND";
 import { createEmaCross921Descriptor } from "./EMA_CROSS_9_21";
-import { createEma20PullbackDescriptor } from "./EMA20_PULLBACK";
 import { createHeikinAshiImpulseDescriptor } from "./HEIKIN_ASHI_IMPULSE";
 import { createMacdCrossDescriptor } from "./MACD_CROSS";
-import { createOrbVwapRvolDescriptor } from "./ORB_VWAP_RVOL";
-import { createRsiPullbackDescriptor } from "./RSI_PULLBACK";
 import { createRsi2DipDescriptor } from "./RSI2_DIP";
 import { createRsPullbackDescriptor } from "./RS_PULLBACK";
 import { createSupertrendFlipDescriptor } from "./SUPERTREND_FLIP";
-import { createVwapPullbackDescriptor } from "./VWAP_PULLBACK";
 import { createVwapReclaimDescriptor } from "./VWAP_RECLAIM";
-import { createVwapEmaRsiComboDescriptor } from "./VWAP_EMA_RSI_COMBO";
 
 export type { AdxTrendConfig, AdxTrendConfigPatch } from "./ADX_TREND";
 export {
@@ -51,16 +46,6 @@ export {
   evaluateEmaCross921,
   createEmaCross921Descriptor,
 } from "./EMA_CROSS_9_21";
-
-export type {
-  Ema20PullbackConfig,
-  Ema20PullbackConfigPatch,
-} from "./EMA20_PULLBACK";
-export {
-  DEFAULT_EMA20_PULLBACK_CONFIG,
-  evaluateEma20Pullback,
-  createEma20PullbackDescriptor,
-} from "./EMA20_PULLBACK";
 
 export type {
   HeikinAshiImpulseConfig,
@@ -78,26 +63,6 @@ export {
   evaluateMacdCross,
   createMacdCrossDescriptor,
 } from "./MACD_CROSS";
-
-export type {
-  OrbVwapRvolConfig,
-  OrbVwapRvolConfigPatch,
-} from "./ORB_VWAP_RVOL";
-export {
-  DEFAULT_ORB_VWAP_RVOL_CONFIG,
-  evaluateOrbVwapRvol,
-  createOrbVwapRvolDescriptor,
-} from "./ORB_VWAP_RVOL";
-
-export type {
-  RsiPullbackConfig,
-  RsiPullbackConfigPatch,
-} from "./RSI_PULLBACK";
-export {
-  DEFAULT_RSI_PULLBACK_CONFIG,
-  evaluateRsiPullback,
-  createRsiPullbackDescriptor,
-} from "./RSI_PULLBACK";
 
 export type { Rsi2DipConfig, Rsi2DipConfigPatch } from "./RSI2_DIP";
 export {
@@ -124,16 +89,6 @@ export {
 } from "./SUPERTREND_FLIP";
 
 export type {
-  VwapPullbackConfig,
-  VwapPullbackConfigPatch,
-} from "./VWAP_PULLBACK";
-export {
-  DEFAULT_VWAP_PULLBACK_CONFIG,
-  evaluateVwapPullback,
-  createVwapPullbackDescriptor,
-} from "./VWAP_PULLBACK";
-
-export type {
   VwapReclaimConfig,
   VwapReclaimConfigPatch,
 } from "./VWAP_RECLAIM";
@@ -143,29 +98,14 @@ export {
   createVwapReclaimDescriptor,
 } from "./VWAP_RECLAIM";
 
-export type {
-  VwapEmaRsiComboConfig,
-  VwapEmaRsiComboConfigPatch,
-} from "./VWAP_EMA_RSI_COMBO";
-export {
-  DEFAULT_VWAP_EMA_RSI_COMBO_CONFIG,
-  evaluateVwapEmaRsiCombo,
-  createVwapEmaRsiComboDescriptor,
-} from "./VWAP_EMA_RSI_COMBO";
-
 export const INTRADAY_MOMENTUM_DESCRIPTORS: readonly SignalStrategyDescriptor[] =
   Object.freeze([
     createAdxTrendDescriptor(),
     createEmaCross921Descriptor(),
-    createEma20PullbackDescriptor(),
     createHeikinAshiImpulseDescriptor(),
     createMacdCrossDescriptor(),
-    createOrbVwapRvolDescriptor(),
-    createRsiPullbackDescriptor(),
     createRsi2DipDescriptor(),
     createRsPullbackDescriptor(),
     createSupertrendFlipDescriptor(),
-    createVwapPullbackDescriptor(),
     createVwapReclaimDescriptor(),
-    createVwapEmaRsiComboDescriptor(),
   ]);

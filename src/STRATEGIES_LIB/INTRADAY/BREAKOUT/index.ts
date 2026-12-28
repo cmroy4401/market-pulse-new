@@ -4,12 +4,12 @@
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/index.ts
  * ============================================================================
  * SINGLE RESPONSIBILITY:
- *   Barrel exporting all 14 intraday breakout strategy configs, patches,
+ *   Barrel exporting all 13 intraday breakout strategy configs, patches,
  *   defaults, evaluators, descriptor factories, and the frozen
  *   `INTRADAY_BREAKOUT_DESCRIPTORS` registry array.
  *
  * INPUTS:
- *   - Modules #1-#14 inside `src/STRATEGIES_LIB/INTRADAY/BREAKOUT/`
+ *   - Modules #1-#13 inside `src/STRATEGIES_LIB/INTRADAY/BREAKOUT/`
  *
  * EXPORTS:
  *   - All types & values from `ORB_15M` through `GAP_AND_GO`
@@ -32,7 +32,6 @@ import { createCprBreakoutDescriptor } from "./CPR_BREAKOUT";
 import { createPivotR1BreakDescriptor } from "./PIVOT_R1_BREAK";
 import { createDonchian20Descriptor } from "./DONCHIAN_20";
 import { createBbSqueezeDescriptor } from "./BB_SQUEEZE";
-import { createKeltnerBreakoutDescriptor } from "./KELTNER_BREAKOUT";
 import { createOpeningDriveDescriptor } from "./OPENING_DRIVE";
 import { createAfternoonHodDescriptor } from "./AFTERNOON_HOD";
 import { createBullFlagDescriptor } from "./BULL_FLAG";
@@ -102,16 +101,6 @@ export {
 } from "./BB_SQUEEZE";
 
 export type {
-  KeltnerBreakoutConfig,
-  KeltnerBreakoutConfigPatch,
-} from "./KELTNER_BREAKOUT";
-export {
-  DEFAULT_KELTNER_BREAKOUT_CONFIG,
-  evaluateKeltnerBreakout,
-  createKeltnerBreakoutDescriptor,
-} from "./KELTNER_BREAKOUT";
-
-export type {
   OpeningDriveConfig,
   OpeningDriveConfigPatch,
 } from "./OPENING_DRIVE";
@@ -165,7 +154,6 @@ export const INTRADAY_BREAKOUT_DESCRIPTORS: readonly SignalStrategyDescriptor[] 
     createPivotR1BreakDescriptor(),
     createDonchian20Descriptor(),
     createBbSqueezeDescriptor(),
-    createKeltnerBreakoutDescriptor(),
     createOpeningDriveDescriptor(),
     createAfternoonHodDescriptor(),
     createBullFlagDescriptor(),

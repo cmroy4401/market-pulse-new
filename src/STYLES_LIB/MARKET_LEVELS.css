@@ -1,0 +1,390 @@
+/* src/STYLES_LIB/MARKET_LEVELS.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/MARKET_LEVELS.css — STEP 02B (FILE 9/13)
+ * ACTIONABLE MARKET-LEVEL STRIP, SPOT CLUSTER & STRIKE-CELL TAG AUTHORITY
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Serve as the unlayered sole owner of Option Chain spot-divider placement
+ *   and strike-cell tag lanes (Group B, Option 1 Hybrid `@layer` contract):
+ *     - Registers 3 spec-valid, computationally independent `@property`
+ *       primitives (`--sp-spot-strip-h`, `--sp-spot-center-min-w`,
+ *       `--sp-strike-tag-h`).
+ *     - Preserves the load-bearing `64px | minmax(0, 720px) | 64px` grid
+ *       track (`grid-column: 2`) and inner cluster layout without sticky or
+ *       transform hacks.
+ *     - Consolidates duplicate dark/light `.oc-spot-center` blocks while
+ *       preserving 100% visual parity (dark transparent surface, light mint
+ *       `#eefdf5` / subtle hairline).
+ *     - Owns the `14px | 17px | 14px` strike-cell budget, `--strike-tag-fill`
+ *       vs `--strike-tag-ink` contrast split, `:has(.badge-atm)` neutral
+ *       override, split-spine ATM border parity, and `[data-under-head]`
+ *       sticky-header clipping guard.
+ *     - Adds `prefers-contrast: more`, `forced-colors: active`, and
+ *       `@media print` guards.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Tokens from `1/13`–`6/13` (`--bg`, `--surface`, `--line`,
+ *              `--text`, `--text-muted`, `--up`, `--down`, `--up-ink`,
+ *              `--down-ink`, `--warm-300`, `--warm-400`, `--warm-800`,
+ *              `--atm-hue`, `--ui-type-min`).
+ *   - Exports: 3 typed `--sp-*` level primitives, `--strike-tag-wash`,
+ *              `--strike-tag-fill`, `--strike-tag-ink`, and complete
+ *              `.spot-divider-spacious` / `.strike-cell` tag rules.
+ *   - State:   Pure CSS sheet (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 9/12, unlayered).
+ *   - Paired with: `GRID_SYSTEM.css` (7/13), `DATA_SURFACE_FINISH.css` (10/13),
+ *                  and `src/pages/market/` OptionChainTable.
+ * ============================================================================
+ */
+
+/* ── 1. Typed Market-Level Primitives (Computationally Independent) ─────── */
+@property --sp-spot-strip-h {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 50px;
+}
+
+@property --sp-spot-center-min-w {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 205px;
+}
+
+@property --sp-strike-tag-h {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 14px;
+}
+
+/* ── 2. Spacious Spot-Divider Strip & Three-Track Cluster Placement ─────── */
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-divider-row.spot-divider-spacious,
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-divider-row.spot-divider-spacious > td,
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-divider-spacious .spot-divider {
+  height: var(--sp-spot-strip-h) !important;
+  min-height: var(--sp-spot-strip-h) !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-divider-cell {
+  padding: 0 !important;
+  border-top: 1px solid rgba(64, 232, 151, 0.16) !important;
+  border-bottom: 1px solid rgba(64, 232, 151, 0.16) !important;
+  background: var(--bg) !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-divider {
+  box-sizing: border-box !important;
+  width: 100% !important;
+  height: var(--sp-spot-strip-h) !important;
+  min-height: var(--sp-spot-strip-h) !important;
+  padding: 0 14px !important;
+  display: grid !important;
+  grid-template-columns: 64px minmax(0, 720px) 64px !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 10px !important;
+  overflow: hidden !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: var(--bg) !important;
+  box-shadow: none !important;
+}
+
+/* grid-column: 2 centers the cluster on STRIKE across the 3-track grid. */
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-level-cluster {
+  grid-column: 2 !important;
+  position: static !important;
+  inset: auto !important;
+  transform: none !important;
+  translate: none !important;
+  margin: 0 !important;
+  min-width: 0 !important;
+  width: 100% !important;
+  max-width: none !important;
+  display: grid !important;
+  grid-template-columns: minmax(150px, 1fr) minmax(var(--sp-spot-center-min-w), auto) minmax(150px, 1fr) !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 5px !important;
+}
+
+/* ── 3. Spot Center Readout (Dark & Light Parity, Consolidated) ─────────── */
+#root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-center {
+  box-sizing: border-box !important;
+  position: static !important;
+  inset: auto !important;
+  min-width: var(--sp-spot-center-min-w) !important;
+  height: 38px !important;
+  min-height: 38px !important;
+  margin: 0 !important;
+  padding: 0 12px !important;
+  display: grid !important;
+  grid-template-columns: auto auto auto !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 9px !important;
+  border: 1px solid rgba(165, 15, 102, 0.34) !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-variant-numeric: tabular-nums !important;
+  white-space: nowrap !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-label {
+  color: rgba(255, 255, 255, 0.88) !important;
+  font-size: var(--ui-type-min) !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.075em !important;
+  line-height: 1 !important;
+  text-transform: uppercase !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-price {
+  padding: 0 9px !important;
+  border-inline: 1px solid rgba(255, 255, 255, 0.16) !important;
+  color: #ffffff !important;
+  font-size: var(--chain-font-lg, 14px) !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.005em !important;
+  line-height: 1 !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-change-pct {
+  color: var(--up-ink) !important;
+  font-size: var(--chain-font-sm, 11px) !important;
+  font-weight: 700 !important;
+  line-height: 1 !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-divider.spot-down .oc-spot-change-pct {
+  color: var(--down-ink) !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .spot-divider.spot-flat .oc-spot-change-pct {
+  color: var(--text-muted) !important;
+}
+
+:root[data-theme="light"] #root > .app.app[data-active-tab="chain"] .chain-table .spot-divider-cell,
+:root[data-theme="light"] #root > .app.app[data-active-tab="chain"] .chain-table .spot-divider {
+  border-color: rgba(8, 149, 90, 0.14) !important;
+  background: #fef1fa !important;
+}
+
+:root[data-theme="light"] #root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-center {
+  border-color: rgba(165, 15, 102, 0.24) !important;
+  background: #eefdf5 !important;
+  box-shadow: 0 1px 2px rgba(15, 15, 15, 0.045) !important;
+}
+
+:root[data-theme="light"] #root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-price {
+  color: #0f0f0f !important;
+}
+/* ── 4. Strike-Cell 3-Row Tag Budget (14px | 17px | 14px) ────────────────── */
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-cell-inner:has(> .strike-market-row) {
+  display: grid !important;
+  grid-template-rows: var(--sp-strike-tag-h) 17px var(--sp-strike-tag-h) !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  align-content: center !important;
+  justify-items: center !important;
+  gap: 0 !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-cell-inner:has(> .strike-market-row) > .strike-val-lbl {
+  grid-row: 2 !important;
+  align-self: center !important;
+  height: 17px !important;
+  min-width: 0 !important;
+  line-height: 17px !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-market-row {
+  box-sizing: border-box !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  height: var(--sp-strike-tag-h) !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 4px !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-market-row-top {
+  grid-row: 1 !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-market-row-bottom {
+  grid-row: 3 !important;
+}
+
+/* ── 5. Strike Tag Capsules (Fill vs. Ink Contrast Split) ────────────────── */
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag {
+  --strike-tag-wash: 16%;
+  box-sizing: border-box !important;
+  display: inline-block !important;
+  flex: 0 0 auto !important;
+  height: var(--sp-strike-tag-h) !important;
+  margin: 0 !important;
+  padding: 0 6px !important;
+  border: 0 !important;
+  border-radius: 999px !important;
+  background: color-mix(in srgb, var(--strike-tag-fill) var(--strike-tag-wash), transparent) !important;
+  box-shadow: none !important;
+  color: var(--strike-tag-ink) !important;
+  font-size: var(--ui-type-min) !important;
+  font-weight: 600 !important;
+  letter-spacing: 0 !important;
+  line-height: var(--sp-strike-tag-h) !important;
+  text-align: center !important;
+  text-transform: none !important;
+  white-space: nowrap !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag.is-joined {
+  padding: 0 4.5px !important;
+  letter-spacing: -0.01em !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table .strike-tag.is-support {
+  --strike-tag-fill: var(--up);
+  --strike-tag-ink: var(--up-ink);
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table .strike-tag.is-resistance {
+  --strike-tag-fill: var(--down);
+  --strike-tag-ink: var(--down-ink);
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table .strike-tag.is-mark {
+  --strike-tag-fill: var(--warm-400);
+  --strike-tag-ink: var(--warm-300);
+}
+
+:root[data-theme="light"] #root > .app.app[data-active-tab="chain"] .chain-table .strike-tag {
+  --strike-tag-wash: 12%;
+}
+
+:root[data-theme="light"] #root > .app.app[data-active-tab="chain"] .chain-table .strike-tag.is-mark {
+  --strike-tag-wash: 20%;
+  --strike-tag-ink: var(--warm-800);
+}
+
+/* ATM is positional, never tinted warm/error; fallback guards missing :has(). */
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table .strike-tag.is-mark:has(.badge-atm) {
+  --strike-tag-fill: var(--atm-hue, var(--text-muted));
+  --strike-tag-ink: var(--text);
+}
+
+:root[data-theme="light"] #root > .app.app[data-active-tab="chain"] .chain-table .strike-tag.is-mark:has(.badge-atm) {
+  --strike-tag-wash: 14%;
+  --strike-tag-ink: var(--text);
+}
+
+/* Plain text inside capsule; preserve classes for QA/hover cards. */
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag .strike-tag-part {
+  all: unset !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag :is(.strike-market-kind, .badge-atm) {
+  font-weight: 700 !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag :is(.strike-market-kind, .strike-market-role) {
+  color: inherit !important;
+  font: inherit !important;
+  letter-spacing: inherit !important;
+  text-transform: none !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag-sep {
+  margin: 0 1.5px !important;
+  opacity: 0.7 !important;
+}
+
+/* ── 6. Spine ATM Parity, Support/Resistance Framing & Header Clip Guard ── */
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table.chain-table .chain-row td.strike-cell.atm-strike {
+  box-shadow: none !important;
+}
+
+:root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table-container[data-chain-layout="split"] .chain-split-pane.is-spine .chain-table.chain-table .chain-row td.strike-cell.atm-strike {
+  border-inline-color: var(--line) !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .market-resistance-level td.strike-cell:not(.atm-strike),
+#root > .app.app[data-active-tab="chain"] .chain-table .market-support-level td.strike-cell:not(.atm-strike) {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.022),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.035) !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .market-resistance-level td.strike-cell:not(.atm-strike) {
+  border-inline-color: rgba(227, 86, 80, 0.22) !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .market-support-level td.strike-cell:not(.atm-strike) {
+  border-inline-color: rgba(64, 232, 151, 0.22) !important;
+}
+
+#root > .app.app[data-active-tab="chain"] .chain-table .strike-cell.shrunk .strike-market-row {
+  display: none !important;
+}
+
+/* Reduced motion is owned once by `5/13: MOTION_TOKENS.css`. */
+
+#root .chain-table td.strike-cell .strike-tag[data-under-head] {
+  visibility: hidden;
+}
+
+/* ── 7. Increased Contrast Preference (WCAG 2.2 AA+) ──────────────────────── */
+@media (prefers-contrast: more) {
+  :root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag {
+    --strike-tag-wash: 24%;
+    border: 1px solid currentColor !important;
+  }
+
+  #root > .app.app[data-active-tab="chain"] .chain-table .spot-divider-cell {
+    border-block-color: var(--line-strong) !important;
+  }
+}
+
+/* ── 8. Windows High Contrast (Forced Colors) Safety ──────────────────────── */
+@media (forced-colors: active) {
+  #root > .app.app[data-active-tab="chain"] .chain-table .spot-divider-cell,
+  #root > .app.app[data-active-tab="chain"] .chain-table .spot-divider,
+  #root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-center {
+    background: Canvas !important;
+    color: CanvasText !important;
+    border-color: ButtonBorder !important;
+    box-shadow: none !important;
+  }
+
+  :root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag {
+    background: Canvas !important;
+    color: CanvasText !important;
+    border: 1px solid ButtonBorder !important;
+    box-shadow: none !important;
+  }
+
+  :root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag:has(.badge-atm) {
+    border-color: Highlight !important;
+  }
+}
+
+/* ── 9. Clean Institutional Print Polish ──────────────────────────────────── */
+@media print {
+  #root > .app.app[data-active-tab="chain"] .chain-table .oc-spot-center,
+  :root[data-theme] body #root > .app.app[data-active-tab="chain"] .chain-table td.strike-cell .strike-tag {
+    box-shadow: none !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  #root .chain-table td.strike-cell .strike-tag[data-under-head] {
+    visibility: hidden;
+  }
+}

@@ -1,110 +1,184 @@
+// src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_GOLDEN_CROSS.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/SWING/BREAKOUT/SWING_GOLDEN_CROSS.ts
- * GOLDEN CROSS (50 SMA / 200 SMA) STRATEGY (SWING)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Golden Cross (`sma(50)` crossing above `sma(200)`)
+ *   and Death Cross (`sma(50)` crossing below `sma(200)`) swing signals via
+ *   `crossUp` / `crossDown` requiring `len >= 205`, strictly causal with R:R.
  *
- * Single Responsibility: Evaluates the classical institutional Golden Cross
- * strategy over vectorized daily/swing FeatureFrame typed buffers. Triggers when
- * the 50-day Simple Moving Average (sma50) crosses strictly above the 200-day
- * Simple Moving Average (sma200), confirming price leadership (Close > 50 SMA and
- * Close > Open), institutional volume participation (> 1.15x 20-day avg volume),
- * warm-up verification (>= 201 bars), and a structural stop-loss anchored to the
- * 20-day swing low with an ATR buffer.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `SwingGoldenCrossConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: 50/200 Golden Cross Trend Following System.
- *   - Stan Weinstein (Stage Analysis): Stage 1 to Stage 2 Bullish Transition.
- *   - TA-Lib / CCXT: O(1) typed-array vectorization without GC pauses.
- *   - LMAX Disruptor: Structural 20-day low protected SL with ATR buffer.
+ * EXPORTS:
+ *   - Types: SwingGoldenCrossConfig, SwingGoldenCrossConfigPatch
+ *   - Constants: DEFAULT_SWING_GOLDEN_CROSS_CONFIG
+ *   - Functions: evaluateSwingGoldenCross, createSwingGoldenCrossDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sma`, `crossUp`, `crossDown`, `atr`,
+ *     `sliceFeatureFrame`, `hasValidStructuralRR`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  crossDown,
+  crossUp,
+  hasValidStructuralRR,
+  sliceFeatureFrame,
+  sma,
+} from "../../CORE";
 
-/**
- * Evaluates Golden Cross (50 SMA / 200 SMA) strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function swingGoldenCross(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  // 1. Warm-up Guard: 50/200 Golden Cross requires at least 201 historical sessions
-  if (n < 201) {
-    return { signal, stop };
-  }
-
-  for (let i = 200; i < n; i++) {
-    const sma50Cur = f.sma50[i];
-    const sma200Cur = f.sma200[i];
-    const sma50Prev = f.sma50[i - 1];
-    const sma200Prev = f.sma200[i - 1];
-
-    // 2. Finite Level Guard: Both moving averages must be valid, finite and positive
-    if (
-      !Number.isFinite(sma50Cur) ||
-      !Number.isFinite(sma200Cur) ||
-      !Number.isFinite(sma50Prev) ||
-      !Number.isFinite(sma200Prev) ||
-      sma50Cur <= 0 ||
-      sma200Cur <= 0
-    ) {
-      continue;
-    }
-
-    // 3. Exact Crossover Trigger: 50-day SMA crosses strictly above 200-day SMA
-    const isCrossover = sma50Cur > sma200Cur && sma50Prev <= sma200Prev;
-    if (!isCrossover) {
-      continue;
-    }
-
-    // 4. Price Leadership Gate:
-    // Price must lead the crossover (Close > 50 SMA) and candle must close green
-    if (f.c[i] <= sma50Cur || f.c[i] <= f.o[i]) {
-      continue;
-    }
-
-    // 5. Volume Participation Guard: Daily volume must exceed 1.15x 20-bar average volume
-    const volOk = f.vavg[i] > 0 ? f.v[i] > 1.15 * f.vavg[i] : true;
-    if (!volOk) {
-      continue;
-    }
-
-    const curAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Confirmed
-    signal[i] = 1;
-
-    // 7. Structural Protected Initial SL: Anchored below the 20-day swing low with a 0.4x ATR buffer,
-    // capped at 2.8x ATR to prevent excessive capital drawdown on major regime shifts.
-    const ll20Val = f.ll20[i];
-    if (Number.isFinite(ll20Val) && ll20Val > 0 && ll20Val < f.c[i]) {
-      const structuralSl = ll20Val - 0.4 * curAtr;
-      const cappedSl = f.c[i] - 2.8 * curAtr;
-      stop[i] = Math.max(structuralSl, cappedSl);
-    } else {
-      stop[i] = f.c[i] - 2.5 * curAtr;
-    }
-  }
-
-  return { signal, stop };
+export interface SwingGoldenCrossConfig {
+  readonly fastPeriod: number;
+  readonly slowPeriod: number;
+  readonly slAtrMult: number;
+  readonly t1Rr: number;
+  readonly t2Rr: number;
+  readonly t3Rr: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'SWING_GOLDEN_CROSS',
-  name: 'Golden cross',
-  category: 'SWING_BREAKOUT',
-  enabled: true,
-  fn: swingGoldenCross,
-});
+export interface SwingGoldenCrossConfigPatch {
+  readonly fastPeriod?: number;
+  readonly slowPeriod?: number;
+  readonly slAtrMult?: number;
+  readonly t1Rr?: number;
+  readonly t2Rr?: number;
+  readonly t3Rr?: number;
+}
+
+export const DEFAULT_SWING_GOLDEN_CROSS_CONFIG: SwingGoldenCrossConfig =
+  Object.freeze({
+    fastPeriod: 50,
+    slowPeriod: 200,
+    slAtrMult: 1.5,
+    t1Rr: 1.5,
+    t2Rr: 2.25,
+    t3Rr: 3.0,
+  });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: SwingGoldenCrossConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1Rr, rr: cfg.t1Rr, allocationPct: 40 },
+    { label: "T2", price: entry + sign * risk * cfg.t2Rr, rr: cfg.t2Rr, allocationPct: 35 },
+    { label: "T3", price: entry + sign * risk * cfg.t3Rr, rr: cfg.t3Rr, allocationPct: 25 },
+  ];
+}
+
+export function evaluateSwingGoldenCross(
+  ctx: StrategyContext,
+  patch?: SwingGoldenCrossConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "SWING_GOLDEN_CROSS";
+  const frame: FeatureFrame = ctx.frame;
+  if (!Number.isFinite(ctx.evalIndex)) {
+    return { kind: "NONE", id, asOfMs: 0, reason: "INVALID_EVAL_INDEX" };
+  }
+  const len = frame.length;
+  if (len < 205) {
+    return { kind: "NONE", id, asOfMs: len > 0 ? frame.timestampsMs[len - 1] : 0, reason: "INSUFFICIENT_BARS" };
+  }
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const cfg: SwingGoldenCrossConfig = {
+    ...DEFAULT_SWING_GOLDEN_CROSS_CONFIG,
+    ...patch,
+  };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const sma50 = sma(sliced.close, cfg.fastPeriod);
+  const sma200 = sma(sliced.close, cfg.slowPeriod);
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(sma50[barIndex]) ||
+    !Number.isFinite(sma200[barIndex]) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "SMA_UNAVAILABLE" };
+  }
+
+  const isLong = crossUp(sma50, sma200)[barIndex] === 1;
+  const isShort = crossDown(sma50, sma200)[barIndex] === 1;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_GOLDEN_DEATH_CROSS" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = sliced.close[barIndex];
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const risk = Math.abs(entry - protectedSl);
+  if (risk <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_RISK" };
+  }
+
+  const minRR = Math.max(1.5, ctx.minStructuralRR ?? frame.config.minStructuralRR);
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (!hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Golden / Death Cross",
+    category: "SWING",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: targets[0].rr,
+    confidence: 0.79,
+    reasons: [isLong ? "GOLDEN_CROSS_50_200" : "DEATH_CROSS_50_200"],
+    metadata: { sma50: sma50[barIndex], sma200: sma200[barIndex] },
+  };
+}
+
+export function createSwingGoldenCrossDescriptor(
+  patch?: SwingGoldenCrossConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "SWING_GOLDEN_CROSS",
+    name: "Golden / Death Cross",
+    category: "SWING",
+    group: "BREAKOUT",
+    timeframes: ["1d", "1w"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateSwingGoldenCross(ctx, patch),
+  };
+}

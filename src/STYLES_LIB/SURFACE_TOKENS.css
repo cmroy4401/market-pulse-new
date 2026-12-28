@@ -48,9 +48,8 @@
  *
  * Connected Modules:
  *   - Imported by: `src/STYLES_LIB/index.css` (position 6/12).
- *   - Replaces:    `src/styles/oi-design-tokens.css` (consumed by
- *                  `MarketFlowPage`, `OICell`, `VolumeCell`, `BuildupCell`,
- *                  and all upcoming modular tabs).
+ *   - Consumed by: `MarketFlowPage`, `OICell`, `VolumeCell`, `BuildupCell`,
+ *                  and all upcoming modular tabs (via `STYLES_LIB/index.css`).
  * ============================================================================
  */
 

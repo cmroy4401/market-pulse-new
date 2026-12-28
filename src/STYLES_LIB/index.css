@@ -21,7 +21,7 @@
  *
  * Connected Modules:
  *   - Imported by: Root `src/index.css` via `@import "./STYLES_LIB/index.css";`
- *                  (replacing all 12 legacy `./styles/*.css` imports).
+ *                  (single entry point for all 12 capital-letter `STYLES_LIB/` modules).
  * ============================================================================
  */
 

@@ -1,88 +1,187 @@
+// src/STRATEGIES_LIB/INTRADAY/BREAKOUT/OPENING_DRIVE.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/BREAKOUT/OPENING_DRIVE.ts
- * OPENING DRIVE INTRADAY BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates strong directional opening-drive breakout/breakdown signals
+ *   during the first 15-30 minutes of the IST session (`MARKET_OPEN_MIN` to
+ *   `ORB_30_END_MIN`), enforcing body-to-range quality, ATR expansion,
+ *   symmetric LONG/SHORT stops, and structural R:R validation.
  *
- * Single Responsibility: Evaluates Opening Drive strategy over vectorized FeatureFrame
- * typed buffers. Triggers strictly on the 1st candle of the session (09:15 IST / k=0)
- * when an institutional one-way green drive candle occurs (body >= 70% range, upper
- * wick <= 15% range, range >= 0.9x ATR).
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `OpeningDriveConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: 1st bar institutional momentum drive filter.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (1st Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: OpeningDriveConfig, OpeningDriveConfigPatch
+ *   - Constants: DEFAULT_OPENING_DRIVE_CONFIG
+ *   - Functions: evaluateOpeningDrive, createOpeningDriveDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`sessionExtremes`, `atr`, `sliceFeatureFrame`,
+ *     `toIstMinuteOfDay`, `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sessionExtremes,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Opening Drive strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function openDrive(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 2) {
-    return { signal, stop };
-  }
-
-  for (let i = 0; i < n; i++) {
-    // 1. Must be the very first candle of the trading session (k = 0)
-    if (f.k[i] !== 0) continue;
-
-    const c = f.c[i];
-    const o = f.o[i];
-    const h = f.h[i];
-    const l = f.l[i];
-    const rng = f.rng[i];
-
-    if (c <= o || rng <= 0) continue;
-
-    const body = f.body[i];
-    const upperWick = h - c;
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : rng;
-
-    // 2. Marubozu-Style One-Way Drive Body Filter: body >= 70% of bar range
-    if (body < 0.7 * rng) continue;
-
-    // 3. Upper Wick Suppression: upper wick <= 15% of range (minimal seller pushback)
-    if (upperWick > 0.15 * rng) continue;
-
-    // 4. Bar Range Expansion: range >= 0.9x ATR
-    if (rng < 0.9 * barAtr) continue;
-
-    // 5. Gap safety: no severe gap-down trap (gap >= -0.2%)
-    const gapVal = f.gap[i];
-    if (Number.isFinite(gapVal) && gapVal < -0.2) continue;
-
-    // 6. Signal Accepted
-    signal[i] = 1;
-
-    // 7. Fixed Protected Initial SL: 1st Bar Low - (0.2 * ATR)
-    stop[i] = l - 0.2 * barAtr;
-  }
-
-  return { signal, stop };
+export interface OpeningDriveConfig {
+  readonly minBodyToRange: number;
+  readonly minBodyAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'OPENING_DRIVE',
-  name: 'Opening drive',
-  category: 'BREAKOUT',
-  enabled: true,
-  fn: openDrive,
+export interface OpeningDriveConfigPatch {
+  readonly minBodyToRange?: number;
+  readonly minBodyAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_OPENING_DRIVE_CONFIG: OpeningDriveConfig = Object.freeze({
+  minBodyToRange: 0.65,
+  minBodyAtr: 0.6,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: OpeningDriveConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateOpeningDrive(
+  ctx: StrategyContext,
+  patch?: OpeningDriveConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "OPENING_DRIVE";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len === 0) return { kind: "NONE", id, asOfMs: 0, reason: "EMPTY_FRAME" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+
+  const minIst = toIstMinuteOfDay(asOfMs);
+  if (minIst < IST_SESSION_CONSTANTS.MARKET_OPEN_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PRE_MARKET" };
+  }
+  if (minIst > IST_SESSION_CONSTANTS.ORB_30_END_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "OUTSIDE_DRIVE_WINDOW" };
+  }
+
+  const cfg: OpeningDriveConfig = { ...DEFAULT_OPENING_DRIVE_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const extremes = sessionExtremes(sliced);
+  const atrVal = atr(sliced, 14)[barIndex];
+  const open = sliced.open[barIndex];
+  const high = sliced.high[barIndex];
+  const low = sliced.low[barIndex];
+  const close = sliced.close[barIndex];
+  const range = high - low;
+  const body = Math.abs(close - open);
+
+  if (!Number.isFinite(atrVal) || atrVal <= 0 || range <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "ATR_OR_RANGE_INVALID" };
+  }
+
+  const bodyRatio = body / range;
+  if (bodyRatio < cfg.minBodyToRange || body < atrVal * cfg.minBodyAtr) {
+    return { kind: "NONE", id, asOfMs, reason: "WEAK_OPENING_DRIVE" };
+  }
+
+  const isLong = close > open && high >= extremes.high[barIndex];
+  const isShort = close < open && low <= extremes.low[barIndex];
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_DRIVE_DIRECTION" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? low - atrVal * cfg.slAtrBuffer
+      : high + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Opening Drive Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: Math.min(0.92, 0.68 + bodyRatio * 0.2),
+    reasons: [direction === "LONG" ? "BULL_OPENING_DRIVE" : "BEAR_OPENING_DRIVE"],
+    metadata: { bodyRatio, atr: atrVal },
+  };
+}
+
+export function createOpeningDriveDescriptor(
+  patch?: OpeningDriveConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "OPENING_DRIVE",
+    name: "Opening Drive Breakout",
+    category: "INTRADAY",
+    group: "BREAKOUT",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateOpeningDrive(ctx, patch),
+  };
+}

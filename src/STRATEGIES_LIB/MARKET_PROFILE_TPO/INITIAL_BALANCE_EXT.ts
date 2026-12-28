@@ -1,249 +1,344 @@
 // src/STRATEGIES_LIB/MARKET_PROFILE_TPO/INITIAL_BALANCE_EXT.ts
-
-import type { LabCandle } from '../CORE/FEATURE_BUILDER';
-import { marketParts, MARKET_OPEN_MINUTE } from '../../SHARED_LIB/SESSION';
-
 /**
  * ============================================================================
- * INITIAL BALANCE (IB) & RANGE EXTENSION ENGINE
+ * FILE: src/STRATEGIES_LIB/MARKET_PROFILE_TPO/INITIAL_BALANCE_EXT.ts — (#22)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Computes IST Initial Balance (`IB`: `09:15–10:15 IST`, minutes `555–615`,
+ *   periods `A` + `B`), `ibHigh`, `ibLow`, `ibRange`, `ibComplete`, upside/
+ *   downside range extensions (`extUp`, `extDown`, `extMultiple`), auction
+ *   day-type classification, and flat `StructuralOverlayPayload` summary.
+ *   Never treats `dayKey <= 0` as a session reset. Zero trade boxes, zero UI.
  *
- * Single Responsibility: Computes morning Initial Balance (IB High / IB Low),
- * 1.5x / 2.0x IB Range Extension levels, Narrow vs Wide IB Width regime, and
- * breakout/double-distribution extension status without drawing trade boxes.
+ * INPUTS:
+ *   - `FeatureFrame`, `IST_SESSION_CONSTANTS`, `toIstDayKey`,
+ *     `StructuralOverlayPayload`, `OverlayDataRecord` (from `../CORE`)
+ *   - `TpoDistributionResult`, `istMinuteOfDayFromMs` (from #21)
+ *
+ * EXPORTS:
+ *   - Types: TpoDayType, InitialBalanceConfig, InitialBalanceConfigPatch,
+ *     InitialBalanceResult
+ *   - Constants: DEFAULT_INITIAL_BALANCE_CONFIG
+ *   - Functions: computeInitialBalanceExt, toInitialBalanceOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE`, `TPO_DISTRIBUTION_ENGINE.ts` (#21)
+ *   - Downstream: `THIN_PROFILE_TREND.ts` (#26), `index.ts` (#27)
  * ============================================================================
  */
 
-export type IbWindowMinutes = 30 | 60;
+import type {
+  FeatureFrame,
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import { IST_SESSION_CONSTANTS, toIstDayKey } from "../CORE";
+import type {
+  TpoBalanceState,
+  TpoDistributionResult,
+} from "./TPO_DISTRIBUTION_ENGINE";
+import { istMinuteOfDayFromMs } from "./TPO_DISTRIBUTION_ENGINE";
 
-export type IbWidthRegime =
-  | 'NARROW_TREND_WATCH'
-  | 'NORMAL'
-  | 'WIDE_ROTATIONAL'
-  | 'UNAVAILABLE';
+/** Auction-market day-type classification derived from IB extension. */
+export type TpoDayType =
+  | "NORMAL"
+  | "NORMAL_VARIATION"
+  | "TREND"
+  | "NEUTRAL"
+  | "FORMING"
+  | "UNAVAILABLE";
 
-export type IbExtensionState =
-  | 'IB_FORMING'
-  | 'INSIDE_IB'
-  | 'EXTENDED_UP'
-  | 'EXTENDED_DOWN'
-  | 'DOUBLE_SIDE_EXPANSION'
-  | 'IB_UNAVAILABLE';
-
-export interface InitialBalanceReport {
-  readonly symbol: string;
-  readonly dateKey: string | null;
-  readonly ibMinutes: IbWindowMinutes;
-  readonly locked: boolean;
-  readonly ibHigh: number | null;
-  readonly ibLow: number | null;
-  readonly ibMid: number | null;
-  readonly ibRange: number | null;
-  readonly ibWidthPct: number | null;
-  readonly ext15Up: number | null;
-  readonly ext20Up: number | null;
-  readonly ext15Dn: number | null;
-  readonly ext20Dn: number | null;
-  readonly widthRegime: IbWidthRegime;
-  readonly extensionState: IbExtensionState;
-  readonly description: string;
+/** Configuration for IST Initial Balance (`09:15–10:15 IST`) extension math. */
+export interface InitialBalanceConfig {
+  readonly ibStartMinuteIst: number;
+  readonly ibEndMinuteIst: number;
+  readonly sessionCloseMinuteIst: number;
+  readonly trendExtensionMultiple: number;
+  readonly normalVariationMultiple: number;
 }
 
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Optional partial overrides for `InitialBalanceConfig`. */
+export interface InitialBalanceConfigPatch {
+  readonly ibStartMinuteIst?: number;
+  readonly ibEndMinuteIst?: number;
+  readonly trendExtensionMultiple?: number;
+  readonly normalVariationMultiple?: number;
 }
 
-/**
- * Computes Initial Balance (09:15-09:45 or 09:15-10:15 IST) & Range Extensions
- * for the latest trading session present in the supplied candle array.
- */
-export function calculateInitialBalanceExtensions(
-  symbol: string,
-  candles: LabCandle[],
-  ibMinutes: IbWindowMinutes = 30
-): InitialBalanceReport {
-  const cleanSym = symbol.toUpperCase().trim();
-  const emptyReport = (
-    dateKey: string | null,
-    description: string
-  ): InitialBalanceReport => ({
-    symbol: cleanSym,
-    dateKey,
-    ibMinutes,
-    locked: false,
-    ibHigh: null,
-    ibLow: null,
-    ibMid: null,
-    ibRange: null,
-    ibWidthPct: null,
-    ext15Up: null,
-    ext20Up: null,
-    ext15Dn: null,
-    ext20Dn: null,
-    widthRegime: 'UNAVAILABLE',
-    extensionState: 'IB_UNAVAILABLE',
-    description,
+/** Initial Balance & range-extension result (no entry/SL/target/RR fields). */
+export interface InitialBalanceResult {
+  readonly available: boolean;
+  readonly dayKey: number;
+  readonly ibComplete: boolean;
+  readonly ibBarCount: number;
+  readonly ibHigh: number;
+  readonly ibLow: number;
+  readonly ibMid: number;
+  readonly ibRange: number;
+  readonly sessionHigh: number;
+  readonly sessionLow: number;
+  readonly lastValidClose: number;
+  readonly extUp: number;
+  readonly extDown: number;
+  readonly extMultiple: number;
+  readonly balance: TpoBalanceState;
+  readonly dayType: TpoDayType;
+}
+
+/** Default NSE/BSE IST Initial Balance window (`09:15–10:15 IST` = `555–615`). */
+export const DEFAULT_INITIAL_BALANCE_CONFIG: InitialBalanceConfig =
+  Object.freeze({
+    ibStartMinuteIst: IST_SESSION_CONSTANTS.OPEN_MINUTE_IST,
+    ibEndMinuteIst: IST_SESSION_CONSTANTS.OPEN_MINUTE_IST + 60,
+    sessionCloseMinuteIst: IST_SESSION_CONSTANTS.CLOSE_MINUTE_IST,
+    trendExtensionMultiple: 2.0,
+    normalVariationMultiple: 1.25,
   });
 
-  if (!candles || candles.length === 0) {
-    return emptyReport(null, 'No candles available for Initial Balance');
-  }
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
+}
 
-  // Resolve latest trading session date present in candles
-  let latestDateKey = '';
-  for (let i = candles.length - 1; i >= 0; i--) {
-    const c = candles[i];
-    if (!Number.isFinite(c.time) || !(c.close > 0)) continue;
-    const ms = c.time > 1e12 ? c.time : c.time * 1000;
-    latestDateKey = marketParts(ms).dateKey;
-    break;
-  }
-
-  if (!latestDateKey) {
-    return emptyReport(null, 'Invalid candle timestamps');
-  }
-
-  const ibEndMin = MARKET_OPEN_MINUTE + ibMinutes;
-  const sessionCandles: Array<{ c: LabCandle; minOfDay: number }> = [];
-
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    if (!Number.isFinite(c.time) || !(c.high > 0) || !(c.low > 0)) continue;
-    const ms = c.time > 1e12 ? c.time : c.time * 1000;
-    const parts = marketParts(ms);
-    if (parts.dateKey === latestDateKey) {
-      sessionCandles.push({ c, minOfDay: parts.minuteOfDay });
-    }
-  }
-
-  if (sessionCandles.length === 0) {
-    return emptyReport(latestDateKey, 'No session candles found');
-  }
-
-  let rawHigh = -Infinity;
-  let rawLow = Infinity;
-  let ibBarCount = 0;
-
-  for (let i = 0; i < sessionCandles.length; i++) {
-    const { c, minOfDay } = sessionCandles[i];
-    if (minOfDay >= MARKET_OPEN_MINUTE && minOfDay < ibEndMin) {
-      if (c.high > rawHigh) rawHigh = c.high;
-      if (c.low < rawLow) rawLow = c.low;
-      ibBarCount += 1;
-    }
-  }
-
-  // Zero Fake Data guard: never fabricate IB from midday candles if morning IB window is absent
-  if (ibBarCount === 0 || rawHigh === -Infinity || rawLow === Infinity) {
-    return emptyReport(
-      latestDateKey,
-      `Morning IB (${ibMinutes}m) candles unavailable — no synthetic IB used`
-    );
-  }
-
-  const ibHigh = round2(rawHigh);
-  const ibLow = round2(rawLow);
-  const ibMid = round2((ibHigh + ibLow) / 2);
-  const ibRange = round2(Math.max(0, ibHigh - ibLow));
-  const ibWidthPct = ibMid > 0 ? round2((ibRange / ibMid) * 100) : 0;
-
-  const ext15Up = round2(ibHigh + ibRange * 0.5);
-  const ext20Up = round2(ibHigh + ibRange * 1.0);
-  const ext15Dn = round2(Math.max(0.05, ibLow - ibRange * 0.5));
-  const ext20Dn = round2(Math.max(0.05, ibLow - ibRange * 1.0));
-
-  const nowParts = marketParts(Date.now());
-  const isToday = latestDateKey === nowParts.dateKey;
-  const locked = !isToday || nowParts.minuteOfDay >= ibEndMin;
-
-  let widthRegime: IbWidthRegime = 'NORMAL';
-  if (ibWidthPct < 0.45) {
-    widthRegime = 'NARROW_TREND_WATCH';
-  } else if (ibWidthPct > 1.0) {
-    widthRegime = 'WIDE_ROTATIONAL';
-  }
-
-  if (!locked) {
-    return {
-      symbol: cleanSym,
-      dateKey: latestDateKey,
-      ibMinutes,
-      locked: false,
-      ibHigh,
-      ibLow,
-      ibMid,
-      ibRange,
-      ibWidthPct,
-      ext15Up,
-      ext20Up,
-      ext15Dn,
-      ext20Dn,
-      widthRegime,
-      extensionState: 'IB_FORMING',
-      description: `IB Forming [${ibLow}–${ibHigh}] (${ibWidthPct}%) · Locks @ ${
-        ibMinutes === 30 ? '09:45' : '10:15'
-      } IST`,
-    };
-  }
-
-  let extendedUp = false;
-  let extendedDn = false;
-  for (let i = 0; i < sessionCandles.length; i++) {
-    const { c, minOfDay } = sessionCandles[i];
-    if (minOfDay < ibEndMin) continue;
-    if (c.close > ibHigh) extendedUp = true;
-    if (c.close < ibLow) extendedDn = true;
-  }
-
-  const lastClose = sessionCandles[sessionCandles.length - 1].c.close;
-  let extensionState: IbExtensionState = 'INSIDE_IB';
-
-  if (extendedUp && extendedDn) {
-    extensionState = 'DOUBLE_SIDE_EXPANSION';
-  } else if (extendedUp) {
-    extensionState = 'EXTENDED_UP';
-  } else if (extendedDn) {
-    extensionState = 'EXTENDED_DOWN';
-  }
-
-  let description: string;
-  if (extensionState === 'EXTENDED_UP') {
-    description = `IB Extended Up ↑ (${ibHigh} broken, Spot ${round2(
-      lastClose
-    )}) · Next Ext 1.5x ${ext15Up} / 2x ${ext20Up}`;
-  } else if (extensionState === 'EXTENDED_DOWN') {
-    description = `IB Extended Down ↓ (${ibLow} broken, Spot ${round2(
-      lastClose
-    )}) · Next Ext 1.5x ${ext15Dn} / 2x ${ext20Dn}`;
-  } else if (extensionState === 'DOUBLE_SIDE_EXPANSION') {
-    description = `Double-Side IB Expansion [${ibLow}–${ibHigh}] · Volatile Two-Way Session`;
-  } else {
-    description = `Inside IB [${ibLow}–${ibHigh}] (${ibWidthPct}% · ${
-      widthRegime === 'NARROW_TREND_WATCH'
-        ? 'Narrow IB: Breakout Watch'
-        : widthRegime === 'WIDE_ROTATIONAL'
-          ? 'Wide IB: Rotational'
-          : 'Normal Width'
-    })`;
-  }
+function resolveIbConfig(
+  patch?: InitialBalanceConfigPatch
+): InitialBalanceConfig {
+  const d = DEFAULT_INITIAL_BALANCE_CONFIG;
+  const start =
+    patch?.ibStartMinuteIst !== undefined && Number.isFinite(patch.ibStartMinuteIst)
+      ? Math.trunc(patch.ibStartMinuteIst)
+      : d.ibStartMinuteIst;
+  const end =
+    patch?.ibEndMinuteIst !== undefined &&
+    Number.isFinite(patch.ibEndMinuteIst) &&
+    patch.ibEndMinuteIst > start
+      ? Math.trunc(patch.ibEndMinuteIst)
+      : d.ibEndMinuteIst;
+  const trendMult =
+    patch?.trendExtensionMultiple !== undefined &&
+    Number.isFinite(patch.trendExtensionMultiple) &&
+    patch.trendExtensionMultiple > 1
+      ? patch.trendExtensionMultiple
+      : d.trendExtensionMultiple;
+  const varMult =
+    patch?.normalVariationMultiple !== undefined &&
+    Number.isFinite(patch.normalVariationMultiple) &&
+    patch.normalVariationMultiple >= 1
+      ? patch.normalVariationMultiple
+      : d.normalVariationMultiple;
 
   return {
-    symbol: cleanSym,
-    dateKey: latestDateKey,
-    ibMinutes,
-    locked: true,
+    ibStartMinuteIst: start,
+    ibEndMinuteIst: end,
+    sessionCloseMinuteIst: d.sessionCloseMinuteIst,
+    trendExtensionMultiple: trendMult,
+    normalVariationMultiple: varMult,
+  };
+}
+function classifyDayType(
+  ibComplete: boolean,
+  extMultiple: number,
+  extUp: number,
+  extDown: number,
+  cfg: InitialBalanceConfig
+): TpoDayType {
+  if (!ibComplete) return "FORMING";
+  if (extMultiple >= cfg.trendExtensionMultiple) return "TREND";
+  if (extMultiple >= cfg.normalVariationMultiple) return "NORMAL_VARIATION";
+  if (extUp > 0 && extDown > 0) return "NEUTRAL";
+  return "NORMAL";
+}
+
+function classifyBalanceVsIb(
+  close: number,
+  ibHigh: number,
+  ibLow: number,
+  tpo?: TpoDistributionResult
+): TpoBalanceState {
+  if (tpo && tpo.available && tpo.balance !== "UNAVAILABLE") {
+    return tpo.balance;
+  }
+  if (!isPosFinite(close) || !isPosFinite(ibHigh) || !isPosFinite(ibLow)) {
+    return "UNAVAILABLE";
+  }
+  if (close > ibHigh) return "ABOVE_VALUE";
+  if (close < ibLow) return "BELOW_VALUE";
+  return "INSIDE_VALUE";
+}
+
+/**
+ * Computes IST Initial Balance (`09:15–10:15 IST`) and range extensions for
+ * the latest (or explicit) valid IST session (`dayKey > 0`).
+ */
+export function computeInitialBalanceExt(
+  frame: FeatureFrame,
+  configPatch?: InitialBalanceConfigPatch,
+  tpo?: TpoDistributionResult,
+  targetDayKey?: number
+): InitialBalanceResult {
+  const cfg = resolveIbConfig(configPatch);
+  const n = frame.length;
+
+  const empty: InitialBalanceResult = {
+    available: false,
+    dayKey: targetDayKey ?? 0,
+    ibComplete: false,
+    ibBarCount: 0,
+    ibHigh: 0,
+    ibLow: 0,
+    ibMid: 0,
+    ibRange: 0,
+    sessionHigh: 0,
+    sessionLow: 0,
+    lastValidClose: 0,
+    extUp: 0,
+    extDown: 0,
+    extMultiple: 0,
+    balance: "UNAVAILABLE",
+    dayType: "UNAVAILABLE",
+  };
+
+  if (n === 0) return empty;
+
+  let resolvedDayKey = targetDayKey ?? 0;
+  if (!resolvedDayKey || resolvedDayKey <= 0) {
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const dk =
+        frame.istDayKeys && frame.istDayKeys.length === n && frame.istDayKeys[i] > 0
+          ? frame.istDayKeys[i]
+          : toIstDayKey(frame.timestampsMs[i]);
+      if (dk > 0) {
+        resolvedDayKey = dk;
+        break;
+      }
+    }
+  }
+
+  if (resolvedDayKey <= 0) return empty;
+
+  let ibHigh = -Infinity;
+  let ibLow = Infinity;
+  let ibBarCount = 0;
+  let sawPostIbBar = false;
+
+  let sessionHigh = -Infinity;
+  let sessionLow = Infinity;
+  let lastValidClose = NaN;
+  let validSessionBars = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const dk =
+      frame.istDayKeys && frame.istDayKeys.length === n && frame.istDayKeys[i] > 0
+        ? frame.istDayKeys[i]
+        : toIstDayKey(frame.timestampsMs[i]);
+    if (dk !== resolvedDayKey || frame.validMask[i] !== 1) continue;
+
+    const hi = frame.high[i];
+    const lo = frame.low[i];
+    const cl = frame.close[i];
+    if (!isPosFinite(hi) || !isPosFinite(lo) || !isPosFinite(cl) || hi < lo) {
+      continue;
+    }
+
+    const minIst = istMinuteOfDayFromMs(frame.timestampsMs[i]);
+    if (minIst < cfg.ibStartMinuteIst || minIst > cfg.sessionCloseMinuteIst) {
+      continue;
+    }
+
+    validSessionBars += 1;
+    if (hi > sessionHigh) sessionHigh = hi;
+    if (lo < sessionLow) sessionLow = lo;
+    lastValidClose = cl;
+
+    if (minIst < cfg.ibEndMinuteIst) {
+      if (hi > ibHigh) ibHigh = hi;
+      if (lo < ibLow) ibLow = lo;
+      ibBarCount += 1;
+    } else {
+      sawPostIbBar = true;
+    }
+  }
+
+  if (
+    validSessionBars === 0 ||
+    ibBarCount === 0 ||
+    !Number.isFinite(ibHigh) ||
+    !Number.isFinite(ibLow) ||
+    ibHigh < ibLow
+  ) {
+    return { ...empty, dayKey: resolvedDayKey };
+  }
+
+  const ibRange = Math.max(0, ibHigh - ibLow);
+  const ibMid = 0.5 * (ibHigh + ibLow);
+  const ibComplete = sawPostIbBar;
+
+  const extUp = Math.max(0, sessionHigh - ibHigh);
+  const extDown = Math.max(0, ibLow - sessionLow);
+  const totalSessionRange = Math.max(0, sessionHigh - sessionLow);
+  const extMultiple = ibRange > 0 ? totalSessionRange / ibRange : 1;
+
+  const balance = classifyBalanceVsIb(lastValidClose, ibHigh, ibLow, tpo);
+  const dayType = classifyDayType(
+    ibComplete,
+    extMultiple,
+    extUp,
+    extDown,
+    cfg
+  );
+
+  return {
+    available: true,
+    dayKey: resolvedDayKey,
+    ibComplete,
+    ibBarCount,
     ibHigh,
     ibLow,
     ibMid,
     ibRange,
-    ibWidthPct,
-    ext15Up,
-    ext20Up,
-    ext15Dn,
-    ext20Dn,
-    widthRegime,
-    extensionState,
-    description,
+    sessionHigh,
+    sessionLow,
+    lastValidClose,
+    extUp,
+    extDown,
+    extMultiple,
+    balance,
+    dayType,
+  };
+}
+
+/** Converts `InitialBalanceResult` into a flat `StructuralOverlayPayload`. */
+export function toInitialBalanceOverlayPayload(
+  frame: FeatureFrame,
+  result: InitialBalanceResult,
+  id: string = "INITIAL_BALANCE_EXT",
+  name: string = "Initial Balance Extension"
+): StructuralOverlayPayload {
+  const data: OverlayDataRecord = {
+    balance: result.balance,
+    available: result.available,
+    dayKey: result.dayKey,
+    ibComplete: result.ibComplete,
+    ibHigh: result.available ? result.ibHigh : null,
+    ibLow: result.available ? result.ibLow : null,
+    ibRange: result.available ? result.ibRange : null,
+    extUp: result.available ? result.extUp : null,
+    extDown: result.available ? result.extDown : null,
+    extMultiple: result.available ? result.extMultiple : null,
+    dayType: result.dayType,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "MARKET_PROFILE_TPO",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs: frame.length > 0 ? frame.timestampsMs[frame.length - 1] : 0,
+    data,
   };
 }

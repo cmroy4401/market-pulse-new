@@ -1,492 +1,389 @@
 // src/STRATEGIES_LIB/CORE/RESEARCH_NOTE.ts
-
-import { universeStore, type Quote } from '../../DATA_HUB';
-import type { LabCandle } from './FEATURE_BUILDER';
-
 /**
  * ============================================================================
- * COMPANY RESEARCH NOTE & 5-PILLAR SCORE ENGINE
+ * FILE: src/STRATEGIES_LIB/CORE/RESEARCH_NOTE.ts — STEP 03 (FILE 06/90)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Deterministic, zero-side-effect trade rationale and overlay-confluence
+ *   formatter for `BoxEligibleSignal` and `StructuralOverlayPayload` items.
+ *   No LLM calls, no network I/O, no invented probabilities or fake news.
  *
- * Single Responsibility: Builds 5-pillar technical/strength scorecard, sector
- * macro drivers, live same-sector peers, and dynamic SWOT report strictly from
- * real DATA_HUB quotes and historical candles across all 23 canonical sectors.
+ * INPUTS:
+ *   - `BoxEligibleSignal`, `StructuralOverlayPayload`, `MarketRegime`,
+ *     `TargetLevel`, `hasValidStructuralRR` (from `CORE/FEATURE_BUILDER.ts` #01)
+ *   - Optional `BacktestMetrics` (from `CORE/BACKTESTER.ts` #04)
+ *   - Optional `OptionPositionPlan` (from `CORE/OPTION_CALC.ts` #05)
+ *
+ * EXPORTS:
+ *   - Types: ResearchWarningCode, ResearchWarning, ResearchNoteSection,
+ *     OverlaySummaryItem, ResearchNoteInput, ResearchNote
+ *   - Functions: formatOverlaySummary, buildResearchNote, formatResearchNoteText
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic formatting module).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `CORE/FEATURE_BUILDER.ts` (#01), `CORE/BACKTESTER.ts` (#04),
+ *     `CORE/OPTION_CALC.ts` (#05)
+ *   - Downstream: `CORE/STRATEGY_SELECTOR.ts` (#08),
+ *     `INTRADAY_BOOSTER/INSPECTOR_MODAL/INSPECTOR_RESEARCH_TAB_UI.tsx`,
+ *     `CHART_PAGE/UI/CHART_RESEARCH_MODAL.tsx`
  * ============================================================================
  */
 
-export interface SectorMacroDriver {
-  factor: string;
-  effect: 'positive' | 'negative' | 'mixed';
-  why: string;
+import type { BacktestMetrics } from "./BACKTESTER";
+import type {
+  BoxEligibleSignal,
+  MarketRegime,
+  StructuralOverlayPayload,
+  TargetLevel,
+} from "./FEATURE_BUILDER";
+import { DEFAULT_FEATURE_CONFIG, hasValidStructuralRR } from "./FEATURE_BUILDER";
+import type { OptionPositionPlan } from "./OPTION_CALC";
+
+/** Explicit audit warning codes for missing data or structural gates. */
+export type ResearchWarningCode =
+  | "MISSING_TARGETS"
+  | "RR_BELOW_THRESHOLD"
+  | "NON_FINITE_LEVELS"
+  | "BACKTEST_INSUFFICIENT_DATA"
+  | "BACKTEST_UNAVAILABLE"
+  | "OPTION_PLAN_UNAVAILABLE"
+  | "OPTION_GREEKS_UNAVAILABLE";
+
+/** Single non-fabricated risk or data-completeness warning. */
+export interface ResearchWarning {
+  readonly code: ResearchWarningCode;
+  readonly message: string;
 }
 
-export type ResearchGrade = 'Strong' | 'Good' | 'Average' | 'Weak' | 'Poor';
-
-export interface StockResearchNote {
-  symbol: string;
-  name: string;
-  sectorName: string;
-  lotSize: number;
-  isIndex: boolean;
-  whatItDoes: string;
-  summaryLines: string[];
-  score: number;
-  grade: ResearchGrade;
-  pillars: Array<{ label: string; score: number }>;
-  stats: {
-    ltp: number;
-    changePct: number;
-    dayHigh: number;
-    dayLow: number;
-    atrPct: number | null;
-    relVsNiftyPct: number | null;
-    distFromHighPct: number | null;
-    aboveEma20: boolean | null;
-    aboveEma50: boolean | null;
-    volumePace: number | null;
-  };
-  drivers: SectorMacroDriver[];
-  peers: Array<{ symbol: string; name: string; ltp: number; changePct: number }>;
-  swot: {
-    strengths: string[];
-    weaknesses: string[];
-    opportunities: string[];
-    threats: string[];
-  };
+/** Structured key-value section inside a deterministic research note. */
+export interface ResearchNoteSection {
+  readonly title: string;
+  readonly lines: readonly string[];
 }
 
-const SECTOR_PROFILES: Readonly<
-  Record<string, { what: string; drivers: SectorMacroDriver[] }>
-> = Object.freeze({
-  pvt_bank: {
-    what: 'Takes deposits and lends across retail, corporate and credit cards; earns the Net Interest Margin (NIM) spread.',
-    drivers: [
-      { factor: 'Credit / Loan Growth', effect: 'positive', why: 'Stronger credit demand directly lifts interest income' },
-      { factor: 'RBI Interest Rates', effect: 'mixed', why: 'Rate cuts boost loan volume but compress NIM short-term' },
-      { factor: 'Asset Quality / Credit Cost', effect: 'negative', why: 'Higher unsecured NPAs increase provisioning and hurt profits' },
-    ],
-  },
-  psu_bank: {
-    what: 'Public sector banking powerhouse focused on infrastructure, corporate, rural and sovereign-backed lending.',
-    drivers: [
-      { factor: 'Treasury Bond Yields', effect: 'positive', why: 'Falling G-Sec yields generate mark-to-market treasury gains' },
-      { factor: 'PSU Capex Cycle', effect: 'positive', why: 'Government infra spending expands wholesale loan books' },
-      { factor: 'Net NPA Trajectory', effect: 'mixed', why: 'Recovery upgrades support ROE; slippages trigger sharp pullbacks' },
-    ],
-  },
-  financial_services: {
-    what: 'Non-banking financial lender, AMC, exchange, or insurance provider earning spreads, fees, or market turnover.',
-    drivers: [
-      { factor: 'Borrowing Costs', effect: 'mixed', why: 'Lower bond yields expand net interest margins and lending volume' },
-      { factor: 'Market Participation', effect: 'positive', why: 'Higher retail SIP & trading turnover boosts AMC and exchange revenues' },
-      { factor: 'RBI Liquidity Rules', effect: 'negative', why: 'Higher risk weights raise capital adequacy costs' },
-    ],
-  },
-  it: {
-    what: 'Builds and maintains enterprise software, cloud & AI systems primarily for US and European clients.',
-    drivers: [
-      { factor: 'US Tech Budgets', effect: 'positive', why: 'Higher US/EU IT spending drives large deal wins (TCV)' },
-      { factor: 'Rupee vs USD', effect: 'positive', why: 'Revenues are earned in USD while delivery costs are mostly INR' },
-      { factor: 'US Fed & Macro Slowdown', effect: 'negative', why: 'Delayed discretionary projects compress quarterly revenue growth' },
-    ],
-  },
-  auto: {
-    what: 'Manufactures passenger vehicles, commercial trucks, two-wheelers or critical auto components.',
-    drivers: [
-      { factor: 'Monthly Wholesale Volumes', effect: 'positive', why: 'Strong monthly dispatch data drives earnings upgrades' },
-      { factor: 'Steel & Aluminium Prices', effect: 'negative', why: 'Rising metal input costs squeeze EBITDA margins' },
-      { factor: 'Monsoon & Rural Income', effect: 'positive', why: 'Good monsoons lift tractor and entry-level two-wheeler demand' },
-    ],
-  },
-  pharma: {
-    what: 'Develops generic formulations, specialty drugs, APIs and diagnostic services for domestic and export markets.',
-    drivers: [
-      { factor: 'USFDA Plant Clearances', effect: 'positive', why: 'Clean inspections unlock high-margin US drug launches' },
-      { factor: 'US Generic Price Erosion', effect: 'negative', why: 'Intense generic competition pressures export margins' },
-      { factor: 'Domestic Chronic Mix', effect: 'positive', why: 'Steady Indian chronic therapy sales stabilize cash flows' },
-    ],
-  },
-  healthcare: {
-    what: 'Operates multi-specialty hospital chains and diagnostic networks across urban and tier-1 Indian centers.',
-    drivers: [
-      { factor: 'ARPOB & Occupancy', effect: 'positive', why: 'Higher surgical bed occupancy lifts average revenue per bed' },
-      { factor: 'Health Insurance Penetration', effect: 'positive', why: 'Expanded insurance coverage increases elective procedure volumes' },
-    ],
-  },
-  metal: {
-    what: 'Produces ferrous (steel, iron ore) and non-ferrous (aluminium, copper, zinc) industrial commodities.',
-    drivers: [
-      { factor: 'China Demand & Stimulus', effect: 'positive', why: 'Chinese infra stimulus boosts global LME metal prices' },
-      { factor: 'Coking Coal / Power Cost', effect: 'negative', why: 'Input energy spikes compress per-tonne EBITDA spreads' },
-      { factor: 'Domestic Infra Spend', effect: 'positive', why: 'Strong Indian construction keeps domestic steel demand firm' },
-    ],
-  },
-  oil_gas: {
-    what: 'Operates across upstream crude exploration, refining (GRM), city gas distribution, and petrochemical chains.',
-    drivers: [
-      { factor: 'Brent Crude Price', effect: 'mixed', why: 'High crude helps upstream producers but hurts OMCs marketing margins' },
-      { factor: 'Singapore GRM Spreads', effect: 'positive', why: 'Stronger diesel/ATF cracks boost refinery profitability' },
-    ],
-  },
-  energy: {
-    what: 'Generates, transmits, or distributes thermal, hydro, solar, and wind power across national grids.',
-    drivers: [
-      { factor: 'Peak Power Demand', effect: 'positive', why: 'High peak demand lifts merchant power rates and plant load factor' },
-      { factor: 'Renewable Capex', effect: 'positive', why: 'Green energy capacity additions expand long-term PPA revenue' },
-    ],
-  },
-  fmcg: {
-    what: 'Sells everyday branded consumer staples, personal care, packaged foods and beverages across India.',
-    drivers: [
-      { factor: 'Rural Volume Recovery', effect: 'positive', why: 'Higher rural consumption lifts core staple volume growth' },
-      { factor: 'Palm Oil & Agri Inflation', effect: 'negative', why: 'Raw material spikes compress gross margins' },
-    ],
-  },
-  realty: {
-    what: 'Develops premium residential projects, commercial office parks, malls, and integrated townships.',
-    drivers: [
-      { factor: 'Home Loan Interest Rates', effect: 'positive', why: 'Lower mortgage rates accelerate pre-sales bookings and cash flows' },
-      { factor: 'Urban Housing Demand', effect: 'positive', why: 'Strong premium housing pre-sales drive revenue realization' },
-    ],
-  },
-  consumer_durables: {
-    what: 'Sells jewellery, appliances, electronic manufacturing services (EMS), quick service food, or fashion retail.',
-    drivers: [
-      { factor: 'Festive & Wedding Demand', effect: 'positive', why: 'Peak season sales boost revenues in jewellery, retail, and ACs' },
-      { factor: 'Gold & Component Input Costs', effect: 'negative', why: 'Input cost inflation squeezes gross margins' },
-    ],
-  },
-  consumption: {
-    what: 'Operates luxury hotels, resorts, travel networks, and consumer lifestyle services.',
-    drivers: [
-      { factor: 'RevPAR & Occupancy', effect: 'positive', why: 'Strong room rates and corporate travel boost hospitality EBITDA' },
-    ],
-  },
-  defence: {
-    what: 'Manufactures defence electronics, naval warships, aircraft, and missiles under indigenous defence orders.',
-    drivers: [
-      { factor: 'Defence Procurement Budget', effect: 'positive', why: 'Indigenization mandates expand order book visibility' },
-      { factor: 'Execution Timeline', effect: 'mixed', why: 'Faster delivery of backlogs converts order book into net profit' },
-    ],
-  },
-  new_age_internet: {
-    what: 'Operates digital platforms in food delivery, quick-commerce, online retail, and fintech.',
-    drivers: [
-      { factor: 'GOV & Take Rates', effect: 'positive', why: 'Gross order value growth accelerates path to net profitability' },
-      { factor: 'Dark-Store / User Acq Cost', effect: 'negative', why: 'Intense hyper-local competition increases cash burn' },
-    ],
-  },
-  transport_logistics: {
-    what: 'Operates container ports, airport concessions, commercial airlines, and express cargo logistics.',
-    drivers: [
-      { factor: 'Trade & Passenger Cargo', effect: 'positive', why: 'Container throughput and air passenger traffic drive revenues' },
-      { factor: 'Aviation Fuel / Diesel', effect: 'negative', why: 'Fuel cost spikes directly hit transport operating margins' },
-    ],
-  },
-  pse: {
-    what: 'Public sector engineering, railway infrastructure, and logistics enterprises executed for the state.',
-    drivers: [
-      { factor: 'Railway & Infra Capex', effect: 'positive', why: 'Government order allocation fuels revenue execution' },
-    ],
-  },
-  manufacturing: {
-    what: 'Engineers electrical equipment, industrial cables, capital goods, and heavy plant equipment.',
-    drivers: [
-      { factor: 'Industrial Capex Cycle', effect: 'positive', why: 'Private and public capex expansion drives order inflows' },
-      { factor: 'Copper & Metal Inflation', effect: 'negative', why: 'Raw material price increases affect fixed-price contracts' },
-    ],
-  },
-  commodities: {
-    what: 'Manufactures specialty chemicals, agrochemicals, fertilizers, or industrial inputs.',
-    drivers: [
-      { factor: 'Agro / Crop Season', effect: 'positive', why: 'Normal monsoons spur domestic crop protection demand' },
-      { factor: 'Global Dumping Pressure', effect: 'negative', why: 'Cheap overseas chemical dumping compresses margins' },
-    ],
-  },
-  infra: {
-    what: 'Produces cement, structural pipes, or executes civil construction and highway projects.',
-    drivers: [
-      { factor: 'Housing & Highway Infra', effect: 'positive', why: 'High construction activity boosts cement volumes' },
-      { factor: 'Petcoke & Coal Costs', effect: 'negative', why: 'Energy cost spikes erode per-tonne EBITDA' },
-    ],
-  },
-  services: {
-    what: 'Operates cellular telecom networks, fiber infrastructure, towers, and digital connectivity.',
-    drivers: [
-      { factor: 'ARPU & Tariff Revisions', effect: 'positive', why: 'Average Revenue Per User increases flow straight to cash flow' },
-    ],
-  },
-  finsrv_25_50: {
-    what: 'Diversified financial services holding company with cross-sector equity investments.',
-    drivers: [
-      { factor: 'Holding Company Subs NAV', effect: 'positive', why: 'Growth in subsidiary valuations lifts holding net asset value' },
-    ],
-  },
-});
-
-function clampScore(v: number): number {
-  return Number(Math.max(0, Math.min(10, v)).toFixed(1));
+/** Overlay-only confluence entry (zero entry/SL/target/RR fields ever). */
+export interface OverlaySummaryItem {
+  readonly id: string;
+  readonly name: string;
+  readonly overlayType: StructuralOverlayPayload["overlayType"];
+  readonly metricCount: number;
+  readonly highlights: readonly string[];
 }
 
-function round2(v: number): number {
-  return Math.round(v * 100) / 100;
+/** Input envelope to assemble an auditable `ResearchNote`. */
+export interface ResearchNoteInput {
+  readonly signal: BoxEligibleSignal;
+  readonly regime: MarketRegime;
+  readonly overlays?: readonly StructuralOverlayPayload[];
+  readonly backtestMetrics?: BacktestMetrics | null;
+  readonly optionPlan?: OptionPositionPlan | null;
+  readonly minStructuralRR?: number;
 }
 
-function calcEmaLast(values: number[], period: number): number | null {
-  if (values.length < period) return null;
-  const alpha = 2 / (period + 1);
-  let ema = values[0];
-  for (let i = 1; i < values.length; i++) {
-    ema = alpha * values[i] + (1 - alpha) * ema;
-  }
-  return ema;
+/** Immutable structured rationale returned by `buildResearchNote`. */
+export interface ResearchNote {
+  readonly id: string;
+  readonly strategyId: string;
+  readonly strategyName: string;
+  readonly category: BoxEligibleSignal["category"];
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly direction: BoxEligibleSignal["direction"];
+  readonly regime: MarketRegime;
+  readonly asOfMs: number;
+  readonly entry: number;
+  readonly protectedSl: number;
+  readonly riskPerUnit: number;
+  readonly firstTarget: number;
+  readonly plannedRR: number;
+  readonly rrGatePassed: boolean;
+  readonly confidence: number;
+  readonly reasons: readonly string[];
+  readonly overlaySummaries: readonly OverlaySummaryItem[];
+  readonly warnings: readonly ResearchWarning[];
+  readonly sections: readonly ResearchNoteSection[];
 }
 
-export function generateCompanyResearchNote(
-  symbol: string,
-  allQuotes: Record<string, Quote>,
-  candles: LabCandle[]
-): StockResearchNote {
-  const sym = symbol.toUpperCase().trim();
-  const inst = universeStore.getInstrument(sym);
-  const q = allQuotes[sym];
-  const niftyQ = allQuotes['NIFTY'];
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
+}
 
-  const isIndex = Boolean(inst?.isIndex);
-  const name = inst?.name || sym;
-  const sectorId = inst?.sectorId || 'manufacturing';
-  const sectorName = isIndex ? 'INDEX' : inst?.sectorName || 'F&O STOCK';
-  const lotSize = universeStore.getLotSize(sym);
+function fmtNum(v: number, decimals: number = 2): string {
+  if (!Number.isFinite(v)) return "N/A";
+  return v.toFixed(decimals);
+}
 
-  const hasCandles = Array.isArray(candles) && candles.length > 0;
-  const ltp =
-    q?.ltp && q.ltp > 0
-      ? q.ltp
-      : hasCandles
-        ? candles[candles.length - 1].close
-        : 0;
-  const changePct = q?.changePct ?? 0;
-  const relVsNiftyPct =
-    niftyQ && Number.isFinite(niftyQ.changePct)
-      ? round2(changePct - niftyQ.changePct)
-      : null;
-  const dayHigh = q?.high && q.high > 0 ? q.high : ltp;
-  const dayLow = q?.low && q.low > 0 ? q.low : ltp;
+function collectOverlayHighlights(overlay: StructuralOverlayPayload): string[] {
+  const highlights: string[] = [];
+  const entries = Object.entries(overlay.data);
+  const limit = Math.min(entries.length, 4);
 
-  let atrPct: number | null = null;
-  let aboveEma20: boolean | null = null;
-  let aboveEma50: boolean | null = null;
-  let distFromHighPct: number | null = null;
-  let volumePace: number | null = null;
-
-  if (hasCandles && candles.length >= 10 && ltp > 0) {
-    const recent = candles.slice(-60);
-    const closes = recent.map((c) => c.close);
-
-    let maxH = -Infinity;
-    for (let i = 0; i < recent.length; i++) {
-      if (recent[i].high > maxH) maxH = recent[i].high;
-    }
-    if (maxH > 0 && Number.isFinite(maxH)) {
-      distFromHighPct = round2(((ltp - maxH) / maxH) * 100);
-    }
-
-    let trSum = 0;
-    for (let i = 1; i < recent.length; i++) {
-      const tr = Math.max(
-        recent[i].high - recent[i].low,
-        Math.abs(recent[i].high - recent[i - 1].close),
-        Math.abs(recent[i].low - recent[i - 1].close)
-      );
-      trSum += tr;
-    }
-    const avgTr = trSum / Math.max(1, recent.length - 1);
-    atrPct = round2((avgTr / ltp) * 100);
-
-    const ema20 = calcEmaLast(closes, Math.min(20, closes.length));
-    const ema50 = closes.length >= 50 ? calcEmaLast(closes, 50) : null;
-    aboveEma20 = ema20 !== null ? ltp >= ema20 : null;
-    aboveEma50 = ema50 !== null ? ltp >= ema50 : null;
-
-    // Volume pace strictly from real candle volumes
-    const volTail = recent.slice(-21);
-    if (volTail.length >= 5) {
-      const lastVol = volTail[volTail.length - 1].volume || 0;
-      let prevVolSum = 0;
-      let prevCount = 0;
-      for (let i = 0; i < volTail.length - 1; i++) {
-        if ((volTail[i].volume || 0) > 0) {
-          prevVolSum += volTail[i].volume;
-          prevCount++;
-        }
-      }
-      if (prevCount > 0 && lastVol > 0) {
-        const avgPrevVol = prevVolSum / prevCount;
-        volumePace = avgPrevVol > 0 ? round2(lastVol / avgPrevVol) : null;
-      }
+  for (let i = 0; i < limit; i += 1) {
+    const [key, val] = entries[i];
+    if (val === null || val === undefined) continue;
+    if (typeof val === "number") {
+      highlights.push(`${key}: ${Number.isFinite(val) ? fmtNum(val, 2) : "N/A"}`);
+    } else {
+      highlights.push(`${key}: ${String(val)}`);
     }
   }
 
-  // Same-sector peers directly from live allQuotes + universeStore
-  const peerList: Array<{
-    symbol: string;
-    name: string;
-    ltp: number;
-    changePct: number;
-  }> = [];
-  if (!isIndex) {
-    const quoteKeys = Object.keys(allQuotes);
-    for (let i = 0; i < quoteKeys.length; i++) {
-      const qSym = quoteKeys[i].toUpperCase();
-      if (qSym === sym) continue;
-      const pQuote = allQuotes[qSym];
-      if (!pQuote || !(pQuote.ltp > 0)) continue;
-      const pInst = universeStore.getInstrument(qSym);
-      if (pInst && !pInst.isIndex && pInst.sectorId === sectorId) {
-        peerList.push({
-          symbol: qSym,
-          name: pInst.name,
-          ltp: pQuote.ltp,
-          changePct: pQuote.changePct,
-        });
-      }
-    }
-    peerList.sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct));
-  }
-  const topPeers = peerList.slice(0, 6);
+  return highlights;
+}
 
-  // 5-Pillar Quantitative Score [0–10]
-  const trendScore = clampScore(
-    (aboveEma20 === true ? 4.5 : aboveEma20 === false ? 1.5 : 3.0) +
-      (aboveEma50 === true ? 3.5 : aboveEma50 === false ? 1.0 : 2.0) +
-      (changePct > 0 ? 2.0 : changePct < -1.0 ? 0.0 : 1.0)
-  );
-  const relStrengthScore = clampScore(
-    relVsNiftyPct !== null ? 5.0 + relVsNiftyPct * 1.8 : 5.0 + changePct * 1.2
-  );
-  const structureScore = clampScore(
-    distFromHighPct !== null
-      ? 9.0 - Math.min(7.0, Math.abs(distFromHighPct) * 0.7)
-      : 5.0
-  );
-  const volControlScore = clampScore(
-    atrPct !== null ? (atrPct <= 1.2 ? 8.5 : atrPct <= 2.2 ? 6.5 : 4.0) : 5.0
-  );
-  const participationScore = clampScore(
-    volumePace !== null ? 4.0 + Math.min(6.0, volumePace * 2.5) : 5.0
-  );
-
-  const pillars = [
-    { label: 'Trend & MAs', score: trendScore },
-    { label: 'Relative Strength', score: relStrengthScore },
-    { label: 'Chart Structure', score: structureScore },
-    { label: 'Volatility Control', score: volControlScore },
-    { label: 'Volume Participation', score: participationScore },
-  ];
-
-  const totalScore = Math.round(
-    (pillars.reduce((acc, p) => acc + p.score, 0) / pillars.length) * 10
-  );
-
-  const grade: ResearchGrade =
-    totalScore >= 75
-      ? 'Strong'
-      : totalScore >= 62
-        ? 'Good'
-        : totalScore >= 48
-          ? 'Average'
-          : totalScore >= 35
-            ? 'Weak'
-            : 'Poor';
-
-  // Dynamic SWOT strictly from real measured metrics
-  const strengths: string[] = [];
-  const weaknesses: string[] = [];
-  const opportunities: string[] = [];
-  const threats: string[] = [];
-
-  if (lotSize > 0) strengths.push(`Liquid F&O contract (Lot size: ${lotSize})`);
-  if (aboveEma20 === true) {
-    strengths.push('Trading above 20-EMA short-term trend line');
-  }
-  if (aboveEma50 === true) {
-    strengths.push('Trading above 50-EMA medium-term baseline');
-  }
-  if (relVsNiftyPct !== null && relVsNiftyPct >= 0.4) {
-    strengths.push(`Outperforming NIFTY 50 by +${relVsNiftyPct.toFixed(2)}%`);
+/**
+ * Summarizes and deduplicates `StructuralOverlayPayload` items strictly as
+ * confluence levels/regimes. Never attaches or reads `entry`/`sl`/`target`/`rr`.
+ */
+export function formatOverlaySummary(
+  overlays: readonly StructuralOverlayPayload[] | undefined
+): readonly OverlaySummaryItem[] {
+  if (!overlays || overlays.length === 0) {
+    return [];
   }
 
-  if (aboveEma20 === false) {
-    weaknesses.push('Below 20-EMA — short-term momentum weak');
-  }
-  if (aboveEma50 === false) {
-    weaknesses.push('Below 50-EMA — overhead supply pressure');
-  }
-  if (relVsNiftyPct !== null && relVsNiftyPct <= -0.4) {
-    weaknesses.push(`Underperforming NIFTY 50 by ${relVsNiftyPct.toFixed(2)}%`);
+  const seenIds: string[] = [];
+  const out: OverlaySummaryItem[] = [];
+
+  for (let i = 0; i < overlays.length; i += 1) {
+    const item = overlays[i];
+    if (item.kind !== "OVERLAY") continue;
+    if (seenIds.indexOf(item.id) !== -1) continue;
+    seenIds.push(item.id);
+
+    const metricCount = Object.keys(item.data).length;
+    out.push({
+      id: item.id,
+      name: item.name,
+      overlayType: item.overlayType,
+      metricCount,
+      highlights: collectOverlayHighlights(item),
+    });
   }
 
-  if (distFromHighPct !== null && Math.abs(distFromHighPct) <= 0.6) {
-    opportunities.push('Consolidating near session/swing high — breakout watch');
+  return out;
+}
+function pickFirstTarget(
+  direction: BoxEligibleSignal["direction"],
+  entry: number,
+  targets: readonly TargetLevel[]
+): number {
+  for (let i = 0; i < targets.length; i += 1) {
+    const px = targets[i].price;
+    if (!isPosFinite(px)) continue;
+    if (direction === "LONG" && px > entry) return px;
+    if (direction === "SHORT" && px < entry) return px;
   }
-  if (volumePace !== null && volumePace >= 1.5) {
-    opportunities.push(
-      `Strong volume participation (${volumePace}x vs recent bars)`
+  return NaN;
+}
+
+function formatTargetsLines(targets: readonly TargetLevel[]): string[] {
+  if (targets.length === 0) {
+    return ["No structured targets provided."];
+  }
+  const lines: string[] = [];
+  for (let i = 0; i < targets.length; i += 1) {
+    const t = targets[i];
+    const alloc =
+      t.allocationPct !== undefined && Number.isFinite(t.allocationPct)
+        ? ` (${fmtNum(t.allocationPct, 0)}%)`
+        : "";
+    lines.push(
+      `${t.label}: ${fmtNum(t.price, 2)} | Planned R:R ${fmtNum(t.rr, 2)}${alloc}`
     );
   }
+  return lines;
+}
 
-  if (atrPct !== null && atrPct >= 2.2) {
-    threats.push(`Elevated volatility (${atrPct}% ATR) — wider SL risk`);
+/**
+ * Builds a deterministic, auditable `ResearchNote` from a `BoxEligibleSignal`
+ * plus optional overlays, backtest metrics, and option plan.
+ */
+export function buildResearchNote(input: ResearchNoteInput): ResearchNote {
+  const { signal, regime } = input;
+  const minRR =
+    input.minStructuralRR !== undefined && isPosFinite(input.minStructuralRR)
+      ? input.minStructuralRR
+      : DEFAULT_FEATURE_CONFIG.minStructuralRR;
+
+  const warnings: ResearchWarning[] = [];
+  const levelsFinite = isPosFinite(signal.entry) && isPosFinite(signal.protectedSl);
+  if (!levelsFinite) {
+    warnings.push({
+      code: "NON_FINITE_LEVELS",
+      message: "Entry or protected SL is missing or non-positive.",
+    });
   }
-  if (changePct <= -2.0) {
-    threats.push(`Sharp intraday drawdown (${changePct.toFixed(2)}%)`);
+
+  const firstTarget = levelsFinite
+    ? pickFirstTarget(signal.direction, signal.entry, signal.targets)
+    : NaN;
+
+  if (!Number.isFinite(firstTarget)) {
+    warnings.push({
+      code: "MISSING_TARGETS",
+      message: "No valid directional target found above/below entry.",
+    });
   }
 
-  const profile = SECTOR_PROFILES[sectorId];
-  const whatItDoes =
-    profile?.what ||
-    (isIndex
-      ? 'Benchmark equity index aggregating constituent weights across NSE.'
-      : `${name} operates in the ${sectorName} segment as an active NSE F&O constituent.`);
+  const rrGatePassed =
+    levelsFinite && Number.isFinite(firstTarget)
+      ? hasValidStructuralRR(
+          signal.direction,
+          signal.entry,
+          signal.protectedSl,
+          firstTarget,
+          minRR
+        )
+      : false;
 
-  const summaryLines = [
-    ltp > 0
-      ? `${name} (${sectorName}) trading at ₹${ltp.toFixed(2)} (${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}% today).`
-      : `${name} (${sectorName}) · Live quote awaiting tick.`,
-    `5-Pillar Quantitative Grade: ${grade} (${totalScore}/100).`,
+  if (levelsFinite && Number.isFinite(firstTarget) && !rrGatePassed) {
+    warnings.push({
+      code: "RR_BELOW_THRESHOLD",
+      message: `Structural R:R is below minimum threshold (${fmtNum(minRR, 2)}R).`,
+    });
+  }
+
+  const riskPerUnit = levelsFinite
+    ? Math.abs(signal.entry - signal.protectedSl)
+    : NaN;
+  const plannedRR =
+    Number.isFinite(riskPerUnit) && riskPerUnit > 0 && Number.isFinite(firstTarget)
+      ? Math.abs(firstTarget - signal.entry) / riskPerUnit
+      : signal.rr;
+
+  const cleanReasons: string[] = [];
+  for (let i = 0; i < signal.reasons.length; i += 1) {
+    const r = signal.reasons[i].trim();
+    if (r.length > 0 && cleanReasons.indexOf(r) === -1) {
+      cleanReasons.push(r);
+    }
+  }
+
+  const overlaySummaries = formatOverlaySummary(input.overlays);
+
+  const setupLines: string[] = [
+    `Side: ${signal.direction} (${signal.category}) | Regime: ${regime}`,
+    `Entry: ${fmtNum(signal.entry, 2)} | Protected SL: ${fmtNum(signal.protectedSl, 2)} | Risk/Unit: ${fmtNum(riskPerUnit, 2)}`,
+    `Primary R:R: ${fmtNum(plannedRR, 2)} (Gate >= ${fmtNum(minRR, 2)}: ${rrGatePassed ? "PASS" : "FAIL"})`,
+    `Signal Confidence: ${fmtNum(signal.confidence, 2)}`,
+    ...formatTargetsLines(signal.targets),
   ];
 
-  return {
-    symbol: sym,
-    name,
-    sectorName,
-    lotSize,
-    isIndex,
-    whatItDoes,
-    summaryLines,
-    score: totalScore,
-    grade,
-    pillars,
-    stats: {
-      ltp,
-      changePct,
-      dayHigh,
-      dayLow,
-      atrPct,
-      relVsNiftyPct,
-      distFromHighPct,
-      aboveEma20,
-      aboveEma50,
-      volumePace,
-    },
-    drivers: profile?.drivers || [],
-    peers: topPeers,
-    swot: {
-      strengths,
-      weaknesses,
-      opportunities,
-      threats,
-    },
-  };
+  const rationaleLines =
+    cleanReasons.length > 0
+      ? cleanReasons
+      : ["No explicit strategy rationale lines recorded."];
+
+  const confluenceLines: string[] =
+    overlaySummaries.length > 0
+      ? overlaySummaries.map(
+          (ov) =>
+            `[${ov.overlayType}] ${ov.name} (${ov.metricCount} metrics)${
+              ov.highlights.length > 0 ? ` — ${ov.highlights.join(", ")}` : ""
+            }`
+        )
+      : ["No structural overlays attached."];
+
+  const backtestLines: string[] = [];
+  const bt = input.backtestMetrics;
+  if (bt) {
+    backtestLines.push(
+      `Trades: ${bt.trades} | Win Rate: ${fmtNum(bt.winRate * 100, 1)}% | PF: ${fmtNum(bt.profitFactor, 2)}`,
+      `Expectancy: ${fmtNum(bt.expectancyR, 2)}R | Max DD: ${fmtNum(bt.maxDrawdown * 100, 1)}% | Net Return: ${fmtNum(bt.netReturn * 100, 2)}%`
+    );
+    if (bt.insufficientData) {
+      warnings.push({
+        code: "BACKTEST_INSUFFICIENT_DATA",
+        message: "Walk-forward/backtest sample size is below minimum threshold.",
+      });
+    }
+  } else {
+    backtestLines.push("Backtest metrics not attached.");
+    warnings.push({
+      code: "BACKTEST_UNAVAILABLE",
+      message: "No backtest validation metrics provided.",
+    });
+  }
+
+  const optionLines: string[] = [];
+  const plan = input.optionPlan;
+  if (plan) {
+    optionLines.push(
+      `${plan.right} Strike ${fmtNum(plan.strike, 0)} | Lots: ${plan.lots} (Qty ${plan.totalQty})`,
+      `LTP: ${fmtNum(plan.entryLtp, 2)} | SL: ${fmtNum(plan.slLtp, 2)} | Risk/Lot: INR ${fmtNum(plan.riskPerLotInr, 0)} | Cap: INR ${fmtNum(plan.capitalRequiredInr, 0)}`
+    );
+    if (plan.greeks) {
+      optionLines.push(
+        `Delta: ${fmtNum(plan.greeks.delta, 3)} | Gamma: ${fmtNum(plan.greeks.gamma, 4)} | Theta/d: ${fmtNum(plan.greeks.thetaPerDay, 2)} | Vega: ${fmtNum(plan.greeks.vegaPerVolPoint, 2)}`
+      );
+    } else {
+      optionLines.push("Greeks not computed (missing DTE or IV).");
+      warnings.push({
+        code: "OPTION_GREEKS_UNAVAILABLE",
+        message: "Option Greeks unavailable without DTE and implied volatility.",
+      });
+    }
+  } else {
+    optionLines.push("Option execution plan not attached.");
+    warnings.push({
+      code: "OPTION_PLAN_UNAVAILABLE",
+      message: "No real-LTP option plan attached.",
+    });
+  }
+
+  const warningLines =
+    warnings.length > 0
+      ? warnings.map((w) => `[${w.code}] ${w.message}`)
+      : ["All structural and data-completeness checks passed."];
+
+  const sections: ResearchNoteSection[] = [
+    { title: "SETUP & R:R", lines: setupLines },
+    { title: "RATIONALE", lines: rationaleLines },
+    { title: "STRUCTURAL CONFLUENCE", lines: confluenceLines },
+    { title: "BACKTEST TELEMETRY", lines: backtestLines },
+    { title: "OPTION PLAN", lines: optionLines },
+    { title: "WARNINGS & GATES", lines: warningLines },
+  ];
+
+  return Object.freeze({
+    id: `${signal.id}:${signal.asOfMs}`,
+    strategyId: signal.id,
+    strategyName: signal.name,
+    category: signal.category,
+    symbol: signal.symbol,
+    timeframe: signal.timeframe,
+    direction: signal.direction,
+    regime,
+    asOfMs: signal.asOfMs,
+    entry: signal.entry,
+    protectedSl: signal.protectedSl,
+    riskPerUnit,
+    firstTarget,
+    plannedRR,
+    rrGatePassed,
+    confidence: signal.confidence,
+    reasons: cleanReasons,
+    overlaySummaries,
+    warnings,
+    sections,
+  });
+}
+
+/** Renders a `ResearchNote` into deterministic plain text (no React/HTML). */
+export function formatResearchNoteText(note: ResearchNote): string {
+  const header = `${note.symbol} [${note.timeframe}] — ${note.strategyName} (${note.direction})`;
+  const blocks: string[] = [header];
+
+  for (let i = 0; i < note.sections.length; i += 1) {
+    const sec = note.sections[i];
+    blocks.push(`\n--- ${sec.title} ---`);
+    for (let j = 0; j < sec.lines.length; j += 1) {
+      blocks.push(`• ${sec.lines[j]}`);
+    }
+  }
+
+  return blocks.join("\n");
 }

@@ -1,90 +1,196 @@
+// src/STRATEGIES_LIB/INTRADAY/MOMENTUM/MACD_CROSS.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/MOMENTUM/MACD_CROSS.ts
- * MACD CROSSOVER INTRADAY MOMENTUM STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric MACD signal-line crossovers (`crossUp`/`crossDown`)
+ *   with histogram momentum expansion and `ema(50)` / `sessionVwap` trend
+ *   alignment strictly causally up to `ctx.evalIndex`.
  *
- * Single Responsibility: Evaluates MACD Crossover strategy over vectorized 
- * FeatureFrame typed buffers. Triggers when the MACD line crosses above the 
- * MACD Signal line, validating finite values, macro trend alignment (Close > EMA50),
- * session window lock (09:20-14:45 IST), and protected 6-bar low + ATR stop-loss.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `MacdCrossConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: MACD signal cross filter integrated with macro trend validation.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (6-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: MacdCrossConfig, MacdCrossConfigPatch
+ *   - Constants: DEFAULT_MACD_CROSS_CONFIG
+ *   - Functions: evaluateMacdCross, createMacdCrossDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`macd`, `crossUp`, `crossDown`, `ema`,
+ *     `sessionVwap`, `atr`, `sliceFeatureFrame`, `toIstMinuteOfDay`,
+ *     `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  crossDown,
   crossUp,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  macd,
+  sessionVwap,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates MACD Crossover strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function macdCross(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 7) {
-    return { signal, stop };
-  }
-
-  // CrossUp vector detection: MACD line crossing above MACD Signal line
-  const cross = crossUp(f.macd, f.macds);
-
-  for (let i = 1; i < n; i++) {
-    if (!cross[i]) continue;
-
-    // 1. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const macdVal = f.macd[i];
-    const macdsVal = f.macds[i];
-    const ema50Val = f.ema50[i];
-
-    // 2. Valid Levels Guard: MACD and EMA50 must be finite
-    if (
-      !Number.isFinite(macdVal) ||
-      !Number.isFinite(macdsVal) ||
-      !Number.isFinite(ema50Val) ||
-      ema50Val <= 0
-    ) {
-      continue;
-    }
-
-    // 3. Macro Trend Alignment: Price must be strictly above the 50 EMA.
-    // (A MACD cross below the 50 EMA is a weak counter-trend pullback and is rejected)
-    if (f.c[i] <= ema50Val) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-    const low6Val = Number.isFinite(f.low6[i]) && f.low6[i] > 0 ? f.low6[i] : f.l[i];
-
-    // 4. Signal Accepted
-    signal[i] = 1;
-
-    // 5. Fixed Protected Initial SL: 6-Bar Low - (0.15 * ATR)
-    stop[i] = low6Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface MacdCrossConfig {
+  readonly fastPeriod: number;
+  readonly slowPeriod: number;
+  readonly signalPeriod: number;
+  readonly trendEmaPeriod: number;
+  readonly slAtrMult: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'MACD_CROSS',
-  name: 'MACD cross',
-  category: 'MOMENTUM',
-  enabled: true,
-  fn: macdCross,
+export interface MacdCrossConfigPatch {
+  readonly fastPeriod?: number;
+  readonly slowPeriod?: number;
+  readonly signalPeriod?: number;
+  readonly trendEmaPeriod?: number;
+  readonly slAtrMult?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_MACD_CROSS_CONFIG: MacdCrossConfig = Object.freeze({
+  fastPeriod: 12,
+  slowPeriod: 26,
+  signalPeriod: 9,
+  trendEmaPeriod: 50,
+  slAtrMult: 1.1,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: MacdCrossConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateMacdCross(
+  ctx: StrategyContext,
+  patch?: MacdCrossConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "MACD_CROSS";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 51) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: MacdCrossConfig = { ...DEFAULT_MACD_CROSS_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const m = macd(sliced.close, cfg.fastPeriod, cfg.slowPeriod, cfg.signalPeriod);
+  const ema50 = ema(sliced.close, cfg.trendEmaPeriod)[barIndex];
+  const vwapVal = sessionVwap(sliced)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  const histCurr = m.histogram[barIndex];
+  const histPrev = barIndex > 0 ? m.histogram[barIndex - 1] : histCurr;
+  if (
+    !Number.isFinite(histCurr) ||
+    !Number.isFinite(ema50) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "MACD_UNAVAILABLE" };
+  }
+
+  const upCross = crossUp(m.macd, m.signal)[barIndex] === 1;
+  const dnCross = crossDown(m.macd, m.signal)[barIndex] === 1;
+  const close = sliced.close[barIndex];
+  const vwapOkLong = !Number.isFinite(vwapVal) || close >= vwapVal;
+  const vwapOkShort = !Number.isFinite(vwapVal) || close <= vwapVal;
+
+  const isLong = upCross && histCurr > histPrev && close > ema50 && vwapOkLong;
+  const isShort = dnCross && histCurr < histPrev && close < ema50 && vwapOkShort;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_MACD_CROSS" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? Math.min(sliced.low[barIndex], entry - atrVal * cfg.slAtrMult)
+      : Math.max(sliced.high[barIndex], entry + atrVal * cfg.slAtrMult);
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "MACD Signal Cross",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.75,
+    reasons: [direction === "LONG" ? "MACD_BULL_CROSS" : "MACD_BEAR_CROSS"],
+    metadata: { macd: m.macd[barIndex], signal: m.signal[barIndex], hist: histCurr },
+  };
+}
+
+export function createMacdCrossDescriptor(
+  patch?: MacdCrossConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "MACD_CROSS",
+    name: "MACD Signal Cross",
+    category: "INTRADAY",
+    group: "MOMENTUM",
+    timeframes: ["1m", "3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateMacdCross(ctx, patch),
+  };
+}

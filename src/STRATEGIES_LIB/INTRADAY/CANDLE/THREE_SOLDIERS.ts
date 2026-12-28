@@ -1,87 +1,209 @@
+// src/STRATEGIES_LIB/INTRADAY/CANDLE/THREE_SOLDIERS.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/CANDLE/THREE_SOLDIERS.ts
- * THREE WHITE SOLDIERS / THREE BLACK CROWS STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Three White Soldiers (`LONG`) and Three Black Crows
+ *   (`SHORT`) momentum continuation signals (`threeWhiteSoldiers` /
+ *   `threeBlackCrows` from `../../CORE`) off EMA/VWAP with ADX trend gating,
+ *   overextension protection, and structural R:R validation.
  *
- * Single Responsibility: Evaluates Three White Soldiers (and Three Black Crows 
- * on mirrored frame) strategy over vectorized FeatureFrame typed buffers. 
- * Triggers when a 3-bar consecutive directional expansion confirms above VWAP, 
- * validating finite levels, exhaustion bounds (<= 3.2x ATR total move to avoid 
- * buying blow-off tops), session window lock (09:20-14:45 IST), and protected 
- * 3-bar low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `ThreeSoldiersConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: 3-bar consecutive directional impulse sequence with exhaustion filter.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (3-Bar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: ThreeSoldiersConfig, ThreeSoldiersConfigPatch
+ *   - Constants: DEFAULT_THREE_SOLDIERS_CONFIG
+ *   - Functions: evaluateThreeSoldiers, createThreeSoldiersDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`threeWhiteSoldiers`, `threeBlackCrows`, `ema`,
+ *     `sessionVwap`, `atr`, `adx`, `sliceFeatureFrame`, `toIstMinuteOfDay`,
+ *     `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  adx,
+  atr,
+  ema,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sessionVwap,
+  sliceFeatureFrame,
+  threeBlackCrows,
+  threeWhiteSoldiers,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Three Soldiers strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function threeSoldiers(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 5) {
-    return { signal, stop };
-  }
-
-  for (let i = 2; i < n; i++) {
-    // 1. Candlestick Pattern Guard: 3 consecutive expanding directional candles
-    // (Note: `f.soldiers` evaluates Three White Soldiers on standard frame, 
-    // and Three Black Crows automatically on the mirrored fBear frame)
-    if (f.soldiers[i] !== 1) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const vwapVal = f.vwap[i];
-
-    // 3. Valid Levels Guard: VWAP must be finite and positive
-    if (!Number.isFinite(vwapVal) || vwapVal <= 0) continue;
-
-    // 4. Trend Alignment: Final candle must close strictly above VWAP
-    if (f.c[i] <= vwapVal) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Exhaustion Guard: Prevent buying the blow-off top of an overstretched move
-    // The entire 3-bar run must not exceed 3.2x ATR
-    const threeBarExpansion = f.c[i] - f.l[i - 2];
-    if (threeBarExpansion > 3.2 * barAtr) continue;
-
-    const low3Val = Number.isFinite(f.low3[i]) && f.low3[i] > 0 ? f.low3[i] : f.l[i];
-
-    // 6. Signal Accepted
-    signal[i] = 1;
-
-    // 7. Fixed Protected Initial SL: 3-Bar Low - (0.15 * ATR)
-    stop[i] = low3Val - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface ThreeSoldiersConfig {
+  readonly emaPeriod: number;
+  readonly minAdx: number;
+  readonly maxAtrExtension: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'THREE_SOLDIERS',
-  name: '3 soldiers',
-  category: 'CANDLE',
-  enabled: true,
-  fn: threeSoldiers,
+export interface ThreeSoldiersConfigPatch {
+  readonly emaPeriod?: number;
+  readonly minAdx?: number;
+  readonly maxAtrExtension?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_THREE_SOLDIERS_CONFIG: ThreeSoldiersConfig = Object.freeze({
+  emaPeriod: 20,
+  minAdx: 18,
+  maxAtrExtension: 3.5,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: ThreeSoldiersConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateThreeSoldiers(
+  ctx: StrategyContext,
+  patch?: ThreeSoldiersConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "THREE_SOLDIERS";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 21) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: ThreeSoldiersConfig = { ...DEFAULT_THREE_SOLDIERS_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const emaVal = ema(sliced.close, cfg.emaPeriod)[barIndex];
+  const vwapVal = sessionVwap(sliced)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  const adxVal = adx(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(emaVal) ||
+    !Number.isFinite(vwapVal) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0 ||
+    !Number.isFinite(adxVal)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INDICATORS_UNAVAILABLE" };
+  }
+  if (adxVal < cfg.minAdx) {
+    return { kind: "NONE", id, asOfMs, reason: "ADX_BELOW_THRESHOLD" };
+  }
+
+  const close = sliced.close[barIndex];
+  const extFromEma = Math.abs(close - emaVal) / atrVal;
+  if (extFromEma > cfg.maxAtrExtension) {
+    return { kind: "NONE", id, asOfMs, reason: "OVEREXTENDED_FROM_EMA" };
+  }
+
+  const bullFlags = threeWhiteSoldiers(sliced);
+  const bearFlags = threeBlackCrows(sliced);
+  const isLong = bullFlags[barIndex] === 1 && close > emaVal && close >= vwapVal;
+  const isShort = bearFlags[barIndex] === 1 && close < emaVal && close <= vwapVal;
+
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_THREE_SOLDIERS_SETUP" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const windowLow = Math.min(
+    sliced.low[barIndex],
+    barIndex > 0 ? sliced.low[barIndex - 1] : sliced.low[barIndex],
+    barIndex > 1 ? sliced.low[barIndex - 2] : sliced.low[barIndex]
+  );
+  const windowHigh = Math.max(
+    sliced.high[barIndex],
+    barIndex > 0 ? sliced.high[barIndex - 1] : sliced.high[barIndex],
+    barIndex > 1 ? sliced.high[barIndex - 2] : sliced.high[barIndex]
+  );
+  const protectedSl =
+    direction === "LONG"
+      ? windowLow - atrVal * cfg.slAtrBuffer
+      : windowHigh + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Three Soldiers / Crows",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.78,
+    reasons: [direction === "LONG" ? "THREE_WHITE_SOLDIERS" : "THREE_BLACK_CROWS"],
+    metadata: { ema: emaVal, vwap: vwapVal, adx: adxVal, extFromEma },
+  };
+}
+
+export function createThreeSoldiersDescriptor(
+  patch?: ThreeSoldiersConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "THREE_SOLDIERS",
+    name: "Three Soldiers / Crows",
+    category: "INTRADAY",
+    group: "CANDLE",
+    timeframes: ["3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateThreeSoldiers(ctx, patch),
+  };
+}

@@ -1,79 +1,190 @@
+// src/STRATEGIES_LIB/INTRADAY/CANDLE/MARUBOZU_HOD.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/CANDLE/MARUBOZU_HOD.ts
- * MARUBOZU HIGH OF DAY (HOD) BREAKOUT STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Marubozu (`marubozuBull` / `marubozuBear` from
+ *   `../../CORE`) breakout/breakdown signals through 1-bar shifted
+ *   `sessionExtremes` HOD/LOD with ATR gating, IST EOD cutoff, and
+ *   structural R:R validation.
  *
- * Single Responsibility: Evaluates Marubozu High of Day (and Low of Day on mirrored
- * frame) breakout strategy over vectorized FeatureFrame typed buffers. Triggers when
- * an institutional impulse Marubozu candle (body >= 80% range, range > 1.2x ATR)
- * expands past the prior session High of Day (hodPrev), validating finite levels,
- * session window lock (09:20-14:45 IST), and protected Marubozu low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `MarubozuHodConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Institutional Marubozu momentum breakout past session extremes.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (Marubozu Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: MarubozuHodConfig, MarubozuHodConfigPatch
+ *   - Constants: DEFAULT_MARUBOZU_HOD_CONFIG
+ *   - Functions: evaluateMarubozuHod, createMarubozuHodDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`marubozuBull`, `marubozuBear`, `sessionExtremes`,
+ *     `shiftArr`, `atr`, `sliceFeatureFrame`, `toIstMinuteOfDay`,
+ *     `hasValidStructuralRR`, `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  marubozuBear,
+  marubozuBull,
+  sessionExtremes,
+  shiftArr,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Marubozu HOD strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function marubozuHod(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  for (let i = 1; i < n; i++) {
-    // 1. Candlestick Pattern Guard: Current candle must be a verified Marubozu impulse candle
-    // (Note: `f.marubozuBull` detects Bull Marubozu on standard frame,
-    // and Bear Marubozu automatically on the mirrored fBear frame)
-    if (f.marubozuBull[i] !== 1) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const hodVal = f.hodPrev[i];
-
-    // 3. Valid HOD Guard: Prior High of Day must be finite and positive
-    if (!Number.isFinite(hodVal) || hodVal <= 0) continue;
-
-    // 4. Session Extreme Breakout: Current candle close must expand past prior High of Day
-    if (f.c[i] <= hodVal) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 5. Signal Accepted
-    signal[i] = 1;
-
-    // 6. Fixed Protected Initial SL: Marubozu Low - (0.15 * ATR)
-    stop[i] = f.l[i] - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface MarubozuHodConfig {
+  readonly minRangeAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'MARUBOZU_HOD',
-  name: 'Marubozu HOD',
-  category: 'CANDLE',
-  enabled: true,
-  fn: marubozuHod,
+export interface MarubozuHodConfigPatch {
+  readonly minRangeAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_MARUBOZU_HOD_CONFIG: MarubozuHodConfig = Object.freeze({
+  minRangeAtr: 0.75,
+  slAtrBuffer: 0.25,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: MarubozuHodConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateMarubozuHod(
+  ctx: StrategyContext,
+  patch?: MarubozuHodConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "MARUBOZU_HOD";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 15) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: MarubozuHodConfig = { ...DEFAULT_MARUBOZU_HOD_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const extremes = sessionExtremes(sliced);
+  const priorHod = shiftArr(extremes.high, 1)[barIndex];
+  const priorLod = shiftArr(extremes.low, 1)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+
+  if (
+    !Number.isFinite(priorHod) ||
+    !Number.isFinite(priorLod) ||
+    !Number.isFinite(atrVal) ||
+    atrVal <= 0
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "EXTREMES_ATR_UNAVAILABLE" };
+  }
+
+  const bullFlags = marubozuBull(sliced);
+  const bearFlags = marubozuBear(sliced);
+  const close = sliced.close[barIndex];
+  const low = sliced.low[barIndex];
+  const high = sliced.high[barIndex];
+  const barRange = high - low;
+
+  if (barRange < atrVal * cfg.minRangeAtr) {
+    return { kind: "NONE", id, asOfMs, reason: "MARUBOZU_RANGE_SMALL" };
+  }
+
+  const isLong = bullFlags[barIndex] === 1 && close > priorHod;
+  const isShort = bearFlags[barIndex] === 1 && close < priorLod;
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_MARUBOZU_EXTREME_BREAK" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? low - atrVal * cfg.slAtrBuffer
+      : high + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Marubozu HOD / LOD Breakout",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.8,
+    reasons: [direction === "LONG" ? "BULL_MARUBOZU_HOD" : "BEAR_MARUBOZU_LOD"],
+    metadata: { priorHod, priorLod, atr: atrVal },
+  };
+}
+
+export function createMarubozuHodDescriptor(
+  patch?: MarubozuHodConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "MARUBOZU_HOD",
+    name: "Marubozu HOD / LOD Breakout",
+    category: "INTRADAY",
+    group: "CANDLE",
+    timeframes: ["3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateMarubozuHod(ctx, patch),
+  };
+}

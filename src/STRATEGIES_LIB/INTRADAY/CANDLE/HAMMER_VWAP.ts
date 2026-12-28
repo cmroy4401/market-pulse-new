@@ -1,88 +1,184 @@
+// src/STRATEGIES_LIB/INTRADAY/CANDLE/HAMMER_VWAP.ts
 /**
  * ============================================================================
  * FILE: src/STRATEGIES_LIB/INTRADAY/CANDLE/HAMMER_VWAP.ts
- * HAMMER / SHOOTING STAR PINBAR @ VWAP STRATEGY
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Evaluates symmetric Hammer (`LONG`) and Shooting Star (`SHORT`) rejection
+ *   signals off intraday `sessionVwap` (`hammer` / `shootingStar` from
+ *   `../../CORE`) strictly causally up to `ctx.evalIndex`, safe for
+ *   zero-volume spot indices and gated by structural R:R.
  *
- * Single Responsibility: Evaluates Hammer pinbar rejection strategy anchored 
- * strictly at the institutional Volume-Weighted Average Price (VWAP) over 
- * vectorized FeatureFrame typed buffers. Triggers when a confirmed hammer pinbar 
- * (lower wick >= 2x body) dips into VWAP (<= 0.1% buffer) and closes firmly 
- * back above VWAP, validating finite levels, session window lock (09:20-14:45 IST), 
- * and protected hammer low + ATR stop-loss calculation.
+ * INPUTS:
+ *   - `StrategyContext` (`frame`, `evalIndex`, `regime`, `minStructuralRR`)
+ *   - Optional `HammerVwapConfigPatch`
  *
- * Public Repo Benchmarks:
- *   - QuantConnect Lean: Pinbar rejection specifically anchored at institutional VWAP.
- *   - TA-Lib / CCXT: O(1) typed-array calculation without heap memory allocation.
- *   - LMAX Disruptor: Fixed protected initial SL (Pinbar Low - ATR buffer).
+ * EXPORTS:
+ *   - Types: HammerVwapConfig, HammerVwapConfigPatch
+ *   - Constants: DEFAULT_HAMMER_VWAP_CONFIG
+ *   - Functions: evaluateHammerVwap, createHammerVwapDescriptor
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../../CORE` (`hammer`, `shootingStar`, `sessionVwap`, `atr`,
+ *     `sliceFeatureFrame`, `toIstMinuteOfDay`, `hasValidStructuralRR`,
+ *     `IST_SESSION_CONSTANTS`)
+ *   - Downstream: `./index.ts`, strategy registry / selector
  * ============================================================================
  */
-
-import {
+import type {
+  BoxEligibleSignal,
   FeatureFrame,
-  registerStrategy,
-  type StrategyResult,
-} from '../../CORE';
+  SignalStrategyDescriptor,
+  StrategyContext,
+  StrategyNeutralResult,
+  TargetLevel,
+} from "../../CORE";
+import {
+  atr,
+  hammer,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sessionVwap,
+  shootingStar,
+  sliceFeatureFrame,
+  toIstMinuteOfDay,
+} from "../../CORE";
 
-/**
- * Evaluates Hammer @VWAP strategy over a vectorized FeatureFrame.
- * 
- * @param f FeatureFrame containing pre-calculated typed-array market features.
- * @returns StrategyResult with boolean signal array and numeric stop-loss array.
- */
-export function hammerVwap(f: FeatureFrame): StrategyResult {
-  const n = f.n;
-  const signal = new Uint8Array(n);
-  const stop = new Float64Array(n);
-  stop.fill(NaN);
-
-  if (n < 4) {
-    return { signal, stop };
-  }
-
-  for (let i = 1; i < n; i++) {
-    // 1. Candlestick Pattern Guard: Current candle must be a verified Hammer pinbar
-    // (Note: `f.hammer` evaluates Hammer on standard frame, and Shooting Star
-    // pinbar rejection automatically on the mirrored fBear frame)
-    if (f.hammer[i] !== 1) continue;
-
-    // 2. Session Window Lock: Entry allowed after 1st bar (k > 0) up to 14:45 IST (mins <= 885)
-    if (f.k[i] <= 0 || f.mins[i] > 885) continue;
-
-    const vwapVal = f.vwap[i];
-
-    // 3. Valid Levels Guard: VWAP must be finite and positive
-    if (!Number.isFinite(vwapVal) || vwapVal <= 0) continue;
-
-    // 4. VWAP Touch Validation: Lower wick must test near or below VWAP (0.1% buffer)
-    const touch =
-      f.sign > 0
-        ? f.l[i] <= vwapVal * 1.001
-        : f.l[i] <= vwapVal * 0.999;
-
-    if (!touch) continue;
-
-    // 5. Rejection & Close Confirmation: Close must be green (C > O) and reclaim above VWAP
-    if (f.c[i] <= f.o[i] || f.c[i] <= vwapVal) continue;
-
-    const barAtr = Number.isFinite(f.atr[i]) && f.atr[i] > 0 ? f.atr[i] : f.rng[i];
-
-    // 6. Signal Accepted
-    signal[i] = 1;
-
-    // 7. Fixed Protected Initial SL: Hammer Low - (0.15 * ATR)
-    stop[i] = f.l[i] - 0.15 * barAtr;
-  }
-
-  return { signal, stop };
+export interface HammerVwapConfig {
+  readonly vwapBandAtr: number;
+  readonly slAtrBuffer: number;
+  readonly t1R: number;
+  readonly t2R: number;
+  readonly t3R: number;
 }
 
-// Auto-register strategy into master strategy registry
-registerStrategy({
-  id: 'HAMMER_VWAP',
-  name: 'Hammer @VWAP',
-  category: 'CANDLE',
-  enabled: true,
-  fn: hammerVwap,
+export interface HammerVwapConfigPatch {
+  readonly vwapBandAtr?: number;
+  readonly slAtrBuffer?: number;
+  readonly t1R?: number;
+  readonly t2R?: number;
+  readonly t3R?: number;
+}
+
+export const DEFAULT_HAMMER_VWAP_CONFIG: HammerVwapConfig = Object.freeze({
+  vwapBandAtr: 0.45,
+  slAtrBuffer: 0.2,
+  t1R: 1.5,
+  t2R: 2.25,
+  t3R: 3.0,
 });
+
+function buildTargets(
+  direction: "LONG" | "SHORT",
+  entry: number,
+  sl: number,
+  cfg: HammerVwapConfig
+): readonly TargetLevel[] {
+  const risk = Math.abs(entry - sl);
+  const sign = direction === "LONG" ? 1 : -1;
+  return [
+    { label: "T1", price: entry + sign * risk * cfg.t1R, rMultiple: cfg.t1R },
+    { label: "T2", price: entry + sign * risk * cfg.t2R, rMultiple: cfg.t2R },
+    { label: "T3", price: entry + sign * risk * cfg.t3R, rMultiple: cfg.t3R },
+  ];
+}
+
+export function evaluateHammerVwap(
+  ctx: StrategyContext,
+  patch?: HammerVwapConfigPatch
+): BoxEligibleSignal | StrategyNeutralResult {
+  const id = "HAMMER_VWAP";
+  const frame: FeatureFrame = ctx.frame;
+  const len = frame.length;
+  if (len < 15) return { kind: "NONE", id, asOfMs: 0, reason: "INSUFFICIENT_BARS" };
+
+  const barIndex = Math.max(0, Math.min(len - 1, Math.trunc(ctx.evalIndex)));
+  const asOfMs = frame.timestampsMs[barIndex];
+  if (frame.validMask[barIndex] !== 1) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_BAR" };
+  }
+  if (toIstMinuteOfDay(asOfMs) > IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN) {
+    return { kind: "NONE", id, asOfMs, reason: "PAST_EOD_CUTOFF" };
+  }
+
+  const cfg: HammerVwapConfig = { ...DEFAULT_HAMMER_VWAP_CONFIG, ...patch };
+  const sliced = sliceFeatureFrame(frame, 0, barIndex + 1);
+  const vwapVal = sessionVwap(sliced)[barIndex];
+  const atrVal = atr(sliced, 14)[barIndex];
+  if (!Number.isFinite(vwapVal) || !Number.isFinite(atrVal) || atrVal <= 0) {
+    return { kind: "NONE", id, asOfMs, reason: "VWAP_ATR_UNAVAILABLE" };
+  }
+
+  const hammerFlags = hammer(sliced);
+  const starFlags = shootingStar(sliced);
+  const close = sliced.close[barIndex];
+  const low = sliced.low[barIndex];
+  const high = sliced.high[barIndex];
+  const band = atrVal * cfg.vwapBandAtr;
+
+  const isLong =
+    hammerFlags[barIndex] === 1 &&
+    close > vwapVal &&
+    low <= vwapVal + band;
+  const isShort =
+    starFlags[barIndex] === 1 &&
+    close < vwapVal &&
+    high >= vwapVal - band;
+
+  if (!isLong && !isShort) {
+    return { kind: "NONE", id, asOfMs, reason: "NO_HAMMER_VWAP_REJECTION" };
+  }
+
+  const direction = isLong ? "LONG" : "SHORT";
+  const entry = close;
+  const protectedSl =
+    direction === "LONG"
+      ? low - atrVal * cfg.slAtrBuffer
+      : high + atrVal * cfg.slAtrBuffer;
+
+  const minRR = ctx.minStructuralRR ?? 1.5;
+  const targets = buildTargets(direction, entry, protectedSl, cfg);
+  if (
+    !hasValidStructuralRR(direction, entry, protectedSl, targets[0].price, minRR)
+  ) {
+    return { kind: "NONE", id, asOfMs, reason: "INVALID_STRUCTURAL_RR" };
+  }
+
+  const risk = Math.abs(entry - protectedSl);
+  return {
+    kind: "SIGNAL",
+    id,
+    name: "Hammer / Shooting Star VWAP",
+    category: "INTRADAY",
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    asOfMs,
+    barIndex,
+    direction,
+    entry,
+    protectedSl,
+    targets,
+    rr: Math.abs(targets[0].price - entry) / risk,
+    confidence: 0.74,
+    reasons: [direction === "LONG" ? "HAMMER_VWAP_LONG" : "SHOOTING_STAR_VWAP_SHORT"],
+    metadata: { vwap: vwapVal, atr: atrVal },
+  };
+}
+
+export function createHammerVwapDescriptor(
+  patch?: HammerVwapConfigPatch
+): SignalStrategyDescriptor {
+  return {
+    id: "HAMMER_VWAP",
+    name: "Hammer / Shooting Star VWAP",
+    category: "INTRADAY",
+    group: "CANDLE",
+    timeframes: ["3m", "5m", "15m", "30m"],
+    minStructuralRR: 1.5,
+    defaultEnabled: true,
+    evaluate: (ctx) => evaluateHammerVwap(ctx, patch),
+  };
+}

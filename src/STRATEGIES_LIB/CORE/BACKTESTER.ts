@@ -1,468 +1,857 @@
 // src/STRATEGIES_LIB/CORE/BACKTESTER.ts
-
-import {
-  isMarketSessionTime,
-  MARKET_OPEN_MINUTE,
-  marketCloseMinuteFor,
-  marketParts,
-} from '../../SHARED_LIB/SESSION';
-import type { FeatureFrame } from './FEATURE_BUILDER';
-import type { StrategyFn } from './STRATEGY_REGISTRY';
-
 /**
  * ============================================================================
- * WALK-FORWARD BACKTESTER & ROBUSTNESS GATE ENGINE
+ * FILE: src/STRATEGIES_LIB/CORE/BACKTESTER.ts — STEP 03 (FILE 04/90)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Zero-lookahead single-frame and 3-window Walk-Forward backtester for
+ *   `BoxEligibleSignal` strategies over `FeatureFrame`, with symmetric
+ *   `LONG`/`SHORT` execution, Indian equity/F&O statutory cost modeling,
+ *   and `15:15` IST intraday square-off. Zero UI, zero React, zero fake data.
  *
- * Single Responsibility: Simulates strategy execution over historical candles,
- * calculates Net R, Win Rate, Profit Factor, Max Drawdown, and performs
- * 3-window Walk-Forward validation with Indian brokerage & tax deduction.
- * Session bounds aligned strictly with SHARED_LIB/SESSION.
+ * INPUTS:
+ *   - `FeatureFrame` & `sliceFeatureFrame` (from `CORE/FEATURE_BUILDER.ts` #01)
+ *   - Causal `BacktestSignalProvider` callback returning `StrategyEvaluationResult`
+ *   - Optional `BacktestConfigPatch` overrides
+ *
+ * EXPORTS:
+ *   - Types: BacktestInstrumentMode, BacktestExitReason, BacktestCostConfig,
+ *     BacktestCostConfigPatch, BacktestConfig, BacktestConfigPatch,
+ *     BacktestSignalProvider, BacktestTrade, BacktestMetrics, BacktestReport,
+ *     WalkForwardWindowReport, WalkForwardReport
+ *   - Constants: DEFAULT_BACKTEST_COST_CONFIG, DEFAULT_BACKTEST_CONFIG
+ *   - Functions: computeIndianTransactionCost, runBacktest,
+ *     runWalkForwardBacktest
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, side-effect-free simulation engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `CORE/FEATURE_BUILDER.ts` (#01), `CORE/INCREMENTAL_INDICATORS.ts` (#02)
+ *   - Downstream: `CORE/STRATEGY_SELECTOR.ts` (#08), `AI_AGENTS/ENGINE/BACKTEST_AGENT.ts`
  * ============================================================================
  */
 
-export type ExitMode = 'rr15' | 'rr2' | 'rr3' | 'trail' | 'eod';
-export type PassMode = 'soft' | 'strict';
+import type {
+  BoxEligibleSignal,
+  FeatureFrame,
+  StrategyEvaluationResult,
+  TargetLevel,
+  TradeSide,
+} from "./FEATURE_BUILDER";
+import {
+  DEFAULT_FEATURE_CONFIG,
+  hasValidStructuralRR,
+  IST_SESSION_CONSTANTS,
+  sliceFeatureFrame,
+} from "./FEATURE_BUILDER";
 
+/** Instrument fee schedule applied to notional entry + exit turnover. */
+export type BacktestInstrumentMode =
+  | "EQUITY_INTRADAY"
+  | "EQUITY_DELIVERY"
+  | "FNO_FUTURES"
+  | "FNO_OPTIONS"
+  | "ZERO_COST";
+
+/** Terminal exit classification for a simulated position. */
+export type BacktestExitReason =
+  | "SL"
+  | "T1"
+  | "T2"
+  | "T3"
+  | "EOD_IST"
+  | "SESSION_BREAK"
+  | "END_OF_DATA";
+
+/** Basis-point and statutory cost parameters for Indian NSE/BSE execution. */
+export interface BacktestCostConfig {
+  readonly mode: BacktestInstrumentMode;
+  readonly slippageBps: number;
+  readonly brokeragePerLegInr: number;
+  readonly sttBuyRate: number;
+  readonly sttSellRate: number;
+  readonly exchangeTxnRate: number;
+  readonly sebiFeeRate: number;
+  readonly stampDutyBuyRate: number;
+  readonly gstRate: number;
+}
+
+/** Optional partial overrides for `BacktestCostConfig`. */
+export interface BacktestCostConfigPatch {
+  readonly mode?: BacktestInstrumentMode;
+  readonly slippageBps?: number;
+  readonly brokeragePerLegInr?: number;
+  readonly sttBuyRate?: number;
+  readonly sttSellRate?: number;
+  readonly exchangeTxnRate?: number;
+  readonly sebiFeeRate?: number;
+  readonly stampDutyBuyRate?: number;
+  readonly gstRate?: number;
+}
+
+/** Simulation controls governing capital, R:R gates, EOD rules, and windows. */
+export interface BacktestConfig {
+  readonly initialCapitalInr: number;
+  readonly riskPerTradePct: number;
+  readonly minStructuralRR: number;
+  readonly eodSquareOffMinuteIst: number;
+  readonly maxHoldingBars: number;
+  readonly minBarsForBacktest: number;
+  readonly walkForwardWindows: number;
+  readonly inSampleRatio: number;
+  readonly cost: BacktestCostConfig;
+}
+
+/** Optional partial overrides for `BacktestConfig`. */
+export interface BacktestConfigPatch {
+  readonly initialCapitalInr?: number;
+  readonly riskPerTradePct?: number;
+  readonly minStructuralRR?: number;
+  readonly eodSquareOffMinuteIst?: number;
+  readonly maxHoldingBars?: number;
+  readonly minBarsForBacktest?: number;
+  readonly walkForwardWindows?: number;
+  readonly inSampleRatio?: number;
+  readonly cost?: BacktestCostConfigPatch;
+}
+
+/** Causal signal callback evaluated strictly at closed bar index `barIndex`. */
+export type BacktestSignalProvider = (
+  windowFrame: FeatureFrame,
+  barIndex: number
+) => StrategyEvaluationResult;
+
+/** Completed trade record with gross/net PnL and R-multiple telemetry. */
 export interface BacktestTrade {
-  strategy: string;
-  side: 'CE' | 'PE';
-  entryIdx: number;
-  exitIdx: number;
-  entryTime: number;
-  exitTime: number;
-  entryPrice: number;
-  stopPrice: number;
-  targetPrice: number;
-  exitPrice: number;
-  grossR: number;
-  netR: number;
-  riskPct: number;
-  costR: number;
-  status: 'SIGNAL' | 'OPEN' | 'CLOSED';
-  reason: string;
-  attemptNo?: number;
-  isReEntry?: boolean;
+  readonly strategyId: string;
+  readonly category: "INTRADAY" | "SWING";
+  readonly direction: TradeSide;
+  readonly signalBarIndex: number;
+  readonly entryBarIndex: number;
+  readonly exitBarIndex: number;
+  readonly entryTimeMs: number;
+  readonly exitTimeMs: number;
+  readonly entryPrice: number;
+  readonly exitPrice: number;
+  readonly protectedSl: number;
+  readonly firstTargetPrice: number;
+  readonly plannedRR: number;
+  readonly quantity: number;
+  readonly grossPnlInr: number;
+  readonly totalCostInr: number;
+  readonly netPnlInr: number;
+  readonly netR: number;
+  readonly maePct: number;
+  readonly mfePct: number;
+  readonly exitReason: BacktestExitReason;
 }
 
-export interface StrategyBacktestReport {
-  strategy: string;
-  trades: BacktestTrade[];
-  closedCount: number;
-  winRate: number;
-  avgR: number;
-  totalR: number;
-  profitFactor: number;
-  maxDrawdownR: number;
-  walkForwardPassed: number;
-  walkForwardTotal: number;
-  passed: boolean;
-  verdictNote: string;
-  latestActiveTrade: BacktestTrade | null;
-  latestDayTrade: BacktestTrade | null;
+/** Aggregated performance metrics for a single backtest or walk-forward slice. */
+export interface BacktestMetrics {
+  readonly trades: number;
+  readonly wins: number;
+  readonly losses: number;
+  readonly winRate: number;
+  readonly grossProfitInr: number;
+  readonly grossLossInr: number;
+  readonly profitFactor: number;
+  readonly expectancyR: number;
+  readonly maxDrawdown: number;
+  readonly maxDrawdownInr: number;
+  readonly netReturn: number;
+  readonly netPnlInr: number;
+  readonly totalCostsInr: number;
+  readonly avgRR: number;
+  readonly insufficientData: boolean;
 }
 
-const EXIT_RR: Readonly<Record<ExitMode, number | null>> = Object.freeze({
-  rr15: 1.5,
-  rr2: 2.0,
-  rr3: 3.0,
-  trail: null,
-  eod: null,
+/** Full single-frame backtest report. */
+export interface BacktestReport {
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly barCount: number;
+  readonly metrics: BacktestMetrics;
+  readonly equityCurve: Float64Array;
+  readonly trades: readonly BacktestTrade[];
+}
+
+/** Single out-of-sample / in-sample record inside a Walk-Forward report. */
+export interface WalkForwardWindowReport {
+  readonly windowIndex: number;
+  readonly trainStart: number;
+  readonly trainEnd: number;
+  readonly testStart: number;
+  readonly testEnd: number;
+  readonly trainMetrics: BacktestMetrics;
+  readonly testMetrics: BacktestMetrics;
+}
+
+/** Aggregated 3-window Walk-Forward evaluation report. */
+export interface WalkForwardReport {
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly windowCount: number;
+  readonly stitchedTestMetrics: BacktestMetrics;
+  readonly windows: readonly WalkForwardWindowReport[];
+  readonly insufficientData: boolean;
+}
+
+/** Default Indian intraday equity cost profile (slippage + STT/fees/GST). */
+export const DEFAULT_BACKTEST_COST_CONFIG: BacktestCostConfig = Object.freeze({
+  mode: "EQUITY_INTRADAY",
+  slippageBps: 3,
+  brokeragePerLegInr: 20,
+  sttBuyRate: 0,
+  sttSellRate: 0.00025,
+  exchangeTxnRate: 0.0000325,
+  sebiFeeRate: 0.000001,
+  stampDutyBuyRate: 0.00003,
+  gstRate: 0.18,
 });
 
-const INDEX_SET = new Set([
-  'NIFTY',
-  'BANKNIFTY',
-  'SENSEX',
-  'FINNIFTY',
-  'MIDCPNIFTY',
-]);
-const MAX_ATTEMPTS_PER_SIDE_DAY = 2;
-const REENTRY_COOLDOWN_BARS = 2;
+/** Default backtest settings anchored to IST 15:15 square-off and 1.5R floor. */
+export const DEFAULT_BACKTEST_CONFIG: BacktestConfig = Object.freeze({
+  initialCapitalInr: 100_000,
+  riskPerTradePct: 1.0,
+  minStructuralRR: DEFAULT_FEATURE_CONFIG.minStructuralRR,
+  eodSquareOffMinuteIst: IST_SESSION_CONSTANTS.EOD_SQUARE_OFF_MIN,
+  maxHoldingBars: 240,
+  minBarsForBacktest: 40,
+  walkForwardWindows: 3,
+  inSampleRatio: 0.7,
+  cost: DEFAULT_BACKTEST_COST_CONFIG,
+});
+
+function posOrDefault(val: number | undefined, fallback: number): number {
+  return val !== undefined && Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
+function nonNegOrDefault(val: number | undefined, fallback: number): number {
+  return val !== undefined && Number.isFinite(val) && val >= 0 ? val : fallback;
+}
+
+function resolveCostConfig(
+  patch?: BacktestCostConfigPatch
+): BacktestCostConfig {
+  if (!patch) {
+    return DEFAULT_BACKTEST_COST_CONFIG;
+  }
+
+  const mode = patch.mode ?? DEFAULT_BACKTEST_COST_CONFIG.mode;
+  if (mode === "ZERO_COST") {
+    return Object.freeze({
+      mode: "ZERO_COST",
+      slippageBps: 0,
+      brokeragePerLegInr: 0,
+      sttBuyRate: 0,
+      sttSellRate: 0,
+      exchangeTxnRate: 0,
+      sebiFeeRate: 0,
+      stampDutyBuyRate: 0,
+      gstRate: 0,
+    });
+  }
+
+  const base = DEFAULT_BACKTEST_COST_CONFIG;
+  return Object.freeze({
+    mode,
+    slippageBps: nonNegOrDefault(patch.slippageBps, base.slippageBps),
+    brokeragePerLegInr: nonNegOrDefault(
+      patch.brokeragePerLegInr,
+      base.brokeragePerLegInr
+    ),
+    sttBuyRate: nonNegOrDefault(patch.sttBuyRate, base.sttBuyRate),
+    sttSellRate: nonNegOrDefault(patch.sttSellRate, base.sttSellRate),
+    exchangeTxnRate: nonNegOrDefault(
+      patch.exchangeTxnRate,
+      base.exchangeTxnRate
+    ),
+    sebiFeeRate: nonNegOrDefault(patch.sebiFeeRate, base.sebiFeeRate),
+    stampDutyBuyRate: nonNegOrDefault(
+      patch.stampDutyBuyRate,
+      base.stampDutyBuyRate
+    ),
+    gstRate: nonNegOrDefault(patch.gstRate, base.gstRate),
+  });
+}
+
+function resolveBacktestConfig(patch?: BacktestConfigPatch): BacktestConfig {
+  if (!patch) {
+    return DEFAULT_BACKTEST_CONFIG;
+  }
+  const d = DEFAULT_BACKTEST_CONFIG;
+  const rawMin =
+    patch.minBarsForBacktest !== undefined &&
+    Number.isFinite(patch.minBarsForBacktest) &&
+    patch.minBarsForBacktest >= 5
+      ? Math.trunc(patch.minBarsForBacktest)
+      : d.minBarsForBacktest;
+  const rawWindows =
+    patch.walkForwardWindows !== undefined &&
+    Number.isFinite(patch.walkForwardWindows) &&
+    patch.walkForwardWindows >= 1
+      ? Math.trunc(patch.walkForwardWindows)
+      : d.walkForwardWindows;
+  const rawRatio =
+    patch.inSampleRatio !== undefined &&
+    Number.isFinite(patch.inSampleRatio) &&
+    patch.inSampleRatio > 0.2 &&
+    patch.inSampleRatio < 0.95
+      ? patch.inSampleRatio
+      : d.inSampleRatio;
+  const rawMaxHold =
+    patch.maxHoldingBars !== undefined &&
+    Number.isFinite(patch.maxHoldingBars) &&
+    patch.maxHoldingBars >= 1
+      ? Math.trunc(patch.maxHoldingBars)
+      : d.maxHoldingBars;
+  const rawEod =
+    patch.eodSquareOffMinuteIst !== undefined &&
+    Number.isFinite(patch.eodSquareOffMinuteIst) &&
+    patch.eodSquareOffMinuteIst >= 0 &&
+    patch.eodSquareOffMinuteIst < IST_SESSION_CONSTANTS.MINUTES_PER_DAY
+      ? Math.trunc(patch.eodSquareOffMinuteIst)
+      : d.eodSquareOffMinuteIst;
+
+  return Object.freeze({
+    initialCapitalInr: posOrDefault(
+      patch.initialCapitalInr,
+      d.initialCapitalInr
+    ),
+    riskPerTradePct: posOrDefault(patch.riskPerTradePct, d.riskPerTradePct),
+    minStructuralRR: posOrDefault(patch.minStructuralRR, d.minStructuralRR),
+    eodSquareOffMinuteIst: rawEod,
+    maxHoldingBars: rawMaxHold,
+    minBarsForBacktest: rawMin,
+    walkForwardWindows: rawWindows,
+    inSampleRatio: rawRatio,
+    cost: resolveCostConfig(patch.cost),
+  });
+}
 
 /**
- * Indian round-trip cost fraction (brokerage + STT + exchange + SEBI + stamp + GST + slippage)
+ * Computes symmetric round-trip Indian transaction costs (STT, exchange txn,
+ * SEBI fee, stamp duty, brokerage, and GST) for a `LONG` or `SHORT` trade.
  */
-export function indianRoundTripCostFrac(symbol: string): number {
-  return INDEX_SET.has(symbol.toUpperCase()) ? 0.00079 : 0.00094;
+export function computeIndianTransactionCost(
+  direction: TradeSide,
+  entryNotionalInr: number,
+  exitNotionalInr: number,
+  cost: BacktestCostConfig
+): number {
+  if (cost.mode === "ZERO_COST") {
+    return 0;
+  }
+  if (
+    !Number.isFinite(entryNotionalInr) ||
+    !Number.isFinite(exitNotionalInr) ||
+    entryNotionalInr <= 0 ||
+    exitNotionalInr <= 0
+  ) {
+    return 0;
+  }
+
+  const buyTurnover = direction === "LONG" ? entryNotionalInr : exitNotionalInr;
+  const sellTurnover = direction === "LONG" ? exitNotionalInr : entryNotionalInr;
+  const totalTurnover = entryNotionalInr + exitNotionalInr;
+
+  const stt =
+    buyTurnover * cost.sttBuyRate + sellTurnover * cost.sttSellRate;
+  const exchange = totalTurnover * cost.exchangeTxnRate;
+  const sebi = totalTurnover * cost.sebiFeeRate;
+  const stamp = buyTurnover * cost.stampDutyBuyRate;
+  const brokerage = cost.brokeragePerLegInr * 2;
+  const gst = (brokerage + exchange + sebi) * cost.gstRate;
+
+  return stt + exchange + sebi + stamp + brokerage + gst;
+}
+function pickFirstTargetPrice(
+  signal: BoxEligibleSignal,
+  entryRef: number
+): number {
+  const targets = signal.targets;
+  for (let i = 0; i < targets.length; i += 1) {
+    const t: TargetLevel = targets[i];
+    if (Number.isFinite(t.price) && t.price > 0) {
+      if (signal.direction === "LONG" && t.price > entryRef) {
+        return t.price;
+      }
+      if (signal.direction === "SHORT" && t.price < entryRef) {
+        return t.price;
+      }
+    }
+  }
+  return NaN;
 }
 
-function toEpochMs(rawTs: number): number {
-  return rawTs > 1e12 ? rawTs : rawTs * 1000;
+function isValidBoxSignal(
+  result: StrategyEvaluationResult,
+  minRR: number
+): result is BoxEligibleSignal {
+  if (result.kind !== "SIGNAL") {
+    return false;
+  }
+  if (
+    !Number.isFinite(result.entry) ||
+    !Number.isFinite(result.protectedSl) ||
+    result.entry <= 0 ||
+    result.protectedSl <= 0
+  ) {
+    return false;
+  }
+  const firstTarget = pickFirstTargetPrice(result, result.entry);
+  if (!Number.isFinite(firstTarget)) {
+    return false;
+  }
+  return hasValidStructuralRR(
+    result.direction,
+    result.entry,
+    result.protectedSl,
+    firstTarget,
+    minRR
+  );
 }
 
-function computeSessionExitIndex(
-  f: FeatureFrame,
-  isIntraday: boolean
-): Map<number, number> {
-  const exitByDay = new Map<number, number>();
-  for (let i = 0; i < f.n; i++) {
-    if (!isIntraday) {
-      exitByDay.set(f.day[i], i);
+function aggregateMetrics(
+  trades: readonly BacktestTrade[],
+  initialCapitalInr: number,
+  equityCurve: Float64Array,
+  insufficientData: boolean
+): BacktestMetrics {
+  const count = trades.length;
+  if (count === 0) {
+    return {
+      trades: 0,
+      wins: 0,
+      losses: 0,
+      winRate: 0,
+      grossProfitInr: 0,
+      grossLossInr: 0,
+      profitFactor: 0,
+      expectancyR: 0,
+      maxDrawdown: 0,
+      maxDrawdownInr: 0,
+      netReturn: 0,
+      netPnlInr: 0,
+      totalCostsInr: 0,
+      avgRR: 0,
+      insufficientData,
+    };
+  }
+
+  let wins = 0;
+  let losses = 0;
+  let grossProfitInr = 0;
+  let grossLossInr = 0;
+  let totalCostsInr = 0;
+  let sumNetR = 0;
+  let sumPlannedRR = 0;
+
+  for (let i = 0; i < count; i += 1) {
+    const tr = trades[i];
+    totalCostsInr += tr.totalCostInr;
+    sumNetR += tr.netR;
+    sumPlannedRR += tr.plannedRR;
+    if (tr.netPnlInr > 0) {
+      wins += 1;
+      grossProfitInr += tr.netPnlInr;
+    } else if (tr.netPnlInr < 0) {
+      losses += 1;
+      grossLossInr += Math.abs(tr.netPnlInr);
+    }
+  }
+
+  let peak = initialCapitalInr > 0 ? initialCapitalInr : 1;
+  let maxDdPct = 0;
+  let maxDdInr = 0;
+
+  for (let i = 0; i < equityCurve.length; i += 1) {
+    const eq = equityCurve[i];
+    if (!Number.isFinite(eq)) {
       continue;
     }
-
-    const ms = toEpochMs(f.ts[i]);
-    if (!Number.isFinite(ms) || ms <= 0 || !isMarketSessionTime(ms)) continue;
-
-    // Square off 15 minutes prior to derivatives close (aligned with CAS / session bounds)
-    const squareOffMin = marketCloseMinuteFor(ms) - 15;
-    if (f.mins[i] + f.tfMin <= squareOffMin) {
-      exitByDay.set(f.day[i], i);
-    } else if (!exitByDay.has(f.day[i])) {
-      exitByDay.set(f.day[i], i);
+    if (eq > peak) {
+      peak = eq;
+    }
+    const ddInr = peak - eq;
+    const ddPct = peak > 0 ? ddInr / peak : 0;
+    if (ddInr > maxDdInr) {
+      maxDdInr = ddInr;
+    }
+    if (ddPct > maxDdPct) {
+      maxDdPct = ddPct;
     }
   }
-  return exitByDay;
-}
 
-function simulateSingleTrade(
-  f: FeatureFrame,
-  entryIdx: number,
-  stop: number,
-  entry: number,
-  risk: number,
-  maxExitIdx: number,
-  mode: ExitMode
-) {
-  const rr = EXIT_RR[mode];
-  const target = entry + (rr ?? 2.2) * risk;
-  const t1Level = entry + 1.2 * risk;
-  const t2Level = entry + 2.2 * risk;
-  let curStop = stop;
-  let peak = entry;
-  let t1Locked = false;
-  let t2Locked = false;
+  const lastEq =
+    equityCurve.length > 0
+      ? equityCurve[equityCurve.length - 1]
+      : initialCapitalInr;
+  const netPnlInr = lastEq - initialCapitalInr;
+  const netReturn =
+    initialCapitalInr > 0 ? netPnlInr / initialCapitalInr : 0;
+  const profitFactor =
+    grossLossInr > 0 ? grossProfitInr / grossLossInr : grossProfitInr > 0 ? 999 : 0;
 
-  for (let j = entryIdx; j <= maxExitIdx; j++) {
-    if (f.l[j] <= curStop) {
-      const fillPx = j > entryIdx ? Math.min(curStop, f.o[j]) : curStop;
-      const reason = t2Locked
-        ? 'T1 Lock Trail Hit'
-        : t1Locked
-          ? 'BE Cost Trail Hit'
-          : curStop > stop
-            ? 'ATR Trail Hit'
-            : 'SL Hit';
-      return { exitIdx: j, exitPx: fillPx, reason, target };
-    }
-    if (rr !== null && f.h[j] >= target) {
-      return { exitIdx: j, exitPx: target, reason: `Target ${rr}R Hit`, target };
-    }
-    peak = Math.max(peak, f.h[j]);
-    const barAtr =
-      Number.isFinite(f.atr[j]) && f.atr[j] > 0 ? f.atr[j] : risk / 1.8;
-    if (peak >= t2Level) {
-      t2Locked = true;
-      t1Locked = true;
-      curStop = Math.max(curStop, t1Level, peak - 1.8 * barAtr);
-    } else if (peak >= t1Level) {
-      t1Locked = true;
-      curStop = Math.max(curStop, entry, peak - 1.8 * barAtr);
-    } else if (mode === 'trail') {
-      curStop = Math.max(curStop, peak - 1.8 * barAtr);
-    }
-  }
   return {
-    exitIdx: maxExitIdx,
-    exitPx: f.c[maxExitIdx],
-    reason: 'Session Close Exit',
-    target,
+    trades: count,
+    wins,
+    losses,
+    winRate: wins / count,
+    grossProfitInr,
+    grossLossInr,
+    profitFactor,
+    expectancyR: sumNetR / count,
+    maxDrawdown: maxDdPct,
+    maxDrawdownInr: maxDdInr,
+    netReturn,
+    netPnlInr,
+    totalCostsInr,
+    avgRR: sumPlannedRR / count,
+    insufficientData,
   };
 }
 
 /**
- * Runs a single strategy on both Bullish (fBull -> BUY CE) and Bearish Mirrored (fBear -> BUY PE) frames.
+ * Runs a causal, zero-lookahead backtest over `frame`. A signal confirmed on
+ * closed bar `i` fills on bar `i + 1` open with bounded slippage.
  */
-export function runStrategyBacktest(
-  symbol: string,
-  strategyName: string,
-  fn: StrategyFn,
-  fBull: FeatureFrame,
-  fBear: FeatureFrame,
-  options?: {
-    isIntraday?: boolean;
-    exitMode?: ExitMode;
-    maxCostR?: number;
-    requireTrendAlignment?: boolean;
-    passMode?: PassMode;
-    minWinRate?: number;
-    minWalkForwardPassed?: number;
+export function runBacktest(
+  frame: FeatureFrame,
+  signalProvider: BacktestSignalProvider,
+  configPatch?: BacktestConfigPatch
+): BacktestReport {
+  const cfg = resolveBacktestConfig(configPatch);
+  const n = frame.length;
+  const equityCurve = new Float64Array(n);
+  equityCurve.fill(cfg.initialCapitalInr);
+
+  const insufficientData =
+    n < cfg.minBarsForBacktest || frame.validCandleCount < cfg.minBarsForBacktest;
+  const trades: BacktestTrade[] = [];
+
+  if (n < 2) {
+    return {
+      symbol: frame.symbol,
+      timeframe: frame.timeframe,
+      barCount: n,
+      metrics: aggregateMetrics(
+        trades,
+        cfg.initialCapitalInr,
+        equityCurve,
+        true
+      ),
+      equityCurve,
+      trades,
+    };
   }
-): StrategyBacktestReport {
-  const isIntraday = options?.isIntraday ?? true;
-  const exitMode = options?.exitMode ?? 'rr2';
-  const maxCostR = options?.maxCostR ?? 0.25;
-  const requireTrend = options?.requireTrendAlignment ?? true;
-  const passMode: PassMode = options?.passMode ?? 'soft';
-  const minWinRate = options?.minWinRate ?? (passMode === 'strict' ? 40 : 32);
-  const minWfPassed =
-    options?.minWalkForwardPassed ?? (passMode === 'strict' ? 2 : 1);
-  const costFrac = indianRoundTripCostFrac(symbol);
-  const allTrades: BacktestTrade[] = [];
 
-  const runSide = (g: FeatureFrame, side: 'CE' | 'PE') => {
-    const signNum = side === 'CE' ? 1 : -1;
-    const { signal, stop } = fn(g);
-    const exitByDay = computeSessionExitIndex(g, isIntraday);
-    const attemptsByDay = new Map<number, number>();
-    const lastExitByDay = new Map<number, number>();
-    let busyUntil = -1;
+  const slipMult = cfg.cost.slippageBps / 10_000;
+  let equity = cfg.initialCapitalInr;
 
-    for (let i = 2; i < g.n; i++) {
-      if (!signal[i] || i <= busyUntil) continue;
+  let inPosition = false;
+  let activeSignal: BoxEligibleSignal | null = null;
+  let entryBarIndex = -1;
+  let entryPrice = 0;
+  let protectedSl = 0;
+  let targetPrice = 0;
+  let riskPerUnit = 0;
+  let quantity = 0;
+  let peakFavorablePct = 0;
+  let peakAdversePct = 0;
 
-      const ms = toEpochMs(g.ts[i]);
-      if (isIntraday) {
-        if (!Number.isFinite(ms) || ms <= 0 || !isMarketSessionTime(ms)) continue;
-        const entryCutoffMin = marketCloseMinuteFor(ms) - 45;
-        if (
-          g.mins[i] < MARKET_OPEN_MINUTE + g.tfMin ||
-          g.mins[i] > entryCutoffMin
-        ) {
-          continue;
+  let pendingSignal: BoxEligibleSignal | null = null;
+  let pendingSignalBar = -1;
+
+  for (let i = 0; i < n; i += 1) {
+    if (pendingSignal !== null && !inPosition && frame.validMask[i] === 1) {
+      const openPx = frame.open[i];
+      if (Number.isFinite(openPx) && openPx > 0) {
+        const dir = pendingSignal.direction;
+        const fillPrice =
+          dir === "LONG"
+            ? openPx * (1 + slipMult)
+            : openPx * (1 - slipMult);
+        const sl = pendingSignal.protectedSl;
+        const riskDist = dir === "LONG" ? fillPrice - sl : sl - fillPrice;
+        const tgt = pickFirstTargetPrice(pendingSignal, fillPrice);
+
+        if (riskDist > 0 && Number.isFinite(tgt)) {
+          const riskBudget = equity * (cfg.riskPerTradePct / 100);
+          const qty = Math.floor(riskBudget / riskDist);
+          if (qty > 0) {
+            inPosition = true;
+            activeSignal = pendingSignal;
+            entryBarIndex = i;
+            entryPrice = fillPrice;
+            protectedSl = sl;
+            targetPrice = tgt;
+            riskPerUnit = riskDist;
+            quantity = qty;
+            peakFavorablePct = 0;
+            peakAdversePct = 0;
+          }
         }
       }
+      pendingSignal = null;
+      pendingSignalBar = -1;
+    }
 
-      const curAtr =
-        Number.isFinite(g.atr[i]) && g.atr[i] > 0 ? g.atr[i] : g.rng[i];
-      if (requireTrend && isIntraday) {
-        const emaTol = Math.abs(g.ema21[i]) * 0.001;
-        const trendOk = g.c[i] > g.vwap[i] && g.ema9[i] >= g.ema21[i] - emaTol;
-        if (
-          !trendOk ||
-          g.c[i] - g.vwap[i] > 3.2 * curAtr ||
-          (g.rng[i] > 0 && g.body[i] < 0.2 * g.rng[i])
-        ) {
-          continue;
-        }
-      }
+    if (inPosition && activeSignal !== null && frame.validMask[i] === 1) {
+      const dir = activeSignal.direction;
+      const hi = frame.high[i];
+      const lo = frame.low[i];
+      const cl = frame.close[i];
 
-      const d = g.day[i];
-      const prevAttempts = attemptsByDay.get(d) ?? 0;
-      if (isIntraday && prevAttempts >= MAX_ATTEMPTS_PER_SIDE_DAY) continue;
+      const favDist = dir === "LONG" ? hi - entryPrice : entryPrice - lo;
+      const advDist = dir === "LONG" ? entryPrice - lo : hi - entryPrice;
+      const favPct = favDist > 0 ? favDist / entryPrice : 0;
+      const advPct = advDist > 0 ? advDist / entryPrice : 0;
+      if (favPct > peakFavorablePct) peakFavorablePct = favPct;
+      if (advPct > peakAdversePct) peakAdversePct = advPct;
 
-      const prevExit = lastExitByDay.get(d);
-      if (
-        isIntraday &&
-        prevExit !== undefined &&
-        i < prevExit + REENTRY_COOLDOWN_BARS
+      let exitPrice = NaN;
+      let exitReason: BacktestExitReason | null = null;
+
+      const slHit = dir === "LONG" ? lo <= protectedSl : hi >= protectedSl;
+      const tgtHit = dir === "LONG" ? hi >= targetPrice : lo <= targetPrice;
+
+      if (slHit) {
+        exitPrice =
+          dir === "LONG"
+            ? Math.min(protectedSl, cl) * (1 - slipMult)
+            : Math.max(protectedSl, cl) * (1 + slipMult);
+        exitReason = "SL";
+      } else if (tgtHit) {
+        exitPrice =
+          dir === "LONG"
+            ? targetPrice * (1 - slipMult)
+            : targetPrice * (1 + slipMult);
+        exitReason = "T1";
+      } else if (
+        activeSignal.category === "INTRADAY" &&
+        frame.istMinutes[i] >= cfg.eodSquareOffMinuteIst
       ) {
-        continue;
+        exitPrice =
+          dir === "LONG" ? cl * (1 - slipMult) : cl * (1 + slipMult);
+        exitReason = "EOD_IST";
+      } else if (
+        activeSignal.category === "INTRADAY" &&
+        i > entryBarIndex &&
+        frame.sessionBreakMask[i] === 1
+      ) {
+        exitPrice = frame.open[i];
+        exitReason = "SESSION_BREAK";
+      } else if (i - entryBarIndex >= cfg.maxHoldingBars) {
+        exitPrice =
+          dir === "LONG" ? cl * (1 - slipMult) : cl * (1 + slipMult);
+        exitReason = "END_OF_DATA";
       }
 
-      const rawStop = stop[i];
-      if (!Number.isFinite(rawStop)) continue;
-      const entryIdx = i + 1;
-      const attemptNo = prevAttempts + 1;
-      const isReEntry = attemptNo > 1;
+      if (exitReason !== null && Number.isFinite(exitPrice) && exitPrice > 0) {
+        const grossPnl =
+          dir === "LONG"
+            ? (exitPrice - entryPrice) * quantity
+            : (entryPrice - exitPrice) * quantity;
+        const costInr = computeIndianTransactionCost(
+          dir,
+          entryPrice * quantity,
+          exitPrice * quantity,
+          cfg.cost
+        );
+        const netPnl = grossPnl - costInr;
+        const riskTotal = riskPerUnit * quantity;
+        const plannedRR =
+          riskTotal > 0
+            ? (Math.abs(targetPrice - entryPrice) * quantity) / riskTotal
+            : 0;
 
-      // Live trigger on the very latest bar
-      if (entryIdx >= g.n) {
-        const e = g.c[i];
-        const rawRisk = e - rawStop;
-        if (rawRisk <= 0) continue;
-        const risk = Math.max(rawRisk, curAtr * 1.0);
-        const effStop = e - risk;
-        if (risk / Math.max(Math.abs(e), 1e-9) > 0.15) continue;
-
-        const costR = (costFrac * Math.abs(e)) / risk;
-        if (costR > maxCostR) continue;
-        const target = e + (EXIT_RR[exitMode] ?? 2.0) * risk;
-
-        allTrades.push({
-          strategy: strategyName,
-          side,
-          entryIdx: i,
-          exitIdx: i,
-          entryTime: g.ts[i],
-          exitTime: g.ts[i],
-          entryPrice: Number((signNum * e).toFixed(2)),
-          stopPrice: Number((signNum * effStop).toFixed(2)),
-          targetPrice: Number((signNum * target).toFixed(2)),
-          exitPrice: Number((signNum * e).toFixed(2)),
-          grossR: 0,
-          netR: 0,
-          riskPct: Number(
-            ((risk / Math.max(Math.abs(e), 1e-9)) * 100).toFixed(2)
-          ),
-          costR: Number(costR.toFixed(3)),
-          status: 'SIGNAL',
-          reason: isReEntry
-            ? 'Re-Entry Trigger on Latest Bar'
-            : 'Live Trigger on Latest Bar',
-          attemptNo,
-          isReEntry,
+        equity += netPnl;
+        trades.push({
+          strategyId: activeSignal.id,
+          category: activeSignal.category,
+          direction: dir,
+          signalBarIndex: pendingSignalBar >= 0 ? pendingSignalBar : entryBarIndex,
+          entryBarIndex,
+          exitBarIndex: i,
+          entryTimeMs: frame.timestampsMs[entryBarIndex],
+          exitTimeMs: frame.timestampsMs[i],
+          entryPrice,
+          exitPrice,
+          protectedSl,
+          firstTargetPrice: targetPrice,
+          plannedRR,
+          quantity,
+          grossPnlInr: grossPnl,
+          totalCostInr: costInr,
+          netPnlInr: netPnl,
+          netR: riskTotal > 0 ? netPnl / riskTotal : 0,
+          maePct: peakAdversePct,
+          mfePct: peakFavorablePct,
+          exitReason,
         });
-        continue;
+
+        inPosition = false;
+        activeSignal = null;
       }
+    }
 
-      if (isIntraday && g.day[entryIdx] !== d) continue;
-      const e = g.o[entryIdx];
-      const rawRisk = e - rawStop;
-      if (rawRisk <= 0) continue;
-      const risk = Math.max(rawRisk, curAtr * 1.0);
-      const effStop = e - risk;
-      if (risk / Math.max(Math.abs(e), 1e-9) > 0.15) continue;
+    equityCurve[i] = equity;
 
-      const costR = (costFrac * Math.abs(e)) / risk;
-      if (costR > maxCostR) continue;
+    if (!inPosition && pendingSignal === null && i < n - 1 && frame.validMask[i] === 1) {
+      const prefix = sliceFeatureFrame(frame, 0, i + 1);
+      const evalResult = signalProvider(prefix, i);
+      if (isValidBoxSignal(evalResult, cfg.minStructuralRR)) {
+        pendingSignal = evalResult;
+        pendingSignalBar = i;
+      }
+    }
+  }
 
-      const maxExitIdx = isIntraday
-        ? Math.min(exitByDay.get(d) ?? g.n - 1, g.n - 1)
-        : Math.min(entryIdx + 40, g.n - 1);
-      if (maxExitIdx < entryIdx) continue;
-
-      const sim = simulateSingleTrade(
-        g,
-        entryIdx,
-        effStop,
-        e,
-        risk,
-        maxExitIdx,
-        exitMode
+  if (inPosition && activeSignal !== null) {
+    const lastIdx = n - 1;
+    const lastClose = frame.close[lastIdx];
+    if (Number.isFinite(lastClose) && lastClose > 0) {
+      const dir = activeSignal.direction;
+      const exitPrice =
+        dir === "LONG" ? lastClose * (1 - slipMult) : lastClose * (1 + slipMult);
+      const grossPnl =
+        dir === "LONG"
+          ? (exitPrice - entryPrice) * quantity
+          : (entryPrice - exitPrice) * quantity;
+      const costInr = computeIndianTransactionCost(
+        dir,
+        entryPrice * quantity,
+        exitPrice * quantity,
+        cfg.cost
       );
+      const netPnl = grossPnl - costInr;
+      const riskTotal = riskPerUnit * quantity;
+      const plannedRR =
+        riskTotal > 0
+          ? (Math.abs(targetPrice - entryPrice) * quantity) / riskTotal
+          : 0;
 
-      attemptsByDay.set(d, attemptNo);
-      lastExitByDay.set(d, sim.exitIdx);
-      busyUntil = sim.exitIdx;
+      equity += netPnl;
+      equityCurve[lastIdx] = equity;
 
-      const grossR = (sim.exitPx - e) / risk;
-      const netR = grossR - costR;
-      const isLastDay = d === g.day[g.n - 1];
-      const stillOpen =
-        sim.exitIdx === g.n - 1 &&
-        sim.reason === 'Session Close Exit' &&
-        (isLastDay || !isIntraday);
-
-      allTrades.push({
-        strategy: strategyName,
-        side,
-        entryIdx,
-        exitIdx: sim.exitIdx,
-        entryTime: g.ts[entryIdx],
-        exitTime: g.ts[sim.exitIdx],
-        entryPrice: Number((signNum * e).toFixed(2)),
-        stopPrice: Number((signNum * effStop).toFixed(2)),
-        targetPrice: Number((signNum * sim.target).toFixed(2)),
-        exitPrice: Number((signNum * sim.exitPx).toFixed(2)),
-        grossR: Number(grossR.toFixed(2)),
-        netR: Number(netR.toFixed(2)),
-        riskPct: Number(
-          ((risk / Math.max(Math.abs(e), 1e-9)) * 100).toFixed(2)
-        ),
-        costR: Number(costR.toFixed(3)),
-        status: stillOpen ? 'OPEN' : 'CLOSED',
-        reason: stillOpen ? 'Running Live' : sim.reason,
-        attemptNo,
-        isReEntry,
+      trades.push({
+        strategyId: activeSignal.id,
+        category: activeSignal.category,
+        direction: dir,
+        signalBarIndex: entryBarIndex,
+        entryBarIndex,
+        exitBarIndex: lastIdx,
+        entryTimeMs: frame.timestampsMs[entryBarIndex],
+        exitTimeMs: frame.timestampsMs[lastIdx],
+        entryPrice,
+        exitPrice,
+        protectedSl,
+        firstTargetPrice: targetPrice,
+        plannedRR,
+        quantity,
+        grossPnlInr: grossPnl,
+        totalCostInr: costInr,
+        netPnlInr: netPnl,
+        netR: riskTotal > 0 ? netPnl / riskTotal : 0,
+        maePct: peakAdversePct,
+        mfePct: peakFavorablePct,
+        exitReason: "END_OF_DATA",
       });
     }
-  };
-
-  runSide(fBull, 'CE');
-  runSide(fBear, 'PE');
-  allTrades.sort((a, b) => a.entryTime - b.entryTime);
-
-  const closed = allTrades.filter((t) => t.status === 'CLOSED');
-  let wins = 0;
-  let winSum = 0;
-  let lossSum = 0;
-  let eq = 0;
-  let peakEq = 0;
-  let maxDd = 0;
-
-  for (const t of closed) {
-    if (t.netR > 0) {
-      wins++;
-      winSum += t.netR;
-    } else {
-      lossSum += Math.abs(t.netR);
-    }
-    eq += t.netR;
-    if (eq > peakEq) peakEq = eq;
-    const dd = peakEq - eq;
-    if (dd > maxDd) maxDd = dd;
   }
-
-  const winRate =
-    closed.length > 0 ? Number(((wins / closed.length) * 100).toFixed(1)) : 0;
-  const totalR = Number(eq.toFixed(2));
-
-  // Walk-Forward Validation (3 sequential windows)
-  let wfPassed = 0;
-  if (closed.length >= 3) {
-    const chunk = Math.max(1, Math.floor(closed.length / 3));
-    for (let w = 0; w < 3; w++) {
-      const slice = closed.slice(w * chunk, w === 2 ? closed.length : (w + 1) * chunk);
-      if (slice.reduce((a, t) => a + t.netR, 0) > 0) wfPassed++;
-    }
-  } else if (closed.length > 0 && totalR > 0) {
-    wfPassed = 2;
-  }
-
-  const latestDay = fBull.n > 0 ? fBull.day[fBull.n - 1] : -1;
-  const latestActiveTrade =
-    [...allTrades]
-      .reverse()
-      .find(
-        (t) =>
-          (t.status === 'SIGNAL' || t.status === 'OPEN') &&
-          fBull.day[t.entryIdx] === latestDay
-      ) || null;
-  const latestDayTrade =
-    [...allTrades]
-      .reverse()
-      .find((t) => fBull.day[t.entryIdx] === latestDay) || null;
-
-  let passed = false;
-  let verdictNote = 'No trades in history';
-
-  if (closed.length === 0 && latestActiveTrade) {
-    passed = true;
-    verdictNote = 'Fresh intraday breakout (live)';
-  } else if (closed.length > 0) {
-    const strictOk = totalR > 0 && winRate >= 40 && wfPassed >= 2;
-    const softOk =
-      passMode === 'soft' &&
-      totalR > 0 &&
-      winRate >= minWinRate &&
-      wfPassed >= minWfPassed;
-
-    if (strictOk) {
-      passed = true;
-      verdictNote = `PASS · Walk-forward ${wfPassed}/3 · +${totalR}R (${winRate}% win)`;
-    } else if (softOk) {
-      passed = true;
-      verdictNote = `SOFT PASS · WF ${wfPassed}/3 · +${totalR}R (${winRate}% win)`;
-    } else if (totalR <= 0) {
-      verdictNote = `FAIL · Negative expectancy (${totalR}R after costs)`;
-    } else if (wfPassed < minWfPassed) {
-      verdictNote = `FAIL · Walk-forward unstable (${wfPassed}/3 windows)`;
-    } else {
-      verdictNote = `FAIL · Low win rate (${winRate}%)`;
-    }
-  }
-
-  // Keep unused import check satisfied in strict builds while keeping session diagnostics aligned
-  void marketParts;
 
   return {
-    strategy: strategyName,
-    trades: allTrades,
-    closedCount: closed.length,
-    winRate,
-    avgR: closed.length > 0 ? Number((totalR / closed.length).toFixed(3)) : 0,
-    totalR,
-    profitFactor:
-      lossSum > 0 ? Number((winSum / lossSum).toFixed(2)) : winSum > 0 ? 5.0 : 0,
-    maxDrawdownR: Number(maxDd.toFixed(2)),
-    walkForwardPassed: wfPassed,
-    walkForwardTotal: 3,
-    passed,
-    verdictNote,
-    latestActiveTrade,
-    latestDayTrade,
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    barCount: n,
+    metrics: aggregateMetrics(
+      trades,
+      cfg.initialCapitalInr,
+      equityCurve,
+      insufficientData
+    ),
+    equityCurve,
+    trades,
+  };
+}
+
+/**
+ * Runs a 3-window (configurable) zero-copy Walk-Forward backtest using
+ * `sliceFeatureFrame` with zero lookahead across train/test splits.
+ */
+export function runWalkForwardBacktest(
+  frame: FeatureFrame,
+  signalProvider: BacktestSignalProvider,
+  configPatch?: BacktestConfigPatch
+): WalkForwardReport {
+  const cfg = resolveBacktestConfig(configPatch);
+  const n = frame.length;
+  const winCount = cfg.walkForwardWindows;
+  const windows: WalkForwardWindowReport[] = [];
+  const stitchedTrades: BacktestTrade[] = [];
+
+  if (n < cfg.minBarsForBacktest * winCount) {
+    const emptyCurve = new Float64Array(0);
+    return {
+      symbol: frame.symbol,
+      timeframe: frame.timeframe,
+      windowCount: winCount,
+      stitchedTestMetrics: aggregateMetrics(
+        stitchedTrades,
+        cfg.initialCapitalInr,
+        emptyCurve,
+        true
+      ),
+      windows,
+      insufficientData: true,
+    };
+  }
+
+  const chunkSize = Math.floor(n / winCount);
+  const stitchedCurve = new Float64Array(n);
+  stitchedCurve.fill(cfg.initialCapitalInr);
+
+  for (let w = 0; w < winCount; w += 1) {
+    const start = w * chunkSize;
+    const end = w === winCount - 1 ? n : (w + 1) * chunkSize;
+    const span = end - start;
+    const split = start + Math.max(1, Math.floor(span * cfg.inSampleRatio));
+
+    const trainSlice = sliceFeatureFrame(frame, start, split);
+    const testSlice = sliceFeatureFrame(frame, split, end);
+
+    const trainReport = runBacktest(trainSlice, signalProvider, cfg);
+    const testReport = runBacktest(testSlice, signalProvider, cfg);
+
+    for (let t = 0; t < testReport.trades.length; t += 1) {
+      stitchedTrades.push(testReport.trades[t]);
+    }
+    stitchedCurve.set(testReport.equityCurve, split);
+
+    windows.push({
+      windowIndex: w,
+      trainStart: start,
+      trainEnd: split,
+      testStart: split,
+      testEnd: end,
+      trainMetrics: trainReport.metrics,
+      testMetrics: testReport.metrics,
+    });
+  }
+
+  return {
+    symbol: frame.symbol,
+    timeframe: frame.timeframe,
+    windowCount: winCount,
+    stitchedTestMetrics: aggregateMetrics(
+      stitchedTrades,
+      cfg.initialCapitalInr,
+      stitchedCurve,
+      false
+    ),
+    windows,
+    insufficientData: false,
   };
 }

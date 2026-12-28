@@ -4,23 +4,23 @@
  * FILE: src/STRATEGIES_LIB/SWING/PULLBACK/index.ts
  * ============================================================================
  * SINGLE RESPONSIBILITY:
- *   Explicit barrel exporting all 7 swing pullback strategy configs, patches,
+ *   Explicit barrel exporting all 11 swing pullback strategy configs, patches,
  *   defaults, evaluators, descriptor factories, and the frozen
  *   `SWING_PULLBACK_DESCRIPTORS` registry array with zero collisions.
  *
  * INPUTS:
- *   - Modules #1-#7 inside `src/STRATEGIES_LIB/SWING/PULLBACK/`
+ *   - Modules inside `src/STRATEGIES_LIB/SWING/PULLBACK/` (7 base + 4 new)
  *
  * EXPORTS:
  *   - All explicit types & values from `SWING_3_DOWN_DAYS` through
- *     `SWING_SUPERTREND_FLIP`
+ *     `SWING_RS_LEADER_DIP`
  *   - `SWING_PULLBACK_DESCRIPTORS`
  *
  * IN-MEMORY STATE:
  *   None (pure barrel module).
  *
  * CONNECTED MODULES:
- *   - Upstream: `./SWING_3_DOWN_DAYS` through `./SWING_SUPERTREND_FLIP`,
+ *   - Upstream: `./SWING_3_DOWN_DAYS` through `./SWING_RS_LEADER_DIP`,
  *     `../../CORE`
  *   - Downstream: `../index.ts`, `src/STRATEGIES_LIB/index.ts`
  * ============================================================================
@@ -33,6 +33,10 @@ import { createSwingPullback20Descriptor } from "./SWING_PULLBACK_20";
 import { createSwingPullback50Descriptor } from "./SWING_PULLBACK_50";
 import { createSwingRsi2DipDescriptor } from "./SWING_RSI2_DIP";
 import { createSwingSupertrendFlipDescriptor } from "./SWING_SUPERTREND_FLIP";
+import { createSwingAdxDipDescriptor } from "./SWING_ADX_DIP";
+import { createSwingEngulfingEmaDescriptor } from "./SWING_ENGULFING_EMA";
+import { createSwingHammerMaDescriptor } from "./SWING_HAMMER_MA";
+import { createSwingRsLeaderDipDescriptor } from "./SWING_RS_LEADER_DIP";
 
 export type {
   Swing3DownDaysConfig,
@@ -104,6 +108,46 @@ export {
   createSwingSupertrendFlipDescriptor,
 } from "./SWING_SUPERTREND_FLIP";
 
+export type {
+  SwingAdxDipConfig,
+  SwingAdxDipConfigPatch,
+} from "./SWING_ADX_DIP";
+export {
+  DEFAULT_SWING_ADX_DIP_CONFIG,
+  evaluateSwingAdxDip,
+  createSwingAdxDipDescriptor,
+} from "./SWING_ADX_DIP";
+
+export type {
+  SwingEngulfingEmaConfig,
+  SwingEngulfingEmaConfigPatch,
+} from "./SWING_ENGULFING_EMA";
+export {
+  DEFAULT_SWING_ENGULFING_EMA_CONFIG,
+  evaluateSwingEngulfingEma,
+  createSwingEngulfingEmaDescriptor,
+} from "./SWING_ENGULFING_EMA";
+
+export type {
+  SwingHammerMaConfig,
+  SwingHammerMaConfigPatch,
+} from "./SWING_HAMMER_MA";
+export {
+  DEFAULT_SWING_HAMMER_MA_CONFIG,
+  evaluateSwingHammerMa,
+  createSwingHammerMaDescriptor,
+} from "./SWING_HAMMER_MA";
+
+export type {
+  SwingRsLeaderDipConfig,
+  SwingRsLeaderDipConfigPatch,
+} from "./SWING_RS_LEADER_DIP";
+export {
+  DEFAULT_SWING_RS_LEADER_DIP_CONFIG,
+  evaluateSwingRsLeaderDip,
+  createSwingRsLeaderDipDescriptor,
+} from "./SWING_RS_LEADER_DIP";
+
 export const SWING_PULLBACK_DESCRIPTORS: readonly SignalStrategyDescriptor[] =
   Object.freeze([
     createSwing3DownDaysDescriptor(),
@@ -113,4 +157,8 @@ export const SWING_PULLBACK_DESCRIPTORS: readonly SignalStrategyDescriptor[] =
     createSwingPullback50Descriptor(),
     createSwingRsi2DipDescriptor(),
     createSwingSupertrendFlipDescriptor(),
+    createSwingAdxDipDescriptor(),
+    createSwingEngulfingEmaDescriptor(),
+    createSwingHammerMaDescriptor(),
+    createSwingRsLeaderDipDescriptor(),
   ]);

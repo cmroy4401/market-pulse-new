@@ -1,200 +1,339 @@
 // src/STRATEGIES_LIB/DEALER_GEX_DRIFT/CHARM_WIND_DECAY.ts
-
-import type { ParsedContractSeries } from '../../DATA_HUB';
-import { marketCloseMinuteFor } from '../../SHARED_LIB/SESSION';
-
 /**
  * ============================================================================
- * ANALYTICAL OPTION CHARM (dDelta/dTime) & WIND DECAY ENGINE
+ * FILE: src/STRATEGIES_LIB/DEALER_GEX_DRIFT/CHARM_WIND_DECAY.ts — STEP 03 (#12)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Computes per-strike and aggregate Charm (dDelta/dTime) using BSM Greeks
+ *   from `../CORE`, decaying dealer hedge pressure into expiry and flagging
+ *   expiry/pin unwind risk strictly when DTE is small and valid. Zero trade
+ *   boxes, zero UI, zero fake OI/IV/DTE data.
  *
- * Single Responsibility: Computes analytical Black-Scholes Charm drift
- * strictly from real exchange IV and Option OI.
+ * INPUTS:
+ *   - `CharmChainInput` (`spot`, `dteDays`, `lotSize`, real strike rows,
+ *     optional `hoursToExpiry`, `riskFreeRate` = 0, `dividendYield` = 0)
+ *   - `calcBlackScholesOption` and overlay contracts from `../CORE`
  *
- * Transparency Rule:
- *   - Values are analytical Black-Scholes Charm modelled from exchange IV
- *     (`isAnalyticalModel: true`, `greekSource: 'modelled_from_exchange_iv'`),
- *     never mislabelled as exchange-published Charm.
- *   - Returns `charmWindDir: 'UNAVAILABLE'` when IV, spot, OI, or DTE is missing.
+ * EXPORTS:
+ *   - Types: CharmExpiryRisk, CharmStrikeInput, CharmChainInput,
+ *     CharmStrikeOutput, CharmDecayResult
+ *   - Functions: computeCharmDecay, toCharmOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE` (`calcBlackScholesOption`, `StructuralOverlayPayload`)
+ *   - Downstream: `NET_DRIFT_STREAM.ts` (#13), `index.ts` (#14)
  * ============================================================================
  */
 
-export interface StrikeCharmPoint {
-  strike: number;
-  callCharm: number;
-  putCharm: number;
-  netCharm: number;
+import type {
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import { calcBlackScholesOption } from "../CORE";
+
+/** Expiry unwind classification gated strictly on valid DTE / hours. */
+export type CharmExpiryRisk =
+  | "PIN_UNWIND_HIGH"
+  | "EXPIRY_DECAY_MODERATE"
+  | "NORMAL_DECAY"
+  | "UNAVAILABLE";
+
+/** Single real option-chain strike row for Charm computation. */
+export interface CharmStrikeInput {
+  readonly strike: number;
+  readonly callOi: number;
+  readonly putOi: number;
+  readonly callIv: number;
+  readonly putIv: number;
 }
 
-export interface CharmWindReport {
-  symbol: string;
-  expiry: string;
-  spot: number;
-  hasRealCharm: boolean;
-  isAnalyticalModel: boolean;
-  greekSource: 'modelled_from_exchange_iv' | 'unavailable';
-  daysToExpiry: number | null;
-  netCharmTotal: number;
-  charmWindDir:
-    | 'UPWARD_DRIFT'
-    | 'DOWNWARD_DRIFT'
-    | 'CALM_NO_DRIFT'
-    | 'UNAVAILABLE';
-  windIntensity: number; // 0-5
-  charmProfile: StrikeCharmPoint[];
+/** Input envelope for `computeCharmDecay`. */
+export interface CharmChainInput {
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly asOfMs: number;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly lotSize: number;
+  readonly rows: readonly CharmStrikeInput[];
+  readonly hoursToExpiry?: number;
+  readonly riskFreeRate?: number;
+  readonly dividendYield?: number;
+  readonly dealerPositionSign?: number;
 }
 
-const SQRT_2PI = Math.sqrt(2 * Math.PI);
-const RISK_FREE_RATE = 0.065;
-
-function round2(v: number): number {
-  return Math.round(v * 100) / 100;
+/** Per-strike Charm sensitivity and daily delta-hedge flow. */
+export interface CharmStrikeOutput {
+  readonly strike: number;
+  readonly callCharm: number;
+  readonly putCharm: number;
+  readonly netCharm: number;
+  readonly dailyDeltaFlow: number;
 }
 
-function normalPdf(x: number): number {
-  return Math.exp(-0.5 * x * x) / SQRT_2PI;
+/** Aggregate Charm decay summary (no entry/SL/target/RR fields). */
+export interface CharmDecayResult {
+  readonly available: boolean;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly effectiveHoursToExpiry: number;
+  readonly lotSize: number;
+  readonly expiryRisk: CharmExpiryRisk;
+  readonly validStrikeCount: number;
+  readonly netCharm: number;
+  readonly projectedDecayShares: number;
+  readonly projectedDecayNotionalInr: number;
+  readonly strikes: readonly CharmStrikeOutput[];
 }
 
-function getDteDays(expiry: string, isIndex: boolean): number | null {
-  const midnightMs = Date.parse(`${expiry}T00:00:00+05:30`);
-  if (!Number.isFinite(midnightMs)) return null;
-  const closeMin = marketCloseMinuteFor(midnightMs, { isIndex });
-  const expMs = midnightMs + closeMin * 60_000;
-  const diff = (expMs - Date.now()) / 86_400_000;
-  return diff > 0 ? diff : null;
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
 }
 
-/**
- * Analytical Black-Scholes Charm (dDelta/dt) per day.
- */
-function calcBsCharmPerDay(
+function isNonNegFinite(v: number): boolean {
+  return Number.isFinite(v) && v >= 0;
+}
+
+function resolveDealerSign(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw) || raw === 0) {
+    return -1;
+  }
+  return raw > 0 ? 1 : -1;
+}
+
+function calcCharmPerSharePerDay(
+  right: "CALL" | "PUT",
   spot: number,
   strike: number,
-  tYears: number,
-  iv: number
-): number {
-  if (spot <= 0 || strike <= 0 || tYears <= 0 || iv <= 0) return 0;
-
-  const sigma = iv / 100;
-  const sqrtT = Math.sqrt(tYears);
-  const d1 =
-    (Math.log(spot / strike) +
-      (RISK_FREE_RATE + 0.5 * sigma * sigma) * tYears) /
-    (sigma * sqrtT);
-  const d2 = d1 - sigma * sqrtT;
-
-  const numerator = 2 * RISK_FREE_RATE * tYears - d2 * sigma * sqrtT;
-  const denominator = 2 * tYears * sigma * sqrtT;
-
-  if (Math.abs(denominator) < 1e-10) return 0;
-
-  const charmPerYear = -normalPdf(d1) * (numerator / denominator);
-  return charmPerYear / 365;
-}
-
-export function analyzeCharmWind(
-  series: ParsedContractSeries,
-  spot: number
-): CharmWindReport {
-  const effectiveSpot = spot > 0 ? spot : series.spot;
-  const isIndex = series.kind === 'index';
-  const dte = getDteDays(series.expiry, isIndex);
-
-  if (!dte || !(effectiveSpot > 0)) {
-    return {
-      symbol: series.symbol,
-      expiry: series.expiry,
-      spot: effectiveSpot,
-      hasRealCharm: false,
-      isAnalyticalModel: true,
-      greekSource: 'unavailable',
-      daysToExpiry: null,
-      netCharmTotal: 0,
-      charmWindDir: 'UNAVAILABLE',
-      windIntensity: 0,
-      charmProfile: [],
-    };
+  dteDays: number,
+  iv: number,
+  r: number,
+  q: number
+): number | null {
+  const bs = calcBlackScholesOption({
+    right,
+    spot,
+    strike,
+    dteDays,
+    volatility: iv,
+    riskFreeRate: r,
+    dividendYield: q,
+  });
+  if (!bs || !Number.isFinite(bs.d1) || !Number.isFinite(bs.d2)) {
+    return null;
   }
 
-  const tYears = dte / 365;
-  const lot = series.lot || 1;
-  const profile: StrikeCharmPoint[] = [];
-  let netTotal = 0;
-  let hasData = false;
+  const tYears = dteDays / 365;
+  const sqrtT = Math.sqrt(tYears);
+  if (!isPosFinite(sqrtT)) return null;
 
-  for (let i = 0; i < series.strikes.length; i++) {
-    const k = series.strikes[i];
-    const pair = series.strikeMap.get(k);
-    if (!pair) continue;
+  const expQ = Math.exp(-q * tYears);
+  const pdfD1 = Math.exp(-0.5 * bs.d1 * bs.d1) / Math.sqrt(2 * Math.PI);
+  const numerator =
+    2 * (r - q) * tYears - bs.d2 * iv * sqrtT;
+  const denom = 2 * tYears * iv * sqrtT;
+  if (!Number.isFinite(denom) || denom === 0) return null;
 
-    const ceIv = pair.ce?.iv;
-    const peIv = pair.pe?.iv;
-    const ceOi = pair.ce?.oi ?? 0;
-    const peOi = pair.pe?.oi ?? 0;
+  const dDeltaDTau =
+    right === "CALL"
+      ? q * expQ * bs.delta - expQ * pdfD1 * (numerator / denom)
+      : -q * expQ * Math.abs(bs.delta) - expQ * pdfD1 * (numerator / denom);
 
-    const validCe =
-      typeof ceIv === 'number' && Number.isFinite(ceIv) && ceIv > 0 && ceOi > 0;
-    const validPe =
-      typeof peIv === 'number' && Number.isFinite(peIv) && peIv > 0 && peOi > 0;
+  // Convert dDelta/d(time-to-expiry in years) into per-calendar-day decay.
+  const charmPerDay = -dDeltaDTau / 365;
+  return Number.isFinite(charmPerDay) ? charmPerDay : null;
+}
+function classifyExpiryRisk(
+  dteDays: number,
+  effectiveHours: number
+): CharmExpiryRisk {
+  if (!isPosFinite(dteDays) || !isPosFinite(effectiveHours)) {
+    return "UNAVAILABLE";
+  }
+  if (dteDays <= 1 || effectiveHours <= 6.25) {
+    return "PIN_UNWIND_HIGH";
+  }
+  if (dteDays <= 3 || effectiveHours <= 24) {
+    return "EXPIRY_DECAY_MODERATE";
+  }
+  return "NORMAL_DECAY";
+}
 
-    if (!validCe && !validPe) continue;
+/**
+ * Computes per-strike and aggregate Charm (dDelta/dTime) and projected
+ * daily dealer hedge decay into expiry. Returns `available: false` when
+ * spot, DTE, lotSize, or real rows are invalid/missing.
+ */
+export function computeCharmDecay(input: CharmChainInput): CharmDecayResult {
+  const empty: CharmDecayResult = {
+    available: false,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    effectiveHoursToExpiry: 0,
+    lotSize: input.lotSize,
+    expiryRisk: "UNAVAILABLE",
+    validStrikeCount: 0,
+    netCharm: 0,
+    projectedDecayShares: 0,
+    projectedDecayNotionalInr: 0,
+    strikes: [],
+  };
 
-    hasData = true;
+  if (
+    !isPosFinite(input.spot) ||
+    !isPosFinite(input.dteDays) ||
+    !isPosFinite(input.lotSize) ||
+    !Array.isArray(input.rows) ||
+    input.rows.length === 0
+  ) {
+    return empty;
+  }
 
-    const cCharm = validCe
-      ? calcBsCharmPerDay(effectiveSpot, k, tYears, ceIv as number) *
-        ceOi *
-        lot *
-        0.01
+  const r =
+    input.riskFreeRate !== undefined && Number.isFinite(input.riskFreeRate)
+      ? input.riskFreeRate
       : 0;
-
-    const pCharm = validPe
-      ? calcBsCharmPerDay(effectiveSpot, k, tYears, peIv as number) *
-        peOi *
-        lot *
-        0.01
+  const q =
+    input.dividendYield !== undefined && Number.isFinite(input.dividendYield)
+      ? input.dividendYield
       : 0;
+  const dealerSign = resolveDealerSign(input.dealerPositionSign);
 
-    const net = round2(cCharm - pCharm);
-    netTotal += net;
-    profile.push({
-      strike: k,
-      callCharm: round2(cCharm),
-      putCharm: round2(pCharm),
-      netCharm: net,
+  const effectiveHours =
+    input.hoursToExpiry !== undefined && isPosFinite(input.hoursToExpiry)
+      ? input.hoursToExpiry
+      : input.dteDays * 24;
+
+  const sortedRows = input.rows
+    .filter((row) => isPosFinite(row.strike))
+    .slice()
+    .sort((a, b) => a.strike - b.strike);
+
+  const strikes: CharmStrikeOutput[] = [];
+  let netCharm = 0;
+  let projectedDecayShares = 0;
+
+  for (let i = 0; i < sortedRows.length; i += 1) {
+    const row = sortedRows[i];
+    const hasCall =
+      isNonNegFinite(row.callOi) &&
+      row.callOi > 0 &&
+      isPosFinite(row.callIv);
+    const hasPut =
+      isNonNegFinite(row.putOi) &&
+      row.putOi > 0 &&
+      isPosFinite(row.putIv);
+
+    if (!hasCall && !hasPut) continue;
+
+    let callCharm = 0;
+    let putCharm = 0;
+
+    if (hasCall) {
+      const c = calcCharmPerSharePerDay(
+        "CALL",
+        input.spot,
+        row.strike,
+        input.dteDays,
+        row.callIv,
+        r,
+        q
+      );
+      if (c !== null) {
+        callCharm = c * row.callOi * input.lotSize * dealerSign;
+      }
+    }
+
+    if (hasPut) {
+      const c = calcCharmPerSharePerDay(
+        "PUT",
+        input.spot,
+        row.strike,
+        input.dteDays,
+        row.putIv,
+        r,
+        q
+      );
+      if (c !== null) {
+        putCharm = c * row.putOi * input.lotSize * dealerSign;
+      }
+    }
+
+    const rowNetCharm = callCharm + putCharm;
+    if (rowNetCharm === 0) continue;
+
+    netCharm += rowNetCharm;
+    projectedDecayShares += rowNetCharm;
+
+    strikes.push({
+      strike: row.strike,
+      callCharm,
+      putCharm,
+      netCharm: rowNetCharm,
+      dailyDeltaFlow: rowNetCharm,
     });
   }
 
-  netTotal = round2(netTotal);
-  let dir: CharmWindReport['charmWindDir'] = 'CALM_NO_DRIFT';
-  let intensity = 0;
-
-  if (!hasData) {
-    dir = 'UNAVAILABLE';
-  } else {
-    const abs = Math.abs(netTotal);
-    if (netTotal > 2) dir = 'UPWARD_DRIFT';
-    else if (netTotal < -2) dir = 'DOWNWARD_DRIFT';
-
-    if (abs >= 20) intensity = 5;
-    else if (abs >= 10) intensity = 4;
-    else if (abs >= 5) intensity = 3;
-    else if (abs >= 2) intensity = 2;
-    else intensity = 1;
+  if (strikes.length === 0) {
+    return empty;
   }
 
+  const expiryRisk = classifyExpiryRisk(input.dteDays, effectiveHours);
+
   return {
-    symbol: series.symbol,
-    expiry: series.expiry,
-    spot: effectiveSpot,
-    hasRealCharm: hasData,
-    isAnalyticalModel: true,
-    greekSource: hasData ? 'modelled_from_exchange_iv' : 'unavailable',
-    daysToExpiry: round2(dte),
-    netCharmTotal: netTotal,
-    charmWindDir: dir,
-    windIntensity: intensity,
-    charmProfile: profile,
+    available: true,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    effectiveHoursToExpiry: effectiveHours,
+    lotSize: input.lotSize,
+    expiryRisk,
+    validStrikeCount: strikes.length,
+    netCharm,
+    projectedDecayShares,
+    projectedDecayNotionalInr: projectedDecayShares * input.spot,
+    strikes,
+  };
+}
+
+/** Converts `CharmDecayResult` into a flat `StructuralOverlayPayload`. */
+export function toCharmOverlayPayload(
+  input: CharmChainInput,
+  result: CharmDecayResult,
+  id: string = "CHARM_WIND_DECAY",
+  name: string = "Charm Wind Decay"
+): StructuralOverlayPayload {
+  const regime = !result.available
+    ? "UNAVAILABLE"
+    : result.expiryRisk === "PIN_UNWIND_HIGH"
+      ? "NEGATIVE_GAMMA_VOLATILE"
+      : "POSITIVE_GAMMA_CALM";
+
+  const data: OverlayDataRecord = {
+    regime,
+    available: result.available,
+    expiryRisk: result.expiryRisk,
+    dteDays: result.dteDays,
+    effectiveHoursToExpiry: result.effectiveHoursToExpiry,
+    netCharm: result.available ? result.netCharm : null,
+    projectedDecayShares: result.available ? result.projectedDecayShares : null,
+    projectedDecayNotionalInr: result.available
+      ? result.projectedDecayNotionalInr
+      : null,
+    validStrikeCount: result.validStrikeCount,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "DEALER_GEX_DRIFT",
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    asOfMs: input.asOfMs,
+    data,
   };
 }

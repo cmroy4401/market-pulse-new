@@ -1,363 +1,342 @@
 // src/STRATEGIES_LIB/DEALER_GEX_DRIFT/GEX_WALLS_ENGINE.ts
-
-import type { ParsedContractQuote, ParsedContractSeries } from '../../DATA_HUB';
-import { marketCloseMinuteFor, marketParts } from '../../SHARED_LIB/SESSION';
-
 /**
  * ============================================================================
- * DEALER GEX WALLS, GAMMA FLIP & MAX PAIN ENGINE
+ * FILE: src/STRATEGIES_LIB/DEALER_GEX_DRIFT/GEX_WALLS_ENGINE.ts — STEP 03 (#10)
  * ============================================================================
- * Pure math. Zero UI. Zero fake data.
+ * SINGLE RESPONSIBILITY:
+ *   Computes per-strike Call GEX, Put GEX, Net GEX, Call Wall, Put Wall,
+ *   Zero-Gamma (Gamma Flip) strike via linear interpolation, and flat
+ *   `StructuralOverlayPayload` output strictly from real option-chain rows.
+ *   Zero trade boxes, zero UI, zero fake OI/IV/lot/strike data.
  *
- * Single Responsibility: Calculates Net GEX per strike, GEX Call/Put Walls,
- * separate Pure OI Call/Put Walls, Gamma Flip (Zero Gamma), and Max Pain
- * strictly from real exchange Option Chain quotes.
+ * INPUTS:
+ *   - `GexChainInput` (`spot`, `dteDays`, `lotSize`, real strike rows, optional
+ *     `riskFreeRate` = 0, `dividendYield` = 0, `dealerGammaSign` = -1)
+ *   - `calcBlackScholesOption` and overlay contracts from `../CORE`
  *
- * Transparency Rule:
- *   - Uses exchange gamma when provided (`greekSource: 'exchange_gamma'`).
- *   - If exchange gamma is absent but real exchange IV is present, computes
- *     analytical Black-Scholes gamma modelled from exchange IV
- *     (`isModelledFromIv: true`, `greekSource: 'modelled_from_exchange_iv'`).
- *   - If both exchange gamma and usable IV are missing, returns
- *     `hasRealGex: false` and `regime: 'UNAVAILABLE'` (zero fake numbers).
+ * EXPORTS:
+ *   - Types: GexRegime, GexStrikeRowInput, GexChainInput, GexStrikeOutput,
+ *     GexWallsResult
+ *   - Functions: computeGexWalls, toGexOverlayPayload
+ *
+ * IN-MEMORY STATE:
+ *   None (100% pure, deterministic, stateless engine).
+ *
+ * CONNECTED MODULES:
+ *   - Upstream: `../CORE` (`calcBlackScholesOption`, `StructuralOverlayPayload`)
+ *   - Downstream: `VANNA_VOL_EFFECT.ts` (#11), `CHARM_WIND_DECAY.ts` (#12),
+ *     `NET_DRIFT_STREAM.ts` (#13), `index.ts` (#14)
  * ============================================================================
  */
 
-export interface StrikeGexPoint {
-  strike: number;
-  callGex: number;
-  putGex: number;
-  netGex: number;
+import type {
+  OverlayDataRecord,
+  StructuralOverlayPayload,
+} from "../CORE";
+import { calcBlackScholesOption } from "../CORE";
+
+/** Selector-aligned GEX regime label (`data["regime"]`). */
+export type GexRegime =
+  | "POSITIVE_GAMMA_CALM"
+  | "NEGATIVE_GAMMA_VOLATILE"
+  | "UNAVAILABLE";
+
+/** Single real option-chain strike row (no fabricated OI/IV). */
+export interface GexStrikeRowInput {
+  readonly strike: number;
+  readonly callOi: number;
+  readonly putOi: number;
+  readonly callIv: number;
+  readonly putIv: number;
+  readonly callVolume?: number;
+  readonly putVolume?: number;
 }
 
-export type GexGreekSource =
-  | 'exchange_gamma'
-  | 'modelled_from_exchange_iv'
-  | 'unavailable';
-
-export interface GexWallsReport {
-  symbol: string;
-  expiry: string;
-  spot: number;
-  hasRealGex: boolean;
-  isModelledFromIv: boolean;
-  greekSource: GexGreekSource;
-  isExpiryDay: boolean;
-  callWallStrike: number | null;
-  putWallStrike: number | null;
-  oiCallWallStrike: number | null;
-  oiPutWallStrike: number | null;
-  gammaFlipPrice: number | null;
-  maxPainStrike: number | null;
-  pcr: number | null;
-  totalNetGex: number;
-  regime: 'POSITIVE_GAMMA_CALM' | 'NEGATIVE_GAMMA_VOLATILE' | 'UNAVAILABLE';
-  gexProfile: StrikeGexPoint[];
+/** Input envelope for `computeGexWalls`. */
+export interface GexChainInput {
+  readonly symbol: string;
+  readonly timeframe: string;
+  readonly asOfMs: number;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly lotSize: number;
+  readonly rows: readonly GexStrikeRowInput[];
+  readonly riskFreeRate?: number;
+  readonly dividendYield?: number;
+  readonly dealerGammaSign?: number;
+  readonly calmNetGexThreshold?: number;
 }
 
-const SQRT_2PI = Math.sqrt(2 * Math.PI);
-const RISK_FREE_RATE = 0.065; // RBI Repo Rate baseline
-
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+/** Per-strike gamma exposure breakdown. */
+export interface GexStrikeOutput {
+  readonly strike: number;
+  readonly callGamma: number;
+  readonly putGamma: number;
+  readonly callGex: number;
+  readonly putGex: number;
+  readonly netGex: number;
+  readonly cumulativeNetGex: number;
 }
 
-function normalPdf(x: number): number {
-  return Math.exp(-0.5 * x * x) / SQRT_2PI;
+/** Full GEX walls & zero-gamma output (no entry/SL/target/RR fields). */
+export interface GexWallsResult {
+  readonly available: boolean;
+  readonly regime: GexRegime;
+  readonly spot: number;
+  readonly dteDays: number;
+  readonly lotSize: number;
+  readonly validStrikeCount: number;
+  readonly totalCallGex: number;
+  readonly totalPutGex: number;
+  readonly netGex: number;
+  readonly callWall: number | null;
+  readonly putWall: number | null;
+  readonly zeroGamma: number | null;
+  readonly strikes: readonly GexStrikeOutput[];
 }
 
-function resolveTimeToExpiryYears(
-  expiry: string,
-  isIndex: boolean
-): { timeYears: number; isExpiryDay: boolean } {
-  const nowMs = Date.now();
-  const todayKey = marketParts(nowMs).dateKey;
-  const isExpiryDay = Boolean(expiry) && expiry === todayKey;
+function isPosFinite(v: number): boolean {
+  return Number.isFinite(v) && v > 0;
+}
 
-  const midnightMs = Date.parse(`${expiry}T00:00:00+05:30`);
-  if (!Number.isFinite(midnightMs)) {
-    return { timeYears: 0, isExpiryDay };
+function isNonNegFinite(v: number): boolean {
+  return Number.isFinite(v) && v >= 0;
+}
+
+function resolveDealerSign(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw) || raw === 0) {
+    // Default -1 reflects traditional dealer short-option gamma hedging sign.
+    return -1;
   }
-
-  const closeMin = marketCloseMinuteFor(midnightMs, { isIndex });
-  const expMs = midnightMs + closeMin * 60_000;
-  const diffDays = (expMs - nowMs) / 86_400_000;
-
-  if (diffDays <= 0) {
-    return { timeYears: 0, isExpiryDay };
-  }
-
-  return { timeYears: Math.max(0.02, diffDays) / 365, isExpiryDay };
+  return raw > 0 ? 1 : -1;
 }
 
-/**
- * Resolves Gamma: Prefers Exchange Gamma; otherwise computes analytical BS Gamma
- * modelled from real exchange IV. Returns null if neither is valid.
- */
-function resolveLegGamma(
-  leg: ParsedContractQuote | null,
-  spot: number,
-  strike: number,
-  timeYears: number
-): { gamma: number; isModelled: boolean } | null {
-  if (!leg || !(spot > 0) || !(strike > 0)) return null;
+function interpolateZeroGamma(
+  strikes: readonly GexStrikeOutput[]
+): number | null {
+  if (strikes.length < 2) return null;
 
-  // 1. Exchange-supplied gamma
-  const exchGamma = leg.gamma;
-  if (
-    typeof exchGamma === 'number' &&
-    Number.isFinite(exchGamma) &&
-    exchGamma > 0
-  ) {
-    return { gamma: exchGamma, isModelled: false };
-  }
+  for (let i = 1; i < strikes.length; i += 1) {
+    const prev = strikes[i - 1];
+    const curr = strikes[i];
+    const g0 = prev.cumulativeNetGex;
+    const g1 = curr.cumulativeNetGex;
 
-  // 2. Analytical BS gamma modelled strictly from real exchange IV
-  if (
-    typeof leg.iv === 'number' &&
-    Number.isFinite(leg.iv) &&
-    leg.iv > 0 &&
-    timeYears > 0
-  ) {
-    const sigma = leg.iv / 100;
-    const sqrtT = Math.sqrt(timeYears);
-    const denom = spot * sigma * sqrtT;
-    if (denom <= 1e-8) return null;
+    if (!Number.isFinite(g0) || !Number.isFinite(g1)) continue;
+    if (g0 === 0) return prev.strike;
 
-    const d1 =
-      (Math.log(spot / strike) +
-        (RISK_FREE_RATE + 0.5 * sigma * sigma) * timeYears) /
-      (sigma * sqrtT);
-    const gamma = normalPdf(d1) / denom;
-
-    return Number.isFinite(gamma) && gamma > 0
-      ? { gamma, isModelled: true }
-      : null;
+    const crossed = (g0 > 0 && g1 < 0) || (g0 < 0 && g1 > 0);
+    if (crossed) {
+      const denom = g1 - g0;
+      if (denom === 0) return curr.strike;
+      const frac = (0 - g0) / denom;
+      return prev.strike + frac * (curr.strike - prev.strike);
+    }
   }
 
   return null;
 }
-
-export function calculateNetGexPerStrike(
-  series: ParsedContractSeries,
-  spot: number
-): { profile: StrikeGexPoint[]; isModelled: boolean } {
-  const effectiveSpot = spot > 0 ? spot : series.spot;
-  if (!(effectiveSpot > 0) || series.strikes.length === 0) {
-    return { profile: [], isModelled: false };
-  }
-
-  const isIndex = series.kind === 'index';
-  const { timeYears } = resolveTimeToExpiryYears(series.expiry, isIndex);
-  if (timeYears <= 0) {
-    return { profile: [], isModelled: false };
-  }
-
-  const lot = series.lot || 1;
-  const map = series.strikeMap;
-  const out: StrikeGexPoint[] = [];
-  let anyModelled = false;
-
-  for (let i = 0; i < series.strikes.length; i++) {
-    const k = series.strikes[i];
-    const pair = map.get(k);
-    if (!pair) continue;
-
-    const ceRes = resolveLegGamma(pair.ce, effectiveSpot, k, timeYears);
-    const peRes = resolveLegGamma(pair.pe, effectiveSpot, k, timeYears);
-
-    if (!ceRes && !peRes) continue;
-    if (ceRes?.isModelled || peRes?.isModelled) anyModelled = true;
-
-    const ceOi = pair.ce?.oi ?? 0;
-    const peOi = pair.pe?.oi ?? 0;
-
-    const callGex =
-      ceRes && ceOi > 0
-        ? round2((ceOi * lot * ceRes.gamma * effectiveSpot * effectiveSpot) / 100)
-        : 0;
-    const putGex =
-      peRes && peOi > 0
-        ? round2((peOi * lot * peRes.gamma * effectiveSpot * effectiveSpot) / 100)
-        : 0;
-
-    const netGex = round2(callGex - putGex);
-    out.push({ strike: k, callGex, putGex, netGex });
-  }
-
-  return { profile: out, isModelled: anyModelled };
-}
-
 /**
- * Pure Open Interest Call & Put Walls (independent of Gamma / IV availability).
+ * Computes Call/Put/Net GEX per strike, Call/Put walls, and Zero-Gamma
+ * crossing from real option-chain rows using `calcBlackScholesOption`.
+ *
+ * Sign convention:
+ *   rawLegGex = gamma * oi * lotSize * (spot^2) * 0.01
+ *   callGex = +rawCallGex * dealerSign
+ *   putGex  = -rawPutGex  * dealerSign
+ *   netGex  = sum(callGex + putGex)
  */
-function computePureOiWalls(
-  series: ParsedContractSeries,
-  effectiveSpot: number
-): { oiCallWallStrike: number | null; oiPutWallStrike: number | null } {
-  if (!(effectiveSpot > 0)) {
-    return { oiCallWallStrike: null, oiPutWallStrike: null };
+export function computeGexWalls(input: GexChainInput): GexWallsResult {
+  const empty: GexWallsResult = {
+    available: false,
+    regime: "UNAVAILABLE",
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    validStrikeCount: 0,
+    totalCallGex: 0,
+    totalPutGex: 0,
+    netGex: 0,
+    callWall: null,
+    putWall: null,
+    zeroGamma: null,
+    strikes: [],
+  };
+
+  if (
+    !isPosFinite(input.spot) ||
+    !isPosFinite(input.dteDays) ||
+    !isPosFinite(input.lotSize) ||
+    !Array.isArray(input.rows) ||
+    input.rows.length === 0
+  ) {
+    return empty;
   }
 
-  let maxCallOi = -1;
-  let maxPutOi = -1;
-  let oiCallWallStrike: number | null = null;
-  let oiPutWallStrike: number | null = null;
+  const r =
+    input.riskFreeRate !== undefined && Number.isFinite(input.riskFreeRate)
+      ? input.riskFreeRate
+      : 0;
+  const q =
+    input.dividendYield !== undefined && Number.isFinite(input.dividendYield)
+      ? input.dividendYield
+      : 0;
+  const dealerSign = resolveDealerSign(input.dealerGammaSign);
+  const spotSqScale = input.spot * input.spot * 0.01 * input.lotSize;
 
-  for (let i = 0; i < series.quotes.length; i++) {
-    const q = series.quotes[i];
-    // Missing OI is unavailable, not an observed zero.
-    if (q.oi === null || !(q.oi > 0)) continue;
+  const sortedRows = input.rows
+    .filter((row) => isPosFinite(row.strike))
+    .slice()
+    .sort((a, b) => a.strike - b.strike);
 
-    if (q.side === 'CE' && q.strike >= effectiveSpot) {
-      if (
-        q.oi > maxCallOi ||
-        (q.oi === maxCallOi &&
-          (oiCallWallStrike === null || q.strike < oiCallWallStrike))
-      ) {
-        maxCallOi = q.oi;
-        oiCallWallStrike = q.strike;
-      }
-    } else if (q.side === 'PE' && q.strike <= effectiveSpot) {
-      if (
-        q.oi > maxPutOi ||
-        (q.oi === maxPutOi &&
-          (oiPutWallStrike === null || q.strike > oiPutWallStrike))
-      ) {
-        maxPutOi = q.oi;
-        oiPutWallStrike = q.strike;
-      }
-    }
-  }
+  const strikeOutputs: GexStrikeOutput[] = [];
+  let totalCallGex = 0;
+  let totalPutGex = 0;
+  let cumulativeNetGex = 0;
 
-  return { oiCallWallStrike, oiPutWallStrike };
-}
+  let maxCallGex = -Infinity;
+  let callWall: number | null = null;
+  let maxPutAbsGex = -1;
+  let putWall: number | null = null;
 
-export function findGexWalls(
-  series: ParsedContractSeries,
-  spot: number
-): GexWallsReport {
-  const effectiveSpot = spot > 0 ? spot : series.spot;
-  const isIndex = series.kind === 'index';
-  const { isExpiryDay } = resolveTimeToExpiryYears(series.expiry, isIndex);
+  for (let i = 0; i < sortedRows.length; i += 1) {
+    const row = sortedRows[i];
+    const hasCall =
+      isNonNegFinite(row.callOi) &&
+      row.callOi > 0 &&
+      isPosFinite(row.callIv);
+    const hasPut =
+      isNonNegFinite(row.putOi) &&
+      row.putOi > 0 &&
+      isPosFinite(row.putIv);
 
-  const { profile, isModelled } = calculateNetGexPerStrike(series, effectiveSpot);
-  const { oiCallWallStrike, oiPutWallStrike } = computePureOiWalls(
-    series,
-    effectiveSpot
-  );
+    if (!hasCall && !hasPut) continue;
 
-  let maxCallGex = 0;
-  let maxPutGex = 0;
-  let callWallStrike: number | null = null;
-  let putWallStrike: number | null = null;
-  let totalNetGex = 0;
-  let hasRealGex = false;
+    let callGamma = 0;
+    let putGamma = 0;
+    let callGex = 0;
+    let putGex = 0;
 
-  for (let i = 0; i < profile.length; i++) {
-    const pt = profile[i];
-    if (pt.callGex > 0 || pt.putGex > 0) hasRealGex = true;
-    totalNetGex += pt.netGex;
-
-    if (pt.strike >= effectiveSpot && pt.callGex > maxCallGex) {
-      maxCallGex = pt.callGex;
-      callWallStrike = pt.strike;
-    }
-    if (pt.strike <= effectiveSpot && pt.putGex > maxPutGex) {
-      maxPutGex = pt.putGex;
-      putWallStrike = pt.strike;
-    }
-  }
-
-  // Gamma Flip: Linear interpolation where Net GEX crosses zero
-  let gammaFlipPrice: number | null = null;
-  for (let i = 0; i < profile.length - 1; i++) {
-    const p1 = profile[i];
-    const p2 = profile[i + 1];
-    if ((p1.netGex < 0 && p2.netGex > 0) || (p1.netGex > 0 && p2.netGex < 0)) {
-      const denom = Math.abs(p1.netGex) + Math.abs(p2.netGex);
-      if (denom > 0) {
-        const frac = Math.abs(p1.netGex) / denom;
-        gammaFlipPrice = round2(p1.strike + frac * (p2.strike - p1.strike));
-      }
-      break;
-    }
-  }
-
-  // Incomplete OI cannot support a complete max-pain or PCR calculation.
-  // Genuine zero OI remains distinct from a missing value.
-  const hasMissingOi = series.quotes.some((q) => q.oi === null);
-  const hasUsableOi = series.quotes.some((q) => q.oi !== null && q.oi > 0);
-
-  // Max Pain Calculation
-  let minPain = Infinity;
-  let maxPainStrike: number | null = null;
-  if (!hasMissingOi && hasUsableOi) {
-    for (let sIdx = 0; sIdx < series.strikes.length; sIdx++) {
-      const testStrike = series.strikes[sIdx];
-      let pain = 0;
-      for (let qIdx = 0; qIdx < series.quotes.length; qIdx++) {
-        const q = series.quotes[qIdx];
-        if (q.oi === null || q.oi <= 0) continue;
-        if (q.side === 'CE' && testStrike > q.strike) {
-          pain += (testStrike - q.strike) * q.oi;
-        } else if (q.side === 'PE' && testStrike < q.strike) {
-          pain += (q.strike - testStrike) * q.oi;
-        }
-      }
-      if (pain < minPain) {
-        minPain = pain;
-        maxPainStrike = testStrike;
+    if (hasCall) {
+      const callBs = calcBlackScholesOption({
+        right: "CALL",
+        spot: input.spot,
+        strike: row.strike,
+        dteDays: input.dteDays,
+        volatility: row.callIv,
+        riskFreeRate: r,
+        dividendYield: q,
+      });
+      if (callBs && Number.isFinite(callBs.gamma)) {
+        callGamma = callBs.gamma;
+        callGex = callGamma * row.callOi * spotSqScale * dealerSign;
       }
     }
-  }
 
-  // PCR requires reported OI on both sides, not just an absent put side.
-  let totalCeOi = 0;
-  let totalPeOi = 0;
-  let hasCe = false;
-  let hasPe = false;
-  for (let i = 0; i < series.quotes.length; i++) {
-    const q = series.quotes[i];
-    if (q.oi === null) continue;
-    if (q.side === 'CE') {
-      hasCe = true;
-      totalCeOi += q.oi;
-    } else if (q.side === 'PE') {
-      hasPe = true;
-      totalPeOi += q.oi;
+    if (hasPut) {
+      const putBs = calcBlackScholesOption({
+        right: "PUT",
+        spot: input.spot,
+        strike: row.strike,
+        dteDays: input.dteDays,
+        volatility: row.putIv,
+        riskFreeRate: r,
+        dividendYield: q,
+      });
+      if (putBs && Number.isFinite(putBs.gamma)) {
+        putGamma = putBs.gamma;
+        putGex = -putGamma * row.putOi * spotSqScale * dealerSign;
+      }
     }
-  }
-  const pcr = !hasMissingOi && hasCe && hasPe && totalCeOi > 0
-    ? round2(totalPeOi / totalCeOi)
-    : null;
 
-  let regime: GexWallsReport['regime'] = 'UNAVAILABLE';
-  let greekSource: GexGreekSource = 'unavailable';
+    if (callGex === 0 && putGex === 0) continue;
 
-  if (hasRealGex) {
-    regime =
-      totalNetGex >= 0 ? 'POSITIVE_GAMMA_CALM' : 'NEGATIVE_GAMMA_VOLATILE';
-    greekSource = isModelled ? 'modelled_from_exchange_iv' : 'exchange_gamma';
+    const netGex = callGex + putGex;
+    cumulativeNetGex += netGex;
+    totalCallGex += callGex;
+    totalPutGex += putGex;
+
+    if (callGex > maxCallGex && callGex > 0) {
+      maxCallGex = callGex;
+      callWall = row.strike;
+    }
+
+    const putAbs = Math.abs(putGex);
+    if (putAbs > maxPutAbsGex && putAbs > 0) {
+      maxPutAbsGex = putAbs;
+      putWall = row.strike;
+    }
+
+    strikeOutputs.push({
+      strike: row.strike,
+      callGamma,
+      putGamma,
+      callGex,
+      putGex,
+      netGex,
+      cumulativeNetGex,
+    });
   }
+
+  if (strikeOutputs.length === 0) {
+    return empty;
+  }
+
+  const netGex = totalCallGex + totalPutGex;
+  const threshold =
+    input.calmNetGexThreshold !== undefined &&
+    Number.isFinite(input.calmNetGexThreshold) &&
+    input.calmNetGexThreshold >= 0
+      ? input.calmNetGexThreshold
+      : 0;
+
+  const regime: GexRegime =
+    netGex >= threshold ? "POSITIVE_GAMMA_CALM" : "NEGATIVE_GAMMA_VOLATILE";
+  const zeroGamma = interpolateZeroGamma(strikeOutputs);
 
   return {
-    symbol: series.symbol,
-    expiry: series.expiry,
-    spot: effectiveSpot,
-    hasRealGex,
-    isModelledFromIv: hasRealGex ? isModelled : false,
-    greekSource,
-    isExpiryDay,
-    callWallStrike,
-    putWallStrike,
-    oiCallWallStrike,
-    oiPutWallStrike,
-    gammaFlipPrice,
-    maxPainStrike,
-    pcr,
-    totalNetGex: round2(totalNetGex),
+    available: true,
     regime,
-    gexProfile: profile,
+    spot: input.spot,
+    dteDays: input.dteDays,
+    lotSize: input.lotSize,
+    validStrikeCount: strikeOutputs.length,
+    totalCallGex,
+    totalPutGex,
+    netGex,
+    callWall,
+    putWall,
+    zeroGamma,
+    strikes: strikeOutputs,
+  };
+}
+
+/** Converts `GexWallsResult` into a flat `StructuralOverlayPayload`. */
+export function toGexOverlayPayload(
+  input: GexChainInput,
+  result: GexWallsResult,
+  id: string = "GEX_WALLS_ENGINE",
+  name: string = "GEX Walls Engine"
+): StructuralOverlayPayload {
+  const data: OverlayDataRecord = {
+    regime: result.regime,
+    available: result.available,
+    netGex: result.available ? result.netGex : null,
+    callWall: result.callWall,
+    putWall: result.putWall,
+    zeroGamma: result.zeroGamma,
+    validStrikeCount: result.validStrikeCount,
+  };
+
+  return {
+    kind: "OVERLAY",
+    id,
+    name,
+    category: "OVERLAY",
+    overlayType: "DEALER_GEX_DRIFT",
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    asOfMs: input.asOfMs,
+    data,
   };
 }

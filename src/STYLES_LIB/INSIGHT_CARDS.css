@@ -1,0 +1,457 @@
+/* src/STYLES_LIB/INSIGHT_CARDS.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/INSIGHT_CARDS.css — STEP 02B (FILE 8/13)
+ * SHARED INSIGHT-CARD SHELL, NAMED CONTAINER QUERIES & DISCLOSURE AUTHORITY
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Serve as the unlayered shared authority for `.ui-aisum` insight cards
+ *   across Option Chain, Open Interest, OI Spurts, PCR, Straddle, GEX, IV,
+ *   and upcoming `AI_AGENTS` panels (Group B, Option 1 Hybrid `@layer`):
+ *     - Registers 3 spec-valid, computationally independent `@property`
+ *       primitives (`--sp-aisum-edge-alpha`, `--sp-aisum-head-h`,
+ *       `--sp-aisum-body-gap`).
+ *     - Keeps `--aisum-radius: 12px` literal (`--radius-lg`) instead of scoped
+ *       `--radius-md` so card corners stay identical across `.oi-design` and
+ *       chrome scopes.
+ *     - Upgrades `container-type: inline-size` with `container-name: aisum`
+ *       so all 5 responsive degradation steps (`1400px -> 340px`) never
+ *       collide with nested sub-containers in future AI panels.
+ *     - Preserves exact specificity (`:root[data-theme] body #root > .app.app`)
+ *       with zero `!important`, sentence-case toggle normalization, 34px
+ *       coarse-pointer chrome height, full-row `::before` touch hit-area, and
+ *       expanded body `overflow-wrap: break-word` overflow protection.
+ *     - Deliberately omits `transition: none` under `prefers-reduced-motion`
+ *       so `transitionend` keeps firing for disclosure and mobile sheets
+ *       (`5/13: MOTION_TOKENS.css` owns the global reduced-motion gate).
+ *     - Adds `prefers-contrast: more`, `forced-colors: active`, and
+ *       `@media print` (`break-inside: avoid` + hidden `.ui-aisum__toggle`).
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Tokens from `1/13`–`6/13` (`--line`, `--line-strong`,
+ *              `--hairline`, `--hairline-hover`, `--surface-raised`,
+ *              `--surface-hover`, `--hover-wash`, `--text`, `--text-muted`,
+ *              `--accent-ring`, `--font-sans`, `--dur-fast`,
+ *              `--ease-ui-standard`).
+ *   - Exports: 3 typed `--sp-aisum-*` primitives, `--aisum-radius`,
+ *              `--aisum-edge`, named `aisum` container, and complete
+ *              `.ui-aisum*` shell/header/body/toggle rules.
+ *   - State:   Pure CSS sheet (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 8/12, unlayered).
+ *   - Paired with: `DATA_SURFACE_FINISH.css` (10/13, capsule hover/glow),
+ *                  `MOTION_TOKENS.css` (5/13), `AI_AGENTS/`, and analytical
+ *                  tabs.
+ * ============================================================================
+ */
+
+/* ── 1. Typed Insight-Card Primitives (Computationally Independent Values) ── */
+@property --sp-aisum-edge-alpha {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 70%;
+}
+
+@property --sp-aisum-head-h {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 44px;
+}
+
+@property --sp-aisum-body-gap {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 10px;
+}
+
+/* ── 2. Shared Card Boundary Tokens (Bare Selector for Base-Sheet Parity) ─── */
+/* `--aisum-radius` stays literal 12px (`--radius-lg`) rather than scoped
+   `--radius-md` so corners never shift between `.oi-design` and chrome. */
+.ui-aisum {
+  --aisum-radius: 12px;
+  --aisum-edge: color-mix(
+    in srgb,
+    var(--line-strong) var(--sp-aisum-edge-alpha),
+    transparent
+  );
+}
+
+/* ── 3. Card Shell & Named Inline-Size Container ──────────────────────────── */
+:root[data-theme] body #root > .app.app .ui-aisum {
+  box-sizing: border-box;
+  border: 1px solid var(--aisum-edge);
+  border-radius: var(--aisum-radius);
+  background: var(--surface-raised);
+  background-image: none;
+  box-shadow: none;
+  container-type: inline-size;
+  container-name: aisum;
+  font-family: var(--font-sans);
+  transition:
+    border-color var(--dur-fast, 120ms) var(--ease-ui-standard, ease),
+    background-color var(--dur-fast, 120ms) var(--ease-ui-standard, ease);
+}
+
+/* Direction belongs to the verdict, figures and mark — never the card shell. */
+:root[data-theme] body #root > .app.app .ui-aisum:is(
+  .is-tone-up,
+  .is-tone-down,
+  .is-tone-flat
+) {
+  border-color: var(--aisum-edge);
+  background: var(--surface-raised);
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head {
+  min-height: 28px;
+}
+
+/* ── 4. Single-Row Summary Header (Collapsed & Expanded States) ───────────── */
+:root[data-theme] body #root > .app.app .ui-aisum:is(.is-min, .is-open) {
+  display: block;
+  min-height: 0;
+  padding: 0;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum:is(.is-min, .is-open) > .ui-aisum__head {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--sp-aisum-head-h);
+  padding: 8px 12px;
+  gap: 8px;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head :is(
+  .ui-oi-aisum__identity,
+  .ui-pcr-aisum__identity,
+  .ui-straddle-aisum__identity,
+  .ui-sp-inlineinsight
+) {
+  display: contents;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head :is(
+  .ui-aisum__mark,
+  .ui-aisum__name,
+  .ui-aisum__verdict,
+  .ui-aisum__end,
+  .ui-insight-move
+) {
+  order: 0;
+  margin-block: 0;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__name-full {
+  display: inline;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__name-short {
+  display: none;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__verdict {
+  /* Shrinks and ellipsises before the instrument name so identity stays clear. */
+  flex: 0 4 auto;
+  min-width: 0;
+  margin-left: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__end {
+  flex: 0 0 auto;
+  align-self: center;
+  margin-left: auto;
+  order: 10;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head :is(
+  .ui-aisum__gist,
+  .ui-gex-aisum__summary,
+  .ui-iv-aisum__summary
+) {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  line-height: 20px;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head :is(
+  .ui-oi-inlineflow,
+  .ui-pcr-inlineflow,
+  .ui-straddle-inlineflow
+) {
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  margin-left: 0;
+  padding-left: 0;
+  gap: 10px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__head :is(
+  .ui-oi-aisum__stamp,
+  .ui-pcr-aisum__stamp,
+  .ui-straddle-aisum__stamp
+) {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+/* ── 5. Named Container Degradation Ladder (1400px -> 340px) ──────────────── */
+@container aisum (max-width: 1400px) {
+  :root[data-theme] body #root > .app.app .ui-aisum__head :is(
+    .ui-oi-inlineflow,
+    .ui-pcr-inlineflow,
+    .ui-straddle-inlineflow
+  ) {
+    display: none;
+  }
+}
+
+@container aisum (max-width: 1200px) {
+  :root[data-theme] body #root > .app.app .ui-aisum__head :is(
+    .ui-oi-aisum__stamp,
+    .ui-pcr-aisum__stamp,
+    .ui-straddle-aisum__stamp,
+    .chain-local-insight__stamp,
+    .ui-gex-aisum__stamp,
+    .ui-iv-aisum__stamp
+  ) {
+    display: none;
+  }
+}
+
+@container aisum (max-width: 900px) {
+  :root[data-theme] body #root > .app.app .ui-aisum__head :is(
+    .ui-insight-move,
+    .ui-aisum__gist,
+    .ui-gex-aisum__summary,
+    .ui-iv-aisum__summary,
+    .chain-insight__head-chips
+  ) {
+    display: none;
+  }
+}
+
+@container aisum (max-width: 560px) {
+  :root[data-theme] body #root > .app.app .ui-aisum:is(.is-min, .is-open) > .ui-aisum__head {
+    min-height: 46px;
+    padding: 5px 10px;
+    gap: 6px;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__name-full {
+    display: none;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__name-short {
+    display: inline;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__name {
+    flex: 0 0 auto;
+    max-width: 40%;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__verdict {
+    display: block;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 22px;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__head .chain-insight__verdict-tail {
+    display: none;
+  }
+}
+
+@container aisum (max-width: 340px) {
+  :root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__mark {
+    display: none;
+  }
+}
+
+/* Full-row touch hit area on mobile / coarse pointers. */
+@media (max-width: 768px), (pointer: coarse) {
+  :root[data-theme] body #root > .app.app .ui-aisum__head :is(.ui-aisum__end, .ui-aisum__toggle) {
+    position: static;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__toggle::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__head .ui-aisum__toggle::after {
+    content: none;
+  }
+}
+
+/* ── 6. Expanded Body, Mark, Verdict & Disclosure Toggle ──────────────────── */
+:root[data-theme] body #root > .app.app .ui-aisum__body {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__body:has(.insight-evidence) {
+  gap: var(--sp-aisum-body-gap);
+  background: var(--surface-raised);
+}
+
+@media (min-width: 769px) {
+  :root[data-theme] body #root > .app.app .ui-aisum__body:has(.insight-evidence) {
+    padding: 12px 14px;
+  }
+
+  /* Match inner bottom curve (`radius - 1px` edge) on desktop cards. */
+  :root[data-theme] body #root > .app.app .ui-aisum__body {
+    border-bottom-right-radius: calc(var(--aisum-radius) - 1px);
+    border-bottom-left-radius: calc(var(--aisum-radius) - 1px);
+  }
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__mark {
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  box-shadow: none;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__verdict {
+  border: 1px solid color-mix(in srgb, currentColor 22%, var(--line));
+  background: color-mix(in srgb, currentColor 5%, var(--surface-raised));
+  box-shadow: none;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle {
+  box-sizing: border-box;
+  width: auto;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 9px;
+  gap: 5px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+@media (hover: hover) {
+  :root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle:hover {
+    border-color: var(--hairline-hover);
+    background: var(--surface-hover, var(--hover-wash));
+    color: var(--text);
+  }
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle:focus-visible {
+  outline: 2px solid var(--accent-ring, var(--text));
+  outline-offset: 2px;
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum__toggle svg {
+  transition: transform var(--dur-fast, 120ms) var(--ease-ui-standard, ease);
+}
+
+:root[data-theme] body #root > .app.app .ui-aisum:not(.is-min) .ui-aisum__toggle svg,
+:root[data-theme] body #root > .app.app .ui-aisum.is-open .ui-aisum__toggle svg {
+  transform: rotate(180deg);
+}
+
+@media (pointer: coarse) {
+  :root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle {
+    min-width: 34px;
+    height: 34px;
+  }
+}
+
+/* Reduced motion is deliberately owned by `5/13: MOTION_TOKENS.css` — never
+   set `transition: none` here so `transitionend` keeps settling sheets. */
+
+/* ── 7. Increased Contrast Preference (WCAG 2.2 AA+) ──────────────────────── */
+@media (prefers-contrast: more) {
+  :root {
+    --sp-aisum-edge-alpha: 100%;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__mark,
+  :root[data-theme] body #root > .app.app .ui-aisum__verdict {
+    border-color: currentColor;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle {
+    border-color: var(--line-strong);
+    color: var(--text);
+  }
+}
+
+/* ── 8. Windows High Contrast (Forced Colors) Safety ──────────────────────── */
+@media (forced-colors: active) {
+  :root[data-theme] body #root > .app.app .ui-aisum,
+  :root[data-theme] body #root > .app.app .ui-aisum__body {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__mark,
+  :root[data-theme] body #root > .app.app .ui-aisum__verdict,
+  :root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle {
+    border-color: ButtonBorder;
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle:focus-visible {
+    outline: 2px solid Highlight;
+  }
+}
+
+/* ── 9. Clean Institutional Print Polish ──────────────────────────────────── */
+@media print {
+  :root[data-theme] body #root > .app.app .ui-aisum {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    border-color: var(--line-strong);
+    background: var(--capital-white, white);
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__mark,
+  :root[data-theme] body #root > .app.app .ui-aisum__verdict {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  :root[data-theme] body #root > .app.app .ui-aisum__act.ui-aisum__toggle {
+    display: none;
+  }
+}

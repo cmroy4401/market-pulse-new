@@ -1,0 +1,354 @@
+/* src/STYLES_LIB/SURFACE_TOKENS.css */
+/**
+ * ============================================================================
+ * FILE: src/STYLES_LIB/SURFACE_TOKENS.css — STEP 02B (FILE 6/13)
+ * SURFACE, TEXTURE, TOUCH, FLUID RAMP TOKENS & ISOLATED `.oi-design` SCOPE
+ * ============================================================================
+ *
+ * Single Responsibility:
+ *   Complete the layered foundation (`1/13`–`6/13`) inside `@layer sp-surface`
+ *   (Option 1 Hybrid `@layer` cascade) with zero raw hex literals and zero
+ *   collisions against `THEME_TOKENS` / `COLOUR_SYSTEM` / `TYPOGRAPHY` /
+ *   `WEBSITE_BRAND` / `MOTION_TOKENS`:
+ *     - Registers 5 spec-valid, computationally independent `@property`
+ *       primitives (`--sp-press-scale`, `--sp-tap-min`, `--sp-tap-icon`,
+ *       `--sp-unwound-alpha`, `--sp-rung-step`).
+ *     - Fixes dark-mode first-paint FOUC by aligning both `:root` and
+ *       `.oi-design` to dark-first defaults (matching `COLOUR_SYSTEM.css`)
+ *       with exact `[data-theme="light"]` parity.
+ *     - Publishes all non-colliding surface, directional-ink, OI hatch texture,
+ *       touch target (`44px`/`36px`), menu elevation, static type, and
+ *       `360px -> 768px` fluid `clamp()` / `min(100%, ...)` tokens globally on
+ *       `:root` so `CHART_PAGE`, `AI_AGENTS`, `INTRADAY_BOOSTER`, `STOCKS_TAB`,
+ *       and `CHROME_UI` consume them directly.
+ *     - Isolates all 13 colliding token names (`--up`, `--down`,
+ *       `--surface-raised`, `--surface-hover`, `--line`, `--line-strong`,
+ *       `--radius-sm`, `--radius-md`, `--radius-lg`, `--ease-out`,
+ *       `--ease-spring`, `--tracking-caps`, `--font-num`) strictly inside
+ *       `.oi-design` so `MarketFlowPage` and Option Chain cells stay byte-for-
+ *       byte consistent without repainting global surfaces.
+ *     - Preserves the hard `10px` fluid floor (`--fluid-text-micro`) and `11px`
+ *       trader-read tick floor (`--text-tick`), plus `prefers-reduced-motion`,
+ *       `prefers-contrast: more`, `forced-colors: active`, and `@media print`.
+ *
+ * Inputs / Exports / In-Memory State:
+ *   - Inputs:  Master `@layer` order (`THEME_TOKENS.css` 1/13), approved
+ *              palette ramps (`COLOUR_SYSTEM.css` 2/13), `--font-sans`
+ *              (`TYPOGRAPHY.css` 3/13), and `--dur-tap` / `--ease-ios-*`
+ *              (`MOTION_TOKENS.css` 5/13).
+ *   - Exports: 5 typed `--sp-*` primitives, global `--surface-card/sunken/
+ *              active`, `--up-text`/`--down-text`/`--warn*`, `--dash-*`,
+ *              `--up-wash`/`--down-wash`/`--warn-wash`, `--rungs*`,
+ *              `--wash-unwound`, `--radius-2xs/xs`, `--dur-fast/base/slide`,
+ *              `--press-scale`, `--tap-min/icon`, `--shadow-menu`,
+ *              `--text-dense..display-lg`, `--type-caption/micro`,
+ *              `--fluid-text-*`, `--fluid-space-*`, `--fluid-gutter`,
+ *              `--fluid-col-min*`, `--fluid-plot-h*`, plus scoped `.oi-design`.
+ *   - State:   Pure CSS layer (zero runtime JS state).
+ *
+ * Connected Modules:
+ *   - Imported by: `src/STYLES_LIB/index.css` (position 6/12).
+ *   - Replaces:    `src/styles/oi-design-tokens.css` (consumed by
+ *                  `MarketFlowPage`, `OICell`, `VolumeCell`, `BuildupCell`,
+ *                  and all upcoming modular tabs).
+ * ============================================================================
+ */
+
+/* ── 1. Typed Surface, Texture & Touch Primitives ─────────────────────────── */
+@property --sp-press-scale {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0.96;
+}
+
+@property --sp-tap-min {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 44px;
+}
+
+@property --sp-tap-icon {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 36px;
+}
+
+@property --sp-unwound-alpha {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 34%;
+}
+
+@property --sp-rung-step {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 5px;
+}
+
+@layer sp-surface {
+  /* ── 2. Global Non-Colliding Surface, Touch & Fluid Tokens (Dark Default) ─ */
+  :root,
+  :root[data-theme="dark"] {
+    /* Directional ink & analytical leg tokens (AA-safe on dark surfaces). */
+    --flat: var(--neutral-400);
+    --up-text: var(--success-400);
+    --down-text: var(--error-400);
+    --warn: var(--warm-400);
+    --warn-text: var(--warm-300);
+
+    --dash-put: var(--success-500);
+    --dash-call: var(--error-400);
+    --dash-put-text: var(--success-400);
+    --dash-call-text: var(--error-400);
+
+    /* Non-colliding card, sunken & active surface tiers. */
+    --surface-card: var(--neutral-900);
+    --surface-sunken: color-mix(in srgb, var(--neutral-900) 55%, var(--neutral-950));
+    --surface-active: var(--neutral-800);
+
+    /* Directional washes behind hatched / highlighted OI segments. */
+    --up-wash: color-mix(in srgb, var(--success-950) 80%, var(--neutral-950));
+    --down-wash: color-mix(in srgb, var(--error-950) 78%, var(--neutral-950));
+    --warn-wash: color-mix(in srgb, var(--warm-950) 85%, var(--neutral-950));
+
+    /* Pattern-over-hue OI textures (written vs unwound accessibility). */
+    --rungs: repeating-linear-gradient(
+      45deg,
+      currentColor 0 2px,
+      transparent 2px var(--sp-rung-step)
+    );
+    --rungs-across-tight: repeating-linear-gradient(
+      to right,
+      currentColor 0 1.5px,
+      transparent 1.5px 4px
+    );
+    --rungs-fade: linear-gradient(
+      to top,
+      rgba(0, 0, 0, 1) 0 76%,
+      rgba(0, 0, 0, 0.5) 100%
+    );
+    --wash-unwound: color-mix(
+      in srgb,
+      currentColor var(--sp-unwound-alpha),
+      var(--surface-card)
+    );
+
+    /* Non-colliding micro radii & motion bindings (authority: 5/13). */
+    --radius-2xs: 2px;
+    --radius-xs: 4px;
+    --dur-fast: var(--dur-tap, 120ms);
+    --dur-base: 200ms;
+    --dur-slide: 340ms;
+    --press-scale: var(--sp-press-scale);
+
+    /* WCAG 2.2 touch targets (`44px` standalone, `36px` dense-chrome icon). */
+    --tap-min: var(--sp-tap-min);
+    --tap-icon: var(--sp-tap-icon);
+
+    /* Menu elevation (rgba keeps colour audit green, zero raw hex). */
+    --shadow-menu: 0 8px 24px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.4);
+
+    /* Ink & accent contrast pairings. */
+    --text-disabled: var(--neutral-600);
+    --text-accent: var(--brand-300);
+    --text-on-accent: var(--capital-black);
+    --text-on-up: var(--capital-black);
+    --text-on-down: var(--capital-black);
+    --line-accent: var(--brand-300);
+
+    /* Static dense-UI type rungs (11px trader-read tick floor). */
+    --text-dense: 13px;
+    --text-caption: 12px;
+    --text-meta: 11px;
+    --text-micro: 11px;
+    --text-tick: 11px;
+    --text-body-sm: 14px;
+    --text-body: 16px;
+    --text-body-lg: 18px;
+    --text-display-lg: 60px;
+    --type-caption: 500 12px / 1.35 var(--font-sans);
+    --type-micro: 500 10px / 1.4 var(--font-sans);
+
+    /* Fluid type ladder (360px -> 768px; strict 10px minimum floor). */
+    --fluid-text-micro: clamp(10px, 9.12px + 0.245vw, 11px);
+    --fluid-text-meta: clamp(11px, 10.12px + 0.245vw, 12px);
+    --fluid-text-caption: clamp(12px, 11.12px + 0.245vw, 13px);
+    --fluid-text-dense: clamp(13px, 12.12px + 0.245vw, 14px);
+    --fluid-text-body: clamp(14px, 12.24px + 0.49vw, 16px);
+    --fluid-text-title: clamp(16px, 11.59px + 1.226vw, 21px);
+    --fluid-text-display: clamp(21px, 14.82px + 1.716vw, 28px);
+
+    /* Fluid 4px-aligned spacing & horizontal page gutter (360px -> 768px). */
+    --fluid-space-3xs: clamp(4px, 2.24px + 0.49vw, 6px);
+    --fluid-space-2xs: clamp(6px, 4.24px + 0.49vw, 8px);
+    --fluid-space-xs: clamp(8px, 6.24px + 0.49vw, 10px);
+    --fluid-space-sm: clamp(10px, 8.24px + 0.49vw, 12px);
+    --fluid-space-md: clamp(12px, 8.47px + 0.98vw, 16px);
+    --fluid-space-lg: clamp(16px, 8.94px + 1.961vw, 24px);
+    --fluid-space-xl: clamp(24px, 16.94px + 1.961vw, 32px);
+    --fluid-gutter: clamp(10px, 6.47px + 0.98vw, 14px);
+
+    /* Overflow-safe minimum auto-fit column tracks (`min(100%, ...)`). */
+    --fluid-col-min-sm: min(100%, 168px);
+    --fluid-col-min: min(100%, 240px);
+    --fluid-col-min-lg: min(100%, 320px);
+
+    /* Responsive chart plot heights (360px -> 768px). */
+    --fluid-plot-h: clamp(200px, 94px + 29.4vw, 320px);
+    --fluid-plot-h-sm: clamp(140px, 66px + 20.6vw, 224px);
+  }
+
+  /* ── 3. Global Light-Theme Surface Parity ───────────────────────────────── */
+  :root[data-theme="light"] {
+    --flat: var(--neutral-500);
+    --up-text: var(--success-800);
+    --down-text: var(--error-800);
+    --warn-text: var(--warm-600);
+
+    --dash-put: var(--success-600);
+    --dash-call: var(--error-600);
+    --dash-put-text: var(--success-800);
+    --dash-call-text: var(--error-700);
+
+    --surface-card: var(--capital-white);
+    --surface-sunken: var(--capital-spring-wood);
+    --surface-active: var(--neutral-200);
+
+    --up-wash: var(--success-100);
+    --down-wash: var(--error-100);
+    --warn-wash: var(--warm-100);
+
+    --shadow-menu:
+      0 8px 24px rgba(15, 15, 15, 0.12),
+      0 2px 6px rgba(15, 15, 15, 0.06);
+
+    --text-disabled: var(--neutral-400);
+    --text-accent: var(--capital-purple);
+    --text-on-accent: var(--capital-white);
+    --text-on-up: var(--capital-black);
+    --text-on-down: var(--capital-white);
+    --line-accent: var(--capital-purple);
+  }
+  /* ── 4. Strictly Scoped `.oi-design` Aliases (13 Colliding Tokens Only) ─── */
+  /* Kept off `:root` so `COLOUR_SYSTEM`, `TYPOGRAPHY`, `WEBSITE_BRAND`, and
+     `MOTION_TOKENS` are never repainted outside `.oi-design` containers. */
+  .oi-design,
+  :root[data-theme="dark"] .oi-design {
+    --up: var(--success-500);
+    --down: var(--error-500);
+
+    --surface-raised: var(--neutral-800);
+    --surface-hover: var(--neutral-850);
+
+    --line: var(--neutral-700);
+    --line-strong: var(--neutral-600);
+
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+
+    --ease-out: var(--ease-ios-out, cubic-bezier(0.2, 0, 0.2, 1));
+    --ease-spring: var(--ease-ios-spring, cubic-bezier(0.32, 0.72, 0, 1));
+    --tracking-caps: 0.06em;
+    --font-num: var(--font-sans);
+  }
+
+  :root[data-theme="light"] .oi-design {
+    --surface-raised: var(--capital-white);
+    --surface-hover: var(--neutral-100);
+
+    --line: var(--neutral-200);
+    --line-strong: var(--neutral-300);
+  }
+
+  /* ── 5. Reduced Motion Token Collapse (Global + `.oi-design`) ───────────── */
+  @media (prefers-reduced-motion: reduce) {
+    :root,
+    .oi-design {
+      --sp-press-scale: 1;
+      --dur-fast: 1ms;
+      --dur-base: 1ms;
+      --dur-slide: 1ms;
+      --press-scale: 1;
+    }
+  }
+
+  /* ── 6. Increased Contrast Preference (WCAG 2.2 AA+) ────────────────────── */
+  @media (prefers-contrast: more) {
+    :root,
+    :root[data-theme="dark"] {
+      --sp-unwound-alpha: 48%;
+      --text-disabled: var(--neutral-400);
+    }
+
+    :root[data-theme="light"] {
+      --sp-unwound-alpha: 46%;
+      --text-disabled: var(--neutral-600);
+    }
+
+    .oi-design,
+    :root[data-theme="dark"] .oi-design {
+      --line: var(--neutral-550);
+      --line-strong: var(--neutral-450);
+    }
+
+    :root[data-theme="light"] .oi-design {
+      --line: var(--neutral-500);
+      --line-strong: var(--neutral-700);
+    }
+  }
+
+  /* ── 7. Windows High Contrast (Forced Colors) Safety ────────────────────── */
+  @media (forced-colors: active) {
+    :root {
+      --surface-card: Canvas;
+      --surface-sunken: Canvas;
+      --surface-active: Highlight;
+      --text-disabled: GrayText;
+      --text-accent: Highlight;
+      --text-on-accent: HighlightText;
+      --line-accent: Highlight;
+      --shadow-menu: none;
+    }
+
+    .oi-design {
+      --surface-raised: Canvas;
+      --surface-hover: Canvas;
+      --line: ButtonBorder;
+      --line-strong: CanvasText;
+    }
+  }
+
+  /* ── 8. Clean Institutional Print Surface Palette ───────────────────────── */
+  @media print {
+    :root,
+    :root[data-theme="dark"],
+    :root[data-theme="light"] {
+      --surface-card: var(--capital-white);
+      --surface-sunken: var(--neutral-50);
+      --surface-active: var(--neutral-200);
+      --up-text: var(--success-800);
+      --down-text: var(--error-800);
+      --dash-put-text: var(--success-800);
+      --dash-call-text: var(--error-700);
+      --warn-text: var(--warm-700);
+      --up-wash: var(--success-100);
+      --down-wash: var(--error-100);
+      --warn-wash: var(--warm-100);
+      --text-disabled: var(--neutral-600);
+      --text-accent: var(--capital-purple);
+      --text-on-accent: var(--capital-white);
+      --line-accent: var(--capital-purple);
+      --shadow-menu: none;
+    }
+
+    .oi-design,
+    :root[data-theme="dark"] .oi-design,
+    :root[data-theme="light"] .oi-design {
+      --surface-raised: var(--capital-white);
+      --surface-hover: var(--neutral-100);
+      --line: var(--neutral-300);
+      --line-strong: var(--neutral-500);
+    }
+  }
+}

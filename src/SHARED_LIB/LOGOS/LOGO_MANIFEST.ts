@@ -403,11 +403,12 @@ function isSvgAssetUrl(url: string): boolean {
 }
 
 function readViteBaseUrl(): string {
-  const meta = import.meta as ImportMeta & { env?: Record<string, unknown> };
-  const raw =
-    meta && typeof meta.env === 'object' && meta.env !== null
-      ? meta.env.BASE_URL
-      : undefined;
+  let raw: unknown;
+  try {
+    raw = import.meta.env?.BASE_URL;
+  } catch {
+    raw = undefined;
+  }
   if (typeof raw !== 'string') return '/';
   const trimmed = raw.trim();
   if (!trimmed || trimmed === './' || trimmed === '.') return '/';

@@ -360,12 +360,20 @@ export const API_ENDPOINTS = Object.freeze({
 export type ApiEndpointKey = keyof typeof API_ENDPOINTS;
 
 /**
- * Safely reads Vite client environment variables without throwing in non-Vite
- * runtimes (e.g. standalone Node/Termux tests).
+ * Safely reads Vite client environment variables using **static literal**
+ * property accesses (`import.meta.env.VITE_*`) so Vite/Rolldown replaces them
+ * at production build time instead of dropping them via dynamic `env[key]`.
  */
 function readViteClientEnv(): Readonly<Record<string, unknown>> {
-  const meta = import.meta as ImportMeta & { env?: Record<string, unknown> };
-  return meta && typeof meta.env === 'object' && meta.env !== null ? meta.env : {};
+  try {
+    return {
+      VITE_API_BASE: import.meta.env?.VITE_API_BASE,
+      VITE_API_BASE_URL: import.meta.env?.VITE_API_BASE_URL,
+      VITE_BACKEND_URL: import.meta.env?.VITE_BACKEND_URL,
+    };
+  } catch {
+    return {};
+  }
 }
 
 /**

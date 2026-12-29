@@ -192,9 +192,11 @@ const MAX_DEV_WARN_KEYS = 50;
 const warnedIconOnlyKeys = new Set<string>();
 
 function isDevEnvironment(): boolean {
-  if (typeof import.meta === 'undefined') return false;
-  const meta = import.meta as { readonly env?: { readonly DEV?: boolean } };
-  return meta.env?.DEV === true;
+  try {
+    return import.meta.env?.DEV === true;
+  } catch {
+    return false;
+  }
 }
 
 function getMonotonicNow(): number {

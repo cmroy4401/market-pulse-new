@@ -122,6 +122,9 @@ export type { DrawingToolDef, DrawingToolbarProps } from "./DRAWING_TOOLBAR";
 export { MTF_HUD_BAR } from "./MTF_HUD_BAR";
 export type { MtfHudBarProps } from "./MTF_HUD_BAR";
 
+export { NOVA_HUD_OVERLAY } from "./NOVA_HUD_OVERLAY";
+export type { NovaHudOverlayProps } from "./NOVA_HUD_OVERLAY";
+
 export { OI_WALL_HEATMAP } from "./OI_WALL_HEATMAP";
 export type { OiWallHeatmapProps } from "./OI_WALL_HEATMAP";
 

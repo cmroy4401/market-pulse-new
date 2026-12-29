@@ -44,27 +44,27 @@ export function resolveChartColors(
   const defaults: ChartResolvedColors = isDark
     ? {
         isDark: true,
-        bg: "#090d16",
-        surface: "#101724",
-        text: "#e6edf7",
-        textMuted: "#8ea0b8",
-        grid: "rgba(148, 163, 184, 0.09)",
-        border: "rgba(148, 163, 184, 0.22)",
+        bg: "#0b1220",
+        surface: "#111a2e",
+        text: "#e2e8f0",
+        textMuted: "#94a3b8",
+        grid: "#1a2438",
+        border: "#2b3750",
         accent: "#38bdf8",
-        up: "#10b981",
-        down: "#f43f5e",
+        up: "#4ade80",
+        down: "#f87171",
       }
     : {
         isDark: false,
         bg: "#ffffff",
-        surface: "#f1f5f9",
+        surface: "#f8fafc",
         text: "#0f172a",
-        textMuted: "#475569",
-        grid: "rgba(15, 23, 42, 0.07)",
-        border: "rgba(15, 23, 42, 0.16)",
+        textMuted: "#64748b",
+        grid: "#eef2f7",
+        border: "#cbd5e1",
         accent: "#0284c7",
-        up: "#059669",
-        down: "#e11d48",
+        up: "#16a34a",
+        down: "#dc2626",
       };
 
   return {

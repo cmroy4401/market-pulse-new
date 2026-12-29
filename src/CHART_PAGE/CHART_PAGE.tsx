@@ -86,7 +86,7 @@ import { computeEstimatedCvd } from "./CVD_DELTA_ENGINE";
 import { getDrawingsStorageStatus } from "./DRAWINGS_DB";
 import { DRAWING_TOOLBAR } from "./DRAWING_TOOLBAR";
 import { KLINE_CANVAS, type KlineCanvasHandle } from "./KLINE_CANVAS";
-import { MTF_HUD_BAR } from "./MTF_HUD_BAR";
+import { NOVA_HUD_OVERLAY } from "./NOVA_HUD_OVERLAY";
 import {
   createLoadingMtfSnapshot,
   fetchMtfHudSnapshot,
@@ -392,7 +392,7 @@ export const CHART_PAGE = memo(function CHART_PAGE({
   const [splitMode, setSplitMode] = useState<ChartSplitMode>(1);
   const [activePaneId, setActivePaneId] = useState<ChartPaneId>("A");
   const [syncSymbol, setSyncSymbol] = useState<boolean>(false);
-  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(!isMobile);
+  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(false);
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const [magnetMode, setMagnetMode] = useState<OverlayMode>("normal");
 
@@ -636,16 +636,15 @@ export const CHART_PAGE = memo(function CHART_PAGE({
             onSavedDrawingCountChange={ctrl.setSavedDrawingCount}
             onDrawingToolComplete={() => setActiveTool(null)}
           />
+          <NOVA_HUD_OVERLAY
+            snapshot={ctrl.state.mtf}
+            activeTimeframe={cfg.timeframe}
+            onSelectTimeframe={(tf) => {
+              if (cfg.id === "A") setPaneA((prev) => ({ ...prev, timeframe: tf }));
+              else setPaneB((prev) => ({ ...prev, timeframe: tf }));
+            }}
+          />
         </div>
-
-        <MTF_HUD_BAR
-          snapshot={ctrl.state.mtf}
-          activeTimeframe={cfg.timeframe}
-          onSelectTimeframe={(tf) => {
-            if (cfg.id === "A") setPaneA((prev) => ({ ...prev, timeframe: tf }));
-            else setPaneB((prev) => ({ ...prev, timeframe: tf }));
-          }}
-        />
       </div>
     );
   };

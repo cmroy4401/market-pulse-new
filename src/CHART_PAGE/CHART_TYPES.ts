@@ -233,14 +233,14 @@ export interface ChartPaneConfig {
 
 export function createDefaultOverlayToggles(): ChartOverlayToggles {
   return {
-    gex: true,
-    volumeProfile: true,
+    gex: false,
+    volumeProfile: false,
     tpo: false,
-    signalBox: true,
+    signalBox: false,
     smcScan: false,
     hideMitigatedSmc: true,
-    oiWalls: true,
-    journalMarkers: true,
+    oiWalls: false,
+    journalMarkers: false,
     cvdPane: false,
   };
 }
@@ -255,7 +255,7 @@ export function createDefaultPaneConfig(
     symbol,
     timeframe,
     overlays: createDefaultOverlayToggles(),
-    activeIndicators: ["EMA", "VOL"],
+    activeIndicators: [],
   };
 }
 

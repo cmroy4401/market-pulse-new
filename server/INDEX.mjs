@@ -78,6 +78,7 @@ import { createCandlesRoute } from './ROUTES/CANDLES.mjs';
 import { createInstrumentsRoute } from './ROUTES/INSTRUMENTS.mjs';
 import { createNewsRoute } from './ROUTES/NEWS.mjs';
 import { createCalendarRoute } from './ROUTES/CALENDAR.mjs';
+import { createAiRoute } from './ROUTES/AI.mjs';
 
 const MAX_URL_LENGTH = 2_048;
 const KEEP_ALIVE_TIMEOUT_MS = 65_000;
@@ -138,6 +139,9 @@ const API_MANIFEST_ROUTES = Object.freeze([
   '/api/news',
   '/api/news/sources',
   '/api/news/:symbol',
+  '/api/ai/status',
+  '/api/ai/analyze',
+  '/api/ai/chat',
 ]);
 
 /**
@@ -404,6 +408,10 @@ export function createAppServer(overrides = {}) {
   });
 
   const calendarRoute = createCalendarRoute({
+    isShuttingDown: () => shuttingDown,
+  });
+
+  const aiRoute = createAiRoute({
     isShuttingDown: () => shuttingDown,
   });
 
@@ -694,6 +702,11 @@ export function createAppServer(overrides = {}) {
 
       if (pathname === '/api/calendar/holidays' || pathname.startsWith('/api/calendar/')) {
         await calendarRoute.handleCalendar(req, res, url);
+        return;
+      }
+
+      if (pathname === '/api/ai' || pathname.startsWith('/api/ai/')) {
+        await aiRoute.handleAi(req, res, url);
         return;
       }
 

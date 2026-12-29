@@ -1,0 +1,707 @@
+/* src/AI_AGENTS/AI_AGENTS.css */
+/**
+ * ============================================================================
+ * FILE: src/AI_AGENTS/AI_AGENTS.css — STEP 06 (FILE 15/16)
+ * SCOPED STYLES FOR AI_AGENTS, RIGHT-SIDE COPILOT DOCK, MOBILE DRAWER & TOAST
+ * ============================================================================
+ *
+ * Strictly scoped under `.sp-ai-*`:
+ *   - Uses `src/STYLES_LIB/` CSS tokens (Dark/Light WCAG AA).
+ *   - Zero global resets, zero `!important`.
+ *   - `10px` font floor, `44px` coarse-pointer targets, `:focus-visible`,
+ *     `prefers-reduced-motion`, `360px` mobile safe.
+ * ============================================================================
+ */
+
+.sp-ai-page {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 56px);
+  background: var(--bg, #0e0f12);
+  color: var(--text, #e5e7eb);
+  box-sizing: border-box;
+  overflow-x: clip;
+}
+
+.sp-ai-page *,
+.sp-ai-dock *,
+.sp-ai-drawer *,
+.sp-ai-toast * {
+  box-sizing: border-box;
+}
+
+.sp-ai-body {
+  flex: 1;
+  width: 100%;
+  max-width: 1520px;
+  margin: 0 auto;
+  padding: 12px 14px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sp-ai-num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.sp-ai-muted {
+  color: var(--text-muted, #94a3b8);
+}
+
+/* ── Status Bar ── */
+.sp-ai-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-card, rgba(24, 26, 32, 0.94));
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.18));
+}
+
+.sp-ai-status-left,
+.sp-ai-status-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-ai-provider-pill,
+.sp-ai-health-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.sp-ai-provider-pill.is-gemini {
+  background: color-mix(in srgb, var(--text-accent, #38bdf8) 18%, transparent);
+  color: var(--text-accent, #38bdf8);
+}
+
+.sp-ai-provider-pill.is-groq {
+  background: var(--up-wash, rgba(16, 185, 129, 0.16));
+  color: var(--up-text, #10b981);
+}
+
+.sp-ai-provider-pill.is-offline {
+  background: var(--surface-sunken, rgba(148, 163, 184, 0.16));
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-health-pill.is-up {
+  background: var(--up-wash, rgba(16, 185, 129, 0.16));
+  color: var(--up-text, #10b981);
+}
+
+.sp-ai-health-pill.is-warn {
+  background: var(--warn-wash, rgba(217, 119, 6, 0.16));
+  color: var(--warn-text, #f59e0b);
+}
+
+.sp-ai-health-pill.is-down {
+  background: var(--down-wash, rgba(244, 63, 94, 0.16));
+  color: var(--down-text, #f43f5e);
+}
+
+/* ── Main Grid ── */
+.sp-ai-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.85fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.sp-ai-left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.sp-ai-right {
+  position: sticky;
+  top: 64px;
+  min-width: 0;
+}
+
+.sp-ai-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+/* ── Agent Cards ── */
+.sp-ai-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-card, rgba(24, 26, 32, 0.92));
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.18));
+}
+
+.sp-ai-card.is-bull {
+  border-left: 3px solid var(--up, #10b981);
+}
+
+.sp-ai-card.is-bear {
+  border-left: 3px solid var(--down, #f43f5e);
+}
+
+.sp-ai-card.is-warn {
+  border-left: 3px solid var(--warn, #d97706);
+}
+
+.sp-ai-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sp-ai-card-name {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.sp-ai-card-role {
+  font-size: 10px;
+  color: var(--text-muted, #94a3b8);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.sp-ai-card-conf {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface-sunken, rgba(148, 163, 184, 0.14));
+}
+
+.sp-ai-card-headline {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.sp-ai-card-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-card-list {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  font-size: 11px;
+  line-height: 1.4;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ── Copilot Panel ── */
+.sp-ai-copilot {
+  display: flex;
+  flex-direction: column;
+  max-height: min(76dvh, 720px);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-card, rgba(24, 26, 32, 0.96));
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
+  overflow: hidden;
+}
+
+.sp-ai-copilot.is-compact {
+  height: 100%;
+  max-height: 100%;
+  border-radius: 0;
+  border: 0;
+}
+
+.sp-ai-copilot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+}
+
+.sp-ai-copilot-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sp-ai-copilot-title {
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.sp-ai-copilot-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sp-ai-lang-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: var(--surface-raised, rgba(30, 33, 42, 0.9));
+  color: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sp-ai-icon-btn {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--text-muted, #94a3b8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sp-ai-icon-btn:hover {
+  background: var(--surface-hover, rgba(148, 163, 184, 0.14));
+  color: var(--text, #e5e7eb);
+}
+
+.sp-ai-copilot-focus {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 11px;
+  background: var(--surface-sunken, rgba(15, 23, 42, 0.35));
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.14));
+}
+
+.sp-ai-focus-sym {
+  font-weight: 800;
+  color: var(--text-accent, #38bdf8);
+}
+
+.sp-ai-focus-meta {
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-copilot-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sp-ai-quick-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sp-ai-chip {
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: var(--surface-raised, rgba(30, 33, 42, 0.85));
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sp-ai-chip:hover {
+  border-color: var(--text-accent, #38bdf8);
+}
+
+.sp-ai-box {
+  padding: 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--surface-raised, rgba(30, 33, 42, 0.78));
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.15));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-ai-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-verdict-text,
+.sp-ai-msg-text {
+  margin: 0;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sp-ai-news-list,
+.sp-ai-chat-list,
+.sp-ai-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-ai-news-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.12));
+}
+
+.sp-ai-news-item:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.sp-ai-news-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+}
+
+.sp-ai-sent {
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.sp-ai-sent.is-bullish {
+  background: var(--up-wash, rgba(16, 185, 129, 0.16));
+  color: var(--up-text, #10b981);
+}
+
+.sp-ai-sent.is-bearish {
+  background: var(--down-wash, rgba(244, 63, 94, 0.16));
+  color: var(--down-text, #f43f5e);
+}
+
+.sp-ai-sent.is-neutral {
+  background: var(--surface-sunken, rgba(148, 163, 184, 0.14));
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-news-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: inherit;
+  text-decoration: none;
+}
+
+.sp-ai-news-link:hover {
+  color: var(--text-accent, #38bdf8);
+}
+
+.sp-ai-news-title {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.sp-ai-msg {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm, 8px);
+}
+
+.sp-ai-msg.is-user {
+  background: color-mix(in srgb, var(--text-accent, #38bdf8) 14%, transparent);
+  align-self: flex-end;
+  max-width: 90%;
+}
+
+.sp-ai-msg.is-assistant {
+  background: var(--surface-sunken, rgba(15, 23, 42, 0.42));
+}
+
+.sp-ai-msg-meta {
+  display: block;
+  margin-top: 3px;
+  font-size: 10px;
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-accent, #38bdf8);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sp-ai-chat-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+}
+
+.sp-ai-chat-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: var(--surface-raised, rgba(30, 33, 42, 0.92));
+  color: inherit;
+  font-size: 12px;
+}
+
+/* ── Health Log ── */
+.sp-ai-log-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--surface-sunken, rgba(15, 23, 42, 0.35));
+  border-left: 3px solid var(--border, rgba(148, 163, 184, 0.35));
+}
+
+.sp-ai-log-item.is-error {
+  border-left-color: var(--down, #f43f5e);
+}
+
+.sp-ai-log-item.is-warn {
+  border-left-color: var(--warn, #d97706);
+}
+
+.sp-ai-log-item.is-healed {
+  border-left-color: var(--up, #10b981);
+}
+
+.sp-ai-log-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.sp-ai-log-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.sp-ai-log-msg {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted, #94a3b8);
+}
+
+/* ── Desktop Chart Dock & Mobile Drawer ── */
+.sp-ai-dock {
+  width: 320px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+  background: var(--surface-card, #12151c);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.sp-ai-dock-toggle {
+  position: fixed;
+  right: 14px;
+  bottom: 18px;
+  z-index: 42;
+  padding: 9px 14px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--text-accent, #38bdf8) 45%, transparent);
+  background: var(--surface-card, #14171f);
+  color: var(--text-accent, #38bdf8);
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: var(--shadow-menu, 0 10px 24px rgba(0, 0, 0, 0.42));
+}
+
+.sp-ai-fab {
+  position: fixed;
+  right: 14px;
+  bottom: 16px;
+  z-index: 45;
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--text-accent, #38bdf8) 55%, transparent);
+  background: var(--surface-card, #14171f);
+  color: var(--text-accent, #38bdf8);
+  font-size: 13px;
+  font-weight: 900;
+  cursor: pointer;
+  box-shadow: var(--shadow-menu, 0 10px 24px rgba(0, 0, 0, 0.48));
+}
+
+.sp-ai-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(2, 6, 23, 0.6);
+  display: flex;
+  align-items: flex-end;
+}
+
+.sp-ai-drawer {
+  width: 100%;
+  height: min(78dvh, 620px);
+  border-radius: 16px 16px 0 0;
+  background: var(--surface-card, #14171f);
+  color: var(--text, #e5e7eb);
+  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.25));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sp-ai-drawer-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border, rgba(148, 163, 184, 0.4));
+  margin: 8px auto 2px;
+  flex-shrink: 0;
+}
+
+/* ── Health Toast Popup ── */
+.sp-ai-toast {
+  position: fixed;
+  left: 14px;
+  bottom: 16px;
+  z-index: 80;
+  width: min(360px, calc(100vw - 28px));
+  padding: 12px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-card, #14171f);
+  color: var(--text, #e5e7eb);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.26));
+  box-shadow: var(--shadow-menu, 0 14px 32px rgba(0, 0, 0, 0.52));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sp-ai-toast.is-error {
+  border-left: 3px solid var(--down, #f43f5e);
+}
+
+.sp-ai-toast.is-warn {
+  border-left: 3px solid var(--warn, #d97706);
+}
+
+.sp-ai-toast.is-healed {
+  border-left: 3px solid var(--up, #10b981);
+}
+
+.sp-ai-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sp-ai-toast-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.sp-ai-toast-msg {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-ai-toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ── Focus & Responsive ── */
+:is(.sp-ai-page, .sp-ai-dock, .sp-ai-drawer, .sp-ai-toast) :is(button, input, a):focus-visible {
+  outline: 2px solid var(--text-accent, #38bdf8);
+  outline-offset: 2px;
+}
+
+@media (max-width: 1024px) {
+  .sp-ai-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .sp-ai-right {
+    position: static;
+  }
+}
+
+@media (pointer: coarse) {
+  .sp-ai-chip,
+  .sp-ai-lang-btn,
+  .sp-ai-icon-btn,
+  .sp-ai-chat-input {
+    min-height: 44px;
+  }
+
+  .sp-ai-icon-btn {
+    min-width: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-ai-dock,
+  .sp-ai-drawer,
+  .sp-ai-toast {
+    transition: none;
+  }
+}

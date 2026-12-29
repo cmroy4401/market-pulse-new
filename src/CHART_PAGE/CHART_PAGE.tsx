@@ -54,6 +54,11 @@ import {
   formatISTClock,
   useIsMobile,
 } from "../SHARED_LIB";
+import {
+  CHART_COPILOT_DOCK,
+  clearActiveChartContext,
+  setActiveChartContext,
+} from "../AI_AGENTS";
 import { loadChartCandles } from "./CHART_ADAPTER";
 import { CHART_SIDE_PANEL } from "./CHART_SIDE_PANEL";
 import {
@@ -645,6 +650,84 @@ export const CHART_PAGE = memo(function CHART_PAGE({
     );
   };
 
+  // Keep AI Copilot & AI Agents tab synced with whichever chart pane is focused.
+  useEffect(() => {
+    const mtf = activeCtrl.state.mtf;
+    const activeCell =
+      mtf?.cells.find((c) => c.tf === activeConfig.timeframe) ?? null;
+    const smcSummary = activeCtrl.smcScan?.summary ?? null;
+    const sig = activeCtrl.strategyResult.primarySignal;
+    const analytics = activeCtrl.state.oiBundle?.analytics ?? null;
+
+    setActiveChartContext({
+      symbol: activeConfig.symbol,
+      timeframe: activeConfig.timeframe,
+      spotLtp: activeCtrl.quote?.ltp ?? null,
+      changePct: activeCtrl.quote?.changePct ?? null,
+      regime: activeCtrl.strategyResult.regime,
+      mtf: mtf
+        ? {
+            bullCount: mtf.bullCount,
+            bearCount: mtf.bearCount,
+            totalCount: mtf.cells.length,
+            rsi: activeCell?.rsi ?? null,
+            adx: activeCell?.adx ?? null,
+            biasLabel: mtf.overallBias,
+          }
+        : null,
+      smc: smcSummary
+        ? {
+            bosCount: smcSummary.bosCount,
+            chochCount: smcSummary.chochCount,
+            bullObCount: smcSummary.activeBullObCount,
+            bearObCount: smcSummary.activeBearObCount,
+            bullFvgCount: smcSummary.activeBullFvgCount,
+            bearFvgCount: smcSummary.activeBearFvgCount,
+            lastStructureLabel: smcSummary.lastEvent
+              ? `${smcSummary.lastEvent.side} ${smcSummary.lastEvent.kind}`
+              : smcSummary.trendBias,
+          }
+        : null,
+      signal: sig
+        ? {
+            id: sig.id,
+            name: sig.name,
+            direction: sig.direction,
+            entry: sig.entry,
+            sl: sig.protectedSl,
+            target1: sig.targets[0]?.price ?? null,
+            rr: sig.rr,
+            confidence: sig.confidence,
+          }
+        : null,
+      oi: analytics
+        ? {
+            callWall: analytics.oiWalls.callWall,
+            putWall: analytics.oiWalls.putWall,
+            maxPain: analytics.oiWalls.maxPain,
+            pcrOi: analytics.pcr.oi,
+            netGex: analytics.gex.netGex,
+          }
+        : null,
+      updatedAt: Date.now(),
+    });
+  }, [
+    activeConfig.symbol,
+    activeConfig.timeframe,
+    activeCtrl.quote?.ltp,
+    activeCtrl.quote?.changePct,
+    activeCtrl.state.mtf,
+    activeCtrl.smcScan,
+    activeCtrl.strategyResult,
+    activeCtrl.state.oiBundle,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      clearActiveChartContext();
+    };
+  }, []);
+
   const replayCursorCandle =
     activeCtrl.state.candles[activeCtrl.state.candles.length - 1];
 
@@ -774,6 +857,8 @@ export const CHART_PAGE = memo(function CHART_PAGE({
           onClearSmcScan={handleClearSmcScan}
           onOiBundleLoaded={activeCtrl.setOiBundle}
         />
+
+        <CHART_COPILOT_DOCK defaultDesktopOpen />
       </div>
 
       {/* Zero-Lookahead Replay Control Bar */}

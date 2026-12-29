@@ -116,6 +116,9 @@ export type { SyncSystemOverlaysParams } from "./CHART_OVERLAYS_REG";
 export { KLINE_CANVAS } from "./KLINE_CANVAS";
 export type { KlineCanvasHandle, KlineCanvasProps } from "./KLINE_CANVAS";
 
+export { NOVA_CANVAS } from "./NOVA_CANVAS";
+export type { NovaCanvasHandle, NovaCanvasProps } from "./NOVA_CANVAS";
+
 export { BUILTIN_DRAWING_TOOLS, DRAWING_TOOLBAR } from "./DRAWING_TOOLBAR";
 export type { DrawingToolDef, DrawingToolbarProps } from "./DRAWING_TOOLBAR";
 

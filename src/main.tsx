@@ -1,4 +1,4 @@
-const SP_BUILD_ID = "sp-20261229-modular-v9";
+const SP_BUILD_ID = "sp-20261229-modular-v10";
 try {
   const prev = localStorage.getItem("sp_build_id");
   if (prev && prev !== SP_BUILD_ID) {

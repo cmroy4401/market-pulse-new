@@ -86,6 +86,7 @@ import { computeEstimatedCvd } from "./CVD_DELTA_ENGINE";
 import { getDrawingsStorageStatus } from "./DRAWINGS_DB";
 import { DRAWING_TOOLBAR } from "./DRAWING_TOOLBAR";
 import { KLINE_CANVAS, type KlineCanvasHandle } from "./KLINE_CANVAS";
+import { NOVA_CANVAS, type NovaCanvasHandle } from "./NOVA_CANVAS";
 import { NOVA_HUD_OVERLAY } from "./NOVA_HUD_OVERLAY";
 import {
   createLoadingMtfSnapshot,
@@ -434,6 +435,8 @@ export const CHART_PAGE = memo(function CHART_PAGE({
 
   const canvasARef = useRef<KlineCanvasHandle | null>(null);
   const canvasBRef = useRef<KlineCanvasHandle | null>(null);
+  const novaARef = useRef<NovaCanvasHandle | null>(null);
+  const novaBRef = useRef<NovaCanvasHandle | null>(null);
 
   const journalMarker = useMemo(
     () =>
@@ -640,25 +643,12 @@ export const CHART_PAGE = memo(function CHART_PAGE({
             </div>
           ) : null}
 
-          <KLINE_CANVAS
-            ref={canvasRef}
-            paneId={cfg.id}
-            symbol={cfg.symbol}
-            timeframe={cfg.timeframe}
+          <NOVA_CANVAS
+            ref={cfg.id === "A" ? novaARef : novaBRef}
             candles={ctrl.state.candles}
-            liveLtp={liveLtp}
-            liveTickTsMs={null}
-            isReplayActive={ctrl.state.replay.enabled}
-            activeIndicators={cfg.activeIndicators}
-            levelLines={ctrl.levelLines}
-            smcScan={ctrl.smcScan}
-            showSmc={cfg.overlays.smcScan}
-            activeRrBox={ctrl.activeRrBox}
-            journalMarker={ctrl.matchingJournalMarker}
-            magnetMode={magnetMode}
-            onSavedDrawingCountChange={ctrl.setSavedDrawingCount}
-            onDrawingToolComplete={() => setActiveTool(null)}
+            timeframe={cfg.timeframe}
           />
+
           <NOVA_HUD_OVERLAY
             snapshot={ctrl.state.mtf}
             activeTimeframe={cfg.timeframe}
@@ -674,7 +664,7 @@ export const CHART_PAGE = memo(function CHART_PAGE({
               className="sp-chart-float-btn"
               title="Jump to latest candle"
               aria-label="Jump to latest candle"
-              onClick={() => canvasRef.current?.fitContent()}
+              onClick={() => (cfg.id === "A" ? novaARef : novaBRef).current?.resetView()}
             >
               »
             </button>

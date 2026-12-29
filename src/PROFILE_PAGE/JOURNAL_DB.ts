@@ -203,25 +203,25 @@ function setFallbackStatus(reason: string): void {
 function openJournalDatabase(): Promise<IDBDatabase | null> {
   if (dbOpenPromise) return dbOpenPromise;
 
-  const openPromise = new Promise<IDBDatabase | null>((resolve) => {
+  const idbFactory =
+    typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined;
+
+  if (!idbFactory) {
+    setFallbackStatus("browser does not expose IndexedDB");
+    return Promise.resolve(null);
+  }
+
+  let openPromise: Promise<IDBDatabase | null> | null = null;
+  openPromise = new Promise<IDBDatabase | null>((resolve) => {
     let settled = false;
     const settle = (db: IDBDatabase | null, resetCache: boolean): void => {
       if (settled) return;
       settled = true;
-      if (resetCache && dbOpenPromise === openPromise) {
+      if (resetCache && openPromise && dbOpenPromise === openPromise) {
         dbOpenPromise = null;
       }
       resolve(db);
     };
-
-    const idbFactory =
-      typeof globalThis !== "undefined" ? globalThis.indexedDB : undefined;
-
-    if (!idbFactory) {
-      setFallbackStatus("browser does not expose IndexedDB");
-      settle(null, true);
-      return;
-    }
 
     try {
       const request = idbFactory.open(JOURNAL_DB_NAME, JOURNAL_DB_VERSION);

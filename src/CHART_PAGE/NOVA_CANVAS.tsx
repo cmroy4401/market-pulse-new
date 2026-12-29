@@ -69,6 +69,8 @@ export const NOVA_CANVAS = memo(
     const viewRef = useRef({
       visibleBars: DEFAULT_VISIBLE_BARS,
       rightOffset: 0, // bars shifted back from latest candle (<= 0 means shifted left)
+      yZoom: 1, // 1 = auto-fit, >1 = zoomed in (taller candles), <1 = compressed
+      yPan: 0, // vertical shift in fraction of base span
       crossX: -1,
       crossY: -1,
       width: 0,
@@ -87,8 +89,16 @@ export const NOVA_CANVAS = memo(
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      const { width: w, height: h, visibleBars, rightOffset, crossX, crossY } =
-        viewRef.current;
+      const {
+        width: w,
+        height: h,
+        visibleBars,
+        rightOffset,
+        yZoom,
+        yPan,
+        crossX,
+        crossY,
+      } = viewRef.current;
       if (w < 40 || h < 40) return;
 
       const { candles: bars, timeframe: tf, isDark: dk } = dataRef.current;
@@ -149,8 +159,13 @@ export const NOVA_CANVAS = memo(
       if (!Number.isFinite(minP) || !Number.isFinite(maxP)) return;
       const span = Math.max(0.05, maxP - minP);
       const pad = span * 0.08;
-      minP -= pad;
-      maxP += pad;
+      const baseMin = minP - pad;
+      const baseMax = maxP + pad;
+      const baseSpan = baseMax - baseMin;
+      const midP = (baseMin + baseMax) / 2 + yPan * baseSpan;
+      const halfSpan = (baseSpan / 2) / Math.max(0.2, Math.min(8, yZoom));
+      minP = midP - halfSpan;
+      maxP = midP + halfSpan;
       const pSpan = maxP - minP;
 
       const step = plotW / vis;
@@ -358,23 +373,54 @@ export const NOVA_CANVAS = memo(
       if (!canvas) return;
 
       let dragging = false;
+      let scalingY = false;
       let startX = 0;
+      let startY = 0;
       let startOffset = 0;
+      let startYZoom = 1;
+      let lastAxisTapMs = 0;
       let pinchStartDist = 0;
       let pinchStartVis = DEFAULT_VISIBLE_BARS;
+
+      const isOnPriceAxis = (localX: number, localY: number) => {
+        const plotW = viewRef.current.width - PRICE_AXIS_W;
+        const plotH = viewRef.current.height - TIME_AXIS_H;
+        return localX >= plotW && localY >= 0 && localY <= plotH;
+      };
 
       const getDist = (t: TouchList) =>
         Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
 
       const onMouseDown = (e: MouseEvent) => {
+        const rect = canvas.getBoundingClientRect();
+        const lx = e.clientX - rect.left;
+        const ly = e.clientY - rect.top;
+        if (isOnPriceAxis(lx, ly)) {
+          scalingY = true;
+          dragging = false;
+          startY = e.clientY;
+          startYZoom = viewRef.current.yZoom;
+          return;
+        }
         dragging = true;
+        scalingY = false;
         startX = e.clientX;
         startOffset = viewRef.current.rightOffset;
       };
       const onMouseMove = (e: MouseEvent) => {
         const rect = canvas.getBoundingClientRect();
-        viewRef.current.crossX = e.clientX - rect.left;
-        viewRef.current.crossY = e.clientY - rect.top;
+        const lx = e.clientX - rect.left;
+        const ly = e.clientY - rect.top;
+        if (scalingY) {
+          const dy = startY - e.clientY;
+          const factor = Math.pow(1.008, dy);
+          viewRef.current.yZoom = Math.max(0.2, Math.min(8, startYZoom * factor));
+          scheduleDraw();
+          return;
+        }
+        canvas.style.cursor = isOnPriceAxis(lx, ly) ? "ns-resize" : "crosshair";
+        viewRef.current.crossX = lx;
+        viewRef.current.crossY = ly;
         if (dragging) {
           const plotW = Math.max(20, viewRef.current.width - PRICE_AXIS_W);
           const step = plotW / viewRef.current.visibleBars;
@@ -389,9 +435,19 @@ export const NOVA_CANVAS = memo(
       };
       const onMouseUp = () => {
         dragging = false;
+        scalingY = false;
+      };
+      const onDblClick = (e: MouseEvent) => {
+        const rect = canvas.getBoundingClientRect();
+        if (isOnPriceAxis(e.clientX - rect.left, e.clientY - rect.top)) {
+          viewRef.current.yZoom = 1;
+          viewRef.current.yPan = 0;
+          scheduleDraw();
+        }
       };
       const onMouseLeave = () => {
         dragging = false;
+        scalingY = false;
         viewRef.current.crossX = -1;
         viewRef.current.crossY = -1;
         scheduleDraw();
@@ -409,15 +465,35 @@ export const NOVA_CANVAS = memo(
       const onTouchStart = (e: TouchEvent) => {
         if (e.touches.length === 2) {
           dragging = false;
+          scalingY = false;
           pinchStartDist = getDist(e.touches);
           pinchStartVis = viewRef.current.visibleBars;
         } else if (e.touches.length === 1) {
+          const rect = canvas.getBoundingClientRect();
+          const lx = e.touches[0].clientX - rect.left;
+          const ly = e.touches[0].clientY - rect.top;
+          if (isOnPriceAxis(lx, ly)) {
+            const now = Date.now();
+            if (now - lastAxisTapMs < 320) {
+              viewRef.current.yZoom = 1;
+              viewRef.current.yPan = 0;
+              lastAxisTapMs = 0;
+              scheduleDraw();
+              return;
+            }
+            lastAxisTapMs = now;
+            scalingY = true;
+            dragging = false;
+            startY = e.touches[0].clientY;
+            startYZoom = viewRef.current.yZoom;
+            return;
+          }
           dragging = true;
+          scalingY = false;
           startX = e.touches[0].clientX;
           startOffset = viewRef.current.rightOffset;
-          const rect = canvas.getBoundingClientRect();
-          viewRef.current.crossX = e.touches[0].clientX - rect.left;
-          viewRef.current.crossY = e.touches[0].clientY - rect.top;
+          viewRef.current.crossX = lx;
+          viewRef.current.crossY = ly;
           scheduleDraw();
         }
       };
@@ -430,6 +506,12 @@ export const NOVA_CANVAS = memo(
             MIN_VISIBLE_BARS,
             Math.min(MAX_VISIBLE_BARS, pinchStartVis * ratio),
           );
+          scheduleDraw();
+        } else if (e.touches.length === 1 && scalingY) {
+          e.preventDefault();
+          const dy = startY - e.touches[0].clientY;
+          const factor = Math.pow(1.01, dy);
+          viewRef.current.yZoom = Math.max(0.2, Math.min(8, startYZoom * factor));
           scheduleDraw();
         } else if (e.touches.length === 1 && dragging) {
           e.preventDefault();
@@ -449,10 +531,12 @@ export const NOVA_CANVAS = memo(
       };
       const onTouchEnd = () => {
         dragging = false;
+        scalingY = false;
         pinchStartDist = 0;
       };
 
       canvas.addEventListener("mousedown", onMouseDown);
+      canvas.addEventListener("dblclick", onDblClick);
       window.addEventListener("mousemove", onMouseMove);
       window.addEventListener("mouseup", onMouseUp);
       canvas.addEventListener("mouseleave", onMouseLeave);
@@ -463,6 +547,7 @@ export const NOVA_CANVAS = memo(
 
       return () => {
         canvas.removeEventListener("mousedown", onMouseDown);
+        canvas.removeEventListener("dblclick", onDblClick);
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
         canvas.removeEventListener("mouseleave", onMouseLeave);

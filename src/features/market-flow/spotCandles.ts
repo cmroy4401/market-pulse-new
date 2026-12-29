@@ -1,31 +1,21 @@
-import { TRACKED_INDICES, TRACKED_STOCKS } from '@/data/instruments';
-import {
-  isMarketSessionTime,
-  isTradingDay,
-  MARKET_OPEN_MINUTE,
-  marketCloseMinuteFor,
-  marketParts,
-} from '@/lib/marketSession';
-import { fetchHistoryCandles, fetchIntradayCandles } from '@/services/candleApi';
+// Wired to SHARED_LIB and marketTabBridge (Step 10 Market Tab bridge).
+import { isTradingDay, marketParts } from '@/SHARED_LIB';
 import type { FuturesSeries } from '../options-scanner/futuresModel';
 import { sessionEndOf } from './marketFlowModel';
+import {
+  MARKET_OPEN_MINUTE,
+  fetchTabHistoryCandles,
+  fetchTabIntradayCandles,
+  isMarketSessionTime,
+  marketCloseMinuteFor,
+  resolveMarketTabInstrumentKey,
+} from './marketTabBridge';
 
 const MINUTE = 60_000;
 const DAY_MS = 86_400_000;
 
-const KEY_BY_SYMBOL = new Map<string, string>();
-for (const item of [...TRACKED_INDICES, ...TRACKED_STOCKS]) {
-  KEY_BY_SYMBOL.set(item.symbol.toUpperCase(), item.instrumentKey);
-}
-
 export function spotInstrumentKey(symbol: string): string | null {
-  const clean = symbol.trim().toUpperCase();
-  if (clean === 'NIFTY') return 'NSE_INDEX|Nifty 50';
-  if (clean === 'BANKNIFTY') return 'NSE_INDEX|Nifty Bank';
-  if (clean === 'FINNIFTY') return 'NSE_INDEX|Nifty Fin Service';
-  if (clean === 'MIDCPNIFTY') return 'NSE_INDEX|NIFTY MID SELECT';
-  if (clean === 'SENSEX') return 'BSE_INDEX|SENSEX';
-  return KEY_BY_SYMBOL.get(clean) ?? null;
+  return resolveMarketTabInstrumentKey(symbol);
 }
 
 function shiftYmd(ymd: string, deltaDays: number): string {
@@ -123,24 +113,24 @@ export async function fetchSpotSeries(
   const nowParts = marketParts(now);
   const todayIst = nowParts.dateKey;
   const isTodayActiveOrEnded =
-    sessionDate === todayIst && isTradingDay(now) && nowParts.minuteOfDay >= MARKET_OPEN_MINUTE;
+    sessionDate === todayIst && isTradingDay(todayIst) && nowParts.minuteOfDay >= MARKET_OPEN_MINUTE;
   const allowShiftFallback = !isTodayActiveOrEnded;
 
   let candles: Array<{ at: number; close: number; oi: number }> = [];
 
   if (isMarketSessionTime(now) || isTodayActiveOrEnded) {
-    const res = await fetchIntradayCandles(key, '1minute', signal);
+    const res = await fetchTabIntradayCandles(symbol, signal);
     if (res.ok) candles = mapSpotCandles(res.candles, sessionDate, false);
   }
 
   if (candles.length < 2) {
     const fromDate = shiftYmd(sessionDate, -7);
-    const res = await fetchHistoryCandles(key, '1minute', sessionDate, fromDate, signal);
+    const res = await fetchTabHistoryCandles(symbol, sessionDate, fromDate, signal);
     if (res.ok) candles = mapSpotCandles(res.candles, sessionDate, allowShiftFallback);
   }
 
   if (candles.length < 2 && todayIst !== sessionDate) {
-    const res = await fetchHistoryCandles(key, '1minute', todayIst, shiftYmd(todayIst, -7), signal);
+    const res = await fetchTabHistoryCandles(symbol, todayIst, shiftYmd(todayIst, -7), signal);
     if (res.ok) candles = mapSpotCandles(res.candles, sessionDate, allowShiftFallback);
   }
 

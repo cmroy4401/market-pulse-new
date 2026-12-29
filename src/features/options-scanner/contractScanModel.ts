@@ -1,6 +1,11 @@
-import { classify, type BuildUp, type BuildUpWindow } from '@/lib/buildUp';
-import { expiryDisplay } from '@/components/common/expiryDisplay';
-import { marketParts } from '@/lib/marketSession';
+// Wired to SHARED_LIB and marketTabBridge (Step 10 Market Tab bridge).
+import { marketParts } from '@/SHARED_LIB';
+import {
+  classify,
+  expiryDisplay,
+  type BuildUp,
+  type BuildUpWindow,
+} from '../market-flow/marketTabBridge';
 
 /**
  * The Contracts view: every option of every F&O underlying on one list, the

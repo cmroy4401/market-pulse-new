@@ -1,7 +1,7 @@
+// Wired to SHARED_LIB (Step 10 Market Tab bridge).
 import { useRef, useState } from 'react';
-import { PageBar } from '@/components/chrome/PageBar';
+import { PageBar, useMediaQuery } from '@/SHARED_LIB';
 import { FlowBoard, type FlowLayout } from '@/features/market-flow/FlowBoard';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { ORDER_FLOW_BRAND, type MarketFlowViewProps } from './MarketFlowPage';
 import './market-flow-mobile.css';
 

@@ -1,5 +1,6 @@
+// Wired to SHARED_LIB (Step 10 Market Tab bridge).
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
-import { CapsuleSegmented } from '@/components/common/CapsuleSegmented';
+import { CapsuleSegmented } from '@/SHARED_LIB';
 import { FlowChart } from './FlowChart';
 import { FlowDiagram } from './FlowDiagram';
 import { FlowFocus, FlowFocusContext } from './flowFocus';
@@ -110,7 +111,7 @@ export function FlowBoard({ flow, settings, layout, status }: FlowBoardProps) {
   const switcher = (
     <CapsuleSegmented<Panel>
       options={[{ value: 'chart', label: 'Chart' }, { value: 'bullish', label: flow ? `Bullish ${flow.bullish.length}` : 'Bullish' }, { value: 'bearish', label: flow ? `Bearish ${flow.bearish.length}` : 'Bearish' }]}
-      value={panel} onChange={setPanel} ariaLabel="Board panel" groupId="flow-panel" fill className="mf-switch" />
+      value={panel} onChange={setPanel} ariaLabel="Board panel" fullWidth className="mf-switch" />
   );
   return (
     <FlowFocusContext.Provider value={focus}>

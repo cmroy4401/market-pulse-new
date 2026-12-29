@@ -1,4 +1,6 @@
-import { getLatestTradingSessionDate, marketParts } from '@/lib/marketSession';
+// Wired to SHARED_LIB and marketTabBridge (Step 10 Market Tab bridge).
+import { marketParts } from '@/SHARED_LIB';
+import { getLatestTradingSessionDate } from './marketTabBridge';
 
 /**
  * How old the board's market reading is, in words the page can print.

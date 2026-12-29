@@ -1,4 +1,5 @@
-import type { BuildUp } from '@/lib/buildUp';
+// Wired to marketTabBridge (Step 10 Market Tab bridge).
+import type { BuildUp } from '../market-flow/marketTabBridge';
 
 /**
  * The scanner's words for a build-up, in sentence case like every other label

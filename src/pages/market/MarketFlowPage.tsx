@@ -1,10 +1,16 @@
+// Wired to SHARED_LIB (Step 10 Market Tab bridge).
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { UiIconProvider } from '@/assets/svg';
-import { ThemeToggle } from '@/components/chrome/ThemeToggle';
-import { CapsuleSegmented } from '@/components/common/CapsuleSegmented';
-import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { applyTheme, readStoredTheme } from '@/lib/applyTheme';
-import { getUniverse, loadUnderlyings, type Underlying } from '@/lib/underlyings';
+import {
+  CapsuleSegmented,
+  ThemeToggle,
+  UiIconProvider,
+  applyTheme,
+  getUniverse,
+  loadUnderlyings,
+  readStoredTheme,
+  useMediaQuery,
+  type Underlying,
+} from '@/SHARED_LIB';
 import { FlowStatus } from '@/features/market-flow/FlowStatus';
 import {
   DEFAULT_FLOW_SETTINGS,
@@ -51,7 +57,7 @@ export interface MarketFlowViewProps {
 
 export function MarketSectorFlow() {
   const isMobile = useMediaQuery('(max-width: 1279px)');
-  const [universe, setUniverse] = useState<Underlying[]>(() => getUniverse());
+  const [universe, setUniverse] = useState<readonly Underlying[]>(() => getUniverse());
   const [scope, setScope] = useState<FlowUniverse>(loadUniverse);
 
   useEffect(() => {
@@ -85,8 +91,7 @@ export function MarketSectorFlow() {
         value={scope}
         onChange={setScope}
         ariaLabel="Underlyings"
-        groupId="flow-universe"
-        size="page"
+        size="M"
         className="ui-flow-universe"
       />
       <ThemeToggle

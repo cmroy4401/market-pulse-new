@@ -1,6 +1,10 @@
+// Wired to SHARED_LIB and marketTabBridge (Step 10 Market Tab bridge).
 import { useEffect, useRef, useState } from 'react';
-import { getLatestTradingSessionDate, isMarketSessionTime } from '@/lib/marketSession';
-import type { Underlying } from '@/lib/underlyings';
+import type { Underlying } from '@/SHARED_LIB';
+import {
+  getLatestTradingSessionDate,
+  isMarketSessionTime,
+} from './marketTabBridge';
 import type { FuturesSeries } from '../options-scanner/futuresModel';
 import { parseMarketFile, type ContractMarket } from '../options-scanner/contractScanModel';
 import { fetchSpotSeries } from './spotCandles';

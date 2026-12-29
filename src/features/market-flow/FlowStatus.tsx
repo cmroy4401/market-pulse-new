@@ -1,4 +1,5 @@
-import { Button } from '@/components/common/Button';
+// Wired to SHARED_LIB (Step 10 Market Tab bridge).
+import { Button } from '@/SHARED_LIB';
 import { describeDataAge } from './dataAge';
 import { clockOf, type MarketFlow } from './marketFlowModel';
 

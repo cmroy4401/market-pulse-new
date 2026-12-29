@@ -1,6 +1,7 @@
-import type { Underlying } from '@/lib/underlyings';
-import { isExpirySettled, marketSessionBounds } from '@/lib/marketSession';
-import type { Quote } from '@/types/market.types';
+// Wired to DATA_HUB, SHARED_LIB, and marketTabBridge (Step 10 Market Tab bridge).
+import type { Quote } from '@/DATA_HUB';
+import { isExpirySettled, type Underlying } from '@/SHARED_LIB';
+import { marketSessionBounds } from './marketTabBridge';
 import type { ContractMarket, ContractSeries } from '../options-scanner/contractScanModel';
 import { readFuturesWindow, type FuturesBuildUp, type FuturesReading, type FuturesSeries } from '../options-scanner/futuresModel';
 
@@ -353,7 +354,7 @@ export function buildMarketFlow(
     // 100% Spot Price & % (exact match with Intraday / Stocks / Signal tabs)
     const liveQ = liveQuotes?.[item.symbol];
     const spotPrice = liveQ && liveQ.ltp > 0 ? liveQ.ltp : series.spot;
-    const spotPrev = liveQ && liveQ.prevClose > 0 ? liveQ.prevClose : series.spotPrevClose;
+    const spotPrev = liveQ && liveQ.prevClose !== null && liveQ.prevClose > 0 ? liveQ.prevClose : series.spotPrevClose;
     const spotChangePct =
       liveQ && liveQ.ltp > 0 && Number.isFinite(liveQ.changePct) && spotPrev === liveQ.prevClose
         ? liveQ.changePct
@@ -398,13 +399,13 @@ export function buildMarketFlow(
       if (putOiAdded != null && callOiAdded != null) {
         buildUp = putOiAdded >= callOiAdded ? 'LONG_BUILD' : 'SHORT_COVER';
       } else {
-        buildUp = liveQ?.buildup === 'Short Covering' ? 'SHORT_COVER' : 'LONG_BUILD';
+        buildUp = 'LONG_BUILD';
       }
     } else if (side === 'bearish') {
       if (putOiAdded != null && callOiAdded != null) {
         buildUp = callOiAdded >= putOiAdded ? 'SHORT_BUILD' : 'LONG_UNWIND';
       } else {
-        buildUp = liveQ?.buildup === 'Long Unwinding' ? 'LONG_UNWIND' : 'SHORT_BUILD';
+        buildUp = 'SHORT_BUILD';
       }
     }
 

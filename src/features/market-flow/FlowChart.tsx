@@ -1,5 +1,6 @@
+// Wired to marketTabBridge (Step 10 Market Tab bridge).
 import { memo, useEffect, useMemo, useRef } from 'react';
-import { isMarketSessionTime } from '@/lib/marketSession';
+import { isMarketSessionTime } from './marketTabBridge';
 import { stackLabels } from './flowLayout';
 import { bandOf, changeTicks, chartReach, chartSpan, endLabel, lineOf, MINUTE, namedLines, pathOf, timeTicks, type FlowLine } from './flowChartModel';
 import { useFlowFocus, type FocusState } from './flowFocus';

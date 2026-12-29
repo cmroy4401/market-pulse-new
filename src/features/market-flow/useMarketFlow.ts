@@ -1,6 +1,7 @@
+// Wired to DATA_HUB and SHARED_LIB (Step 10 Market Tab bridge).
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { getThemeDirectory, type Underlying } from '@/lib/underlyings';
-import { useMarketStore } from '@/store/useMarketStore';
+import { marketStore, useMarketStore } from '@/DATA_HUB';
+import { getThemeDirectory, type Underlying } from '@/SHARED_LIB';
 import { useMarketFeed, useSpotCandlesFeed } from './feed';
 import { buildMarketFlow, nearSeries, type FlowSettings, type MarketFlow } from './marketFlowModel';
 
@@ -22,7 +23,7 @@ export function useMarketFlow(universe: readonly Underlying[], settings: FlowSet
 
   const items = useMemo(() => {
     if (!market) return [] as Array<{ symbol: string; prevClose: number | null; move: number }>;
-    const currentQuotes = useMarketStore.getState().quotes;
+    const currentQuotes = marketStore.getState().quotes;
     const rows: Array<{ symbol: string; prevClose: number | null; move: number }> = [];
     for (const item of universe) {
       if (settings.scope === 'stocks' && item.kind !== 'stock') continue;
@@ -31,7 +32,7 @@ export function useMarketFlow(universe: readonly Underlying[], settings: FlowSet
       if (!series) continue;
       const q = currentQuotes[item.symbol];
       const spot = q && q.ltp > 0 ? q.ltp : series.spot;
-      const prevClose = q && q.prevClose > 0 ? q.prevClose : series.spotPrevClose;
+      const prevClose = q && q.prevClose !== null && q.prevClose > 0 ? q.prevClose : series.spotPrevClose;
       const move = item.symbol === 'NIFTY' ? Infinity : prevClose ? Math.abs(spot / prevClose - 1) : 0;
       rows.push({ symbol: item.symbol, prevClose, move });
     }

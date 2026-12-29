@@ -1,6 +1,6 @@
+// Wired to SHARED_LIB (Step 10 Market Tab bridge).
 import { useRef } from 'react';
-import { PageBar } from '@/components/chrome/PageBar';
-import { useFitScrollerHeight } from '@/hooks/useFitScrollerHeight';
+import { PageBar, useFitScrollerHeight } from '@/SHARED_LIB';
 import { FlowBoard } from '@/features/market-flow/FlowBoard';
 import { ORDER_FLOW_BRAND, type MarketFlowViewProps } from './MarketFlowPage';
 

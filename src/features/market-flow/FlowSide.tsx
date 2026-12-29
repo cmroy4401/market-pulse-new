@@ -1,7 +1,8 @@
+// Wired to SHARED_LIB and marketTabBridge (Step 10 Market Tab bridge).
 import { memo, useRef, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { fmtPrice } from '@/utils/formatters';
+import { fmtPrice } from '@/SHARED_LIB';
 import { useFlowFocus } from './flowFocus';
-import { SymbolMark } from '@/components/common/SymbolMark';
+import { SymbolMark } from './marketTabBridge';
 import { BuildMark, buildUpText, ChangeText, DotMeter, heatStyle, pctText, TickFlash, signedText, Spark, toneOf } from './FlowParts';
 import { levelText, type FlowStock } from './marketFlowModel';
 

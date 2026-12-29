@@ -1,11 +1,12 @@
+// Wired to SHARED_LIB and marketTabBridge (Step 10 Market Tab bridge).
 import { memo, useEffect, useId, useMemo, useRef, type ReactNode } from 'react';
 import { useReducedMotion } from 'motion/react';
-import { fmtPrice } from '@/utils/formatters';
+import { fmtPrice } from '@/SHARED_LIB';
 import { candlesFromCloses, compressedScale, compressedTicks, drawnValues, gateRows, sCurve, sCurveOn } from './diagramModel';
 import { chartReach, chartSpan, endLabel, lineOf, MINUTE, namedLines, pathOf, provisionalLine, timeTicks, type FlowLine } from './flowChartModel';
 import { useFlowFocus, type FocusState } from './flowFocus';
 import { BuildMark, buildUpText, ChangeText, DotMeter, heatStyle, pctText, TickFlash, signedText, Spark, toneOf, windowCandles, shortSector } from './FlowParts';
-import { SymbolMark } from '@/components/common/SymbolMark';
+import { SymbolMark } from './marketTabBridge';
 import { FlowPopup } from './FlowPopup';
 import { levelText, type FlowSector, type FlowSettings, type FlowStock, type MarketFlow } from './marketFlowModel';
 import { useBox } from './useBox';

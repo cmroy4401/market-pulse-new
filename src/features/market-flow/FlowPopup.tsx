@@ -1,9 +1,18 @@
+// Wired to SHARED_LIB and marketTabBridge (Step 10 Market Tab bridge).
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { SymbolMark } from '@/components/common/SymbolMark';
-import { CaretLeftIcon, CaretRightIcon, CheckIcon, MinusIcon, XIcon } from '@/assets/svg/icons';
-import { expiryDisplay } from '@/components/common/expiryDisplay';
-import { useMarketStore } from '@/store/useMarketStore';
-import { fmtPrice } from '@/utils/formatters';
+import {
+  CheckMarkIcon as CheckIcon,
+  ChevronLeftIcon as CaretLeftIcon,
+  ChevronRightIcon as CaretRightIcon,
+  CloseIcon as XIcon,
+  MinusMarkIcon as MinusIcon,
+  fmtPrice,
+} from '@/SHARED_LIB';
+import {
+  SymbolMark,
+  emitOpenChart,
+  expiryDisplay,
+} from './marketTabBridge';
 import { candlesFromCloses } from './diagramModel';
 import { MINUTE } from './flowChartModel';
 import { useFlowFocus, type FocusState } from './flowFocus';
@@ -116,7 +125,7 @@ export function FlowPopup({ flow, mode }: FlowPopupProps) {
           <button
             type="button"
             className="mf-link"
-            onClick={() => useMarketStore.getState().openChart({ name: stock.name, symbol: stock.symbol })}
+            onClick={() => emitOpenChart(stock.symbol, stock.name)}
           >
             Open Chart ↗
           </button>

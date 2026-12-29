@@ -1,0 +1,487 @@
+/* src/STOCKS_TAB/STOCKS_TAB.css */
+/**
+ * ============================================================================
+ * FILE: src/STOCKS_TAB/STOCKS_TAB.css — STEP 08 (FILE 09/10)
+ * SCOPED STYLES FOR THE STOCKS & SECTORS DIRECTORY
+ * ============================================================================
+ *
+ * Strictly scoped under `.sp-stocks-*`:
+ *   - Uses `src/STYLES_LIB/` CSS tokens (`--surface-*`, `--text-*`,
+ *     `--up-text`, `--down-text`, `--up-wash`, `--down-wash`, `--radius-*`).
+ *   - Zero hardcoded dark-only hex cards, zero global resets, zero `!important`.
+ *   - WCAG AA contrast (dark & light), `:focus-visible` outlines, `44px`
+ *     coarse-pointer touch targets, `prefers-reduced-motion` safe, `10px`
+ *     minimum font floor, and `360px` mobile safe layout.
+ * ============================================================================
+ */
+
+.sp-stocks-page {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 56px);
+  background: var(--bg, #0e0f12);
+  color: var(--text, #e5e7eb);
+  box-sizing: border-box;
+  overflow-x: clip;
+}
+
+.sp-stocks-page *,
+.sp-stocks-page *::before,
+.sp-stocks-page *::after {
+  box-sizing: border-box;
+}
+
+.sp-stocks-body {
+  flex: 1;
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 12px 14px 28px;
+}
+
+.sp-stocks-num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.sp-stocks-pos {
+  color: var(--up-text, var(--up, #10b981));
+}
+
+.sp-stocks-neg {
+  color: var(--down-text, var(--down, #f43f5e));
+}
+
+.sp-stocks-muted {
+  color: var(--text-muted, #94a3b8);
+}
+
+/* ── Desktop & Mobile Toolbars ── */
+.sp-stocks-desktop,
+.sp-stocks-mobile {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sp-stocks-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-card, rgba(24, 26, 32, 0.94));
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.18));
+}
+
+.sp-stocks-toolbar-left,
+.sp-stocks-toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-stocks-summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-stocks-mobile-top {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sp-stocks-mobile-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-stocks-search {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.sp-stocks-search.is-fluid {
+  flex: 1;
+  min-width: 0;
+}
+
+.sp-stocks-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--text-muted, #94a3b8);
+  pointer-events: none;
+}
+
+.sp-stocks-search-input {
+  height: 34px;
+  width: 240px;
+  max-width: 100%;
+  padding: 0 28px 0 30px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: var(--surface-raised, rgba(30, 33, 42, 0.92));
+  color: var(--text, #e5e7eb);
+  font-size: 12px;
+}
+
+.sp-stocks-search-input.is-fluid {
+  width: 100%;
+}
+
+.sp-stocks-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted, #94a3b8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sp-stocks-select {
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: var(--surface-raised, rgba(30, 33, 42, 0.92));
+  color: var(--text, #e5e7eb);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* ── Sector Accordion List ── */
+.sp-stocks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sp-stocks-accordion {
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-card, rgba(24, 26, 32, 0.9));
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.18));
+  overflow: hidden;
+}
+
+.sp-stocks-accordion.is-open {
+  border-color: color-mix(in srgb, var(--text-accent, #38bdf8) 38%, var(--border, rgba(148, 163, 184, 0.2)));
+}
+
+.sp-stocks-acc-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+.sp-stocks-acc-head:hover {
+  background: var(--surface-hover, rgba(148, 163, 184, 0.08));
+}
+
+.sp-stocks-acc-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sp-stocks-acc-icon {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm, 8px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-sunken, rgba(148, 163, 184, 0.12));
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-stocks-acc-icon.is-up {
+  background: var(--up-wash, rgba(16, 185, 129, 0.14));
+  color: var(--up-text, #10b981);
+}
+
+.sp-stocks-acc-icon.is-down {
+  background: var(--down-wash, rgba(244, 63, 94, 0.14));
+  color: var(--down-text, #f43f5e);
+}
+
+.sp-stocks-acc-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sp-stocks-acc-name {
+  font-size: 13px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-stocks-acc-meta {
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-stocks-acc-right {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sp-stocks-acc-chg {
+  font-size: 12px;
+  font-weight: 800;
+  min-width: 56px;
+  text-align: right;
+}
+
+.sp-stocks-acc-chg.is-up {
+  color: var(--up-text, #10b981);
+}
+
+.sp-stocks-acc-chg.is-down {
+  color: var(--down-text, #f43f5e);
+}
+
+.sp-stocks-acc-chg.is-flat {
+  color: var(--text-muted, #94a3b8);
+}
+
+.sp-stocks-acc-ad {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sp-stocks-acc-chev {
+  color: var(--text-muted, #94a3b8);
+  transition: transform 180ms ease;
+}
+
+.sp-stocks-acc-chev.is-open {
+  transform: rotate(180deg);
+}
+
+.sp-stocks-acc-body {
+  padding: 12px;
+  border-top: 1px solid var(--border, rgba(148, 163, 184, 0.14));
+  background: var(--surface-sunken, rgba(10, 12, 18, 0.42));
+}
+
+/* ── 2-Column Stock Split ── */
+.sp-stocks-split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sp-stocks-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-stocks-col-head {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.sp-stocks-col-empty {
+  padding: 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px dashed var(--border, rgba(148, 163, 184, 0.22));
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+  text-align: center;
+}
+
+.sp-stocks-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-stocks-row {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+  background: var(--surface-raised, rgba(30, 33, 42, 0.8));
+  color: inherit;
+  text-align: left;
+  overflow: hidden;
+}
+
+button.sp-stocks-row {
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+button.sp-stocks-row:hover {
+  border-color: var(--text-accent, #38bdf8);
+  background: var(--surface-hover, rgba(148, 163, 184, 0.12));
+}
+
+.sp-stocks-row-bar {
+  position: absolute;
+  inset-block: 0;
+  pointer-events: none;
+  opacity: 0.16;
+  transition: width 220ms ease;
+}
+
+.sp-stocks-row.align-gain .sp-stocks-row-bar {
+  right: 0;
+}
+
+.sp-stocks-row.align-loss .sp-stocks-row-bar {
+  left: 0;
+}
+
+.sp-stocks-row.is-gain .sp-stocks-row-bar {
+  background: var(--up, #10b981);
+}
+
+.sp-stocks-row.is-loss .sp-stocks-row-bar {
+  background: var(--down, #f43f5e);
+}
+
+.sp-stocks-row-id {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sp-stocks-row-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sp-stocks-row-sym {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-stocks-row-name {
+  font-size: 10px;
+  color: var(--text-muted, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-stocks-row-vals {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+
+.sp-stocks-row-ltp {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sp-stocks-row-pct {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sp-stocks-empty {
+  padding: 28px 16px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px dashed var(--border, rgba(148, 163, 184, 0.25));
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted, #94a3b8);
+}
+
+/* ── Focus & Accessibility ── */
+.sp-stocks-page :is(button, select, input):focus-visible {
+  outline: 2px solid var(--text-accent, #38bdf8);
+  outline-offset: 2px;
+}
+
+@media (max-width: 768px) {
+  .sp-stocks-body {
+    padding: 10px 10px 24px;
+  }
+
+  .sp-stocks-split-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .sp-stocks-acc-ad {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .sp-stocks-search-input,
+  .sp-stocks-select,
+  .sp-stocks-acc-head,
+  .sp-stocks-row {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-stocks-acc-head,
+  .sp-stocks-acc-chev,
+  .sp-stocks-row,
+  .sp-stocks-row-bar {
+    transition: none;
+  }
+}

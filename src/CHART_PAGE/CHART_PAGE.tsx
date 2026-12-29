@@ -229,11 +229,33 @@ function useChartPaneController(
     [candles, replay],
   );
 
-  const strategyOut = useMemo(
-    () =>
-      evaluateChartStrategies(config.symbol, config.timeframe, effectiveCandles),
-    [config.symbol, config.timeframe, effectiveCandles],
-  );
+  const needsStrategyEval =
+    config.overlays.gex ||
+    config.overlays.volumeProfile ||
+    config.overlays.tpo ||
+    config.overlays.signalBox ||
+    config.overlays.smcScan;
+
+  const strategyOut = useMemo(() => {
+    if (!needsStrategyEval) {
+      return {
+        frame: null,
+        result: {
+          regime: "UNKNOWN" as const,
+          overlays: [],
+          primarySignal: null,
+          runnerUpCount: 0,
+          asOfMs: Date.now(),
+          evaluatedCount: 0,
+        },
+      };
+    }
+    return evaluateChartStrategies(
+      config.symbol,
+      config.timeframe,
+      effectiveCandles,
+    );
+  }, [needsStrategyEval, config.symbol, config.timeframe, effectiveCandles]);
 
   const smcScan = useMemo(() => {
     if (!config.overlays.smcScan || !strategyOut.frame) return null;
@@ -249,10 +271,10 @@ function useChartPaneController(
     mtf,
   ]);
 
-  const cvdResult = useMemo(
-    () => computeEstimatedCvd(effectiveCandles),
-    [effectiveCandles],
-  );
+  const cvdResult = useMemo(() => {
+    if (!config.overlays.cvdPane) return computeEstimatedCvd([]);
+    return computeEstimatedCvd(effectiveCandles);
+  }, [config.overlays.cvdPane, effectiveCandles]);
 
   const levelLines = useMemo<readonly ExtractedOverlayLine[]>(() => {
     const out: ExtractedOverlayLine[] = [

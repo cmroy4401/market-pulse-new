@@ -1,4 +1,4 @@
-const SP_BUILD_ID = "sp-20261229-modular-v8";
+const SP_BUILD_ID = "sp-20261229-modular-v9";
 try {
   const prev = localStorage.getItem("sp_build_id");
   if (prev && prev !== SP_BUILD_ID) {
@@ -28,6 +28,7 @@ if (typeof window !== 'undefined') {
     (e) => {
       if (
         window.location.pathname.startsWith('/market') ||
+        window.location.pathname.startsWith('/chart') ||
         window.location.search.includes('chart=')
       ) {
         return;

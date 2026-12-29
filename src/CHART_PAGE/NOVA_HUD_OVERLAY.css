@@ -18,11 +18,10 @@
   max-width: 100%;
   overflow: hidden;
   border-radius: 8px;
-  border: 1px solid rgba(51, 65, 85, 0.8);
-  background: rgba(11, 16, 27, 0.92);
+  border: 1px solid rgba(51, 65, 85, 0.85);
+  background: rgba(11, 16, 27, 0.94);
   color: #f8fafc;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(6px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
   pointer-events: auto;
 }
 

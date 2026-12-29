@@ -68,7 +68,6 @@ export function MarketSectorFlow() {
     });
     return () => {
       active = false;
-      applyTheme('dark', false);
     };
   }, []);
 

@@ -1,4 +1,4 @@
-const SP_BUILD_ID = "sp-20261010-orderflow-v3";
+const SP_BUILD_ID = "sp-20261229-modular-v4";
 try {
   const prev = localStorage.getItem("sp_build_id");
   if (prev && prev !== SP_BUILD_ID) {
@@ -14,8 +14,11 @@ try {
 
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { initTheme } from './SHARED_LIB';
 import App from './App';
 import './index.css';
+
+initTheme();
 
 if (typeof window !== 'undefined') {
   let raf = 0;

@@ -567,8 +567,8 @@
 .sp-ai-fab {
   position: fixed;
   right: 14px;
-  bottom: 16px;
-  z-index: 45;
+  bottom: 18px;
+  z-index: 58;
   width: 48px;
   height: 48px;
   border-radius: 999px;
@@ -579,6 +579,13 @@
   font-weight: 900;
   cursor: pointer;
   box-shadow: var(--shadow-menu, 0 10px 24px rgba(0, 0, 0, 0.48));
+}
+
+@media (max-width: 767px) {
+  .sp-ai-dock-toggle,
+  .sp-ai-fab {
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 .sp-ai-drawer-backdrop {

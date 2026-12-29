@@ -44,27 +44,27 @@ export function resolveChartColors(
   const defaults: ChartResolvedColors = isDark
     ? {
         isDark: true,
-        bg: "#0e0f12",
-        surface: "#17191e",
-        text: "#e5e7eb",
-        textMuted: "#9ca3af",
-        grid: "rgba(148, 163, 184, 0.11)",
-        border: "rgba(148, 163, 184, 0.24)",
-        accent: "#f472b6",
+        bg: "#090d16",
+        surface: "#101724",
+        text: "#e6edf7",
+        textMuted: "#8ea0b8",
+        grid: "rgba(148, 163, 184, 0.09)",
+        border: "rgba(148, 163, 184, 0.22)",
+        accent: "#38bdf8",
         up: "#10b981",
         down: "#f43f5e",
       }
     : {
         isDark: false,
         bg: "#ffffff",
-        surface: "#f8fafc",
-        text: "#111827",
-        textMuted: "#4b5563",
-        grid: "rgba(15, 23, 42, 0.08)",
+        surface: "#f1f5f9",
+        text: "#0f172a",
+        textMuted: "#475569",
+        grid: "rgba(15, 23, 42, 0.07)",
         border: "rgba(15, 23, 42, 0.16)",
-        accent: "#8f1d5c",
+        accent: "#0284c7",
         up: "#059669",
-        down: "#dc2626",
+        down: "#e11d48",
       };
 
   return {
@@ -121,20 +121,39 @@ export function buildKLineChartStyles(
           downColor: colors.down,
           noChangeColor: colors.textMuted,
           line: { show: true, size: 1 },
-          text: { show: true, color: "#ffffff", size: 11 },
+          text: { show: true, color: "#ffffff", size: 10 },
         },
       },
       tooltip: {
-        showRule: "always" as Styles["candle"]["tooltip"]["showRule"],
-        showType: "standard" as Styles["candle"]["tooltip"]["showType"],
-        offsetLeft: 8,
+        showRule: "follow_cross" as Styles["candle"]["tooltip"]["showRule"],
+        showType: "rect" as Styles["candle"]["tooltip"]["showType"],
+        offsetLeft: 6,
         offsetTop: 6,
         title: {
           show: false,
         },
         legend: {
-          size: 11,
-          color: colors.textMuted,
+          size: 10,
+          color: colors.text,
+        },
+        rect: {
+          position: "pointer" as NonNullable<
+            Styles["candle"]["tooltip"]["rect"]
+          >["position"],
+          paddingLeft: 8,
+          paddingRight: 8,
+          paddingTop: 4,
+          paddingBottom: 4,
+          offsetLeft: 8,
+          offsetTop: 8,
+          offsetRight: 8,
+          offsetBottom: 8,
+          borderRadius: 6,
+          borderSize: 1,
+          borderColor: colors.border,
+          color: colors.isDark
+            ? "rgba(16, 23, 36, 0.94)"
+            : "rgba(255, 255, 255, 0.96)",
         },
       },
     },

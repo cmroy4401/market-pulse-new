@@ -74,6 +74,14 @@
   .sp-shell__main {
     padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
   }
+
+  .sp-shell__main--chart {
+    padding: 0 0 calc(3.6rem + env(safe-area-inset-bottom, 0px)) 0;
+  }
+}
+
+.sp-shell__main--chart {
+  padding: 0;
 }
 
 .sp-header {

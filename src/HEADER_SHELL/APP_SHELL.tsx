@@ -63,25 +63,26 @@ export function APP_SHELL({
   const { pathname } = useLocation();
   const normalizedPath = normalizePathname(pathname);
   const showIntradayGrid = isRouteActive(normalizedPath, NAV_ROUTE_MAP.intraday);
+  const isChartRoute = normalizedPath.startsWith("/chart");
 
   return (
     <div className={`sp-shell ${className}`.trim()}>
       <div className="sp-shell__sticky-top">
         <APP_HEADER />
         <OFFLINE_BANNER />
-        <MOBILE_DATETIME_BAR />
+        {!isChartRoute ? <MOBILE_DATETIME_BAR /> : null}
         <DESKTOP_NAV />
       </div>
 
       <div className="sp-shell__indices-slot">
         {showIntradayGrid ? (
           <INDICES_GRID onSelectIndex={onSelectIndex} />
-        ) : (
+        ) : !isChartRoute ? (
           <INDICES_TICKER onSelectIndex={onSelectIndex} />
-        )}
+        ) : null}
       </div>
 
-      <main className="sp-shell__main">
+      <main className={`sp-shell__main${isChartRoute ? " sp-shell__main--chart" : ""}`}>
         <SHELL_ERROR_BOUNDARY
           resetKey={normalizedPath}
           onReset={onBoundaryReset}

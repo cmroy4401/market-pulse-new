@@ -737,7 +737,7 @@ export const CHART_PAGE = memo(function CHART_PAGE({
         current="Quant Chart"
         compactTitle="Chart"
         subtitle="KLineChart v10 • Live Upstox • Saved Drawings"
-        showThemeToggle={true}
+        showThemeToggle={false}
       />
 
       {!dbStatus.available && dbStatus.warningMessage ? (

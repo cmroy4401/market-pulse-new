@@ -133,8 +133,8 @@ export function ensureCustomOverlaysRegistered(): void {
           {
             type: "text",
             attrs: {
-              x: Math.max(8, bounding.width - 8),
-              y: c0.y - 4,
+              x: Math.max(8, bounding.width - 6),
+              y: Math.max(14, Math.min(bounding.height - 6, c0.y - 2)),
               text: `${label}${priceText}`,
               align: "right",
               baseline: "bottom",
@@ -143,11 +143,12 @@ export function ensureCustomOverlaysRegistered(): void {
               color: "#ffffff",
               backgroundColor: color,
               borderRadius: 3,
-              paddingLeft: 5,
-              paddingRight: 5,
-              paddingTop: 2,
-              paddingBottom: 2,
-              size: 10,
+              paddingLeft: 4,
+              paddingRight: 4,
+              paddingTop: 1,
+              paddingBottom: 1,
+              size: 9,
+              weight: "bold",
             },
           },
         ];
@@ -321,9 +322,9 @@ export function ensureCustomOverlaysRegistered(): void {
             attrs: { x: leftX, y: rewTop, width, height: rewHeight },
             styles: {
               style: "stroke_fill",
-              color: "rgba(16, 185, 129, 0.17)",
+              color: "rgba(16, 185, 129, 0.12)",
               borderColor: "#10b981",
-              borderSize: 1.25,
+              borderSize: 1.2,
             },
           },
           {
@@ -331,9 +332,9 @@ export function ensureCustomOverlaysRegistered(): void {
             attrs: { x: leftX, y: riskTop, width, height: riskHeight },
             styles: {
               style: "stroke_fill",
-              color: "rgba(244, 63, 94, 0.17)",
+              color: "rgba(244, 63, 94, 0.12)",
               borderColor: "#f43f5e",
-              borderSize: 1.25,
+              borderSize: 1.2,
             },
           },
           {
@@ -353,10 +354,10 @@ export function ensureCustomOverlaysRegistered(): void {
           {
             type: "text",
             attrs: {
-              x: leftX + 6,
-              y: rewTop + 12,
-              text: `${sourceBadge} T1 ${ext.target1.toFixed(2)}  •  R:R 1:${ext.rr.toFixed(2)}`,
-              align: "left",
+              x: leftX + width - 5,
+              y: Math.max(48, Math.min(bounding.height - 26, rewTop + 11)),
+              text: `${sourceBadge} T1 ${ext.target1.toFixed(0)} · 1:${ext.rr.toFixed(1)}`,
+              align: "right",
               baseline: "middle",
             },
             styles: {
@@ -367,17 +368,17 @@ export function ensureCustomOverlaysRegistered(): void {
               paddingRight: 5,
               paddingTop: 2,
               paddingBottom: 2,
-              size: 10,
+              size: 9,
               weight: "bold",
             },
           },
           {
             type: "text",
             attrs: {
-              x: leftX + 6,
-              y: riskTop + riskHeight - 12,
-              text: `SL ${ext.protectedSl.toFixed(2)}`,
-              align: "left",
+              x: leftX + width - 5,
+              y: Math.max(34, Math.min(bounding.height - 10, riskTop + riskHeight - 11)),
+              text: `SL ${ext.protectedSl.toFixed(0)}`,
+              align: "right",
               baseline: "middle",
             },
             styles: {
@@ -388,7 +389,7 @@ export function ensureCustomOverlaysRegistered(): void {
               paddingRight: 5,
               paddingTop: 2,
               paddingBottom: 2,
-              size: 10,
+              size: 9,
               weight: "bold",
             },
           },

@@ -371,11 +371,20 @@ export const KLINE_CANVAS = memo(
       });
     }, [isReplayActive, liveLtp, liveTickTsMs, candles, timeframe]);
 
-    // Sync built-in KLineChart indicators
+    // Sync built-in KLineChart indicators (overlays on candle_pane, skip zero-vol VOL on indices)
+    const hasPositiveVolume = candles.some(
+      (bar) =>
+        typeof bar.volume === "number" &&
+        Number.isFinite(bar.volume) &&
+        bar.volume > 0,
+    );
+
     useEffect(() => {
       const chart = chartRef.current;
       if (!chart) return;
-      const desired = new Set(activeIndicators);
+      const desired = new Set(
+        activeIndicators.filter((name) => name !== "VOL" || hasPositiveVolume),
+      );
       const mounted = mountedIndIdsRef.current;
 
       for (const [name, indId] of Array.from(mounted.entries())) {
@@ -387,13 +396,21 @@ export const KLINE_CANVAS = memo(
 
       for (const name of desired) {
         if (mounted.has(name)) continue;
-        const isStack = !SUB_PANE_INDICATORS.has(name);
-        const createdId = chart.createIndicator(name, isStack);
+        const isSubPane = SUB_PANE_INDICATORS.has(name);
+        const createdId = isSubPane
+          ? chart.createIndicator({ name }, false)
+          : chart.createIndicator({ name, paneId: "candle_pane" }, true);
         if (createdId) {
           mounted.set(name, createdId);
+          if (isSubPane) {
+            const match = chart.getIndicators({ id: createdId })[0];
+            if (match?.paneId && match.paneId !== "candle_pane") {
+              chart.setPaneOptions({ id: match.paneId, height: 76, minHeight: 56 });
+            }
+          }
         }
       }
-    }, [activeIndicators]);
+    }, [activeIndicators, hasPositiveVolume]);
 
     // Sync system overlays (permanent levels, SMC scan, single R:R box, Journal markers)
     useEffect(() => {

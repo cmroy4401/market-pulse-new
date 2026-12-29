@@ -73,7 +73,7 @@ export function APP_SHELL({
         <DESKTOP_NAV />
       </div>
 
-      <div>
+      <div className="sp-shell__indices-slot">
         {showIntradayGrid ? (
           <INDICES_GRID onSelectIndex={onSelectIndex} />
         ) : (

@@ -168,12 +168,19 @@
 /* ── Inner Elements (Label, Leading/Trailing Icons, Spinner) ─────────────── */
 
 .ui-btn-label {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   line-height: 1.2;
+}
+
+.ui-btn-label > svg {
+  flex: 0 0 auto;
 }
 
 .ui-btn-icon-leading,

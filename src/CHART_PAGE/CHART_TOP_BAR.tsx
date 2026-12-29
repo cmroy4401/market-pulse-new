@@ -26,9 +26,7 @@
 
 import { memo, useMemo, useRef, useState } from "react";
 import {
-  Button,
   CapsuleSegmented,
-  RefreshIcon,
   SearchIcon,
   SlidersIcon,
   StockLogoBadge,
@@ -50,6 +48,7 @@ export interface ChartTopBarProps {
   readonly syncSymbol: boolean;
   readonly smcScanActive: boolean;
   readonly replayEnabled: boolean;
+  readonly drawToolsOpen: boolean;
   readonly sidePanelOpen: boolean;
   readonly isLoading: boolean;
   readonly onChangeSymbol: (symbol: string) => void;
@@ -58,10 +57,8 @@ export interface ChartTopBarProps {
   readonly onToggleSyncSymbol: () => void;
   readonly onScanChart: () => void;
   readonly onToggleReplay: () => void;
+  readonly onToggleDrawTools: () => void;
   readonly onToggleSidePanel: () => void;
-  readonly onRefresh: () => void;
-  readonly onFitContent: () => void;
-  readonly onScreenshot: () => void;
 }
 
 const SPLIT_OPTIONS: readonly CapsuleSegmentedOption<"1" | "2">[] =
@@ -77,18 +74,16 @@ export const CHART_TOP_BAR = memo(function CHART_TOP_BAR({
   syncSymbol,
   smcScanActive,
   replayEnabled,
+  drawToolsOpen,
   sidePanelOpen,
-  isLoading,
   onChangeSymbol,
   onChangeTimeframe,
   onChangeSplitMode,
   onToggleSyncSymbol,
   onScanChart,
   onToggleReplay,
+  onToggleDrawTools,
   onToggleSidePanel,
-  onRefresh,
-  onFitContent,
-  onScreenshot,
 }: ChartTopBarProps) {
   const [query, setQuery] = useState<string>("");
   const [open, setOpen] = useState<boolean>(false);
@@ -227,23 +222,50 @@ export const CHART_TOP_BAR = memo(function CHART_TOP_BAR({
         })}
       </div>
 
-      {/* Actions: Scan Chart + Replay + Split 1|2 + Tools */}
+      {/* Compact Actions: Draw Tools + Scan + Replay + Split + Panel */}
       <div className="sp-chart-top-actions">
-        <Button
-          size="XS"
-          intent={smcScanActive ? "secondary" : "primary"}
-          onClick={onScanChart}
+        <button
+          type="button"
+          title="Drawing tools"
+          aria-label="Toggle drawing tools"
+          aria-pressed={drawToolsOpen}
+          className={`sp-chart-tf-btn sp-chart-icon-btn${drawToolsOpen ? " is-active" : ""}`}
+          onClick={onToggleDrawTools}
         >
-          {smcScanActive ? "SMC Active" : "Scan Chart"}
-        </Button>
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 18 18"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12.5 3.5l2 2L6.5 13.5 3.5 14.5l1-3z" />
+          </svg>
+        </button>
 
-        <Button
-          size="XS"
-          intent={replayEnabled ? "primary" : "secondary"}
-          onClick={onToggleReplay}
+        <button
+          type="button"
+          className={`sp-chart-tf-btn${smcScanActive ? " is-active" : ""}`}
+          aria-pressed={smcScanActive}
+          onClick={onScanChart}
+          title="Run SMC Scan"
         >
-          {replayEnabled ? "Exit Replay" : "Replay"}
-        </Button>
+          {smcScanActive ? "SMC" : "Scan"}
+        </button>
+
+        <button
+          type="button"
+          className={`sp-chart-tf-btn${replayEnabled ? " is-active" : ""}`}
+          aria-pressed={replayEnabled}
+          onClick={onToggleReplay}
+          title="Replay candles"
+        >
+          Replay
+        </button>
 
         <div className="sp-chart-split-wrap">
           <CapsuleSegmented
@@ -267,42 +289,16 @@ export const CHART_TOP_BAR = memo(function CHART_TOP_BAR({
           ) : null}
         </div>
 
-        <Button
-          size="XS"
-          intent="secondary"
-          iconOnly={true}
-          loading={isLoading}
-          aria-label="Refresh candles and MTF HUD"
-          onClick={onRefresh}
-          leadingIcon={<RefreshIcon size={13} />}
-        />
-
-        <Button
-          size="XS"
-          intent="secondary"
-          onClick={onFitContent}
-          title="Jump to latest bar"
-        >
-          Fit
-        </Button>
-
-        <Button
-          size="XS"
-          intent="secondary"
-          onClick={onScreenshot}
-          title="Download PNG chart screenshot"
-        >
-          PNG
-        </Button>
-
-        <Button
-          size="XS"
-          intent={sidePanelOpen ? "primary" : "secondary"}
-          iconOnly={true}
+        <button
+          type="button"
+          title={sidePanelOpen ? "Hide chart panel" : "Show chart panel"}
           aria-label={sidePanelOpen ? "Hide chart panel" : "Show chart panel"}
+          aria-pressed={sidePanelOpen}
+          className={`sp-chart-tf-btn sp-chart-icon-btn${sidePanelOpen ? " is-active" : ""}`}
           onClick={onToggleSidePanel}
-          leadingIcon={<SlidersIcon size={13} />}
-        />
+        >
+          <SlidersIcon size={13} />
+        </button>
       </div>
     </div>
   );

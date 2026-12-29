@@ -48,7 +48,7 @@ import {
 import {
   Button,
   CloseIcon,
-  PageBar,
+  RefreshIcon,
   fmtPct,
   fmtPrice,
   formatISTClock,
@@ -392,6 +392,7 @@ export const CHART_PAGE = memo(function CHART_PAGE({
   const [splitMode, setSplitMode] = useState<ChartSplitMode>(1);
   const [activePaneId, setActivePaneId] = useState<ChartPaneId>("A");
   const [syncSymbol, setSyncSymbol] = useState<boolean>(false);
+  const [drawToolsOpen, setDrawToolsOpen] = useState<boolean>(false);
   const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(false);
   const [activeTool, setActiveTool] = useState<string | null>(null);
   const [magnetMode, setMagnetMode] = useState<OverlayMode>("normal");
@@ -644,6 +645,28 @@ export const CHART_PAGE = memo(function CHART_PAGE({
               else setPaneB((prev) => ({ ...prev, timeframe: tf }));
             }}
           />
+
+          <div className="sp-chart-float-actions" aria-label="Chart quick actions">
+            <button
+              type="button"
+              className="sp-chart-float-btn"
+              title="Jump to latest candle"
+              aria-label="Jump to latest candle"
+              onClick={() => canvasRef.current?.fitContent()}
+            >
+              »
+            </button>
+            <button
+              type="button"
+              className="sp-chart-float-btn"
+              title="Reload chart data"
+              aria-label="Reload chart data"
+              disabled={ctrl.state.loading}
+              onClick={ctrl.refreshAll}
+            >
+              <RefreshIcon size={13} />
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -732,13 +755,6 @@ export const CHART_PAGE = memo(function CHART_PAGE({
 
   return (
     <div className={`sp-chart-page ${className}`.trim()}>
-      <PageBar
-        current="Quant Chart"
-        compactTitle="Chart"
-        subtitle="KLineChart v10 • Live Upstox • Saved Drawings"
-        showThemeToggle={false}
-      />
-
       {!dbStatus.available && dbStatus.warningMessage ? (
         <div className="sp-chart-banner sp-chart-banner--warn" role="alert">
           {dbStatus.warningMessage}
@@ -771,6 +787,7 @@ export const CHART_PAGE = memo(function CHART_PAGE({
         syncSymbol={syncSymbol}
         smcScanActive={activeConfig.overlays.smcScan}
         replayEnabled={activeCtrl.state.replay.enabled}
+        drawToolsOpen={drawToolsOpen}
         sidePanelOpen={sidePanelOpen}
         isLoading={activeCtrl.state.loading}
         onChangeSymbol={handleChangeSymbol}
@@ -782,10 +799,8 @@ export const CHART_PAGE = memo(function CHART_PAGE({
         onToggleSyncSymbol={() => setSyncSymbol((prev) => !prev)}
         onScanChart={handleScanChart}
         onToggleReplay={handleToggleReplay}
+        onToggleDrawTools={() => setDrawToolsOpen((prev) => !prev)}
         onToggleSidePanel={() => setSidePanelOpen((prev) => !prev)}
-        onRefresh={activeCtrl.refreshAll}
-        onFitContent={() => activeCanvasRef.current?.fitContent()}
-        onScreenshot={() => activeCanvasRef.current?.takeScreenshot()}
       />
 
       {/* Mobile Pane Switcher when Split Mode = 2 */}
@@ -811,16 +826,18 @@ export const CHART_PAGE = memo(function CHART_PAGE({
       ) : null}
 
       <div className="sp-chart-workspace">
-        <DRAWING_TOOLBAR
-          symbol={activeConfig.symbol}
-          activeTool={activeTool}
-          magnetMode={magnetMode}
-          savedCount={activeCtrl.state.savedDrawingCount}
-          onSelectTool={handleSelectTool}
-          onCancelTool={handleCancelTool}
-          onCycleMagnet={handleCycleMagnet}
-          onClearSymbolDrawings={handleClearSymbolDrawings}
-        />
+        {drawToolsOpen ? (
+          <DRAWING_TOOLBAR
+            symbol={activeConfig.symbol}
+            activeTool={activeTool}
+            magnetMode={magnetMode}
+            savedCount={activeCtrl.state.savedDrawingCount}
+            onSelectTool={handleSelectTool}
+            onCancelTool={handleCancelTool}
+            onCycleMagnet={handleCycleMagnet}
+            onClearSymbolDrawings={handleClearSymbolDrawings}
+          />
+        ) : null}
 
         <div
           className={`sp-chart-panes-grid${

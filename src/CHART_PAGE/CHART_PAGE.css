@@ -18,8 +18,10 @@
 .sp-chart-page {
   display: flex;
   flex-direction: column;
-  min-height: calc(100dvh - 56px);
-  background: var(--bg, #0e0f12);
+  height: calc(100dvh - 88px);
+  min-height: 460px;
+  overflow: hidden;
+  background: var(--bg, #0b1220);
   color: var(--text, #e5e7eb);
   box-sizing: border-box;
 }
@@ -839,22 +841,60 @@
   background: var(--surface, #111318);
 }
 
-/* ── Focus-Visible, Coarse Pointer (44px) & Reduced Motion ────────────────── */
+.sp-chart-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+}
+
+.sp-chart-float-actions {
+  position: absolute;
+  right: 78px;
+  bottom: 30px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sp-chart-float-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid rgba(51, 65, 85, 0.8);
+  background: rgba(11, 16, 27, 0.9);
+  color: #38bdf8;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+}
+
+.sp-chart-float-btn:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+/* ── Focus-Visible, Coarse Pointer & Reduced Motion ───────────────────────── */
 
 .sp-chart-page :is(button, input, select, a):focus-visible {
-  outline: 2px solid var(--accent, #c80e7d);
+  outline: 2px solid var(--accent, #38bdf8);
   outline-offset: 2px;
 }
 
 @media (pointer: coarse) {
-  .sp-chart-sym-trigger,
-  .sp-chart-tf-btn,
-  .sp-chart-draw-btn,
-  .sp-chart-mtf-cell,
-  .sp-chart-chip,
   .sp-chart-sym-option {
-    min-height: 44px;
-    min-width: 44px;
+    min-height: 40px;
+  }
+
+  .sp-chart-draw-btn {
+    min-width: 34px;
+    min-height: 34px;
   }
 }
 
@@ -868,9 +908,53 @@
 /* ── Mobile Layout (<= 640px) ─────────────────────────────────────────────── */
 
 @media (max-width: 640px) {
+  .sp-chart-page {
+    height: calc(100dvh - 102px);
+    min-height: 420px;
+  }
+
+  .sp-chart-topbar {
+    flex-wrap: nowrap;
+    gap: 5px;
+    padding: 4px 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .sp-chart-topbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sp-chart-sym-trigger {
+    min-height: 28px;
+    padding: 2px 7px;
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+
+  .sp-chart-tf-strip {
+    flex: 1 1 auto;
+    min-width: 120px;
+    gap: 2px;
+  }
+
+  .sp-chart-tf-btn {
+    height: 26px;
+    padding: 2px 6px;
+    font-size: 10.5px;
+    flex-shrink: 0;
+  }
+
+  .sp-chart-top-actions {
+    flex-wrap: nowrap;
+    margin-left: 0;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
   .sp-chart-workspace {
     flex-direction: column;
-    min-height: 420px;
+    min-height: 0;
   }
 
   .sp-chart-draw-rail {
@@ -897,16 +981,19 @@
   }
 
   .sp-chart-pane {
-    min-height: 440px;
+    min-height: 0;
+    flex: 1 1 auto;
   }
 
   .sp-chart-canvas-wrap {
-    min-height: 390px;
-    height: 54dvh;
+    min-height: 0;
+    height: auto;
+    flex: 1 1 auto;
   }
 
-  .sp-chart-top-actions {
-    margin-left: 0;
+  .sp-chart-float-actions {
+    right: 68px;
+    bottom: 28px;
   }
 
   .sp-chart-mtf-bar {

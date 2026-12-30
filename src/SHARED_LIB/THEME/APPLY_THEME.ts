@@ -170,8 +170,8 @@ export const DEFAULT_DARK_CANVAS_PALETTE: Readonly<ThemeCanvasPalette> =
     down: '#ee807b',
     upInk: '#40e897',
     downInk: '#ee807b',
-    accent: '#c80e7d',
-    accentText: '#fea3e5',
+    accent: '#059669',
+    accentText: '#6ee7b7',
     attentive: '#c5aa84',
   });
 
@@ -206,8 +206,8 @@ export const DEFAULT_LIGHT_CANVAS_PALETTE: Readonly<ThemeCanvasPalette> =
     down: '#c4342e',
     upInk: '#116a40',
     downInk: '#ae2c27',
-    accent: '#66033c',
-    accentText: '#66033c',
+    accent: '#059669',
+    accentText: '#047857',
     attentive: '#976448',
   });
 

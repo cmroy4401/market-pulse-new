@@ -89,26 +89,26 @@
   :root,
   :root[data-theme="dark"] {
     /* Directional ink & analytical leg tokens (AA-safe on dark surfaces). */
-    --flat: var(--neutral-400);
+    --flat: var(--text-muted);
     --up-text: var(--success-400);
     --down-text: var(--error-400);
-    --warn: var(--warm-400);
-    --warn-text: var(--warm-300);
+    --warn: var(--warning-text);
+    --warn-text: var(--warning-text);
 
     --dash-put: var(--success-500);
     --dash-call: var(--error-400);
     --dash-put-text: var(--success-400);
     --dash-call-text: var(--error-400);
 
-    /* Non-colliding card, sunken & active surface tiers. */
-    --surface-card: var(--neutral-900);
-    --surface-sunken: color-mix(in srgb, var(--neutral-900) 55%, var(--neutral-950));
-    --surface-active: var(--neutral-800);
+    /* Non-colliding card, sunken & active surface tiers (follow active theme). */
+    --surface-card: var(--surface);
+    --surface-sunken: var(--bg-sunken);
+    --surface-active: var(--surface-high);
 
-    /* Directional washes behind hatched / highlighted OI segments. */
-    --up-wash: color-mix(in srgb, var(--success-950) 80%, var(--neutral-950));
-    --down-wash: color-mix(in srgb, var(--error-950) 78%, var(--neutral-950));
-    --warn-wash: color-mix(in srgb, var(--warm-950) 85%, var(--neutral-950));
+    /* Directional & notice washes (zero muddy brown). */
+    --up-wash: color-mix(in srgb, var(--up) 16%, var(--surface));
+    --down-wash: color-mix(in srgb, var(--down) 16%, var(--surface));
+    --warn-wash: var(--warning-surface);
 
     /* Pattern-over-hue OI textures (written vs unwound accessibility). */
     --rungs: repeating-linear-gradient(
@@ -148,12 +148,12 @@
     --shadow-menu: 0 8px 24px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.4);
 
     /* Ink & accent contrast pairings. */
-    --text-disabled: var(--neutral-600);
-    --text-accent: var(--brand-300);
-    --text-on-accent: var(--capital-black);
+    --text-disabled: var(--text-subtle);
+    --text-accent: var(--accent-text);
+    --text-on-accent: var(--text-inverse);
     --text-on-up: var(--capital-black);
     --text-on-down: var(--capital-black);
-    --line-accent: var(--brand-300);
+    --line-accent: var(--accent-text);
 
     /* Static dense-UI type rungs (11px trader-read tick floor). */
     --text-dense: 13px;
@@ -199,35 +199,35 @@
 
   /* ── 3. Global Light-Theme Surface Parity ───────────────────────────────── */
   :root[data-theme="light"] {
-    --flat: var(--neutral-500);
+    --flat: var(--text-subtle);
     --up-text: var(--success-800);
     --down-text: var(--error-800);
-    --warn: var(--warm-600);
-    --warn-text: var(--warm-600);
+    --warn: var(--warning-text);
+    --warn-text: var(--warning-text);
 
     --dash-put: var(--success-600);
     --dash-call: var(--error-600);
     --dash-put-text: var(--success-800);
     --dash-call-text: var(--error-700);
 
-    --surface-card: var(--capital-white);
-    --surface-sunken: var(--capital-spring-wood);
-    --surface-active: var(--neutral-200);
+    --surface-card: var(--surface);
+    --surface-sunken: var(--bg-sunken);
+    --surface-active: var(--accent-wash);
 
     --up-wash: var(--success-100);
     --down-wash: var(--error-100);
-    --warn-wash: var(--warm-100);
+    --warn-wash: var(--warning-surface);
 
     --shadow-menu:
       0 8px 24px rgba(15, 15, 15, 0.12),
       0 2px 6px rgba(15, 15, 15, 0.06);
 
-    --text-disabled: var(--neutral-400);
-    --text-accent: var(--capital-purple);
-    --text-on-accent: var(--capital-white);
+    --text-disabled: var(--text-subtle);
+    --text-accent: var(--accent-text);
+    --text-on-accent: var(--text-inverse);
     --text-on-up: var(--capital-black);
     --text-on-down: var(--capital-white);
-    --line-accent: var(--capital-purple);
+    --line-accent: var(--accent);
   }
   /* ── 4. Strictly Scoped `.oi-design` Aliases (13 Colliding Tokens Only) ─── */
   /* Kept off `:root` so `COLOUR_SYSTEM`, `TYPOGRAPHY`, `WEBSITE_BRAND`, and
@@ -331,10 +331,10 @@
       --down-text: var(--error-800);
       --dash-put-text: var(--success-800);
       --dash-call-text: var(--error-700);
-      --warn-text: var(--warm-700);
+      --warn-text: var(--neutral-800);
       --up-wash: var(--success-100);
       --down-wash: var(--error-100);
-      --warn-wash: var(--warm-100);
+      --warn-wash: var(--neutral-100);
       --text-disabled: var(--neutral-600);
       --text-accent: var(--capital-purple);
       --text-on-accent: var(--capital-white);

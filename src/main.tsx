@@ -1,4 +1,4 @@
-const SP_BUILD_ID = "sp-20261230-modular-v16";
+const SP_BUILD_ID = "sp-20261230-modular-v17";
 try {
   const prev = localStorage.getItem("sp_build_id");
   if (prev && prev !== SP_BUILD_ID) {
@@ -9,6 +9,17 @@ try {
     }
   } else {
     localStorage.setItem("sp_build_id", SP_BUILD_ID);
+  }
+  const savedAccent = localStorage.getItem("sp_accent_color");
+  if (
+    savedAccent === "green" ||
+    savedAccent === "blue" ||
+    savedAccent === "gold" ||
+    savedAccent === "rose"
+  ) {
+    document.documentElement.setAttribute("data-accent", savedAccent);
+  } else {
+    document.documentElement.setAttribute("data-accent", "green");
   }
 } catch (_) {}
 

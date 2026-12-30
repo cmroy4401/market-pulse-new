@@ -72,9 +72,9 @@
 }
 
 .sp-booster-banner.is-warn {
-  background: var(--warn-wash, rgba(217, 119, 6, 0.12));
-  color: var(--warn-text, #f59e0b);
-  border-color: color-mix(in srgb, var(--warn, #d97706) 35%, transparent);
+  background: var(--warn-wash);
+  color: var(--warn-text);
+  border-color: var(--warning-border);
 }
 
 .sp-booster-banner.is-muted {

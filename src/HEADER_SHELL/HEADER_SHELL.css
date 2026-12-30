@@ -204,16 +204,9 @@
 .sp-phase-pill--pre,
 .sp-phase-pill--post,
 .sp-phase-pill--special {
-  border-color: color-mix(in srgb, var(--warn) 40%, var(--line));
+  border-color: var(--warning-border);
   background: var(--warn-wash);
   color: var(--warn-text);
-}
-
-:root[data-theme="light"] .sp-phase-pill--pre,
-:root[data-theme="light"] .sp-phase-pill--post,
-:root[data-theme="light"] .sp-phase-pill--special,
-:root[data-theme="light"] .sp-banner--warn {
-  color: #5c3a28;
 }
 
 .sp-status-dot {
@@ -316,7 +309,7 @@
 
 .sp-banner--warn {
   background: var(--warn-wash);
-  border-bottom-color: color-mix(in srgb, var(--warn) 38%, var(--line));
+  border-bottom-color: var(--warning-border);
   color: var(--warn-text);
 }
 
@@ -402,8 +395,8 @@
 
 .sp-nav-desktop__link[aria-current="page"],
 .sp-nav-desktop__link.is-active {
-  background: var(--surface-active);
-  color: var(--text);
+  background: var(--accent-wash);
+  color: var(--accent-text);
   box-shadow: inset 0 -2px 0 var(--accent);
 }
 

@@ -64,9 +64,9 @@
   --seg-border: var(--border);
   --seg-ink: var(--text2);
   --seg-ink-hover: var(--text);
-  --seg-thumb-bg: var(--surface3);
-  --seg-thumb-border: var(--border2);
-  --seg-thumb-ink: var(--text);
+  --seg-thumb-bg: var(--accent-wash);
+  --seg-thumb-border: color-mix(in srgb, var(--accent) 52%, var(--line));
+  --seg-thumb-ink: var(--accent-text);
   --seg-thumb-shadow: var(--edge-highlight), var(--shadow-1);
   --seg-divider-color: color-mix(in srgb, var(--border2) 72%, transparent);
   --seg-thumb-x: 0px;
@@ -265,9 +265,9 @@
 /* ── 4 Semantic Thumb Intents (Zero Hex Literals) ────────────────────────── */
 
 .ui-seg-intent-neutral {
-  --seg-thumb-bg: var(--surface3);
-  --seg-thumb-border: var(--border2);
-  --seg-thumb-ink: var(--text);
+  --seg-thumb-bg: var(--accent-wash);
+  --seg-thumb-border: color-mix(in srgb, var(--accent) 52%, var(--line));
+  --seg-thumb-ink: var(--accent-text);
   --seg-thumb-shadow: var(--edge-highlight), var(--shadow-1);
 }
 

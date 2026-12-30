@@ -81,10 +81,10 @@
 @layer sp-brand {
   /* ── 2. Brand Identity, Chrome Geometry & Radius Authority (Dark Default) ── */
   :root {
-    --brand-wine: #059669;
+    --brand-wine: var(--accent);
     --brand-wine-wash: color-mix(in srgb, var(--brand-wine) 18%, transparent);
     --brand-wine-border: color-mix(in srgb, var(--brand-wine) 42%, var(--line-strong));
-    --brand-wine-ink: var(--brand-300);
+    --brand-wine-ink: var(--accent-text);
 
     --font-accent: "Newsreader", Georgia, serif;
 

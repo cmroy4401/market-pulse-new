@@ -19,7 +19,7 @@ const ACCENTS: readonly {
 }[] = Object.freeze([
   { id: "green", label: "Green", swatch: "#10b981" },
   { id: "blue", label: "Blue", swatch: "#0ea5e9" },
-  { id: "gold", label: "Gold", swatch: "#f59e0b" },
+  { id: "gold", label: "Gold", swatch: "#eab308" },
   { id: "rose", label: "Rose", swatch: "#e11d48" },
 ]);
 
@@ -71,8 +71,8 @@ export const ACCENT_SWITCHER = memo(function ACCENT_SWITCHER() {
         width: 28,
         height: 28,
         borderRadius: 999,
-        border: "1px solid var(--line-strong)",
-        background: "var(--surface-raised)",
+        border: "1px solid var(--accent)",
+        background: "var(--accent-wash)",
         cursor: "pointer",
         flexShrink: 0,
         padding: 0,
@@ -85,7 +85,7 @@ export const ACCENT_SWITCHER = memo(function ACCENT_SWITCHER() {
           height: 14,
           borderRadius: 999,
           background: current.swatch,
-          boxShadow: `0 0 0 2px rgba(255,255,255,0.22)`,
+          boxShadow: "0 0 0 2px var(--surface)",
         }}
       />
     </button>

@@ -34,7 +34,6 @@ import type {
 } from "./BOOSTER_TYPES";
 import { BOOSTER_TOOLBAR } from "./BOOSTER_TOOLBAR";
 import { MOVER_ROW_CARD } from "./MOVER_ROW_CARD";
-import { SECTOR_PULSE_BAR } from "./SECTOR_PULSE_BAR";
 import { SETUP_COLUMN } from "./SETUP_COLUMN";
 import { TOP_READY_STRIP } from "./TOP_READY_STRIP";
 
@@ -61,13 +60,6 @@ export const BOOSTER_MOBILE: React.FC<BoosterMobileProps> = React.memo(
 
     return (
       <div className="sp-booster-mobile">
-        <SECTOR_PULSE_BAR
-          onSelectSector={(label) => {
-            desk.setFilters({ query: label });
-            setTab("READY");
-          }}
-        />
-
         <div className="sp-booster-mobile-tabs">
           <CapsuleSegmented
             options={MOBILE_TABS}

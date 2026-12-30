@@ -35,7 +35,6 @@ import type {
 } from "./BOOSTER_TYPES";
 import { BOOSTER_TOOLBAR } from "./BOOSTER_TOOLBAR";
 import { MOVER_ROW_CARD } from "./MOVER_ROW_CARD";
-import { SECTOR_PULSE_BAR } from "./SECTOR_PULSE_BAR";
 import { SETUP_COLUMN } from "./SETUP_COLUMN";
 import { TOP_READY_STRIP } from "./TOP_READY_STRIP";
 
@@ -56,10 +55,6 @@ export const BOOSTER_DESKTOP: React.FC<BoosterDesktopProps> = React.memo(
 
     return (
       <div className="sp-booster-desktop">
-        <SECTOR_PULSE_BAR
-          onSelectSector={(label) => desk.setFilters({ query: label })}
-        />
-
         <BOOSTER_TOOLBAR
           filters={filters}
           scan={desk.scan}

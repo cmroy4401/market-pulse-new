@@ -73,29 +73,29 @@
 @layer sp-palette {
   /* ── 2. Tier 1: Core & Approved 11-Step Palette Ramps ───────────────────── */
   :root {
-    --capital-purple: #0284c7;
-    --capital-black: #0f172a;
+    --capital-purple: #059669;
+    --capital-black: #0a0a0a;
     --capital-white: #ffffff;
-    --capital-spring-wood: #f1f5f9;
+    --capital-spring-wood: #f4f4f5;
 
     --switch-on-fill: var(--brand-600);
     --switch-on-thumb: var(--capital-white);
     --status-badge-fill: var(--capital-purple);
     --status-badge-text: var(--capital-white);
 
-    /* Brand (Electric Sky / Cyan Trading Palette) */
-    --brand-50: #f0f9ff;
-    --brand-100: #e0f2fe;
-    --brand-200: #bae6fd;
-    --brand-300: #7dd3fc;
-    --brand-400: #38bdf8;
-    --brand-500: #0ea5e9;
-    --brand-600: #0284c7;
-    --brand-700: #0369a1;
-    --brand-800: #075985;
-    --brand-900: #0c4a6e;
-    --brand-950: #082f49;
-    --brand-1000: #041826;
+    /* Brand (Crisp Emerald Green) */
+    --brand-50: #ecfdf5;
+    --brand-100: #d1fae5;
+    --brand-200: #a7f3d0;
+    --brand-300: #6ee7b7;
+    --brand-400: #34d399;
+    --brand-500: #10b981;
+    --brand-600: #059669;
+    --brand-700: #047857;
+    --brand-800: #065f46;
+    --brand-900: #064e3b;
+    --brand-950: #022c22;
+    --brand-1000: #011812;
 
     /* Warm */
     --warm-50: #fffbeb;
@@ -137,29 +137,29 @@
     --success-900: #022c22;
     --success-950: #011f18;
 
-    /* Neutral (Cool Obsidian Slate Ramp) */
-    --neutral-50: #f8fafc;
-    --neutral-100: #f1f5f9;
-    --neutral-200: #e2e8f0;
-    --neutral-225: #d8e1ec;
-    --neutral-300: #cbd5e1;
-    --neutral-400: #94a3b8;
-    --neutral-450: #7f91a8;
-    --neutral-500: #64748b;
-    --neutral-525: #5b6b82;
-    --neutral-550: #4e5e75;
-    --neutral-600: #475569;
-    --neutral-700: #334155;
-    --neutral-740: #293548;
-    --neutral-760: #233044;
-    --neutral-800: #1e293b;
-    --neutral-825: #172033;
-    --neutral-850: #141c2c;
-    --neutral-900: #111827;
-    --neutral-910: #0f172a;
-    --neutral-950: #0b1120;
-    --neutral-975: #090d16;
-    --neutral-1000: #070b14;
+    /* Neutral (Crisp Black & White Ramp) */
+    --neutral-50: #fafafa;
+    --neutral-100: #f4f4f5;
+    --neutral-200: #e4e4e7;
+    --neutral-225: #dcdfe4;
+    --neutral-300: #d4d4d8;
+    --neutral-400: #a1a1aa;
+    --neutral-450: #8b8b93;
+    --neutral-500: #71717a;
+    --neutral-525: #66666e;
+    --neutral-550: #52525b;
+    --neutral-600: #3f3f46;
+    --neutral-700: #27272a;
+    --neutral-740: #232326;
+    --neutral-760: #1f1f22;
+    --neutral-800: #18181b;
+    --neutral-825: #141416;
+    --neutral-850: #111113;
+    --neutral-900: #0d0d0f;
+    --neutral-910: #0a0a0c;
+    --neutral-950: #070708;
+    --neutral-975: #050506;
+    --neutral-1000: #000000;
   }
 
   /* ── 3. Tier 2: Dark Semantic Authority (First-Paint Default) ───────────── */

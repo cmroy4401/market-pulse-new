@@ -45,6 +45,7 @@ import {
   type MarketSessionPhase,
   ThemeToggle,
 } from "../SHARED_LIB";
+import { ACCENT_SWITCHER } from "./ACCENT_SWITCHER";
 import { ALERT_NOTIFICATION_CENTER } from "./ALERT_NOTIFICATION_CENTER";
 import { DEFAULT_ROUTE } from "./NAV_ROUTES";
 
@@ -241,6 +242,7 @@ export function APP_HEADER({ className = "" }: AppHeaderProps) {
           </span>
         </span>
 
+        <ACCENT_SWITCHER />
         <ThemeToggle />
         <ALERT_NOTIFICATION_CENTER />
       </div>

@@ -81,7 +81,7 @@
 @layer sp-brand {
   /* ── 2. Brand Identity, Chrome Geometry & Radius Authority (Dark Default) ── */
   :root {
-    --brand-wine: #8f1d5c;
+    --brand-wine: #0284c7;
     --brand-wine-wash: color-mix(in srgb, var(--brand-wine) 18%, transparent);
     --brand-wine-border: color-mix(in srgb, var(--brand-wine) 42%, var(--line-strong));
     --brand-wine-ink: var(--brand-300);

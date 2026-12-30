@@ -57,11 +57,11 @@ export const INTRADAY_BOOSTER: React.FC<IntradayBoosterProps> = ({
   const subtitle = `${desk.quotedCount}/${desk.totalTracked} quoted · ${desk.buckets.allSetups.length} setups`;
 
   return (
-    <main className="sp-booster-page" aria-label="Intraday Booster workspace">
+    <main className="sp-booster-page" aria-label="Intraday workspace">
       <PageBar
-        current="Intraday Booster"
-        compactTitle="Booster"
-        infoKey="Intraday Booster"
+        current="Intraday"
+        compactTitle="Intraday"
+        infoKey="Intraday"
         subtitle={subtitle}
       />
 

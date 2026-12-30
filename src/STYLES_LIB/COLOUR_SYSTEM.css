@@ -73,93 +73,93 @@
 @layer sp-palette {
   /* ── 2. Tier 1: Core & Approved 11-Step Palette Ramps ───────────────────── */
   :root {
-    --capital-purple: #66033c;
-    --capital-black: #0f0f0f;
+    --capital-purple: #0284c7;
+    --capital-black: #0f172a;
     --capital-white: #ffffff;
-    --capital-spring-wood: #f9f6f1;
+    --capital-spring-wood: #f1f5f9;
 
-    --switch-on-fill: var(--brand-700);
+    --switch-on-fill: var(--brand-600);
     --switch-on-thumb: var(--capital-white);
     --status-badge-fill: var(--capital-purple);
     --status-badge-text: var(--capital-white);
 
-    /* Brand */
-    --brand-50: #fef1fa;
-    --brand-100: #fde6f7;
-    --brand-200: #feccf1;
-    --brand-300: #fea3e5;
-    --brand-400: #fc6ad0;
-    --brand-500: #e61c9a;
-    --brand-600: #c80e7d;
-    --brand-700: #a50f66;
-    --brand-800: #8a1157;
-    --brand-900: #66033c;
-    --brand-950: #3d0920;
-    --brand-1000: #15020b;
+    /* Brand (Electric Sky / Cyan Trading Palette) */
+    --brand-50: #f0f9ff;
+    --brand-100: #e0f2fe;
+    --brand-200: #bae6fd;
+    --brand-300: #7dd3fc;
+    --brand-400: #38bdf8;
+    --brand-500: #0ea5e9;
+    --brand-600: #0284c7;
+    --brand-700: #0369a1;
+    --brand-800: #075985;
+    --brand-900: #0c4a6e;
+    --brand-950: #082f49;
+    --brand-1000: #041826;
 
     /* Warm */
-    --warm-50: #f9f6f1;
-    --warm-100: #ede5d8;
-    --warm-200: #d9c9ae;
-    --warm-300: #c5aa84;
-    --warm-400: #b89367;
-    --warm-500: #ac7c54;
-    --warm-600: #976448;
-    --warm-700: #835241;
-    --warm-800: #694137;
-    --warm-900: #573730;
-    --warm-950: #301c18;
+    --warm-50: #fffbeb;
+    --warm-100: #fef3c7;
+    --warm-200: #fde68a;
+    --warm-300: #fcd34d;
+    --warm-400: #fbbf24;
+    --warm-500: #f59e0b;
+    --warm-600: #d97706;
+    --warm-700: #b45309;
+    --warm-800: #92400e;
+    --warm-900: #78350f;
+    --warm-950: #451a03;
 
     /* Error / bearish */
-    --error-50: #fdf3f3;
-    --error-100: #fce5e4;
-    --error-200: #fad0ce;
-    --error-300: #f6aeab;
-    --error-400: #ee807b;
-    --error-500: #e35650;
-    --error-600: #c4342e;
-    --error-700: #ae2c27;
-    --error-800: #902824;
-    --error-900: #782724;
-    --error-950: #41100e;
+    --error-50: #fff1f2;
+    --error-100: #ffe4e6;
+    --error-200: #fecdd3;
+    --error-300: #fda4af;
+    --error-400: #fb7185;
+    --error-500: #f43f5e;
+    --error-600: #e11d48;
+    --error-700: #be123c;
+    --error-800: #9f1239;
+    --error-900: #881337;
+    --error-950: #4c0519;
 
     /* Success / bullish */
-    --success-50: #eefdf5;
-    --success-100: #dafeec;
-    --success-200: #b5f5d6;
-    --success-300: #7dedb7;
-    --success-400: #40e897;
-    --success-500: #1fbf74;
-    --success-600: #08955a;
-    --success-650: #0e854d;
-    --success-700: #116a40;
-    --success-800: #0d5634;
-    --success-900: #0a3f27;
-    --success-950: #02311d;
+    --success-50: #ecfdf5;
+    --success-100: #d1fae5;
+    --success-200: #a7f3d0;
+    --success-300: #6ee7b7;
+    --success-400: #34d399;
+    --success-500: #10b981;
+    --success-600: #059669;
+    --success-650: #047857;
+    --success-700: #065f46;
+    --success-800: #064e3b;
+    --success-900: #022c22;
+    --success-950: #011f18;
 
-    /* Neutral */
-    --neutral-50: #fafafa;
-    --neutral-100: #f5f5f5;
-    --neutral-200: #e6e6e6;
-    --neutral-225: #e2e2e2;
-    --neutral-300: #d3d3d3;
-    --neutral-400: #a3a3a3;
-    --neutral-450: #8c8c8c;
-    --neutral-500: #727272;
-    --neutral-525: #6e6e6e;
-    --neutral-550: #5f5f5f;
-    --neutral-600: #535353;
-    --neutral-700: #404040;
-    --neutral-740: #383838;
-    --neutral-760: #333333;
-    --neutral-800: #272727;
-    --neutral-825: #242424;
-    --neutral-850: #1f1f1f;
-    --neutral-900: #1a1a1a;
-    --neutral-910: #171717;
-    --neutral-950: #0f0f0f;
-    --neutral-975: #0a0a0a;
-    --neutral-1000: #000000;
+    /* Neutral (Cool Obsidian Slate Ramp) */
+    --neutral-50: #f8fafc;
+    --neutral-100: #f1f5f9;
+    --neutral-200: #e2e8f0;
+    --neutral-225: #d8e1ec;
+    --neutral-300: #cbd5e1;
+    --neutral-400: #94a3b8;
+    --neutral-450: #7f91a8;
+    --neutral-500: #64748b;
+    --neutral-525: #5b6b82;
+    --neutral-550: #4e5e75;
+    --neutral-600: #475569;
+    --neutral-700: #334155;
+    --neutral-740: #293548;
+    --neutral-760: #233044;
+    --neutral-800: #1e293b;
+    --neutral-825: #172033;
+    --neutral-850: #141c2c;
+    --neutral-900: #111827;
+    --neutral-910: #0f172a;
+    --neutral-950: #0b1120;
+    --neutral-975: #090d16;
+    --neutral-1000: #070b14;
   }
 
   /* ── 3. Tier 2: Dark Semantic Authority (First-Paint Default) ───────────── */
@@ -239,9 +239,9 @@
 
   /* ── 4. Tier 2: Light Semantic Authority ────────────────────────────────── */
   :root[data-theme="light"] {
-    --bg: var(--capital-white);
-    --bg-subtle: var(--neutral-100);
-    --bg-sunken: var(--neutral-100);
+    --bg: var(--neutral-100);
+    --bg-subtle: var(--neutral-50);
+    --bg-sunken: var(--neutral-200);
     --surface: var(--capital-white);
     --surface-raised: var(--capital-white);
     --surface-high: var(--capital-white);

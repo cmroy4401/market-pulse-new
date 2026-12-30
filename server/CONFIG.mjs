@@ -378,7 +378,7 @@ const UPSTOX_CONFIG = {
 
   MAX_REQUESTS_PER_SECOND: positiveInteger(
     'UPSTOX_MAX_REQUESTS_PER_SECOND',
-    10,
+    4,
     1,
     50
   ),
@@ -389,7 +389,7 @@ const UPSTOX_CONFIG = {
    */
   MAX_WORKERS: positiveInteger(
     'UPSTOX_MAX_WORKERS',
-    4,
+    2,
     1,
     4
   ),
